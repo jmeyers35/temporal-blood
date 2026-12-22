@@ -1,0 +1,152 @@
+namespace temporal
+
+@derive(Copy, Eq)
+pub enum MessageKind {
+    Signal
+    Query
+    Update
+}
+
+pub struct WorkflowMessage {
+    pub kind: MessageKind
+    pub name: str
+    pub id: str = ""
+    priv args: Vec<u8>
+}
+
+pub fn WorkflowMessage.input<T: std.Json>(m: WorkflowMessage) -> T fails { grpc.Status } {
+    decode_payloads<T>(m.args)?
+}
+
+pub fn WorkflowMessage.has_input(m: WorkflowMessage) -> bool { !m.args.is_empty() }
+
+pub struct Answer {
+    priv data: Vec<u8>
+}
+
+pub fn Answer.json<T: std.Json>(value: T) -> Answer {
+    Answer { data: payloads(value) }
+}
+
+/// A successful update appends its request to wf.inbox. Queries never change history.
+pub trait MessageHandler {
+    fn handle(h: Self, wf: Workflow, message: WorkflowMessage) -> Answer from {} fails { Failure, grpc.Status }
+}
+
+@derive(Copy)
+priv struct NoMessages {}
+
+impl MessageHandler for NoMessages {
+    fn handle(_h: NoMessages, _wf: Workflow, message: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
+        fail Failure { message: "no handler for ${message.name}" }
+    }
+}
+
+priv fn update_request(request: [u8]) -> WorkflowMessage fails { grpc.Status } {
+    let id = text_field(bytes_field(request, 1)?, 1)?
+    let input = bytes_field(request, 2)?
+    let name = text_field(input, 2)?
+    if id.is_empty() || name.is_empty() { fail grpc.Status.data_loss("missing update ID or name") }
+    WorkflowMessage { kind: .Update, name, id, args: bytes_field(input, 3)? }
+}
+
+priv fn handle_message<M: MessageHandler>(handler: M, wf: Workflow, m: WorkflowMessage) -> Result<Answer, str> {
+    try {
+        .Ok(handler.handle(wf, m)?)
+    } catch {
+        Failure { message } | grpc.Status { message, .. } => .Err(message)
+    }
+}
+
+priv fn answer_query<M: MessageHandler>(handler: M, wf: Workflow, query: [u8]) -> Result<Answer, str>
+    fails { grpc.Status } {
+    let message = WorkflowMessage { kind: .Query, name: text_field(query, 1)?, args: bytes_field(query, 2)? }
+    handle_message(handler, wf, message)
+}
+
+priv fn legacy_query<M: MessageHandler>(mut c: Client, token: [u8], handler: M, wf: Workflow, query: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let response = proto.Writer.new()
+    response.bytes(1, token)
+    match answer_query(handler, wf, query)? {
+        .Ok(answer) => {
+            response.uint32(2, 1)
+            response.message(3, answer.data)
+        }
+        .Err(message) => {
+            response.uint32(2, 2)
+            response.string(4, message)
+        }
+    }
+    response.string(6, c.ns)
+    let _ = call(mut c, "RespondQueryTaskCompleted", response)?
+}
+
+priv fn answer_queries<M: MessageHandler>(mut response: proto.Writer, handler: M, wf: Workflow, task: [u8])
+    fails { grpc.Status } {
+    for entry in fields(task, 14)? {
+        let pair = response.begin_message(8)
+        response.string(1, text_field(entry, 1)?)
+        let result = response.begin_message(2)
+        match answer_query(handler, wf, bytes_field(entry, 2)?)? {
+            .Ok(answer) => {
+                response.uint32(1, 1)
+                response.message(2, answer.data)
+            }
+            .Err(message) => {
+                response.uint32(1, 2)
+                response.string(3, message)
+            }
+        }
+        response.end_message(2, result)
+        response.end_message(8, pair)
+    }
+}
+
+priv fn send_update(mut reply: proto.Writer, instance: str, id: str, kind: str, move body: proto.Writer) {
+    let attrs = proto.Writer.new()
+    attrs.string(1, id)
+    reply.message(2, command(14, 15, attrs))
+    let message = reply.begin_message(11)
+    reply.string(1, id)
+    reply.string(2, instance)
+    let any = wellknown.Any.pack("temporal.api.update.v1.$kind", body.finish())
+    reply.message(5, any.encode())
+    reply.end_message(11, message)
+}
+
+priv fn handle_updates<M: MessageHandler>(mut reply: proto.Writer, handler: M, mut wf: Workflow, task: [u8])
+    fails { grpc.Status } {
+    for message in fields(task, 15)? {
+        let request_id = text_field(message, 1)?
+        let instance = text_field(message, 2)?
+        let any = wellknown.Any.decode(bytes_field(message, 5)?) catch {
+            proto.Error { .. } => fail grpc.Status.data_loss("malformed protocol message")
+            _ => ?
+        }
+        if !any.matches("temporal.api.update.v1.Request") {
+            fail grpc.Status.unimplemented("unsupported protocol ${any.type_url}")
+        }
+        let update = update_request(any.value)?
+        let ack = proto.Writer.new()
+        ack.string(1, request_id)
+        ack.uint64(2, number_field(message, 3)?)
+        ack.message(3, any.value)
+        match handle_message(handler, wf, update) {
+            .Err(reason) => {
+                ack.message(4, application_failure(reason))
+                send_update(mut reply, instance, "$request_id/reject", "Rejection", move ack)
+            }
+            .Ok(answer) => {
+                send_update(mut reply, instance, "$request_id/accept", "Acceptance", move ack)
+                let response = proto.Writer.new()
+                response.message(1, bytes_field(any.value, 1)?)
+                let outcome = response.begin_message(2)
+                response.message(1, answer.data)
+                response.end_message(2, outcome)
+                send_update(mut reply, instance, "$request_id/complete", "Response", move response)
+                wf.inbox.push(update)
+            }
+        }
+    }
+}

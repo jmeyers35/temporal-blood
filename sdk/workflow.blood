@@ -32,6 +32,7 @@ priv struct Signal {
 }
 
 pub struct Workflow {
+    pub inbox: Vec<WorkflowMessage> = []
     pub name: str
     priv queue: str
     priv input: Vec<u8>
@@ -142,9 +143,11 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
             20 => wf.canceled = true
             26 => {
                 let a = bytes_field(event, 26)?
+                wf.inbox.push(WorkflowMessage { kind: .Signal, name: text_field(a, 1)?, args: bytes_field(a, 2)? })
                 wf.signals.push(Signal { name: text_field(a, 1)?, input: bytes_field(a, 2)? })
             }
-            1 | 5 | 6 | 7 | 8 | 9 | 11 => ()
+            41 => wf.inbox.push(update_request(bytes_field(bytes_field(event, 46)?, 4)?)?)
+            1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 11 | 21 | 27 | 28 | 42 | 43 | 47 => ()
             other => fail grpc.Status.unimplemented("unsupported workflow event $other")
         }
     }

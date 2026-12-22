@@ -31,17 +31,30 @@ priv fn task_history(mut c: Client, task: [u8]) -> Vec<Vec<u8>>
 /// Poll and answer one workflow task. A long poll with no task returns false.
 pub fn Client.work_once<T: std.Json, H: WorkflowHandler<T>>(mut c: Client, queue: str, handler: H) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.work_with_messages<T, H, NoMessages>(queue, handler, NoMessages {})?
+}
+
+pub fn Client.work_with_messages<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
+    mut c: Client, queue: str, handler: H, messages: M
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
     let token = bytes_field(task, 1)?
     if token.is_empty() { return false }
-    if !fields(task, 10)?.is_empty() || !fields(task, 14)?.is_empty() || !fields(task, 15)?.is_empty() {
-        fail grpc.Status.unimplemented("workflow queries and updates are unsupported")
-    }
     let name = text_field(bytes_field(task, 3)?, 1)?
     let events = task_history(mut c, task)?
-    let next = try {
+    let reply = proto.Writer.new()
+    reply.bytes(1, token)
+    try {
         let wf = replay(name, queue, events)?
-        decide<T, H>(mut wf, handler)?
+        let query = bytes_field(task, 10)?
+        if !query.is_empty() {
+            legacy_query(mut c, token, messages, wf, query)?
+            return true
+        }
+        handle_updates(mut reply, messages, mut wf, task)?
+        let next = decide<T, H>(mut wf, handler)?
+        if !next.is_empty() { reply.message(2, next) }
+        answer_queries(mut reply, messages, wf, task)?
     } catch {
         grpc.Status { code, message, .. } => {
             let error = proto.Writer.new()
@@ -54,9 +67,6 @@ pub fn Client.work_once<T: std.Json, H: WorkflowHandler<T>>(mut c: Client, queue
             fail grpc.Status.new(code, message)
         }
     }
-    let reply = proto.Writer.new()
-    reply.bytes(1, token)
-    if !next.is_empty() { reply.message(2, next) }
     reply.string(3, c.identity)
     reply.string(9, c.ns)
     let _ = call(mut c, "RespondWorkflowTaskCompleted", reply)?

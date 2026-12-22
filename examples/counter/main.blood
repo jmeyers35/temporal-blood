@@ -1,0 +1,64 @@
+namespace counter
+
+@derive(Copy)
+pub struct Counter {}
+
+priv fn count(wf: temporal.Workflow) -> i64 fails { grpc.Status } {
+    let n = wf.input<i64>()?
+    for event in wf.inbox {
+        if event.kind is .Update && event.name == "set" { n = event.input<i64>()? }
+        if event.kind is .Signal && event.name == "add" { n += event.input<i64>()? }
+    }
+    n
+}
+
+impl temporal.WorkflowHandler<i64> for Counter {
+    fn run(_c: Counter, mut wf: temporal.Workflow) -> i64
+        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let _ = wf.signal<str>("finish")?
+        count(wf)?
+    }
+}
+
+impl temporal.MessageHandler for Counter {
+    fn handle(_c: Counter, wf: temporal.Workflow, m: temporal.WorkflowMessage) -> temporal.Answer
+        fails { temporal.Failure, grpc.Status } {
+        if m.kind is .Query && m.name == "count" { return temporal.Answer.json(count(wf)?) }
+        if m.kind is .Update && m.name == "set" {
+            let n = m.input<i64>()?
+            if n < 0 { fail temporal.Failure { message: "the counter cannot be negative" } }
+            return temporal.Answer.json(n)
+        }
+        fail temporal.Failure { message: "unknown counter request" }
+    }
+}
+
+priv fn serve()
+    needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let args = std.os.args()
+    let port = std.num.parse_u64(args[0]) ?? 0
+    let options = temporal.ConnectionOptions {
+        host: "127.0.0.1"
+        port: port.to_u16()
+        security: .Cleartext
+        allow_private_ips: true
+    }
+    let c = temporal.Client.connect(options)?
+    defer { c.close() }
+    while true {
+        let _ = c.work_with_messages<i64, Counter, Counter>(args[1], Counter {}, Counter {})?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        serve() catch {
+            grpc.Status { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+        }
+        0
+    }
+}
