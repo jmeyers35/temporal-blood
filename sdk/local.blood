@@ -1,0 +1,123 @@
+namespace temporal
+
+pub struct LocalActivityOptions {
+    pub activity_id: str = ""
+    pub include_arguments_in_marker: bool = false
+    pub schedule_to_close_ms: u64 = 100_000
+    pub schedule_to_start_ms: u64 = 0
+    pub start_to_close_ms: u64 = 0
+    pub retry_policy: RetryPolicy = RetryPolicy { maximum_attempts: 1 }
+}
+
+pub struct LocalActivity {
+    pub name: str
+    pub id: str
+    pub attempt: u32 = 1
+    pub workflow: WorkflowInfo
+    pub input_payloads: Vec<u8>
+    priv seq: u64
+}
+
+pub fn LocalActivity.input<T: std.Json>(task: LocalActivity) -> T fails { grpc.Status } {
+    decode_payloads<T>(task.input_payloads)?
+}
+
+pub enum LocalActivityOutcome<T> {
+    Complete { value: T }
+    Failed { error: ActivityFailure }
+    Unregistered
+}
+
+priv struct PendingLocal {
+    index: u64
+    task: LocalActivity
+    options: LocalActivityOptions
+}
+
+// This key occupies the command slot until the worker replaces it with a marker.
+priv fn local_key(seq: u64, id: str, name: str, input: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint64(1, seq)
+    w.string(2, id)
+    w.string(3, name)
+    if !input.is_empty() { w.message(4, input) }
+    w.finish()
+}
+
+pub fn Workflow.start_local_activity<I: std.Json, O: std.Json>(
+    mut wf: Workflow, name: str, input: I, options: LocalActivityOptions
+) -> Handle<O> fails { grpc.Status } {
+    if name.is_empty() || options.schedule_to_close_ms == 0 || options.schedule_to_close_ms > std.i64.MAX.to_u64() / 1_000_000 {
+        fail grpc.Status.invalid_argument("expected local activity name and positive schedule-to-close timeout")
+    }
+    let _ = retry_policy(options.retry_policy)?
+    let seq = wf.activity_sequence + 1
+    let id = if options.activity_id.is_empty() { "$seq" } else { options.activity_id.clone() }
+    let args = payloads(input)
+    let key = local_key(seq, id, name, if options.include_arguments_in_marker { args.view_of() } else { args[0..0] })
+    let handle = start_operation<O>(mut wf, .LocalActivity, key)?
+    if wf.records[handle.index].event_id == 0 {
+        let task = LocalActivity {
+            name: name.clone(), id, seq, input_payloads: args, workflow: wf.info.clone()
+        }
+        wf.locals.push(PendingLocal { index: handle.index, task, options: options.clone() })
+    }
+    handle
+}
+
+pub fn Workflow.local_activity<I: std.Json, O: std.Json>(
+    mut wf: Workflow, name: str, input: I, options: LocalActivityOptions
+) -> O fails { grpc.Status, Suspended, Failure } {
+    let task = wf.start_local_activity<I, O>(name, input, options)?
+    wf.wait(task)?
+}
+
+@derive(Copy, std.Json)
+priv struct LocalTime {
+    seconds: u64
+    nanos: u64
+}
+
+@derive(std.Json)
+priv struct LocalMarker {
+    seq: u64
+    attempt: u32
+    activity_id: str
+    activity_type: str
+    complete_time: Option<LocalTime>
+    backoff: Option<LocalTime> = .None
+    original_schedule_time: Option<LocalTime>
+    activation_index: Option<u64> = .None
+}
+
+priv fn local_detail(mut w: proto.Writer, key: str, data: [u8]) {
+    let entry = w.begin_message(2)
+    w.string(1, key)
+    w.message(2, data)
+    w.end_message(2, entry)
+}
+
+priv fn read_local_marker(event_id: u64, attrs: [u8]) -> Record fails { grpc.Status } {
+    let data: Vec<u8> = []
+    let result: Vec<u8> = []
+    let input: Vec<u8> = []
+    for entry in fields(attrs, 2)? {
+        match text_field(entry, 1)? {
+            "data" => data = bytes_field(entry, 2)?
+            "result" => result = bytes_field(entry, 2)?
+            "input" => input = bytes_field(entry, 2)?
+            _ => ()
+        }
+    }
+    let meta = decode_payloads<LocalMarker>(data)?
+    if meta.backoff.is_some() { fail grpc.Status.unimplemented("timer-based local activity retries") }
+    let error = bytes_field(attrs, 5)?
+    if result.is_empty() == error.is_empty() {
+        fail grpc.Status.data_loss("expected one local activity result or failure")
+    }
+    let outcome: Outcome = if error.is_empty() { .Returned(result) } else { .Failed(text_field(error, 1)?) }
+    Record {
+        event_id, kind: .LocalActivity, completion_id: event_id, outcome
+        attrs: local_key(meta.seq, meta.activity_id, meta.activity_type, input)
+    }
+}

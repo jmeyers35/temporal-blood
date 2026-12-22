@@ -45,15 +45,12 @@ pub fn Client.work_once<T: std.Json, H: WorkflowHandler<T>>(mut c: Client, queue
 pub fn Client.work_with_messages<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
-    let token = bytes_field(task, 1)?
-    if token.is_empty() { return false }
-    respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token)?
-    true
+    c.work_with_local_activities<T, H, M, bool>(queue, handler, messages, { _ => .Unregistered })?
 }
 
-priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
-    mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>
+priv fn respond_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
+    mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
+    local: (LocalActivity) -> LocalActivityOutcome<U>
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let name = text_field(bytes_field(task, 3)?, 1)?
     let events = task_history(mut c, task)?
@@ -68,6 +65,9 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
         }
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
+        if !wf.locals.is_empty() && run_local_activities(wf, mut next, local)? {
+            reply.bool(6, true)
+        }
         for item in next { reply.message(2, item) }
         answer_queries(mut reply, messages, wf, task)?
     } catch {

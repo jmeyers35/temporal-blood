@@ -1,0 +1,126 @@
+namespace temporal
+
+priv struct LocalQuote {
+    name: str = "price"
+    item: str = "tea"
+}
+
+impl WorkflowHandler<str> for LocalQuote {
+    fn run(h: LocalQuote, mut wf: Workflow) -> str fails { grpc.Status, Suspended, Failure } {
+        wf.local_activity<str, str>(h.name, h.item, LocalActivityOptions { include_arguments_in_marker: true })?
+    }
+}
+
+test "offline replay accepts Core marker metadata and rejects changed local activity type or recorded input" {
+    let attrs = proto.Writer.new()
+    attrs.string(1, "core_local_activity")
+    let metadata = std.json.Value.parse("""
+        {"seq":1,"attempt":2,"activity_id":"1","activity_type":"price",
+         "complete_time":{"seconds":11,"nanos":5},"original_schedule_time":null,"backoff":null}
+        """)?
+    local_detail(mut attrs, "result", payloads("10"))
+    local_detail(mut attrs, "input", payloads("tea"))
+    local_detail(mut attrs, "data", payloads(metadata))
+    let close = proto.Writer.new()
+    close.message(1, payloads("10"))
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(5, 25, 25, attrs.view_of()), runtime_event(9, 2, 7, close.view_of())]
+    replay_history<str, LocalQuote>(events, LocalQuote {})?
+    for changed in [LocalQuote { name: "weight" }, LocalQuote { item: "coffee" }] {
+        assert (try replay_history<str, LocalQuote>(events, changed)) is .Err(e) && e.code is .FailedPrecondition
+    }
+}
+
+test "a canceled local activity invokes no handler and replays its cancellation" {
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+    let wf = replay("Quote", "batch", events)?
+    let h = wf.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+    wf.cancel(h)?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Test } {
+        assert !run_local_activities<str>(wf, mut commands, { _ => .Unregistered })?
+    }
+    events.push(runtime_event(5, 25, 25, bytes_field(commands[0], 10)?))
+    let next = replay("Quote", "batch", events)?
+    let recorded = next.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+    next.cancel(recorded)?
+    assert try {
+        let _ = next.wait(recorded)?
+        false
+    } catch {
+        Failure { .. } => true
+        Suspended { .. } => false
+        _ => ?
+    }
+}
+
+test "local handlers can retry a timeout and ignore a late success" {
+    let wf = Workflow { name: "Quote", queue: "batch", input: [] }
+    let options = LocalActivityOptions {
+        start_to_close_ms: 5
+        retry_policy: RetryPolicy { maximum_attempts: 2 }
+    }
+    let _ = wf.start_local_activity<str, str>("price", "tea", options)?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Test } {
+        assert run_local_activities<str>(wf, mut commands, { task =>
+            if task.attempt == 1 {
+                std.sys.Clock.Test.advance(std.time.millis(6))
+                .Complete("stale")
+            } else {
+                .Complete("fresh")
+            }
+        })?
+    }
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(5, 25, 25, bytes_field(commands[0], 10)?)]
+    let next = replay("Quote", "batch", events)?
+    assert next.local_activity<str, str>("price", "tea", options)? == "fresh"
+}
+
+test "a local activity requires a registered handler and respects non-retryable errors" {
+    let wf = Workflow { name: "Quote", queue: "batch", input: [] }
+    let options = LocalActivityOptions {
+        retry_policy: RetryPolicy { maximum_attempts: 3, non_retryable_error_types: ["Invalid"] }
+    }
+    let _ = wf.start_local_activity<str, str>("price", "tea", options)?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Test } {
+        assert (try run_local_activities<str>(wf, mut commands, { _ => .Unregistered })) is .Err(e) && e.code is .NotFound
+        assert run_local_activities<str>(wf, mut commands, { task =>
+            if task.attempt > 1 { return .Complete("retried") }
+            .Failed(ActivityFailure { message: "invalid item", error_type: "Invalid" })
+        })?
+    }
+    let attrs = bytes_field(commands[0], 10)?
+    assert text_field(attrs, 1)? == "core_local_activity"
+    assert text_field(bytes_field(attrs, 4)?, 1)? == "invalid item"
+}
+
+test "a local batch keeps timer order and uses the shared activity sequence" {
+    let wf = Workflow { name: "Quote", queue: "batch", input: [] }
+    let _ = wf.start_activity<str, str>("fetch", "tea", ActivityOptions { start_to_close_seconds: 10 })?
+    let _ = wf.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+    let _ = wf.timer(1)?
+    let _ = wf.start_local_activity<str, str>("discount", "tea", LocalActivityOptions {})?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Test } {
+        assert run_local_activities<str>(wf, mut commands, { task => .Complete(task.id.clone()) })?
+    }
+    assert commands.len() == 4
+    assert number_field(commands[0], 1)? == 1
+    assert number_field(commands[2], 1)? == 3
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(5, 10, 15, bytes_field(commands[0], 2)?)
+        runtime_event(6, 25, 25, bytes_field(commands[1], 10)?)
+        runtime_event(7, 17, 20, bytes_field(commands[2], 3)?)
+        runtime_event(8, 25, 25, bytes_field(commands[3], 10)?)
+    ]
+    let next = replay("Quote", "batch", events)?
+    let _ = next.start_activity<str, str>("fetch", "tea", ActivityOptions { start_to_close_seconds: 10 })?
+    let a = next.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+    let _ = next.timer(1)?
+    let b = next.start_local_activity<str, str>("discount", "tea", LocalActivityOptions {})?
+    assert next.race(a, b)? is .First
+    assert next.wait(a)? == "2"
+    assert next.wait(b)? == "3"
+}

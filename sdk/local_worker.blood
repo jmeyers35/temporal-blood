@@ -1,0 +1,97 @@
+namespace temporal
+
+pub fn Client.work_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
+    mut c: Client, queue: str, handler: H, messages: M, local: (LocalActivity) -> LocalActivityOutcome<U>
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
+    let token = bytes_field(task, 1)?
+    if token.is_empty() { return false }
+    respond_with_local_activities<T, H, M, U>(mut c, queue, handler, messages, task, token, local)?
+    true
+}
+
+pub fn Client.work_with_local<T: std.Json, H: WorkflowHandler<T>, U: std.Json>(
+    mut c: Client, queue: str, handler: H, local: (LocalActivity) -> LocalActivityOutcome<U>
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.work_with_local_activities<T, H, NoMessages, U>(queue, handler, NoMessages {}, local)?
+}
+
+priv fn local_timeout(message: str) -> ActivityFailure {
+    ActivityFailure { message: message.clone(), error_type: "Timeout" }
+}
+
+priv fn execute_local<U: std.Json>(mut task: LocalActivity, options: LocalActivityOptions, scheduled: u64,
+    local: (LocalActivity) -> LocalActivityOutcome<U>
+) -> Result<Vec<u8>, ActivityFailure> needs { std.sys.Clock } fails { grpc.Status } {
+    let policy = options.retry_policy
+    let interval = policy.initial_interval_seconds * 1000
+    let maximum = if policy.maximum_interval_seconds == 0 { interval * 100 } else { policy.maximum_interval_seconds * 1000 }
+    loop {
+        let start = std.sys.Clock.now()
+        let queued = (start - scheduled) / 1_000_000
+        if queued >= options.schedule_to_close_ms { return .Err(local_timeout("schedule-to-close timeout")) }
+        if task.attempt == 1 && options.schedule_to_start_ms > 0 && queued >= options.schedule_to_start_ms {
+            return .Err(local_timeout("schedule-to-start timeout"))
+        }
+        let response = local(task)
+        let end = std.sys.Clock.now()
+        let elapsed = (end - scheduled) / 1_000_000
+        if elapsed >= options.schedule_to_close_ms { return .Err(local_timeout("schedule-to-close timeout")) }
+        let error = if options.start_to_close_ms > 0 && (end - start) / 1_000_000 >= options.start_to_close_ms {
+            local_timeout("start-to-close timeout")
+        } else {
+            match response {
+                .Complete(value) => return .Ok(payloads(value))
+                .Failed(failure) => failure
+                .Unregistered => fail grpc.Status.not_found("unregistered local activity ${task.name}")
+            }
+        }
+        if error.non_retryable || policy.non_retryable_error_types.contains(error.error_type) ||
+            (policy.maximum_attempts != 0 && task.attempt >= policy.maximum_attempts) {
+            return .Err(error)
+        }
+        let delay = error.next_retry_delay_ms ?? interval
+        if delay >= options.schedule_to_close_ms - elapsed { return .Err(error) }
+        std.time.sleep(std.time.millis(delay.to_i64()))
+        interval = std.num.min(maximum.to_f64(), interval.to_f64() * policy.backoff_coefficient).to_u64()
+        task.attempt += 1
+    }
+}
+
+priv fn run_local_activities<U: std.Json>(wf: Workflow, mut commands: Vec<Vec<u8>>,
+    local: (LocalActivity) -> LocalActivityOutcome<U>
+) -> bool needs { std.sys.Clock } fails { grpc.Status } {
+    let scheduled = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns.to_u64()
+    let ran = false
+    for item in wf.locals {
+        let record = wf.records[item.index]
+        if record.canceled_by_handler { continue }
+        let task = item.task.clone()
+        let result = execute_local(mut task, item.options, scheduled, local)?
+        let nanos = wf.now().nanos + (std.sys.Clock.now() - scheduled)
+        let meta = LocalMarker {
+            seq: task.seq
+            activity_id: task.id.clone()
+            activity_type: task.name.clone()
+            attempt: task.attempt
+            complete_time: .Some(LocalTime { seconds: wf.now().seconds + nanos / 1_000_000_000, nanos: nanos % 1_000_000_000 })
+            original_schedule_time: .Some(LocalTime { seconds: wall / 1_000_000_000, nanos: wall % 1_000_000_000 })
+        }
+        let attrs = proto.Writer.new()
+        attrs.string(1, "core_local_activity")
+        local_detail(mut attrs, "data", payloads(meta))
+        if item.options.include_arguments_in_marker { local_detail(mut attrs, "input", task.input_payloads) }
+        match result {
+            .Ok(value) => local_detail(mut attrs, "result", value)
+            .Err(error) => attrs.message(4, activity_failure(error)?)
+        }
+        commands[record.command_index] = command(9, 10, attrs)
+        ran = true
+    }
+    if !ran { return false }
+    match number_field(commands[commands.len() - 1], 1)? {
+        4 | 5 | 7 | 10 => false
+        _ => true
+    }
+}

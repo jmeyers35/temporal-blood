@@ -29,6 +29,7 @@ priv enum Outcome {
 priv enum Operation {
     Timer
     Activity
+    LocalActivity
     Child
     Nexus
     SignalExternal
@@ -73,6 +74,8 @@ pub struct Workflow {
     priv input: Vec<u8>
     priv records: Vec<Record> = []
     priv cursor: u64 = 0
+    priv activity_sequence: u64 = 0
+    priv locals: Vec<PendingLocal> = []
     priv signals: Vec<Signal> = []
     priv canceled: bool = false
     priv commands: Vec<Vec<u8>> = []
@@ -95,6 +98,7 @@ priv fn start_operation<T>(mut wf: Workflow, kind: Operation, move data: Vec<u8>
     } else if !matches_command(wf.records[index], kind, data, wf.run_timeout)? {
         fail mismatch(index)
     }
+    if kind == .Activity || kind == .LocalActivity { wf.activity_sequence += 1 }
     wf.cursor += 1
     Handle { index }
 }

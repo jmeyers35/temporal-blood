@@ -81,10 +81,13 @@ priv fn worker_backoff(stop: std.tasks.CancelSource, mut delay_ms: u64) needs { 
     delay_ms = std.num.min(delay_ms * 2, 10_000)
 }
 
-priv fn worker_session<U: std.Json>(w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
+priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
+    M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
     stop: std.tasks.CancelSource, parent: std.tasks.CancelToken, mut delay_ms: u64,
-    workflow: (mut Client, [u8], Vec<u8>) -> Result<(), grpc.Status>,
+    handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    local: (LocalActivity) -> LocalActivityOutcome<V>,
     observe: (WorkerEvent) -> ())
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
@@ -109,7 +112,7 @@ priv fn worker_session<U: std.Json>(w: WorkerOptions, kind: WorkerTask, permits:
         observe(.Received(kind))
         try {
             match kind {
-                .Workflow => workflow(mut c, task, token)?
+                .Workflow => respond_with_local_activities<T, H, M, V>(mut c, w.task_queue, handler, messages, task, token, local)?
                 .Activity => {
                     let .Some(a) = activity_task(task, c.ns, w.task_queue)? else {
                         fail grpc.Status.data_loss("missing activity token")
@@ -132,10 +135,13 @@ priv fn worker_session<U: std.Json>(w: WorkerOptions, kind: WorkerTask, permits:
     }
 }
 
-priv fn worker_slot<U: std.Json>(w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
+priv fn worker_slot<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
+    M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
     stop: std.tasks.CancelSource,
-    workflow: (mut Client, [u8], Vec<u8>) -> Result<(), grpc.Status>,
+    handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    local: (LocalActivity) -> LocalActivityOutcome<V>,
     observe: (WorkerEvent) -> ()) -> Option<grpc.Status>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     scope {
@@ -143,7 +149,7 @@ priv fn worker_slot<U: std.Json>(w: WorkerOptions, kind: WorkerTask, permits: st
         let delay_ms: u64 = 100
         while !stop.is_cancelled() && !parent.is_cancelled() {
             try {
-                worker_session(w, kind, permits, stop, parent, mut delay_ms, workflow, activity, observe)?
+                worker_session<T, H, M, U, V>(w, kind, permits, stop, parent, mut delay_ms, handler, messages, activity, local, observe)?
             } catch {
                 grpc.Status { code, message, .. } => {
                     let error = grpc.Status.new(code, message)
@@ -165,9 +171,12 @@ priv fn worker_slot<U: std.Json>(w: WorkerOptions, kind: WorkerTask, permits: st
     .None
 }
 
-priv fn run_pool<U: std.Json>(w: WorkerOptions, stop: std.tasks.CancelSource,
-    workflow: (mut Client, [u8], Vec<u8>) -> Result<(), grpc.Status>,
+priv fn run_pool<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
+    M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    w: WorkerOptions, stop: std.tasks.CancelSource,
+    handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    local: (LocalActivity) -> LocalActivityOutcome<V>,
     observe: (WorkerEvent) -> ())
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
@@ -179,9 +188,9 @@ priv fn run_pool<U: std.Json>(w: WorkerOptions, stop: std.tasks.CancelSource,
         for i in 0..(w.workflows.slots + w.activities.slots) {
             let slot = fork {
                 if i < w.workflows.slots {
-                    worker_slot(w, .Workflow, workflows, stop, workflow, activity, observe)
+                    worker_slot<T, H, M, U, V>(w, .Workflow, workflows, stop, handler, messages, activity, local, observe)
                 } else {
-                    worker_slot(w, .Activity, activities, stop, workflow, activity, observe)
+                    worker_slot<T, H, M, U, V>(w, .Activity, activities, stop, handler, messages, activity, local, observe)
                 }
             }
             tasks.push_linear(move slot)
@@ -192,6 +201,21 @@ priv fn run_pool<U: std.Json>(w: WorkerOptions, stop: std.tasks.CancelSource,
         }
     }
     if error is .Some(status) { fail status }
+}
+
+pub fn WorkerOptions.run_with_local_activities<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
+    M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    w: WorkerOptions, stop: std.tasks.CancelSource,
+    handler: H, messages: M,
+    activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    local: (LocalActivity) -> LocalActivityOutcome<V>,
+    observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    w.validate()?
+    observe(.Started)
+    defer { observe(.Stopped) }
+    run_pool<T, H, M, U, V>(w, stop, handler, messages, activity, local, observe)?
 }
 
 pub fn WorkerOptions.run<T: std.Json, H: WorkflowHandler<T> + std.Shareable, U: std.Json>(
@@ -209,10 +233,5 @@ pub fn WorkerOptions.run_with_messages<T: std.Json, H: WorkflowHandler<T> + std.
     observe: (WorkerEvent) -> ())
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
-    w.validate()?
-    observe(.Started)
-    defer { observe(.Stopped) }
-    run_pool<U>(w, stop, { mut c, task, token =>
-        try respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token)
-    }, activity, observe)?
+    w.run_with_local_activities<T, H, M, U, bool>(stop, handler, messages, activity, { _ => .Unregistered }, observe)?
 }
