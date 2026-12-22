@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+suite=pkg/sdk-core/tests/integ_tests
+mkdir -p bin
+blood check
+find pkg -type f -name '*.blood' ! -name package.blood -print0 | xargs -0 blood lint
+blood test
+"$suite"/properties.sh
+python3 pkg/sdk-core/tests/test_history.py
+"$suite"/generation.sh
+blood build example.main -o bin/demo
+pkg/sdk-core/tests/workflows_trybuild/check "$PWD/bin/changed-worker"
+
+port=${TEMPORAL_TEST_PORT:-18233}
+address=127.0.0.1:$port
+log=$(mktemp)
+temporal server start-dev --headless --ip 127.0.0.1 --port "$port" \
+    --dynamic-config-value history.enableChasm=true \
+    --dynamic-config-value activity.enableStandalone=true >"$log" 2>&1 &
+server=$!
+cleanup() {
+    kill "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+    rm -f "$log"
+}
+trap cleanup EXIT
+for i in {1..60}; do
+    if ! kill -0 "$server" 2>/dev/null; then cat "$log" >&2; exit 1; fi
+    if grep -q "Temporal Server:" "$log" && temporal operator cluster health --address "$address" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.25
+done
+grep -q "Temporal Server:" "$log" || { cat "$log" >&2; exit 1; }
+temporal operator cluster health --address "$address"
+
+demo() { bin/demo "$port" "$@"; }
+expect() {
+    local wanted=$1 actual
+    shift
+    actual=$(demo "$@")
+    if [[ $actual != "$wanted" ]]; then
+        echo "expected '$wanted', got '$actual' for $*" >&2
+        exit 1
+    fi
+}
+expect_error() {
+    local err
+    if err=$(demo result "$1" "$2" 2>&1) || [[ $err != "$3" ]]; then
+        echo "expected '$3', got '$err'" >&2
+        exit 1
+    fi
+}
+
+run=$(demo start quote Quote tea)
+expect "$run" start quote Quote tea
+expect worked workflow quote
+ITEM_PRICE=10 expect polled activity quote
+if err=$(bin/changed-worker "$port" workflow quote 2>&1) ||
+        [[ $err != 'gRPC 9: workflow no longer matches history at step 0' ]]; then
+    echo "expected a replay mismatch, got '$err'" >&2
+    exit 1
+fi
+expect worked workflow quote
+ITEM_PRICE=99 expect worked workflow quote
+expect 'tea costs 10' result quote "$run"
+temporal workflow show --address "$address" --workflow-id quote --run-id "$run" -o json |
+    jq -e '[.events[].eventType | select(test("ACTIVITY_TASK_SCHEDULED|WORKFLOW_TASK_FAILED|TIMER_FIRED"))]
+        == ["EVENT_TYPE_ACTIVITY_TASK_SCHEDULED","EVENT_TYPE_WORKFLOW_TASK_FAILED","EVENT_TYPE_TIMER_FIRED"]' >/dev/null
+echo 'PASS  changed timeout fails replay, original worker recovers'
+echo 'PASS  repeated start, fresh workers, one activity, durable timer, recorded price'
+
+run=$(demo start approve Approval release)
+expect worked workflow approve
+expect signaled signal approve "$run" yes
+expect worked workflow approve
+expect 'approved release' result approve "$run"
+echo 'PASS  reviewer signal resumes a waiting workflow'
+
+run=$(demo start reject Approval release)
+expect worked workflow reject
+expect signaled signal reject "$run" no
+expect worked workflow reject
+expect_error reject "$run" 'gRPC 9: workflow failed: reviewer rejected release'
+echo 'PASS  rejected review returns an application failure'
+
+run=$(demo start cancel Approval release)
+expect worked workflow cancel
+expect requested cancel cancel "$run"
+expect worked workflow cancel
+expect_error cancel "$run" 'gRPC 1: workflow canceled'
+echo 'PASS  cancellation reaches the client'
+
+run=$(demo start missing Quote tea)
+expect worked workflow missing
+unset ITEM_PRICE
+expect polled activity missing
+expect worked workflow missing
+expect_error missing "$run" 'gRPC 9: workflow failed: missing ITEM_PRICE'
+echo 'PASS  non-retryable activity failure reaches the client'
+
+temporal workflow start --address "$address" --workflow-id cli --task-queue cli \
+    --type Approval --input '"deploy"' >/dev/null
+expect worked workflow cli
+temporal workflow signal --address "$address" --workflow-id cli --name review --input '"yes"' >/dev/null
+expect worked workflow cli
+temporal workflow result --address "$address" --workflow-id cli -o json |
+    jq -e '.status == "COMPLETED" and .result == "approved deploy"' >/dev/null
+echo 'PASS  official CLI starts, signals and decodes the Blood workflow'
+
+temporal operator search-attribute create --address "$address" --name BloodAuditTenant --type Keyword
+"$suite"/shop.sh "$port"
+"$suite"/slots.sh "$port"
+"$suite"/timing.sh "$port"
+"$suite"/calls.sh "$port"
+"$suite"/deployment.sh "$port"
+"$suite"/codec.sh "$port"
+if [[ ${MTLS_TEST:-0} == 1 ]]; then "$suite"/mtls.sh "$port"; fi
+"$suite"/messages.sh "$port"
+COUNTER_BIN=bin/counter "$suite"/client.sh "$port"
+"$suite"/context.sh "$port"
+"$suite"/activity.sh "$port"
+"$suite"/heartbeats.sh "$port"
+"$suite"/local.sh "$port"
+"$suite"/runtime.sh "$port"
+"$suite"/worker.sh "$port"
+"$suite"/schedule.sh "$port"
+"$suite"/nexus.sh "$port"
+if [[ ${RUST_INTEROP:-0} == 1 ]]; then "$suite"/rust.sh "$port"; fi

@@ -1,4 +1,4 @@
 .blood/
 bin/
-/tests/rust/target/
+/pkg/sdk-core/tests/integ_tests/rust/target/
 __pycache__/

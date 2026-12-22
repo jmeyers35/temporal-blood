@@ -10,7 +10,7 @@ pub fn Quote.run(mut wf: temporal.Context, item: str) -> str fails { temporal.Wo
 }
 ```
 
-In the [shop](examples/shop/workflows.blood), a worker reads tea's price from a [catalog](examples/shop/activities.blood). The workflow cannot read that catalog directly. A second worker with a different price finishes the original quote using the recorded activity result.
+In the [shop](pkg/sdk/examples/shop/workflows.blood), a worker reads tea's price from a [catalog](pkg/sdk/examples/shop/activities.blood). The workflow cannot read that catalog directly. A second worker with a different price finishes the original quote using the recorded activity result.
 
 ## Try the typed worker
 
@@ -35,15 +35,15 @@ Start a quote in a third terminal. Expect `tea costs 10`. Stop the worker and se
 temporal workflow execute --type Quote --task-queue quotes --workflow-id "quote-$(uuidgen)" --input '"tea"'
 ```
 
-The [generated code](examples/shop/registry.blood) is checked in. After changing a public signature, regenerate it with Python 3.9 or newer.
+The [generated code](pkg/sdk/examples/shop/registry.blood) is checked in. After changing a public signature, regenerate it with Python 3.9 or newer.
 
 ```sh
-scripts/temporal-gen -o examples/shop/registry.blood examples/shop/workflows.blood examples/shop/activities.blood
+pkg/macros/src/temporal-gen -o pkg/sdk/examples/shop/registry.blood pkg/sdk/examples/shop/workflows.blood pkg/sdk/examples/shop/activities.blood
 ```
 
 ## Author workflows
 
-Use a struct per workflow. The generator discovers `run`, optional `init`, and methods named `signal_*`, `query_*`, `validate_*` and `update_*`. Register the generated set once with `temporal.register(Workflows {})`. The [shop worker](examples/shop/main.blood) wires up activities and local activities.
+Use a struct per workflow. The generator discovers `run`, optional `init`, and methods named `signal_*`, `query_*`, `validate_*` and `update_*`. Register the generated set once with `temporal.register(Workflows {})`. The [shop worker](pkg/sdk/examples/shop/main.blood) wires up activities and local activities.
 
 ```blood
 pub fn Counter.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
@@ -55,11 +55,11 @@ pub fn Counter.signal_add(mut counter: Counter, amount: i64) { counter.value += 
 pub fn Counter.query_count(counter: Counter) -> i64 { counter.value }
 ```
 
-The SDK reconstructs state at the current point in history. Use `Counter.state(wf)?` for a snapshot and `Counter.wait_until` to wait for a change. Keep handlers deterministic. A validator can reject an update before it is recorded. Use [Checkout](examples/shop/workflows.blood) to see how to race a child against a deadline and cancel the loser.
+The SDK reconstructs state at the current point in history. Use `Counter.state(wf)?` for a snapshot and `Counter.wait_until` to wait for a change. Keep handlers deterministic. A validator can reject an update before it is recorded. Use [Checkout](pkg/sdk/examples/shop/workflows.blood) to see how to race a child against a deadline and cancel the loser.
 
 ## What the compiler catches
 
-Blood tracks access to host services in function signatures. In the [low-level example](examples/basic/quote.blood), the [workflow handler](examples/basic/main.blood) has no host capabilities. The activity helper `lookup_price` declares `needs { std.sys.Env }`. That difference matters even when a refactor moves the read into a helper.
+Blood tracks access to host services in function signatures. In the [low-level example](pkg/sdk-core/tests/fixtures/basic/quote.blood), the [workflow handler](pkg/sdk-core/tests/fixtures/basic/main.blood) has no host capabilities. The activity helper `lookup_price` declares `needs { std.sys.Env }`. That difference matters even when a refactor moves the read into a helper.
 
 | Change to the quote example | What Blood checks |
 | --- | --- |
@@ -71,7 +71,7 @@ In ordinary Go and Rust builds, [`os.Getenv`](https://pkg.go.dev/os#Getenv) and 
 
 Blood also checks ownership on the activity side. After `complete_activity(move task, offer)`, trying to fail the same task is a use-after-move error. Rust can enforce this too. Temporal can still redeliver an activity, so its external effects must be idempotent.
 
-Run [`scripts/compiler-checks`](scripts/compiler-checks) to reproduce the direct read, handler signature and ownership errors. [The activity test](examples/basic/quote_tests.blood) supplies a private environment with `std.sys.Env.Test`. Replay tests still matter. Changing the activity timeout compiles, but [the live test](scripts/verify) shows how it conflicts with recorded history.
+Run [`pkg/sdk-core/tests/workflows_trybuild/check`](pkg/sdk-core/tests/workflows_trybuild/check) to reproduce the direct read, handler signature and ownership errors. [The activity test](pkg/sdk-core/tests/fixtures/basic/quote_tests.blood) supplies a private environment with `std.sys.Env.Test`. Replay tests still matter. Changing the activity timeout compiles, but [the live test](etc/verify) shows how it conflicts with recorded history.
 
 ## Run the examples
 
@@ -79,10 +79,10 @@ For the full suite, also install Bash, jq, uuidgen and Python 3.9 or newer. The 
 
 ```sh
 blood pkg fetch
-scripts/verify
+etc/verify
 ```
 
-The script checks generation, compilation, properties and model proofs. It runs the examples against a temporary in-memory Temporal server on loopback port 18233 and stops it on exit. Set `TEMPORAL_TEST_PORT` to use a different port. Set `RUST_INTEROP=1` for the optional [Rust interoperability test](tests/rust). That test also requires Cargo and protoc. Set `FUZZ_CASES=1024` to increase the VM property test budget.
+The script checks generation, compilation, properties and model proofs. It runs the examples against a temporary in-memory Temporal server on loopback port 18233 and stops it on exit. Set `TEMPORAL_TEST_PORT` to use a different port. Set `RUST_INTEROP=1` for the optional [Rust interoperability test](pkg/sdk-core/tests/integ_tests/rust). That test also requires Cargo and protoc. Set `FUZZ_CASES=1024` to increase the VM property test budget.
 
 If an older Apple linker refuses the `arm64e.x1` target in the macOS 27.3 SDK, select a compatible installed SDK. This worked on the test machine.
 
@@ -92,7 +92,7 @@ export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 
 ## Replay a quote by hand
 
-After `scripts/verify`, start a fresh server in a separate terminal.
+After `etc/verify`, start a fresh server in a separate terminal.
 
 ```sh
 temporal server start-dev --headless --ip 127.0.0.1 --port 7233
@@ -110,11 +110,11 @@ ITEM_PRICE=99 bin/demo 7233 workflow "$q"
 bin/demo 7233 result "$q" "$run"
 ```
 
-The result is `tea costs 10`. The activity recorded its price before the timer fired. The last worker reads the recorded quote. [The live test](scripts/verify) also runs a worker with a different activity timeout. Temporal records a failed workflow task. The compatible worker resumes the same run.
+The result is `tea costs 10`. The activity recorded its price before the timer fired. The last worker reads the recorded quote. [The live test](etc/verify) also runs a worker with a different activity timeout. Temporal records a failed workflow task. The compatible worker resumes the same run.
 
 ## Approve a change
 
-[Approval](examples/basic/approval.blood) waits for a signal. The first worker exits while the workflow waits. A different worker handles the decision.
+[Approval](pkg/sdk-core/tests/fixtures/basic/approval.blood) waits for a signal. The first worker exits while the workflow waits. A different worker handles the decision.
 
 ```sh
 q=review-$(date +%s)

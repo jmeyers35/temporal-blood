@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../../../.."
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+cp -R pkg workspace.blood package.lock "$scratch/"
+source_dir="$PWD/pkg/sdk-core/tests/fixtures/basic"
+original="$source_dir/quote.blood"
+cd "$scratch"
+blood check
+
+reject() {
+    if blood check > diagnostics 2>&1 || ! grep -Fq "$1" diagnostics; then
+        cat diagnostics >&2
+        echo "expected compiler error $1" >&2
+        exit 1
+    fi
+    echo "PASS  $2 ($1)"
+}
+
+sed '/fn run(_worker/s/-> str/-> str needs { std.sys.Env }/' "$source_dir/main.blood" > pkg/sdk-core/tests/fixtures/basic/main.blood
+reject 'cannot declare `needs`' 'worker implementation cannot add host effects'
+cp "$source_dir/main.blood" pkg/sdk-core/tests/fixtures/basic/
+
+sed '/let item = wf/i\
+    let _ = std.sys.Env.var("ITEM_PRICE")
+' "$original" > pkg/sdk-core/tests/fixtures/basic/quote.blood
+reject service_wiring 'workflow cannot read the environment directly'
+
+sed '/c.complete_activity/a\
+    c.fail_activity(move task, "duplicate")?
+' "$original" > pkg/sdk-core/tests/fixtures/basic/quote.blood
+reject use_after_move 'activity completion consumes the task'
+
+cp "$original" pkg/sdk-core/tests/fixtures/basic/quote.blood
+shop="$source_dir/../../../../sdk/examples/shop/workflows.blood"
+for effect in 'std.sys.Env.var("ITEM_PRICE")' 'std.sys.Clock.sleep(std.time.millis(1))' 'Catalog.price("tea")'; do
+    awk -v expr="$effect" '/let price = LookupPrice.call/ {print "    let _ = " expr} {print}' "$shop" >pkg/sdk/examples/shop/workflows.blood
+    reject service_wiring "typed workflow refuses $effect"
+done
+sed 's/LookupPrice.call(mut wf, item, 15)/LookupPrice.call(mut wf, true, 15)/' "$shop" >pkg/sdk/examples/shop/workflows.blood
+reject type_mismatch 'typed activity rejects the wrong input'
+sed 's/{ counter.value }/{ counter.value += 1; counter.value }/' "$shop" >pkg/sdk/examples/shop/workflows.blood
+reject cannot_mutate_immutable_borrow 'query cannot modify workflow state'
+cp "$shop" pkg/sdk/examples/shop/workflows.blood
+
+if [[ -n ${1:-} ]]; then
+    sed 's/LookupPrice", item, 15/LookupPrice", item, 30/' "$original" > pkg/sdk-core/tests/fixtures/basic/quote.blood
+    blood build --dev example.main -o "$1"
+fi
