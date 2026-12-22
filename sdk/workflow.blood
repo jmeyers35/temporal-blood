@@ -134,6 +134,7 @@ pub fn Workflow.wait<T: std.Json>(wf: Workflow, handle: Handle<T>) -> T fails { 
 
 pub fn Workflow.child_run<T>(wf: Workflow, handle: Handle<T>) -> Run fails { grpc.Status, Suspended, Failure } {
     let record = wf.records[handle.index]
+    if record.kind == .CanceledBeforeStart { fail Failure { message: "canceled before start" } }
     if record.kind != .Child { fail grpc.Status.invalid_argument("expected a child workflow handle") }
     if record.child_run_id.is_empty() {
         if record.outcome is .Failed(message) { fail Failure { message: message.clone() } }
@@ -169,6 +170,8 @@ pub fn Workflow.cancel<T>(mut wf: Workflow, handle: Handle<T>) fails { grpc.Stat
     let attrs = proto.Writer.new()
     let request = match wf.records[i].kind {
         .Timer => {
+            wf.records[i].outcome = .Failed("timer canceled")
+            wf.records[i].completion_id = std.u64.MAX
             attrs.string(1, "timer-$i")
             command(6, 7, attrs)
         }
