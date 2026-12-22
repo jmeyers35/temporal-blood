@@ -1,0 +1,20 @@
+namespace audit
+
+@derive(Copy)
+pub struct Audit {}
+
+pub fn Audit.run(mut wf: temporal.Context) -> str fails { temporal.WorkflowError } {
+    let before = wf.now()
+    let sample = wf.random_u64()
+    let tenant = wf.header<str>("tenant")?
+    let revision = if wf.patched("audit-v2")? { "v2" } else { "v1" }
+    let changes = temporal.PayloadFields {}
+    changes.put("audit", "$tenant-$revision-$sample")
+    wf.upsert_memo(changes)?
+    let search = temporal.PayloadFields {}
+    search.put_search("BloodAuditTenant", .Keyword(tenant.clone()))
+    wf.upsert_search_attributes(search)?
+    wf.sleep(1)?
+    if before.seconds >= wf.now().seconds { fail temporal.WorkflowError.application("clock did not advance") }
+    wf.memo<str>("audit")?
+}

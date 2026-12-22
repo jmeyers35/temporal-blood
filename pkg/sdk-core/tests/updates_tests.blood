@@ -56,3 +56,93 @@ test "a resumed update sees preceding reducers but cannot observe its own future
     assert result is .Err(error) && error.failure().is_some()
     assert ctx.blocked.is_none()
 }
+
+// Two accepted updates can settle in either order, on either side of a signal.
+// The model uses ranks. The SDK uses inbox offsets and completion payloads.
+@derive(Copy, Eq, Hash)
+priv struct UpdateOrder {
+    a: u64 = 0
+    b: u64 = 0
+    signal: u64 = 0
+    fail_a: bool = false
+    fail_b: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum UpdateStep { Replay, Signal, FinishA, FinishB, FailA, FailB }
+
+@derive(Copy)
+priv struct UpdateModel {}
+
+impl verify.Named<UpdateStep> for UpdateModel {
+    fn action_name(_m: Self, a: UpdateStep) -> str { "$a" }
+}
+
+impl verify.Model<UpdateOrder, UpdateStep> for UpdateModel {
+    fn init(_m: Self, mut out: Vec<UpdateOrder>) { out.push(UpdateOrder {}) }
+
+    fn actions(_m: Self, s: UpdateOrder, mut out: Vec<UpdateStep>) {
+        out.push(.Replay)
+        if s.signal == 0 { out.push(.Signal) }
+        if s.a == 0 { out.push(.FinishA); out.push(.FailA) }
+        if s.b == 0 { out.push(.FinishB); out.push(.FailB) }
+    }
+
+    fn step(_m: Self, s: UpdateOrder, action: UpdateStep) -> Option<UpdateOrder> {
+        let next = s
+        let rank = std.num.max(std.num.max(s.a, s.b), s.signal) + 1
+        match action {
+            .Replay => {}
+            .Signal => next.signal = rank
+            .FinishA | .FailA => { next.a = rank; next.fail_a = action == .FailA }
+            .FinishB | .FailB => { next.b = rank; next.fail_b = action == .FailB }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: UpdateOrder, mut broken: Vec<verify.FailureId>) {
+        let wf = Workflow { name: "Counter", queue: "q", input: [] }
+        for id in ["a", "b"] {
+            wf.inbox.push(WorkflowMessage { kind: .Update, name: "deposit", id: id.clone(), args: [] })
+        }
+        for rank in 1..4 {
+            if s.signal == rank {
+                wf.inbox.push(WorkflowMessage { kind: .Signal, name: "add", args: [] })
+            }
+            if s.a != rank && s.b != rank { continue }
+            let failed = if s.a == rank { s.fail_a } else { s.fail_b }
+            wf.completions.push(Completion {
+                index: if s.a == rank { 0 } else { 1 }
+                after: wf.inbox.len()
+                visible_at: rank
+                value: if failed { .Err("rejected") } else { .Ok(payloads(rank)) }
+            })
+        }
+        for owner in ["", "a", "b"] {
+            wf.owner = owner.clone()
+            let limit = if owner == "a" { s.a } else if owner == "b" { s.b } else { 0 }
+            let expected = ""
+            for rank in 1..4 {
+                if rank == limit { break }
+                if s.signal == rank { expected.push("s") }
+                if s.a == rank && !s.fail_a { expected.push("a") }
+                if s.b == rank && !s.fail_b { expected.push("b") }
+            }
+            let actual = ""
+            for event in wf.timeline() {
+                if event.completed { actual.push(event.id) }
+                if event.kind is .Signal { actual.push("s") }
+            }
+            if expected != actual {
+                broken.push(verify.FailureId.invariant("updates", .Custom("incorrect replay prefix")))
+            }
+        }
+    }
+}
+
+test "every two-update settlement and signal ordering has the correct replay prefix" {
+    let spec = verify.spec<UpdateModel, UpdateOrder, UpdateStep>(UpdateModel {})
+    let found = spec.try_explore(.{ deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 46 && found.space.generated_edges() == 91
+}

@@ -131,3 +131,67 @@ pub fn Context.start_local_activity<I: std.Json, O: std.Json>(
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
+
+pub fn Context.info(ctx: Context) -> view WorkflowInfo { ctx.workflow.info }
+pub fn Context.is_replaying(ctx: Context) -> bool { ctx.workflow.is_replaying() }
+pub fn Context.history_length(ctx: Context) -> u64 { ctx.workflow.history_length() }
+pub fn Context.history_size_bytes(ctx: Context) -> u64 { ctx.workflow.history_size_bytes() }
+pub fn Context.continue_as_new_suggested(ctx: Context) -> bool { ctx.workflow.continue_as_new_suggested() }
+
+pub fn Context.header<T: std.Json>(ctx: Context, key: str) -> T fails { WorkflowError } {
+    ctx.workflow.info.header.get<T>(key) catch {
+        grpc.Status { message, .. } => fail WorkflowError.application(message)
+    }
+}
+
+pub fn Context.memo<T: std.Json>(ctx: Context, key: str) -> T fails { WorkflowError } {
+    ctx.workflow.info.memo.get<T>(key) catch {
+        grpc.Status { message, .. } => fail WorkflowError.application(message)
+    }
+}
+
+pub fn Context.upsert_memo(mut ctx: Context, changes: PayloadFields) fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.upsert_memo(changes) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}
+
+pub fn Context.upsert_search_attributes(mut ctx: Context, changes: PayloadFields) fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.upsert_search_attributes(changes) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}
+
+pub fn Context.deprecate_patch(mut ctx: Context, id: str) fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.deprecate_patch(id) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}
+
+pub fn Context.signal_external<T: std.Json>(mut ctx: Context, target: Run, name: str, input: T)
+    -> Handle<bool> fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.signal_external(target, name, input) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}
+
+pub fn Context.cancel_external(mut ctx: Context, target: Run, reason: str)
+    -> Handle<bool> fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.cancel_external(target, reason) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}
+
+pub fn Context.child_run<T>(mut ctx: Context, handle: Handle<T>) -> Run fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.child_run(handle) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+        Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
+        Failure { message } => fail WorkflowError.application(message)
+    }
+}

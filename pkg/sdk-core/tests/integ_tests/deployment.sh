@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 port=${1:?expected Temporal server port}
 mkdir -p bin
+pkg/macros/src/temporal-gen --check -o pkg/sdk/examples/deployment/registry.blood pkg/sdk/examples/deployment/workflows.blood
 blood build --dev deployment.main -o bin/deployment
 name=blood-deploy-$(uuidgen)
 bin/deployment "$port" "$name" stable >bin/stable.log 2>&1 &

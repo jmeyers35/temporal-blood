@@ -1,28 +1,16 @@
 namespace audit
 
 @derive(Copy)
-pub struct Audit {
-    pub changed: bool = false
-}
+pub struct Workflows {}
 
-impl temporal.WorkflowHandler<str> for Audit {
-    fn run(h: Audit, mut wf: temporal.Workflow) -> str
-        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
-        let before = wf.now()
-        let sample = wf.random_u64()
-        let tag = wf.info.header.get<str>("tenant")?
-        let revision = if wf.patched("audit-v2")? { "v2" } else { "v1" }
-        let changes = temporal.PayloadFields {}
-        changes.put("audit", "$tag-$revision-$sample")
-        wf.upsert_memo(changes)?
-        let search = temporal.PayloadFields {}
-        search.put_search("BloodAuditTenant", .Keyword(tag.clone()))
-        wf.upsert_search_attributes(search)?
-        wf.sleep(1)?
-        let now = wf.now()
-        if before.seconds >= now.seconds { fail temporal.Failure { message: "clock did not advance" } }
-        if h.changed { return "unexpected revision" }
-        wf.info.memo.get<str>("audit")?
+// Replay a deliberately incompatible revision through the low-level handler API.
+@derive(Copy)
+priv struct Changed {}
+
+impl temporal.WorkflowHandler<str> for Changed {
+    fn run(_h: Changed, mut wf: temporal.Workflow) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let _ = temporal.WorkflowHandler.run(temporal.register(Workflows {}), mut wf)?
+        "unexpected revision"
     }
 }
 
@@ -38,13 +26,14 @@ priv fn audit_run(port: u16, queue: str)
         task_queue: queue.clone()
         request_id: queue.clone()
     }, true, options)?
+    let worker = temporal.register(Workflows {})
     for _ in 0..2 {
-        if !c.work_once<str, Audit>(queue, Audit {})? { fail grpc.Status.deadline_exceeded("missing task") }
+        if !c.work_once<std.json.Value, temporal.Registered<Workflows>>(queue, worker)? { fail grpc.Status.deadline_exceeded("missing task") }
     }
     let result = c.result<str>(run)?
     let events = c.history(run)?
-    temporal.replay_history<str, Audit>(events, Audit {})?
-    temporal.replay_history<str, Audit>(events, Audit { changed: true }) catch {
+    temporal.replay_history<std.json.Value, temporal.Registered<Workflows>>(events, worker)?
+    temporal.replay_history<str, Changed>(events, Changed {}) catch {
         grpc.Status { code, message, .. } => {
             if code is .FailedPrecondition && message == "workflow close decision changed" {
                 std.sys.Stdio.write_out(result) catch { std.sys.IoError { .. } => fail grpc.Status.internal("write failed") }

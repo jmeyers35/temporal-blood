@@ -1,6 +1,6 @@
 namespace temporal
 
-/// The generated registry implements this pair of pure operations once per package.
+/// The generated registry implements these pure operations once per package.
 pub trait Registry {
     fn resume_update(_r: Self, mut _ctx: Context, _m: WorkflowMessage) -> Answer fails { WorkflowError } {
         fail WorkflowError.application("unknown deferred update")
