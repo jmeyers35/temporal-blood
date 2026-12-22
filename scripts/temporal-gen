@@ -116,6 +116,12 @@ def emit(namespace, methods, registry):
     wf.start_activity<{arg}, {out}>("{owner}", input, options)?
 }}
 
+pub fn {owner}.local(mut wf: temporal.Context, input: {arg}, options: temporal.LocalActivityOptions)
+    -> {out} fails {{ temporal.WorkflowError }} {{
+    let handle = wf.start_local_activity<{arg}, {out}>("{owner}", input, options)?
+    wf.wait(handle)?
+}}
+
 pub fn {owner}.call(mut wf: temporal.Context, input: {arg}, seconds: u64) -> {out} fails {{ temporal.WorkflowError }} {{
     let handle = {owner}.start(mut wf, input, temporal.ActivityOptions {{ start_to_close_seconds: seconds }})?
     wf.wait(handle)?
@@ -243,6 +249,19 @@ priv fn {owner}.route(mut state: {owner}, m: temporal.WorkflowMessage, {validate
         temporal.Failure {{ message }} => .Failed(temporal.ActivityFailure {{ message, non_retryable: true }})
     }}
 }}""")
+    write(f"""
+priv fn {registry}.invoke_local(task: temporal.LocalActivity) -> std.json.Value{needs} fails {{ temporal.Failure }} {{
+    match task.name {{""")
+    lines.extend(tasks)
+    write('        _ => fail temporal.Failure { message: "unknown activity ${task.name}" }\n    }\n}\n')
+    write(f"""pub fn {registry}.local_activities(task: temporal.LocalActivity)
+    -> temporal.LocalActivityOutcome<std.json.Value>{needs} {{
+    try {{
+        .Complete({registry}.invoke_local(task)?)
+    }} catch {{
+        temporal.Failure {{ message }} => .Failed(temporal.ActivityFailure {{ message, non_retryable: true }})
+    }}
+}}""")
     services = ["std.tasks.Tasks", "std.sys.Net", "std.sys.Poll", "std.sys.Clock",
                 "std.sys.Random", "std.sys.Dns", "std.sys.TlsRoots"]
     services += sorted(effects.difference(services))
@@ -251,7 +270,7 @@ pub fn {registry}.serve(options: temporal.WorkerOptions, stop: std.tasks.CancelS
     observe: (temporal.WorkerEvent) -> ())
     needs {{ {", ".join(services)} }} fails {{ temporal.Failure }} {{
     let worker = temporal.register({registry} {{}})
-    worker.run(options, stop, {registry}.activities, observe)?
+    worker.run_with_local(options, stop, {registry}.activities, {registry}.local_activities, observe)?
 }}""")
     return "\n".join(lines) + "\n"
 

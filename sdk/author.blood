@@ -119,3 +119,12 @@ pub fn Context.next_task(mut ctx: Context) fails { WorkflowError } {
     }
     ctx.workflow.epoch += 1
 }
+
+pub fn Context.start_local_activity<I: std.Json, O: std.Json>(
+    mut ctx: Context, name: str, input: I, options: LocalActivityOptions
+) -> Handle<O> fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.start_local_activity<I, O>(name, input, options) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}

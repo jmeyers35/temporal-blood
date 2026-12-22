@@ -73,3 +73,10 @@ pub fn Reminder.run(mut wf: temporal.Context) -> u64 fails { temporal.WorkflowEr
     wf.sleep(original.seconds)?
     Reminder.state(wf)?.seconds
 }
+
+@derive(Copy)
+pub struct LocalPrice {}
+
+pub fn LocalPrice.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+    LookupPrice.local(mut wf, item, temporal.LocalActivityOptions {})?
+}

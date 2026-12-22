@@ -111,3 +111,18 @@ pub fn WorkerOptions.local(port: u16, queue: str) -> WorkerOptions {
         task_queue: queue.clone()
     }
 }
+
+pub fn LocalActivity.argument<T: std.Json>(task: LocalActivity) -> T fails { Failure } {
+    task.input<T>() catch { grpc.Status { message, .. } => fail Failure { message } }
+}
+
+pub fn Registered.run_with_local<R: Registry + std.Shareable>(h: Registered<R>, options: WorkerOptions,
+    stop: std.tasks.CancelSource, activity: (mut Client, Activity) -> ActivityOutcome<std.json.Value>,
+    local: (LocalActivity) -> LocalActivityOutcome<std.json.Value>, observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { Failure } {
+    options.run_with_local_activities<std.json.Value, Registered<R>, Registered<R>, std.json.Value, std.json.Value>(
+        stop, h, h, activity, local, observe) catch {
+        grpc.Status { message, .. } => fail Failure { message }
+    }
+}
