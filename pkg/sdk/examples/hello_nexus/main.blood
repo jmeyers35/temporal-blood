@@ -37,44 +37,27 @@ priv fn order(mut wf: temporal.Workflow, endpoint: str) -> str
     "$receipt, hold canceled"
 }
 
-priv fn serve(mut c: temporal.Client, move task: temporal.NexusTask, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    if task.service != "Shop" {
-        c.reject_nexus(move task, "NOT_FOUND", "unknown service", false)?
-        return
-    }
-    if task.request is .Cancel(_) {
-        c.cancel_nexus_workflow(move task)?
-        return
-    }
-    let item = task.input<str>()?
+priv fn shop(task: temporal.NexusTask, queue: str) -> temporal.NexusReply {
     match task.operation {
-        "Select" => {
+        "Select" => task.sync<str, str> { item =>
             let zone = task.headers.lookup("shop-zone") ?? "unknown"
-            c.complete_nexus(move task, "$item in $zone")?
+            .Completed("$item in $zone")
         }
-        "Discount" => c.fail_nexus(move task, .Failed, "discount expired")?
-        "Prepare" | "Hold" => {
-            let .Start(start) = task.request else { fail grpc.Status.invalid_argument("expected start") }
-            let id = "shop-${start.request_id}"
-            let name = task.operation.clone()
-            let options = temporal.StartOptions { execution_timeout_seconds: 40 }
-            let _ = c.start_nexus_workflow(move task, id, name, queue, item, options)?
-        }
-        _ => c.reject_nexus(move task, "NOT_FOUND", "unknown operation", false)?
+        "Discount" => task.sync<str, str> { _ => .Failed("discount expired") }
+        "Prepare" | "Hold" => task.workflow<str>("shop-", task.operation, queue,
+            temporal.StartOptions { execution_timeout_seconds: 40 })
+        _ => temporal.NexusReply.unknown()
     }
 }
 
 priv fn worker(port: u16, mode: str, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "blood-shop")?
     defer { c.close() }
     if mode == "workflow" {
         while c.work_once<str, Orders>(queue, Orders {})? {}
     } else {
-        while c.poll_nexus(queue)? is .Some(task) {
-            serve(mut c, move task, queue)?
-        }
+        while c.work_nexus_once(queue, "Shop", { task => shop(task, queue) })? {}
     }
 }
 
@@ -84,7 +67,7 @@ pub fn main() -> u8
     if args.len() != 3 { return 2 }
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65535 { return 2 }
-    worker(port.to_u16(), args[1], args[2]) catch {
+    provide { std.tasks.PoolTasks } { worker(port.to_u16(), args[1], args[2])? } catch {
         grpc.Status { message, .. } => {
             std.sys.Stdio.eprintln(message)
             return 1

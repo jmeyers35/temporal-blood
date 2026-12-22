@@ -130,3 +130,82 @@ test "Nexus timeout and rejection expose distinct results" {
     let .Failed(reason) = resumed.nexus_result(second)? else { assert false; return }
     assert reason == "unavailable"
 }
+
+priv fn nexus_poll_wire(timeout: str, input: u64) -> Vec<u8> {
+    let request = proto.Writer.new()
+    let header = request.begin_message(1)
+    request.string(1, "Request-Timeout")
+    request.string(2, timeout)
+    request.end_message(1, header)
+    let start = request.begin_message(3)
+    request.string(1, "Shop")
+    request.string(2, "Invoice")
+    request.string(3, "unique")
+    request.message(5, payload(input))
+    request.end_message(3, start)
+    let reply = proto.Writer.new()
+    reply.bytes(1, "task")
+    reply.message(2, request.view_of())
+    reply.finish()
+}
+
+test "Nexus request timeouts agree with the Rust and Go duration fixtures" {
+    assert nexus_timeout_ns("1m30.5s") == .Some(90_500_000_000)
+    assert nexus_timeout_ns("9.155416ms") == .Some(9_155_416)
+    assert nexus_timeout_ns("88.458µs") == .Some(88_458)
+    assert nexus_timeout_ns("-88.458µs") == .Some(0)
+    assert nexus_timeout_ns("  +10s  ") == .Some(10_000_000_000)
+    assert nexus_timeout_ns("1h0m0s") == .Some(3_600_000_000_000)
+    for text in ["", "-", "10", "10x", "abc", "s", "1s2", "999999999999999h"] {
+        assert nexus_timeout_ns(text).is_none()
+    }
+}
+
+test "Nexus dispatch preserves typed values and computes deadlines from the poll time" {
+    verify.property(name: "nexus.dispatch", seed: 845, trials: 512) { mut t =>
+        let seconds = t.draw<u64>() % 3600
+        let millis = t.draw<u64>() % 1000
+        let amount = t.draw<u64>()
+        let wire = nexus_poll_wire("${seconds}s${millis}ms", amount)
+        let .Some(task) = nexus_task(wire, 42) ?? .None else { return false }
+        if task.deadline_ns != .Some(42 + (seconds * 1000 + millis) * 1_000_000) { return false }
+        let reply = task.sync<u64, str> { value => .Completed("invoice-$value") }
+        let .Complete(data) = reply.action else { return false }
+        (decode_payload<str>(data) ?? "") == "invoice-$amount"
+    }
+}
+
+test "Nexus rejects malformed input and skips handlers after expiry" {
+    let .Some(task) = nexus_task(nexus_poll_wire("-1s", 7), 0)? else { assert false; return }
+    let bad = task.sync<str, str> { value => .Completed(value.clone()) }
+    assert bad.action is .Reject { error_type, retryable, .. } && error_type == "BAD_REQUEST" && !retryable
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let called = std.sync.Atomic.new(false)
+        let expired = nexus_dispatch(task, "Shop", { _ => called.store(true, .Release); NexusReply.unknown() })
+        assert expired.is_none() && !called.load(.Acquire)
+        let poll = nexus_poll_wire("50ms", 7)
+        let .Some(live) = nexus_task(poll, std.sys.Clock.now())? else { assert false; return }
+        let canceled = std.sync.Atomic.new(false)
+        let timed = nexus_dispatch(live, "Shop") { _ =>
+            scope { canceled.store(std.tasks.scope_token().wait_timeout(2_000_000_000), .Release) }
+            NexusReply.unknown()
+        }
+        assert timed.is_none() && canceled.load(.Acquire)
+    }
+}
+
+test "Nexus context preserves suspension and exposes the completion" {
+    let events = nexus_events()
+    let pending = Context { workflow: replay("Order", "q", events)? }
+    let first = pending.start_nexus<u64, str>("reserve", 7, stock())?
+    assert (try pending.nexus_result(first)).is_err()
+    assert (try pending.timer(1)).is_err()
+    let result = proto.Writer.new()
+    result.uint64(1, 5)
+    result.message(2, payload("reserved"))
+    events.push(runtime_event(8, 50, 55, result.view_of()))
+    let ctx = Context { workflow: replay("Order", "q", events)? }
+    let handle = ctx.start_nexus<u64, str>("reserve", 7, stock())?
+    assert ctx.nexus_token(handle)?.is_none()
+    assert ctx.nexus_result(handle)? is .Completed(value) && value == "reserved"
+}

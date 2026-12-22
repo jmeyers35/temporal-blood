@@ -1,0 +1,94 @@
+namespace temporal
+
+pub enum NexusOutcome<T> {
+    Completed(T)
+    Failed(str)
+    Canceled(str)
+    Rejected { error_type: str, message: str, retryable: bool }
+}
+
+pub struct NexusReply {
+    priv action: NexusAction
+}
+
+priv enum NexusAction {
+    Complete(Vec<u8>)
+    Fail { kind: NexusFailure, message: str }
+    Reject { error_type: str, message: str, retryable: bool }
+    Workflow { id: str, name: str, queue: str, input: Vec<u8>, options: StartOptions }
+    CancelWorkflow
+    Acknowledge
+}
+
+pub fn NexusReply.reject(error_type: str, message: str, retryable: bool) -> NexusReply {
+    NexusReply { action: .Reject { error_type: error_type.clone(), message: message.clone(), retryable } }
+}
+
+pub fn NexusReply.unknown() -> NexusReply {
+    NexusReply.reject("NOT_FOUND", "unknown Nexus service or operation", false)
+}
+
+/// Decode a start and encode its result. Canceling a synchronous operation is a no-op.
+pub fn NexusTask.sync<I: std.Json, O: std.Json>(task: NexusTask, handler: (I) -> NexusOutcome<O>) -> NexusReply {
+    if task.request is .Cancel(_) { return NexusReply { action: .Acknowledge } }
+    let input = task.input<I>() catch {
+        grpc.Status { message, .. } => return NexusReply.reject("BAD_REQUEST", message, false)
+    }
+    let action: NexusAction = match handler(input) {
+        .Completed(value) => .Complete(payload(value))
+        .Failed(message) => .Fail { kind: .Failed, message }
+        .Canceled(message) => .Fail { kind: .Canceled, message }
+        .Rejected { error_type, message, retryable } => .Reject { error_type, message, retryable }
+    }
+    NexusReply { action }
+}
+
+/// Use a stable ID per request, including retries. Route cancellations to that workflow.
+pub fn NexusTask.workflow<I: std.Json>(task: NexusTask, id_prefix: str, name: str, queue: str, options: StartOptions)
+    -> NexusReply {
+    let .Start(start) = task.request else { return NexusReply { action: .CancelWorkflow } }
+    let input = task.input<I>() catch {
+        grpc.Status { message, .. } => return NexusReply.reject("BAD_REQUEST", message, false)
+    }
+    let id = "$id_prefix${start.request_id}"
+    NexusReply { action: .Workflow { id, name: name.clone(), queue: queue.clone(), input: payloads(input), options: options.clone() } }
+}
+
+priv fn nexus_dispatch(task: NexusTask, service: str, handle: (NexusTask) -> NexusReply from {})
+    -> Option<NexusReply> needs { std.tasks.Tasks, std.sys.Clock } {
+    if task.service != service { return .Some(NexusReply.unknown()) }
+    let .Some(ns) = task.remaining_ns() else { return .Some(handle(task)) }
+    if ns == 0 { return .None }
+    let result: Option<NexusReply> = .None
+    scope {
+        let token = std.tasks.scope_token()
+        scope {
+            let alarm = fork {
+                if (try std.tasks.sleep(std.time.nanos(ns))).is_ok() { token.cancel() }
+            }
+            let answer = handle(task)
+            alarm.cancel()
+            if !token.is_cancelled() && task.remaining_ns() != .Some(0) { result = .Some(answer) }
+        }
+    }
+    result
+}
+
+/// Poll and dispatch one request. A local timeout cancels the handler and suppresses a late reply.
+/// Use a concurrent task provider and cancellation-aware waits for interruptible work.
+pub fn Client.work_nexus_once(mut c: Client, queue: str, service: str, handle: (NexusTask) -> NexusReply from {})
+    -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let .Some(task) = c.poll_nexus(queue)? else { return false }
+    let .Some(reply) = nexus_dispatch(task, service, handle) else { return true }
+    match reply.action {
+        .Complete(data) => nexus_complete(mut c, move task, data)?
+        .Fail { kind, message } => c.fail_nexus(move task, kind, message)?
+        .Reject { error_type, message, retryable } => c.reject_nexus(move task, error_type, message, retryable)?
+        .Workflow { id, name, queue: target, input, options } => {
+            let _ = nexus_start_workflow(mut c, move task, id, name, target, input, options)?
+        }
+        .CancelWorkflow => c.cancel_nexus_workflow(move task)?
+        .Acknowledge => c.acknowledge_nexus_cancel(move task)?
+    }
+    true
+}

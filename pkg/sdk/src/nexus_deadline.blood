@@ -1,0 +1,50 @@
+namespace temporal
+
+// Temporal also emits Go durations such as 1m30.5s and -88.458µs.
+priv fn nexus_timeout_ns(header: str) -> Option<u64> {
+    let text = header.trim()
+    let negative = text.starts_with("-")
+    let pos: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    if pos == text.len() { return .None }
+    let total: u64 = 0
+    while pos < text.len() {
+        let start = pos
+        while pos < text.len() && (std.text.is_ascii_digit(text.byte(pos)) || text.byte(pos) == 46) { pos += 1 }
+        if start == pos || pos == text.len() { return .None }
+        let value = std.num.parse_f64(text[start..pos]) catch { std.Malformed { .. } => return .None }
+        let unit = pos
+        while pos < text.len() && !std.text.is_ascii_digit(text.byte(pos)) { pos += 1 }
+        let factor: f64 = match text[unit..pos] {
+            "ns" => 1.0
+            "us" | "µs" | "μs" => 1_000.0
+            "ms" => 1_000_000.0
+            "s" => 1_000_000_000.0
+            "m" => 60_000_000_000.0
+            "h" => 3_600_000_000_000.0
+            _ => return .None
+        }
+        let nanos = std.f64.round_ties_even(value * factor)
+        if !std.f64.is_finite(nanos) || nanos >= std.i64.MAX.to_f64() { return .None }
+        if nanos.to_u64() > std.i64.MAX.to_u64() - total { return .None }
+        total += nanos.to_u64()
+    }
+    .Some(if negative { 0 } else { total })
+}
+
+priv fn nexus_deadline(headers: Map<str, str>, now: u64) -> Option<u64> {
+    for key in headers.keys_view() {
+        if std.text.ascii_lower_str(key) == "request-timeout" {
+            let .Some(ns) = nexus_timeout_ns(headers.lookup(key) ?? "") else { return .None }
+            if ns > std.u64.MAX - now { return .None }
+            return .Some(now + ns)
+        }
+    }
+    .None
+}
+
+/// Time left to answer this request. An asynchronous operation has its own lifetime.
+pub fn NexusTask.remaining_ns(task: NexusTask) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(limit) = task.deadline_ns else { return .None }
+    let now = std.sys.Clock.now()
+    .Some(if now < limit { limit - now } else { 0 })
+}

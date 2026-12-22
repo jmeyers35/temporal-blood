@@ -224,3 +224,28 @@ priv fn apply_nexus(mut records: Vec<Record>, mut ids: Map<u64, u64>, kind: u64,
         }
     }
 }
+
+pub fn Context.start_nexus<I: std.Json, O: std.Json>(mut ctx: Context, operation: str, input: I, options: NexusOptions)
+    -> Handle<O> fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.start_nexus<I, O>(operation, input, options) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}
+
+pub fn Context.nexus_token<T>(mut ctx: Context, handle: Handle<T>) -> Option<str> fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.nexus_token(handle) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+        Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
+        Failure { message } => fail WorkflowError.application(message)
+    }
+}
+
+pub fn Context.nexus_result<T: std.Json>(mut ctx: Context, handle: Handle<T>) -> NexusResult<T> fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.nexus_result(handle) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+        Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
+    }
+}

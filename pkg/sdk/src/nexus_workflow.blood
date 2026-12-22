@@ -37,6 +37,12 @@ priv fn nexus_workflow_id(ns: str, token: str) -> str fails { grpc.Status } {
 pub fn Client.start_nexus_workflow<T: std.Json>(mut c: Client, move task: NexusTask, workflow_id: str,
     workflow_type: str, queue: str, input: T, options: StartOptions) -> Run
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    nexus_start_workflow(mut c, move task, workflow_id, workflow_type, queue, payloads(input), options)?
+}
+
+priv fn nexus_start_workflow(mut c: Client, move task: NexusTask, workflow_id: str,
+    workflow_type: str, queue: str, input: [u8], options: StartOptions) -> Run
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let .Start(start) = task.request else { fail grpc.Status.invalid_argument("expected Nexus start") }
     let target = Start {
         workflow_id: workflow_id.clone()
@@ -44,19 +50,24 @@ pub fn Client.start_nexus_workflow<T: std.Json>(mut c: Client, move task: NexusT
         task_queue: queue.clone()
         request_id: start.request_id.clone()
     }
-    let request = start_request(c.ns, c.identity, target, payloads(input), options, false)?
+    let linked = options.clone()
+    let links: Vec<Link> = []
+    for source in start.links {
+        if nexus_caller(source) is .Some(link) {
+            if link is .WorkflowEvent { .. } { linked.links.push(link.clone()) }
+            links.push(link)
+        }
+    }
     let token = nexus_operation_token(c.ns, workflow_id)
     if !start.callback.is_empty() {
         let headers = start.callback_headers.clone()
         headers.insert("nexus-operation-token", token.clone())
-        let callback = request.begin_message(21)
-        let nexus = request.begin_message(2)
-        request.string(1, start.callback)
-        write_nexus_headers(mut request, 2, headers)
-        request.end_message(2, nexus)
-        request.end_message(21, callback)
+        linked.completion_callbacks.push(CompletionCallback { url: start.callback.clone(), headers, links })
     }
-    let run = started_run(target, call(mut c, "StartWorkflowExecution", request)?)?
+    let request = start_request(c.ns, c.identity, target, input, linked, false)?
+    let reply = call(mut c, "StartWorkflowExecution", request)?
+    let run = started_run(target, reply)?
+    if nexus_started_link(bytes_field(reply, 4)?)? is .Some(link) { task.response_links.push(link) }
     c.accept_nexus(move task, token)?
     run
 }

@@ -1,0 +1,82 @@
+namespace temporal
+
+priv const NEXUS_WORKFLOW_EVENT: str = "temporal.api.common.v1.Link.WorkflowEvent"
+priv const NEXUS_OPERATION: str = "temporal.api.common.v1.Link.NexusOperation"
+
+priv fn nexus_segment(segment: str) -> str fails { std.Malformed } {
+    let decoded = ""
+    std.enc.push_percent_decode(mut decoded, segment)?
+    decoded
+}
+
+priv fn nexus_caller(link: NexusLink) -> Option<Link> {
+    if link.kind != NEXUS_WORKFLOW_EVENT && link.kind != NEXUS_OPERATION { return .None }
+    let pieces = link.url.split("?")
+    let path = pieces[0].split("/")
+    if pieces.len() > 2 || path.len() != 9 || !link.url.starts_with("temporal:///namespaces/") ||
+        path[4].is_empty() || path[6].is_empty() || path[7].is_empty() { return .None }
+    let ns = nexus_segment(path[4]) catch { std.Malformed { .. } => return .None }
+    let id = nexus_segment(path[6]) catch { std.Malformed { .. } => return .None }
+    let run_id = nexus_segment(path[7]) catch { std.Malformed { .. } => return .None }
+    if link.kind == NEXUS_OPERATION {
+        if path[5] != "nexus-operations" || path[8] != "details" { return .None }
+        return .Some(.NexusOperation { ns, operation_id: id, run_id })
+    }
+    if path[5] != "workflows" || path[8] != "history" { return .None }
+    let run = Run { workflow_id: id, run_id }
+    let reference: Option<EventReference> = .None
+    if pieces.len() == 2 {
+        let event_id: i64 = 0
+        let event_type: i32 = 0
+        let request_id = ""
+        for pair in pieces[1].split("&") {
+            let field = pair.split_once("=") catch { NotFound { .. } => return .None }
+            match field.before {
+                "eventID" => event_id = std.num.parse_i64(field.after) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+                "requestID" => std.enc.push_percent_decode_form(mut request_id, field.after) catch { std.Malformed { .. } => return .None }
+                "eventType" => event_type = match field.after {
+                    "NexusOperationScheduled" | "EVENT_TYPE_NEXUS_OPERATION_SCHEDULED" => 48
+                    "WorkflowExecutionStarted" | "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED" => 1
+                    "WorkflowExecutionOptionsUpdated" | "EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED" => 55
+                    _ => 0
+                }
+                _ => {}
+            }
+        }
+        reference = if request_id.is_empty() { .Some(.Event { event_id, event_type }) }
+            else { .Some(.Request { request_id, event_type }) }
+    }
+    .Some(.WorkflowEvent { ns, run, reference })
+}
+
+priv fn nexus_started_link(data: [u8]) -> Option<NexusLink> fails { grpc.Status } {
+    let event = bytes_field(data, 1)?
+    if event.is_empty() { return .None }
+    let url = "temporal:///namespaces/"
+    std.enc.push_percent(mut url, text_field(event, 1)?, .Component)
+    url.push("/workflows/")
+    std.enc.push_percent(mut url, text_field(event, 2)?, .Component)
+    url.push("/")
+    std.enc.push_percent(mut url, text_field(event, 3)?, .Component)
+    url.push("/history")
+    let direct = bytes_field(event, 100)?
+    let request = bytes_field(event, 101)?
+    if !direct.is_empty() || !request.is_empty() {
+        let kind = if direct.is_empty() {
+            url.push("?requestID=")
+            std.enc.push_percent(mut url, text_field(request, 1)?, .Component)
+            number_field(request, 2)?
+        } else {
+            url.push("?eventID=${number_field(direct, 1)?}")
+            number_field(direct, 2)?
+        }
+        let name = match kind {
+            1 => "WorkflowExecutionStarted"
+            55 => "WorkflowExecutionOptionsUpdated"
+            _ => return .None
+        }
+        let reference = if direct.is_empty() { "RequestIdReference" } else { "EventReference" }
+        url.push("&eventType=$name&referenceType=$reference")
+    }
+    .Some(NexusLink { url, kind: NEXUS_WORKFLOW_EVENT })
+}
