@@ -1,0 +1,49 @@
+namespace temporal
+
+/// A successful start retains its run even if processing the first task fails.
+pub struct EagerStart {
+    pub run: Run
+    pub dispatch: EagerDispatch
+}
+
+pub enum EagerDispatch {
+    Queued
+    Completed
+    Failed(grpc.Status)
+}
+
+priv fn eager_token(task: [u8], run: Run, workflow_type: str) -> Vec<u8> fails { grpc.Status } {
+    let token = bytes_field(task, 1)?
+    let execution = bytes_field(task, 2)?
+    if token.is_empty() || text_field(execution, 1)? != run.workflow_id ||
+        text_field(execution, 2)? != run.run_id || text_field(bytes_field(task, 3)?, 1)? != workflow_type {
+        fail grpc.Status.data_loss("invalid eager workflow task for started run")
+    }
+    token
+}
+
+/// Handle an inline first task with this registry. A queued run still needs a polling worker.
+pub fn Registered.start_eager<R: Registry, I: std.Json>(
+    worker: Registered<R>, mut c: Client, start: Start, input: I, options: StartOptions,
+    local: (LocalActivity) -> LocalActivityOutcome<std.json.Value>
+) -> EagerStart needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = start_request(c.ns, c.identity, start, payloads(input), options, false)?
+    request.bool(17, true)
+    let reply = call(mut c, "StartWorkflowExecution", request)?
+    let run = started_run(start, reply)?
+    let dispatch: EagerDispatch = try {
+        let tasks = fields(reply, 2)?
+        if tasks.is_empty() {
+            .Queued
+        } else {
+            let task = tasks[0]
+            let token = eager_token(task, run, start.workflow_type)?
+            respond_with_local_activities<std.json.Value, Registered<R>, Registered<R>, std.json.Value>(
+                mut c, start.task_queue, worker, worker, task, token, local)?
+            .Completed
+        }
+    } catch {
+        grpc.Status { code, message, details_bin } => .Failed(grpc.Status { code, message, details_bin })
+    }
+    EagerStart { run, dispatch }
+}

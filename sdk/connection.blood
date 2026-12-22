@@ -56,7 +56,8 @@ pub fn Client.connect(options: ConnectionOptions) -> Client
     if options.allow_private_ips { config = config.with_private_ips() }
     config = config.with_connect_timeout_ms(options.connect_timeout_ms).with_default_timeout_ms(options.rpc_timeout_ms)
     let channel = provide { http.DnsLookup } { grpc.Channel.open(move config)? }
-    let client = Client { ns: options.namespace_name.clone(), identity: options.identity.clone(), headers, channel: .Grpc(move channel) }
+    let client = Client { ns: options.namespace_name.clone(), identity: options.identity.clone(),
+        rpc: RpcOptions { headers }, secure: !(options.security is .Cleartext), channel: .Grpc(move channel) }
     errdefer { client.close() }
     client.set_converter(options.converter)?
     client

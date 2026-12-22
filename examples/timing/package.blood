@@ -1,0 +1,8 @@
+Package {
+    name: "timing"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    entry: "timing.main"
+    deps: [
+        Dep { name: "temporal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

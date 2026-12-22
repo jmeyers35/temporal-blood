@@ -18,6 +18,7 @@ pub struct WorkerOptions {
     pub sticky: Option<StickyOptions> = .None
     pub workflows: WorkerLimits = WorkerLimits { slots: 2, pollers: 2 }
     pub activities: WorkerLimits = WorkerLimits { slots: 4, pollers: 2 }
+    pub deployment_options: WorkerDeploymentOptions = .Disabled
     pub poll_timeout_ms: u64 = 60_000
     pub max_task_queue_activities_per_second: Option<f64> = .None
 }
@@ -49,6 +50,7 @@ pub fn WorkerOptions.validate(w: WorkerOptions) fails { grpc.Status } {
     if w.task_queue.is_empty() || w.poll_timeout_ms == 0 {
         fail grpc.Status.invalid_argument("expected a task queue and a positive poll timeout")
     }
+    validate_deployment(w.deployment_options)?
     w.workflows.validate()?
     w.activities.validate()?
     if w.sticky is .Some(sticky) {
@@ -89,7 +91,7 @@ priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance:
         .Activity => "PollActivityTaskQueue"
     }
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
-    let options = grpc.CallOptions.default().with_metadata(c.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
+    let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
     let response = transport_unary(mut c, path, request.view_of(), move options)?
     convert_reply(mut c, method, move response.payload)?
 }
@@ -111,6 +113,7 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     let c = Client.connect(w.connection)?
+    c.deployment_options = w.deployment_options.clone()
     defer { c.close() }
     while !stop.is_cancelled() && !parent.is_cancelled() {
         if !slot_enabled(instance, kind, index) {

@@ -1,0 +1,114 @@
+namespace temporal
+
+pub enum DeploymentTarget {
+    Unversioned
+    Build(str)
+}
+
+pub struct WorkerDeployment {
+    pub name: str
+    pub build_ids: Vec<str>
+    pub current: DeploymentTarget
+    pub ramping: DeploymentTarget
+    pub ramp_percentage: f32
+    pub conflict_token: Vec<u8>
+}
+
+pub struct DeploymentUpdate {
+    pub target: DeploymentTarget
+    pub conflict_token: Vec<u8> = []
+    pub ignore_missing_task_queues: bool = false
+    pub allow_no_pollers: bool = false
+}
+
+priv fn deployment_request(ns: str, name: str) -> proto.Writer fails { grpc.Status } {
+    if name.is_empty() { fail grpc.Status.invalid_argument("expected a deployment name") }
+    let request = proto.Writer.new()
+    request.string(1, ns)
+    request.string(2, name)
+    request
+}
+
+priv fn deployment_build(name: str, version: [u8]) -> str fails { grpc.Status } {
+    let build_id = text_field(version, 1)?
+    if build_id.is_empty() || text_field(version, 2)? != name {
+        fail grpc.Status.data_loss("invalid version for deployment $name")
+    }
+    build_id
+}
+
+priv fn deployment_target(name: str, data: [u8], tag: u32) -> DeploymentTarget fails { grpc.Status } {
+    let version = bytes_field(data, tag)?
+    if version.is_empty() { return .Unversioned }
+    .Build(deployment_build(name, version)?)
+}
+
+priv fn ramp_percentage(data: [u8]) -> f32 fails { grpc.Status } {
+    let percent: f32 = 0.0
+    try {
+        let r = proto.Reader.new(data, proto.Options.standard())?
+        while r.next(data)? is .Some(f) {
+            if f.number() == 3 { percent = r.float(data, f)? }
+        }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid deployment routing") }
+    if !percent.is_finite() || percent < 0.0 || percent > 100.0 {
+        fail grpc.Status.data_loss("invalid deployment ramp percentage")
+    }
+    percent
+}
+
+pub fn Client.describe_worker_deployment(mut c: Client, name: str) -> WorkerDeployment
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = deployment_request(c.ns, name)?
+    let reply = call(mut c, "DescribeWorkerDeployment", request)?
+    let info = bytes_field(reply, 2)?
+    if text_field(info, 1)? != name { fail grpc.Status.data_loss("unexpected deployment name") }
+    let routing = bytes_field(info, 4)?
+    let build_ids: Vec<str> = []
+    for summary in fields(info, 2)? {
+        build_ids.push(deployment_build(name, bytes_field(summary, 4)?)?)
+    }
+    WorkerDeployment {
+        name: name.clone()
+        build_ids
+        current: deployment_target(name, routing, 7)?
+        ramping: deployment_target(name, routing, 9)?
+        ramp_percentage: ramp_percentage(routing)?
+        conflict_token: bytes_field(reply, 1)?
+    }
+}
+
+priv fn update_deployment_request(ns: str, identity: str, name: str, update: DeploymentUpdate,
+    percentage: Option<f32>) -> proto.Writer fails { grpc.Status } {
+    let request = deployment_request(ns, name)?
+    let ramping = percentage.is_some()
+    if update.target is .Build(id) {
+        if id.is_empty() { fail grpc.Status.invalid_argument("expected a build ID") }
+        request.string(if ramping { 8 } else { 7 }, id)
+    }
+    if percentage is .Some(percent) {
+        if !percent.is_finite() || percent < 0.0 || percent > 100.0 {
+            fail grpc.Status.invalid_argument("expected a ramp percentage between 0 and 100")
+        }
+        request.float(4, percent)
+    }
+    request.bytes(if ramping { 5 } else { 4 }, update.conflict_token)
+    request.string(if ramping { 6 } else { 5 }, identity)
+    request.bool(if ramping { 7 } else { 6 }, update.ignore_missing_task_queues)
+    request.bool(if ramping { 10 } else { 9 }, update.allow_no_pollers)
+    request
+}
+
+/// Return the conflict token for the next routing change.
+pub fn Client.set_worker_deployment_current_version(mut c: Client, name: str, update: DeploymentUpdate) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = update_deployment_request(c.ns, c.identity, name, update, .None)?
+    bytes_field(call(mut c, "SetWorkerDeploymentCurrentVersion", request)?, 1)?
+}
+
+/// A zero percent ramp to Unversioned clears the ramp. Returns the new conflict token.
+pub fn Client.set_worker_deployment_ramping_version(mut c: Client, name: str, update: DeploymentUpdate, percentage: f32)
+    -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = update_deployment_request(c.ns, c.identity, name, update, .Some(percentage))?
+    bytes_field(call(mut c, "SetWorkerDeploymentRampingVersion", request)?, 1)?
+}

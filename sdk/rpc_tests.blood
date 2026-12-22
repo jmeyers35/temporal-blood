@@ -1,0 +1,23 @@
+namespace temporal
+
+test "per-call metadata replaces every matching value and retains unrelated entries" {
+    let base = grpc.Metadata.new()
+    base.append("x-value", "old")?
+    base.append("x-value", "older")?
+    base.append("x-keep", "a")?
+    base.append("x-keep", "b")?
+    base.append_bytes("x-id-bin", b"\x00\xff")?
+    base.append_bytes("x-keep-bin", b"\xff\x01")?
+    let headers = grpc.Metadata.new()
+    headers.append("x-value", "new")?
+    headers.append_bytes("x-id-bin", b"\x03")?
+    let result = rpc_headers(base, headers, false)?
+    assert result.get_all("x-value") == ["new"]
+    assert result.get_all("x-keep") == ["a", "b"]
+    assert result.get_bin("x-id-bin") == .Some([3u8])
+    assert result.get_bin("x-keep-bin") == .Some([255u8, 1u8])
+    assert base.get_all("x-value") == ["old", "older"]
+    headers.append("authorization", "token")?
+    assert (try rpc_headers(base, headers, false)) is .Err(e) && e.code is .InvalidArgument
+    assert rpc_headers(base, headers, true)?.get("authorization") == .Some("token")
+}

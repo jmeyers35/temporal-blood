@@ -1,0 +1,88 @@
+namespace temporal
+
+/// Enable retries only for operations safe to repeat. Each attempt reuses the request bytes.
+pub struct RpcRetryOptions {
+    pub initial_interval_ms: u64 = 100
+    pub multiplier: f64 = 1.7
+    pub max_interval_ms: u64 = 5_000
+    pub max_elapsed_ms: u64 = 10_000
+    pub max_retries: u32 = 10
+}
+
+pub struct RpcOptions {
+    pub headers: grpc.Metadata = grpc.Metadata.new()
+    pub timeout_ms: Option<u64> = .None
+    pub retry_options: Option<RpcRetryOptions> = .None
+}
+
+priv fn rpc_headers(base: grpc.Metadata, overrides: grpc.Metadata, secure: bool)
+    -> grpc.Metadata fails { grpc.Status } {
+    if !secure && overrides.get("authorization").is_some() {
+        fail grpc.Status.invalid_argument("authorization requires TLS")
+    }
+    if overrides.is_empty() { return base.clone() }
+    let merged = overrides.clone()
+    // Metadata exposes its entries only as HTTP/2 fields. Skip the transport fields.
+    for field in grpc.response_headers(.Identity, base.clone()) {
+        let key = std.text.from_utf8_slice(field.name) catch {
+            std.Malformed { .. } => fail grpc.Status.invalid_argument("invalid gRPC metadata key")
+        }
+        let keep = if key.ends_with("-bin") {
+            base.get_bin(key).is_some() && overrides.get_bin(key).is_none()
+        } else {
+            base.get(key).is_some() && overrides.get(key).is_none()
+        }
+        if keep { merged.push_wire_field(field.name, field.value)? }
+    }
+    merged
+}
+
+/// Apply options to the RPCs made inside body. Restore the previous scope on all exits.
+pub fn Client.with_rpc<T>(mut c: Client, options: RpcOptions, body: (mut Client) -> T from {} fails E)
+    -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, E } {
+    if options.timeout_ms is .Some(ms) && (ms == 0 || ms > std.u64.MAX / 1_000_000) {
+        fail grpc.Status.invalid_argument("expected a positive RPC timeout in milliseconds")
+    }
+    if options.retry_options is .Some(r) && (r.initial_interval_ms == 0 || r.max_interval_ms < r.initial_interval_ms ||
+        r.max_elapsed_ms == 0 || r.max_interval_ms > std.i64.MAX.to_u64() / 1_000_000 || !(r.multiplier >= 1.0)) {
+        fail grpc.Status.invalid_argument("invalid RPC retry intervals")
+    }
+    let scoped = options.clone()
+    scoped.headers = rpc_headers(c.rpc.headers, options.headers, c.secure)?
+    let previous = std.mem.replace(mut c.rpc, move scoped)
+    defer { c.rpc = move previous }
+    body(mut c)?
+}
+
+priv fn retryable(code: grpc.Code) -> bool {
+    match code {
+        .DataLoss | .Internal | .Unknown | .ResourceExhausted | .Aborted | .OutOfRange | .Unavailable => true
+        _ => false
+    }
+}
+
+priv fn rpc_call(mut c: Client, path: str, request: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone())
+    if c.rpc.timeout_ms is .Some(ms) { options = options.with_timeout_ms(ms) }
+    let .Some(policy) = c.rpc.retry_options else {
+        return transport_unary(mut c, path, request, move options)?.payload
+    }
+    let started = std.sys.Clock.now()
+    let delay = policy.initial_interval_ms
+    let retries: u32 = 0
+    loop {
+        let error = match (try transport_unary(mut c, path, request, options.clone())) {
+            .Ok(reply) => return reply.payload
+            .Err(status) => status
+        }
+        let elapsed = (std.sys.Clock.now() - started) / 1_000_000
+        if !retryable(error.code) || retries >= policy.max_retries || elapsed >= policy.max_elapsed_ms ||
+            delay >= policy.max_elapsed_ms - elapsed {
+            fail error
+        }
+        std.time.sleep(std.time.millis(delay.to_i64()))
+        retries += 1
+        delay = std.num.min(policy.max_interval_ms.to_f64(), delay.to_f64() * policy.multiplier).to_u64()
+    }
+}

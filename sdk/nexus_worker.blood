@@ -67,6 +67,7 @@ pub fn Client.poll_nexus(mut c: Client, queue: str) -> Option<NexusTask>
     request.string(1, queue)
     request.uint32(2, 1)
     request.end_message(3, target)
+    write_deployment(c.deployment_options, mut request, 6)
     nexus_task(call(mut c, "PollNexusTaskQueue", request)?)?
 }
 

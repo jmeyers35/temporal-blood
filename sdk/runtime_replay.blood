@@ -4,7 +4,7 @@ priv fn same_duration(actual: [u8], expected: [u8], field: u32) -> bool fails { 
     let wanted = bytes_field(expected, field)?
     if wanted.is_empty() { return true }
     let saved = bytes_field(actual, field)?
-    number_field(wanted, 1)? == number_field(saved, 1)? && number_field(saved, 2)? == 0
+    number_field(wanted, 1)? == number_field(saved, 1)? && number_field(saved, 2)? == number_field(wanted, 2)?
 }
 
 @derive(Copy, Eq)

@@ -110,7 +110,15 @@ priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: Activ
         .Cancel => "RespondActivityTaskCanceled"
     }
     let request = activity_rpc(handle, kind, c.ns, c.identity, data, heartbeat)?
-    if !(handle is .Token(_)) { method.push("ById") }
+    if handle is .Token(_) {
+        match kind {
+            .Complete | .Cancel => write_deployment(c.deployment_options, mut request, 7)
+            .Fail => write_deployment(c.deployment_options, mut request, 8)
+            .Heartbeat => {}
+        }
+    } else {
+        method.push("ById")
+    }
     call(mut c, method, request)?
 }
 

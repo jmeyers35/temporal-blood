@@ -117,9 +117,7 @@ priv fn start_operation<T>(mut wf: Workflow, kind: Operation, move data: Vec<u8>
 }
 
 pub fn Workflow.timer(mut wf: Workflow, seconds: u64) -> Handle<bool> fails { grpc.Status } {
-    if seconds == 0 || seconds > 315576000000 { fail grpc.Status.invalid_argument("invalid timer duration") }
-    let data = start_timer("timer-${wf.cursor}", seconds)
-    start_operation<bool>(mut wf, .Timer, data)?
+    schedule_timer(mut wf, timeout_value(seconds, .None)?)?
 }
 
 pub fn Workflow.start_activity<I: std.Json, O: std.Json>(mut wf: Workflow, name: str, input: I, options: ActivityOptions)
@@ -130,7 +128,8 @@ pub fn Workflow.start_activity<I: std.Json, O: std.Json>(mut wf: Workflow, name:
 
 pub fn Workflow.start_child<I: std.Json, O: std.Json>(mut wf: Workflow, name: str, input: I, options: ChildWorkflowOptions)
     -> Handle<O> fails { grpc.Status } {
-    let data = child_command(name, wf.queue, payloads(input), options)?
+    let id = if options.workflow_id.is_empty() { wf.uuid4() } else { options.workflow_id.clone() }
+    let data = child_command(name, id, wf.queue, payloads(input), options)?
     start_operation<O>(mut wf, .Child, data)?
 }
 
@@ -244,6 +243,10 @@ pub fn Workflow.cancel<T>(mut wf: Workflow, handle: Handle<T>) fails { grpc.Stat
 
 pub fn Workflow.sleep(mut wf: Workflow, seconds: u64) fails { grpc.Status, Suspended } {
     let timer = wf.timer(seconds)?
+    wait_timer(mut wf, timer)?
+}
+
+priv fn wait_timer(mut wf: Workflow, timer: Handle<bool>) fails { grpc.Status, Suspended } {
     let _ = wf.wait(timer) catch {
         Failure { message } => fail grpc.Status.cancelled(message)
         _ => ?

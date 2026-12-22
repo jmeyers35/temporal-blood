@@ -1,0 +1,62 @@
+namespace temporal
+
+// A precise timeout takes precedence over the legacy whole-second field.
+priv fn timeout_value(seconds: u64, precise: Option<std.time.Duration>) -> ReplayTimeout fails { grpc.Status } {
+    if precise is .Some(d) {
+        if d.ns <= 0 { fail grpc.Status.invalid_argument("expected a positive duration") }
+        let ns = d.ns.to_u64()
+        return ReplayTimeout { seconds: ns / 1_000_000_000, nanos: ns % 1_000_000_000 }
+    }
+    if seconds > 315_576_000_000 { fail grpc.Status.invalid_argument("duration exceeds protobuf range") }
+    ReplayTimeout { seconds }
+}
+
+priv fn encode_timeout(d: ReplayTimeout) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if d.seconds != 0 { w.uint64(1, d.seconds) }
+    if d.nanos != 0 { w.uint64(2, d.nanos) }
+    w.finish()
+}
+
+priv fn write_timeout(mut attrs: proto.Writer, tag: proto.FieldNumber, seconds: u64, precise: Option<std.time.Duration>)
+    fails { grpc.Status } {
+    let value = timeout_value(seconds, precise)?
+    if value.seconds != 0 || value.nanos != 0 { attrs.message(tag, encode_timeout(value)) }
+}
+
+priv fn schedule_timer(mut wf: Workflow, value: ReplayTimeout) -> Handle<bool> fails { grpc.Status } {
+    if value.seconds == 0 && value.nanos == 0 { fail grpc.Status.invalid_argument("invalid timer duration") }
+    let attrs = proto.Writer.new()
+    attrs.string(1, "timer-${wf.cursor}")
+    attrs.message(2, encode_timeout(value))
+    start_operation<bool>(mut wf, .Timer, command(3, 3, attrs))?
+}
+
+pub fn Workflow.timer_for(mut wf: Workflow, delay: std.time.Duration) -> Handle<bool> fails { grpc.Status } {
+    schedule_timer(mut wf, timeout_value(0, .Some(delay))?)?
+}
+
+pub fn Workflow.sleep_for(mut wf: Workflow, delay: std.time.Duration) fails { grpc.Status, Suspended } {
+    let timer = wf.timer_for(delay)?
+    wait_timer(mut wf, timer)?
+}
+
+pub fn Context.timer_for(mut ctx: Context, delay: std.time.Duration) -> Handle<bool> fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.timer_for(delay) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}
+
+pub fn Context.sleep_for(mut ctx: Context, delay: std.time.Duration) fails { WorkflowError } {
+    let timer = ctx.timer_for(delay)?
+    let _ = ctx.wait(timer)?
+}
+
+pub fn Workflow.uuid4(mut wf: Workflow) -> str {
+    let hi = (wf.random_u64() & 0xffffffffffff0fff) | 0x4000
+    let lo = (wf.random_u64() & 0x3fffffffffffffff) | 0x8000000000000000
+    std.Uuid { hi, lo }.text()
+}
+
+pub fn Context.uuid4(mut ctx: Context) -> str { ctx.workflow.uuid4() }

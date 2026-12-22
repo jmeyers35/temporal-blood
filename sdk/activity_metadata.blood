@@ -6,14 +6,27 @@ pub struct ActivityPriority {
     pub fairness_weight: f32 = 0.0
 }
 
-priv fn activity_ms(data: [u8], tag: u32) -> u64 fails { grpc.Status } {
+priv fn activity_time(data: [u8], tag: u32) -> ReplayTimeout fails { grpc.Status } {
     let time = bytes_field(data, tag)?
     let seconds = number_field(time, 1)?
     let nanos = number_field(time, 2)?
     if seconds > 315576000000 || nanos >= 1000000000 {
         fail grpc.Status.data_loss("invalid activity time in field $tag")
     }
-    seconds * 1000 + nanos / 1000000
+    ReplayTimeout { seconds, nanos }
+}
+
+priv fn activity_ms(data: [u8], tag: u32) -> u64 fails { grpc.Status } {
+    let value = activity_time(data, tag)?
+    value.seconds * 1000 + value.nanos / 1000000
+}
+
+priv fn fractional_interval(value: ReplayTimeout) -> Option<std.time.Duration> fails { grpc.Status } {
+    if value.nanos == 0 { return .None }
+    if value.seconds > (std.i64.MAX.to_u64() - value.nanos) / 1_000_000_000 {
+        fail grpc.Status.data_loss("retry interval exceeds duration range")
+    }
+    .Some(std.time.nanos(value.seconds * 1_000_000_000 + value.nanos))
 }
 
 priv fn activity_duration(ms: u64) -> Vec<u8> fails { grpc.Status } {
@@ -26,9 +39,13 @@ priv fn activity_duration(ms: u64) -> Vec<u8> fails { grpc.Status } {
 
 priv fn activity_retry(data: [u8]) -> Option<RetryPolicy> fails { grpc.Status } {
     if data.is_empty() { return .None }
+    let initial = activity_time(data, 1)?
+    let maximum = activity_time(data, 3)?
     let policy = RetryPolicy {
-        initial_interval_seconds: activity_ms(data, 1)? / 1000
-        maximum_interval_seconds: activity_ms(data, 3)? / 1000
+        initial_interval_seconds: initial.seconds
+        initial_interval: fractional_interval(initial)?
+        maximum_interval_seconds: maximum.seconds
+        maximum_interval: fractional_interval(maximum)?
     }
     try {
         let r = proto.Reader.new(data, proto.Options.standard())?

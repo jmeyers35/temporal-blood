@@ -27,9 +27,13 @@ pub struct StartOptions {
     pub id_reuse_policy: IdReusePolicy = .Default
     pub id_conflict_policy: IdConflictPolicy = .Default
     pub execution_timeout_seconds: u64 = 0
+    pub execution_timeout: Option<std.time.Duration> = .None
     pub run_timeout_seconds: u64 = 0
+    pub run_timeout: Option<std.time.Duration> = .None
     pub task_timeout_seconds: u64 = 0
+    pub task_timeout: Option<std.time.Duration> = .None
     pub delay_seconds: u64 = 0
+    pub delay: Option<std.time.Duration> = .None
     pub retry_policy: Option<RetryPolicy> = .None
     pub cron_schedule: str = ""
     pub memo: PayloadFields = PayloadFields {}
@@ -37,7 +41,10 @@ pub struct StartOptions {
     pub header: PayloadFields = PayloadFields {}
     pub static_summary: str = ""
     pub static_details: str = ""
+    pub versioning_override: Option<VersioningOverride> = .None
     pub priority: Option<WorkflowPriority> = .None
+    pub links: Vec<Link> = []
+    pub completion_callbacks: Vec<CompletionCallback> = []
 }
 
 priv fn start_duration(mut request: proto.Writer, tag: proto.FieldNumber, seconds: u64) fails { grpc.Status } {
@@ -51,7 +58,7 @@ priv fn start_request(ns: str, identity: str, start: Start, input: [u8], options
         start.task_queue.is_empty() || start.request_id.is_empty() {
         fail grpc.Status.invalid_argument("start requires a workflow ID, workflow type, task queue and request ID")
     }
-    if options.delay_seconds != 0 && !options.cron_schedule.is_empty() {
+    if (options.delay_seconds != 0 || options.delay.is_some()) && !options.cron_schedule.is_empty() {
         fail grpc.Status.invalid_argument("cannot combine start delay and cron schedule")
     }
     let request = proto.Writer.new()
@@ -60,9 +67,9 @@ priv fn start_request(ns: str, identity: str, start: Start, input: [u8], options
     request.message(3, named(start.workflow_type))
     request.message(4, named(start.task_queue))
     request.message(5, input)
-    start_duration(mut request, 6, options.execution_timeout_seconds)?
-    start_duration(mut request, 7, options.run_timeout_seconds)?
-    start_duration(mut request, 8, options.task_timeout_seconds)?
+    write_timeout(mut request, 6, options.execution_timeout_seconds, options.execution_timeout)?
+    write_timeout(mut request, 7, options.run_timeout_seconds, options.run_timeout)?
+    write_timeout(mut request, 8, options.task_timeout_seconds, options.task_timeout)?
     request.string(9, identity)
     request.string(10, start.request_id)
     request.enum_i32(11, match options.id_reuse_policy {
@@ -85,7 +92,7 @@ priv fn start_request(ns: str, identity: str, start: Start, input: [u8], options
     if !options.header.is_empty() {
         request.message(if with_signal { 19 } else { 16 }, options.header.encode())
     }
-    start_duration(mut request, 20, options.delay_seconds)?
+    write_timeout(mut request, 20, options.delay_seconds, options.delay)?
     request.enum_i32(22, match options.id_conflict_policy {
         .Default => 0
         .Fail => 1
@@ -98,6 +105,7 @@ priv fn start_request(ns: str, identity: str, start: Start, input: [u8], options
         if !options.static_details.is_empty() { request.message(2, payload(options.static_details)) }
         request.end_message(23, metadata)
     }
+    if options.versioning_override is .Some(routing) { request.message(25, encode_override(routing)?) }
     if options.priority is .Some(priority) {
         let p = proto.Writer.new()
         p.int32(1, priority.key)
@@ -105,6 +113,7 @@ priv fn start_request(ns: str, identity: str, start: Start, input: [u8], options
         p.float(3, priority.fairness_weight)
         request.message(if with_signal { 26 } else { 27 }, p.view_of())
     }
+    write_start_links(mut request, options, with_signal)?
     request
 }
 

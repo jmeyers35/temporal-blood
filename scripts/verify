@@ -111,6 +111,9 @@ echo 'PASS  official CLI starts, signals and decodes the Blood workflow'
 temporal operator search-attribute create --address "$address" --name BloodAuditTenant --type Keyword
 scripts/verify-shop "$port"
 scripts/verify-slots "$port"
+scripts/verify-timing "$port"
+scripts/verify-calls "$port"
+scripts/verify-deployment "$port"
 scripts/verify-codec "$port"
 if [[ ${MTLS_TEST:-0} == 1 ]]; then scripts/verify-mtls "$port"; fi
 scripts/verify-messages "$port"

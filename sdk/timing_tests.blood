@@ -1,0 +1,100 @@
+namespace temporal
+
+test "timer commands preserve nanoseconds and reject a one-nanosecond replay change" {
+    verify.property(name: "timer.nanoseconds", seed: 0x71ae, trials: 512) { mut t =>
+        let ns = t.draw<u64>() % (std.i64.MAX.to_u64() - 1) + 1
+        try {
+            let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+            let wf = replay("Timing", "queue", events)?
+            let _ = wf.timer_for(std.time.nanos(ns))?
+            let attrs = bytes_field(wf.commands[0], 3)?
+            let delay = bytes_field(attrs, 2)?
+            let seconds = number_field(delay, 1)?
+            let nanos = number_field(delay, 2)?
+            events.push(runtime_event(5, 17, 20, attrs))
+            let same = replay("Timing", "queue", events)?
+            let _ = same.timer_for(std.time.nanos(ns))?
+            let changed = replay("Timing", "queue", events)?
+            let wrong = try changed.timer_for(std.time.nanos(ns + 1))
+            nanos < 1_000_000_000 && seconds * 1_000_000_000 + nanos == ns && same.commands.is_empty() &&
+                wrong is .Err(e) && e.code is .FailedPrecondition
+        } catch { grpc.Status { .. } => false }
+    }
+}
+
+test "retry intervals survive activity metadata and reject an earlier maximum" {
+    let policy = RetryPolicy {
+        initial_interval: .Some(std.time.nanos(999_999_999))
+        maximum_interval: .Some(std.time.nanos(1_000_000_001))
+    }
+    let data = retry_policy(policy)?
+    assert number_field(bytes_field(data, 1)?, 2)? == 999_999_999
+    assert number_field(bytes_field(data, 3)?, 1)? == 1
+    assert number_field(bytes_field(data, 3)?, 2)? == 1
+    let decoded = activity_retry(data)?
+    assert decoded is .Some(p) && retry_policy(p)? == data
+    policy.maximum_interval = .Some(std.time.nanos(999_999_998))
+    assert (try retry_policy(policy)) is .Err(e) && e.code is .InvalidArgument
+    policy.maximum_interval = .None
+    policy.initial_interval = .Some(std.time.millis(-1))
+    assert (try retry_policy(policy)) is .Err(e) && e.code is .InvalidArgument
+}
+
+test "fractional local retry backoff respects the cap before the schedule expires" {
+    let wf = Workflow { name: "Timing", queue: "q", input: [] }
+    let options = LocalActivityOptions {
+        schedule_to_close_ms: 50
+        retry_policy: RetryPolicy {
+            initial_interval: .Some(std.time.nanos(10_000_001))
+            maximum_interval: .Some(std.time.millis(15))
+            maximum_attempts: 3
+        }
+    }
+    let _ = wf.start_local_activity<str, str>("Read", "key", options)?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(0))
+        let before = std.sys.Clock.now()
+        assert run_local_activities<str>(wf, mut commands, { task =>
+            if task.attempt == 3 { return .Complete("ok") }
+            .Failed(ActivityFailure { message: "busy" })
+        })?
+        assert std.sys.Clock.now() - before == 25_000_001
+    }
+}
+
+test "child IDs replay by run seed and explicit IDs preserve the random stream" {
+    let start = proto.Writer.new()
+    start.string(14, "original-run")
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, start.view_of())]
+    let wf = replay("Timing", "q", events)?
+    let other = replay("Timing", "q", events)?
+    let _ = wf.start_child<str, str>("Inspect", "tea", ChildWorkflowOptions { workflow_id: "explicit" })?
+    assert text_field(bytes_field(wf.commands[0], 12)?, 2)? == "explicit"
+    let ids: Vec<str> = []
+    for i in 1..3 {
+        let _ = wf.start_child<str, str>("Inspect", "tea", ChildWorkflowOptions {})?
+        let id = text_field(bytes_field(wf.commands[i], 12)?, 2)?
+        assert std.Uuid.parse(id)?.version() == 4
+        assert id == other.uuid4()
+        ids.push(id)
+    }
+    assert ids[0] != ids[1]
+}
+
+test "start delay and child timeout keep fractions and reject illegal combinations" {
+    let start = Start { workflow_id: "id", workflow_type: "order", task_queue: "q", request_id: "r" }
+    let opts = StartOptions { delay: .Some(std.time.millis(440)) }
+    for signal in [false, true] {
+        let data = start_request("ns", "me", start, payloads("x"), opts, signal)?.finish()
+        assert number_field(bytes_field(data, 20)?, 2)? == 440_000_000
+    }
+    opts.cron_schedule = "@daily"
+    assert (try start_request("ns", "me", start, payloads("x"), opts, false)) is .Err(e) && e.code is .InvalidArgument
+    let wf = Workflow { name: "Timing", queue: "q", input: [] }
+    assert (try wf.timer_for(std.time.millis(0))) is .Err(e) && e.code is .InvalidArgument
+    let child = ChildWorkflowOptions { run_timeout: .Some(std.time.millis(1100)) }
+    let _ = wf.start_child<str, str>("Inspect", "tea", child)?
+    let duration_wire = bytes_field(bytes_field(wf.commands[0], 12)?, 7)?
+    assert number_field(duration_wire, 1)? == 1 && number_field(duration_wire, 2)? == 100_000_000
+}

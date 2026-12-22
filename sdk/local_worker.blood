@@ -20,12 +20,19 @@ priv fn local_timeout(message: str) -> ActivityFailure {
     ActivityFailure { message: message.clone(), error_type: "Timeout" }
 }
 
+priv fn local_interval(seconds: u64, precise: Option<std.time.Duration>) -> u64 {
+    if precise is .Some(d) { return d.ns.to_u64() }
+    if seconds > std.i64.MAX.to_u64() / 1_000_000_000 { return std.i64.MAX.to_u64() }
+    seconds * 1_000_000_000
+}
+
 priv fn execute_local<U: std.Json>(mut task: LocalActivity, options: LocalActivityOptions, scheduled: u64,
     local: (LocalActivity) -> LocalActivityOutcome<U>
 ) -> Result<Vec<u8>, ActivityFailure> needs { std.sys.Clock } fails { grpc.Status } {
     let policy = options.retry_policy
-    let interval = policy.initial_interval_seconds * 1000
-    let maximum = if policy.maximum_interval_seconds == 0 { interval * 100 } else { policy.maximum_interval_seconds * 1000 }
+    let interval = local_interval(policy.initial_interval_seconds, policy.initial_interval)
+    let maximum = local_interval(policy.maximum_interval_seconds, policy.maximum_interval)
+    if maximum == 0 { maximum = std.num.min(interval, std.i64.MAX.to_u64() / 100) * 100 }
     loop {
         let start = std.sys.Clock.now()
         let queued = (start - scheduled) / 1_000_000
@@ -50,9 +57,14 @@ priv fn execute_local<U: std.Json>(mut task: LocalActivity, options: LocalActivi
             (policy.maximum_attempts != 0 && task.attempt >= policy.maximum_attempts) {
             return .Err(error)
         }
-        let delay = error.next_retry_delay_ms ?? interval
-        if delay >= options.schedule_to_close_ms - elapsed { return .Err(error) }
-        std.time.sleep(std.time.millis(delay.to_i64()))
+        let remaining = options.schedule_to_close_ms * 1_000_000 - (end - scheduled)
+        let delay = interval
+        if error.next_retry_delay_ms is .Some(ms) {
+            if ms >= options.schedule_to_close_ms { return .Err(error) }
+            delay = ms * 1_000_000
+        }
+        if delay >= remaining { return .Err(error) }
+        std.time.sleep(std.time.nanos(delay))
         interval = std.num.min(maximum.to_f64(), interval.to_f64() * policy.backoff_coefficient).to_u64()
         task.attempt += 1
     }

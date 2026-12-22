@@ -1,0 +1,37 @@
+namespace timing
+
+@derive(Copy)
+pub struct Timing {}
+
+@derive(Copy)
+pub struct Inspection {}
+
+@derive(Copy)
+pub struct Confirm {}
+
+pub fn Confirm.activity(item: str) -> str { "confirmed $item" }
+
+pub fn Inspection.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+    wf.sleep_for(std.time.millis(45))?
+    "$item by ${wf.id()}"
+}
+
+pub fn Timing.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+    let options = temporal.ActivityOptions {
+        start_to_close: .Some(std.time.millis(1750))
+        schedule_to_close: .Some(std.time.millis(5500))
+        schedule_to_start: .Some(std.time.millis(2250))
+        heartbeat: .Some(std.time.millis(900))
+        retry_policy: .Some(temporal.RetryPolicy {
+            initial_interval: .Some(std.time.millis(125))
+            maximum_interval: .Some(std.time.millis(375))
+            maximum_attempts: 3
+        })
+    }
+    let timer = wf.timer_for(std.time.millis(75))?
+    let task = Confirm.start(mut wf, item, options)?
+    let result = wf.wait(task)?
+    let _ = wf.wait(timer)?
+    let child = Inspection.start_child(mut wf, result, "")?
+    wf.wait(child)?
+}

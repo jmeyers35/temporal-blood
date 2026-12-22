@@ -1,0 +1,67 @@
+namespace temporal
+
+test "normal and signal starts encode exactly one routing override for any deployment version" {
+    let start = Start { workflow_id: "order", workflow_type: "Order", task_queue: "orders", request_id: "r" }
+    verify.property(name: "deployment.start", seed: 0x53c9, trials: 256) { mut t =>
+        let name = "workers-${t.utf8(32)}"
+        let build = "build-${t.utf8(32)}"
+        let version = WorkerDeploymentVersion { deployment_name: name.clone(), build_id: build.clone() }
+        let mode = t.pick(4)
+        let options = StartOptions {
+            versioning_override: match mode {
+                0 => .None
+                1 => .Some(.AutoUpgrade)
+                2 => .Some(.Pinned(version))
+                _ => .Some(.OneTime(version))
+            }
+        }
+        try {
+            let wire = start_request("ns", "client", start, payloads(true), options, t.bool())?.finish()
+            let routing = bytes_field(wire, 25)?
+            let pinned = bytes_field(routing, 3)?
+            let once = bytes_field(routing, 5)?
+            let target = if mode == 2 { bytes_field(pinned, 2)? } else { bytes_field(once, 1)? }
+            fields(wire, 25)?.len() == (if mode == 0 { 0 } else { 1 }) &&
+                number_field(routing, 4)? == (if mode == 1 { 1 } else { 0 }) &&
+                pinned.is_empty() == (mode != 2) && once.is_empty() == (mode != 3) &&
+                number_field(pinned, 1)? == (if mode == 2 { 1 } else { 0 }) &&
+                (mode < 2 || (text_field(target, 1)? == build && text_field(target, 2)? == name))
+        } catch { grpc.Status { .. } => false }
+    }
+}
+
+test "deployment updates preserve binary conflict tokens and reject invalid ramp percentages" {
+    verify.property(name: "deployment.ramp", seed: 0x3244, trials: 256) { mut t =>
+        let token = t.bytes(48)
+        let percent = t.int_span(-100, 500).to_f32() / 4.0
+        let update = DeploymentUpdate { target: .Build("next"), conflict_token: token.clone() }
+        try {
+            let current = update_deployment_request("ns", "client", "workers", update, .None)?.finish()
+            let ramp = try update_deployment_request("ns", "client", "workers", update, .Some(percent))
+            let valid = match ramp {
+                .Ok(request) => {
+                    let data = request.finish()
+                    let reader = proto.Reader.new(data, proto.Options.standard())?
+                    let received: f32 = 0.0
+                    while reader.next(data)? is .Some(field) {
+                        if field.number() == 4 { received = reader.float(data, field)? }
+                    }
+                    percent >= 0.0 && percent <= 100.0 && percent == received &&
+                        text_field(data, 8)? == "next" && bytes_field(data, 5)? == token && text_field(data, 6)? == "client"
+                }
+                .Err(error) => error.code is .InvalidArgument && (percent < 0.0 || percent > 100.0)
+            }
+            valid && text_field(current, 7)? == "next" && bytes_field(current, 4)? == token && text_field(current, 5)? == "client"
+        } catch { grpc.Status { .. } | proto.Error { .. } => false }
+    }
+}
+
+test "versioned workers reject incomplete versions before opening a connection" {
+    let w = WorkerOptions.local(7233, "orders")
+    let version = WorkerDeploymentVersion { deployment_name: "workers", build_id: "" }
+    w.deployment_options = .Versioned { version, behavior: .Pinned }
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    let update = DeploymentUpdate { target: .Unversioned }
+    assert (try update_deployment_request("ns", "worker", "name", update, .Some(std.f32.NAN))) is .Err(e) &&
+        e.code is .InvalidArgument
+}

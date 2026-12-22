@@ -35,22 +35,19 @@ priv fn failed(message: str) -> Vec<u8> {
     command(5, 5, attrs)
 }
 
-priv fn start_timer(id: str, seconds: u64) -> Vec<u8> {
-    let attrs = proto.Writer.new()
-    attrs.string(1, id)
-    attrs.message(2, duration(seconds))
-    command(3, 3, attrs)
-}
-
 pub struct ActivityOptions {
     pub headers: PayloadFields = PayloadFields {}
     pub use_workflow_build_id: Option<bool> = .None
     pub activity_id: str = ""
     pub task_queue: str = ""
     pub schedule_to_close_seconds: u64 = 0
+    pub schedule_to_close: Option<std.time.Duration> = .None
     pub schedule_to_start_seconds: u64 = 0
+    pub schedule_to_start: Option<std.time.Duration> = .None
     pub start_to_close_seconds: u64 = 0
+    pub start_to_close: Option<std.time.Duration> = .None
     pub heartbeat_seconds: u64 = 0
+    pub heartbeat: Option<std.time.Duration> = .None
     pub retry_policy: Option<RetryPolicy> = .None
 }
 
@@ -66,11 +63,14 @@ pub struct ChildWorkflowOptions {
     pub memo: PayloadFields = PayloadFields {}
     pub search_attributes: PayloadFields = PayloadFields {}
     pub inherit_build_id: Option<bool> = .None
-    pub workflow_id: str
+    pub workflow_id: str = ""
     pub task_queue: str = ""
     pub execution_timeout_seconds: u64 = 0
+    pub execution_timeout: Option<std.time.Duration> = .None
     pub run_timeout_seconds: u64 = 0
+    pub run_timeout: Option<std.time.Duration> = .None
     pub task_timeout_seconds: u64 = 0
+    pub task_timeout: Option<std.time.Duration> = .None
     pub parent_close_policy: ParentClosePolicy = .Terminate
     pub retry_policy: Option<RetryPolicy> = .None
     pub cron_schedule: str = ""
@@ -80,19 +80,22 @@ pub struct ContinueAsNewOptions {
     pub workflow_type: str = ""
     pub task_queue: str = ""
     pub run_timeout_seconds: u64 = 0
+    pub run_timeout: Option<std.time.Duration> = .None
     pub task_timeout_seconds: u64 = 0
+    pub task_timeout: Option<std.time.Duration> = .None
     pub backoff_seconds: u64 = 0
+    pub backoff: Option<std.time.Duration> = .None
     pub retry_policy: Option<RetryPolicy> = .None
 }
 
 priv fn timeout_field(mut attrs: proto.Writer, tag: proto.FieldNumber, seconds: u64) fails { grpc.Status } {
-    if seconds > 315576000000 { fail grpc.Status.invalid_argument("duration exceeds protobuf range") }
-    if seconds != 0 { attrs.message(tag, duration(seconds)) }
+    write_timeout(mut attrs, tag, seconds, .None)?
 }
 
 priv fn schedule(index: u64, name: str, queue: str, input: [u8], options: ActivityOptions) -> Vec<u8>
     fails { grpc.Status } {
-    if name.is_empty() || (options.start_to_close_seconds == 0 && options.schedule_to_close_seconds == 0) {
+    if name.is_empty() || (options.start_to_close_seconds == 0 && options.schedule_to_close_seconds == 0 &&
+        options.start_to_close.is_none() && options.schedule_to_close.is_none()) {
         fail grpc.Status.invalid_argument("activity requires a name and a positive close timeout")
     }
     let attrs = proto.Writer.new()
@@ -101,28 +104,28 @@ priv fn schedule(index: u64, name: str, queue: str, input: [u8], options: Activi
     attrs.message(4, named(if options.task_queue.is_empty() { queue } else { options.task_queue }))
     attrs.message(5, options.headers.encode())
     attrs.message(6, input)
-    timeout_field(mut attrs, 7, options.schedule_to_close_seconds)?
-    timeout_field(mut attrs, 8, options.schedule_to_start_seconds)?
-    timeout_field(mut attrs, 9, options.start_to_close_seconds)?
-    timeout_field(mut attrs, 10, options.heartbeat_seconds)?
+    write_timeout(mut attrs, 7, options.schedule_to_close_seconds, options.schedule_to_close)?
+    write_timeout(mut attrs, 8, options.schedule_to_start_seconds, options.schedule_to_start)?
+    write_timeout(mut attrs, 9, options.start_to_close_seconds, options.start_to_close)?
+    write_timeout(mut attrs, 10, options.heartbeat_seconds, options.heartbeat)?
     if options.retry_policy is .Some(policy) { attrs.message(11, retry_policy(policy)?) }
     attrs.bool(13, options.use_workflow_build_id ?? (options.task_queue.is_empty() || options.task_queue == queue))
     command(1, 2, attrs)
 }
 
-priv fn child_command(name: str, queue: str, input: [u8], options: ChildWorkflowOptions) -> Vec<u8>
+priv fn child_command(name: str, id: str, queue: str, input: [u8], options: ChildWorkflowOptions) -> Vec<u8>
     fails { grpc.Status } {
-    if name.is_empty() || options.workflow_id.is_empty() {
-        fail grpc.Status.invalid_argument("expected child workflow type and ID")
+    if name.is_empty() {
+        fail grpc.Status.invalid_argument("expected child workflow type")
     }
     let attrs = proto.Writer.new()
-    attrs.string(2, options.workflow_id)
+    attrs.string(2, id)
     attrs.message(3, named(name))
     attrs.message(4, named(if options.task_queue.is_empty() { queue } else { options.task_queue }))
     attrs.message(5, input)
-    timeout_field(mut attrs, 6, options.execution_timeout_seconds)?
-    timeout_field(mut attrs, 7, options.run_timeout_seconds)?
-    timeout_field(mut attrs, 8, options.task_timeout_seconds)?
+    write_timeout(mut attrs, 6, options.execution_timeout_seconds, options.execution_timeout)?
+    write_timeout(mut attrs, 7, options.run_timeout_seconds, options.run_timeout)?
+    write_timeout(mut attrs, 8, options.task_timeout_seconds, options.task_timeout)?
     attrs.enum_i32(9, match options.parent_close_policy {
         .Terminate => 1
         .Abandon => 2
@@ -143,9 +146,9 @@ pub fn Workflow.continue_as_new<T: std.Json>(wf: Workflow, input: T, options: Co
     attrs.message(1, named(if options.workflow_type.is_empty() { wf.name } else { options.workflow_type }))
     attrs.message(2, named(if options.task_queue.is_empty() { wf.queue } else { options.task_queue }))
     attrs.message(3, payloads(input))
-    timeout_field(mut attrs, 4, options.run_timeout_seconds)?
-    timeout_field(mut attrs, 5, options.task_timeout_seconds)?
-    timeout_field(mut attrs, 6, options.backoff_seconds)?
+    write_timeout(mut attrs, 4, options.run_timeout_seconds, options.run_timeout)?
+    write_timeout(mut attrs, 5, options.task_timeout_seconds, options.task_timeout)?
+    write_timeout(mut attrs, 6, options.backoff_seconds, options.backoff)?
     if options.retry_policy is .Some(policy) { attrs.message(7, retry_policy(policy)?) }
     fail Suspended { pending: command(10, 11, attrs) }
 }

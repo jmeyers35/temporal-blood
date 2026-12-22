@@ -19,6 +19,7 @@ priv fn queue_request(c: Client, queue: [u8]) -> proto.Writer {
     request.string(1, c.ns)
     request.message(2, queue)
     request.string(3, c.identity)
+    write_deployment(c.deployment_options, mut request, 6)
     request
 }
 
@@ -98,12 +99,20 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, 
             error.message(3, application_failure(message))
             error.string(4, c.identity)
             error.string(6, c.ns)
+            write_deployment(c.deployment_options, mut error, 10)
             let _ = call(mut c, "RespondWorkflowTaskFailed", error)?
             fail grpc.Status.new(code, message)
         }
     }
     reply.string(3, c.identity)
     reply.string(9, c.ns)
+    if c.deployment_options is .Versioned { behavior, .. } {
+        reply.enum_i32(16, match behavior {
+            .Pinned => 1
+            .AutoUpgrade => 2
+        })
+    }
+    write_deployment(c.deployment_options, mut reply, 17)
     let response = call(mut c, "RespondWorkflowTaskCompleted", reply)?
     !closed && number_field(response, 3)? == 0
 }

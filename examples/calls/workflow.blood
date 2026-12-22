@@ -1,0 +1,11 @@
+namespace calls
+
+@derive(Copy)
+pub struct Workflows {}
+
+@derive(Copy)
+pub struct Receipt {}
+
+pub fn Receipt.run(mut wf: temporal.Context, item: str) -> str {
+    "${wf.id()}-$item"
+}

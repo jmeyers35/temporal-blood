@@ -5,7 +5,9 @@ pub struct Client {
     priv identity: str
     priv channel: Transport
     priv converter: DataConverter = DataConverter {}
-    priv headers: grpc.Metadata = grpc.Metadata.new()
+    priv deployment_options: WorkerDeploymentOptions = .Disabled
+    priv rpc: RpcOptions = RpcOptions {}
+    priv secure: bool = false
 }
 
 pub fn Client.connect_local(port: u16, ns: str, identity: str) -> Client
@@ -27,13 +29,12 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.C
 priv fn call(mut c: Client, method: str, request: proto.Writer) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
-    let opts = grpc.CallOptions.default().with_metadata(c.headers.clone())
     if !converter_active(c.converter) {
-        return transport_unary(mut c, path, request.view_of(), move opts)?.payload
+        return rpc_call(mut c, path, request.view_of())?
     }
     let body = convert_fields(c.converter, "${method}Request", request.view_of(), true, 0)?
-    let reply = transport_unary(mut c, path, body, move opts)?
-    convert_reply(mut c, method, move reply.payload)?
+    let reply = rpc_call(mut c, path, body)?
+    convert_reply(mut c, method, move reply)?
 }
 
 priv fn named(name: str) -> Vec<u8> {

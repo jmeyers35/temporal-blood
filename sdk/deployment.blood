@@ -1,0 +1,90 @@
+namespace temporal
+
+pub struct WorkerDeploymentVersion {
+    pub deployment_name: str
+    pub build_id: str
+}
+
+@derive(Copy)
+pub enum VersioningBehavior {
+    Pinned
+    AutoUpgrade
+}
+
+pub enum WorkerDeploymentOptions {
+    Disabled
+    Unversioned { build_id: str }
+    Versioned { version: WorkerDeploymentVersion, behavior: VersioningBehavior }
+}
+
+pub enum VersioningOverride {
+    Pinned(WorkerDeploymentVersion)
+    AutoUpgrade
+    OneTime(WorkerDeploymentVersion)
+}
+
+priv fn WorkerDeploymentVersion.validate(v: WorkerDeploymentVersion) fails { grpc.Status } {
+    if v.deployment_name.is_empty() || v.build_id.is_empty() {
+        fail grpc.Status.invalid_argument("worker version requires a deployment name and build ID")
+    }
+}
+
+priv fn validate_deployment(options: WorkerDeploymentOptions) fails { grpc.Status } {
+    match options {
+        .Disabled => {}
+        .Unversioned(build_id) => {
+            if build_id.is_empty() { fail grpc.Status.invalid_argument("expected a build ID") }
+        }
+        .Versioned { version, .. } => version.validate()?
+    }
+}
+
+/// Set the version advertised by manual polling and task responses on this client.
+pub fn Client.set_worker_deployment(mut c: Client, move options: WorkerDeploymentOptions) fails { grpc.Status } {
+    validate_deployment(options)?
+    c.deployment_options = options
+}
+
+priv fn write_deployment(options: WorkerDeploymentOptions, mut request: proto.Writer, tag: proto.FieldNumber) {
+    let data = proto.Writer.new()
+    match options {
+        .Disabled => return
+        .Unversioned(build_id) => {
+            data.string(2, build_id)
+            data.enum_i32(3, 1)
+        }
+        .Versioned { version, .. } => {
+            data.string(1, version.deployment_name)
+            data.string(2, version.build_id)
+            data.enum_i32(3, 2)
+        }
+    }
+    request.message(tag, data.view_of())
+}
+
+priv fn WorkerDeploymentVersion.encode(v: WorkerDeploymentVersion) -> Vec<u8> fails { grpc.Status } {
+    v.validate()?
+    let data = proto.Writer.new()
+    data.string(1, v.build_id)
+    data.string(2, v.deployment_name)
+    data.finish()
+}
+
+priv fn encode_override(routing: VersioningOverride) -> Vec<u8> fails { grpc.Status } {
+    let data = proto.Writer.new()
+    match routing {
+        .Pinned(version) => {
+            let pinned = data.begin_message(3)
+            data.enum_i32(1, 1)
+            data.message(2, version.encode()?)
+            data.end_message(3, pinned)
+        }
+        .AutoUpgrade => data.bool(4, true)
+        .OneTime(version) => {
+            let once = data.begin_message(5)
+            data.message(1, version.encode()?)
+            data.end_message(5, once)
+        }
+    }
+    data.finish()
+}

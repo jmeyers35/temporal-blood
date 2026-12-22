@@ -1,0 +1,98 @@
+namespace deployment
+
+@derive(Copy)
+pub struct Workflows {}
+
+priv fn version(name: str, build_id: str) -> temporal.WorkerDeploymentVersion {
+    temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: build_id.clone() }
+}
+
+priv fn run(mut c: temporal.Client, name: str, label: str, routing: Option<temporal.VersioningOverride>, expected: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let start = temporal.Start {
+        workflow_id: "$name-$label"
+        workflow_type: "Route"
+        task_queue: name.clone()
+        request_id: "$name-$label"
+    }
+    let options = temporal.StartOptions { versioning_override: routing.clone(), execution_timeout_seconds: 15 }
+    let result = c.start_with_options(start, label, options)?
+    let got = c.result<str>(result)?
+    if got != "$label on $expected" { fail grpc.Status.internal("expected $expected, got $got") }
+}
+
+priv fn exercise(port: u16, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "blood-rollout")?
+    defer { c.close() }
+    let token: Vec<u8> = []
+    for _ in 0..80 {
+        match (try c.describe_worker_deployment(name)) {
+            .Ok(info) => {
+                if info.build_ids.contains("stable") && info.build_ids.contains("canary") {
+                    token = info.conflict_token
+                    break
+                }
+            }
+            .Err(e) => if !(e.code is .NotFound) { fail e }
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    if token.is_empty() { fail grpc.Status.deadline_exceeded("workers did not register") }
+    let current = temporal.DeploymentUpdate { target: .Build("stable"), conflict_token: token }
+    let next = c.set_worker_deployment_current_version(name, current)?
+    run(mut c, name, "current", .None, "stable")?
+    let stale = temporal.DeploymentUpdate { target: .Build("canary"), conflict_token: current.conflict_token.clone() }
+    if (try c.set_worker_deployment_ramping_version(name, stale, 50.0)) is .Ok(_) {
+        fail grpc.Status.internal("accepted a stale deployment token")
+    }
+    let ramp = temporal.DeploymentUpdate { target: .Build("canary"), conflict_token: next }
+    let _ = c.set_worker_deployment_ramping_version(name, ramp, 100.0)?
+    let info = c.describe_worker_deployment(name)?
+    if !(info.current is .Build(id) && id == "stable") ||
+        !(info.ramping is .Build(id) && id == "canary") || info.ramp_percentage != 100.0 {
+        fail grpc.Status.internal("wrong deployment routing")
+    }
+    run(mut c, name, "ramp", .Some(.AutoUpgrade), "canary")?
+    run(mut c, name, "pinned", .Some(.Pinned(version(name, "stable"))), "stable")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 2 || args.len() > 3 { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        if args.len() == 2 {
+            exercise(port.to_u16(), args[1]) catch {
+                grpc.Status { message, .. } => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1
+                }
+            }
+            return 0
+        }
+        let worker = temporal.WorkerOptions.local(port.to_u16(), args[1])
+        worker.connection.identity = args[2].clone()
+        worker.deployment_options = .Versioned {
+            version: version(args[1], args[2])
+            behavior: if args[2] == "stable" { .Pinned } else { .AutoUpgrade }
+        }
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        provide { Release.Build(args[2].clone()) } {
+            Workflows.serve(worker, stop) { event =>
+                match event {
+                    .Retrying { error, .. } | .TaskError { error, .. } => std.sys.Stdio.eprintln(error.message)
+                    _ => {}
+                }
+            } catch {
+                temporal.Failure { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1
+                }
+            }
+        }
+        0
+    }
+}

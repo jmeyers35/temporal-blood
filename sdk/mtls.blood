@@ -52,7 +52,8 @@ pub fn Client.with_mtls(options: ConnectionOptions, identity: grpcmtls.Identity,
         let client = Client {
             ns: options.namespace_name.clone()
             identity: options.identity.clone()
-            headers: headers.clone()
+            rpc: RpcOptions { headers: headers.clone() }
+            secure: true
             channel: .Mutual(move channel)
         }
         defer { client.close() }

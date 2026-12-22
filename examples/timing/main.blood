@@ -1,0 +1,28 @@
+namespace timing
+
+@derive(Copy)
+pub struct Workflows {}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        let options = temporal.WorkerOptions.local(port.to_u16(), args[1])
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        Workflows.serve(options, stop) { event =>
+            match event {
+                .Retrying { error, .. } | .TaskError { error, .. } => std.sys.Stdio.eprintln(error.message)
+                _ => {}
+            }
+        } catch {
+            temporal.Failure { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+        }
+        0
+    }
+}

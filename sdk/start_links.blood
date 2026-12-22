@@ -1,0 +1,100 @@
+namespace temporal
+
+/// Event types are the numeric temporal.api.enums.v1.EventType values.
+pub enum EventReference {
+    Event { event_id: i64, event_type: i32 }
+    Request { request_id: str, event_type: i32 }
+}
+
+pub enum Link {
+    WorkflowEvent { ns: str, run: Run, reference: Option<EventReference> }
+    BatchJob(str)
+    Activity { ns: str, activity_id: str, run_id: str }
+    NexusOperation { ns: str, operation_id: str, run_id: str }
+    Workflow { ns: str, run: Run, reason: str }
+    Callback { ns: str, execution_type: i32, business_id: str, run_id: str, component_path: Vec<str>, request_id: str }
+}
+
+/// Temporal delivers Nexus callbacks to a URL allowed by the server.
+pub struct CompletionCallback {
+    pub url: str
+    pub headers: Map<str, str> = Map.new()
+    pub links: Vec<Link> = []
+}
+
+priv fn link_target(mut out: proto.Writer, ns: str, id: str, run_id: str) {
+    out.string(1, ns)
+    out.string(2, id)
+    out.string(3, run_id)
+}
+
+priv fn write_link(mut request: proto.Writer, field: proto.FieldNumber, link: Link) {
+    let out = proto.Writer.new()
+    let tag: proto.FieldNumber = match link {
+        .WorkflowEvent { ns, run, reference } => {
+            link_target(mut out, ns, run.workflow_id, run.run_id)
+            if reference is .Some(ref) {
+                let target = proto.Writer.new()
+                match ref {
+                    .Event { event_id: id, event_type: kind } => {
+                        target.int64(1, id)
+                        target.enum_i32(2, kind)
+                        out.message(100, target.view_of())
+                    }
+                    .Request { request_id: id, event_type: kind } => {
+                        target.string(1, id)
+                        target.enum_i32(2, kind)
+                        out.message(101, target.view_of())
+                    }
+                }
+            }
+            1
+        }
+        .BatchJob(id) => {
+            out.string(1, id)
+            2
+        }
+        .Activity { ns, activity_id: id, run_id } => {
+            link_target(mut out, ns, id, run_id)
+            3
+        }
+        .NexusOperation { ns, operation_id: id, run_id } => {
+            link_target(mut out, ns, id, run_id)
+            4
+        }
+        .Workflow { ns, run, reason } => {
+            link_target(mut out, ns, run.workflow_id, run.run_id)
+            out.string(4, reason)
+            5
+        }
+        .Callback { ns, execution_type: kind, business_id: id, run_id, component_path: path, request_id } => {
+            out.string(1, ns)
+            let execution = out.begin_message(2)
+            out.enum_i32(1, kind)
+            out.string(2, id)
+            out.string(3, run_id)
+            out.end_message(2, execution)
+            for part in path { out.present_string(3, part) }
+            out.string(4, request_id)
+            6
+        }
+    }
+    let mark = request.begin_message(field)
+    request.message(tag, out.view_of())
+    request.end_message(field, mark)
+}
+
+priv fn write_start_links(mut request: proto.Writer, options: StartOptions, with_signal: bool) fails { grpc.Status } {
+    for link in options.links { write_link(mut request, 24, link) }
+    for callback in options.completion_callbacks {
+        if with_signal { fail grpc.Status.invalid_argument("signal with start does not support completion callbacks") }
+        if callback.url.is_empty() { fail grpc.Status.invalid_argument("expected a Nexus callback URL") }
+        let mark = request.begin_message(21)
+        let nexus = request.begin_message(2)
+        request.string(1, callback.url)
+        write_nexus_headers(mut request, 2, callback.headers)
+        request.end_message(2, nexus)
+        for link in callback.links { write_link(mut request, 100, link) }
+        request.end_message(21, mark)
+    }
+}
