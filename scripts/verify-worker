@@ -7,7 +7,7 @@ port=${1:?expected Temporal server port}
 address=127.0.0.1:$port
 queue=blood-pool-$(uuidgen)
 for name in Ada Bea; do
-    temporal workflow start --address "$address" --workflow-id "$queue-$name" --task-queue "$queue" --type Greet --input "\"$name\"" --execution-timeout 30s >/dev/null
+    temporal workflow start --address "$address" --workflow-id "$queue-$name" --task-queue "$queue" --type Greet --input "\"$name\"" --execution-timeout 12s >/dev/null
 done
 start_worker() {
     bin/pooldemo "$port" "$queue" >"$1" 2>&1 &

@@ -7,6 +7,39 @@ priv fn same_duration(actual: [u8], expected: [u8], field: u32) -> bool fails { 
     number_field(wanted, 1)? == number_field(saved, 1)? && number_field(saved, 2)? == 0
 }
 
+@derive(Copy, Eq)
+priv struct ReplayTimeout {
+    seconds: u64 = 0
+    nanos: u64 = 0
+}
+
+priv fn replay_timeout(attrs: [u8], tag: u32) -> ReplayTimeout fails { grpc.Status } {
+    let d = bytes_field(attrs, tag)?
+    ReplayTimeout { seconds: number_field(d, 1)?, nanos: number_field(d, 2)? }
+}
+
+priv fn cap_timeout(value: ReplayTimeout, limit: ReplayTimeout) -> ReplayTimeout {
+    let unset = ReplayTimeout {}
+    if limit == unset { return value }
+    if value == unset || value.seconds > limit.seconds ||
+        (value.seconds == limit.seconds && value.nanos > limit.nanos) { return limit }
+    value
+}
+
+priv fn same_activity_timeouts(saved: [u8], wanted: [u8], run: ReplayTimeout) -> bool fails { grpc.Status } {
+    let schedule = replay_timeout(wanted, 7)?
+    let queue = replay_timeout(wanted, 8)?
+    let start = replay_timeout(wanted, 9)?
+    let heartbeat = replay_timeout(wanted, 10)?
+    let close_limit = cap_timeout(schedule, run)
+    let attempt_limit = cap_timeout(start, close_limit)
+    let unset = ReplayTimeout {}
+    (schedule == unset || replay_timeout(saved, 7)? == close_limit) &&
+        (queue == unset || replay_timeout(saved, 8)? == cap_timeout(queue, close_limit)) &&
+        (start == unset || replay_timeout(saved, 9)? == attempt_limit) &&
+        (heartbeat == unset || replay_timeout(saved, 10)? == cap_timeout(heartbeat, attempt_limit))
+}
+
 priv fn same_policy(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
     if wanted.is_empty() { return true }
     if !same_duration(saved, wanted, 1)? || !same_duration(saved, wanted, 3)? ||
@@ -27,7 +60,8 @@ priv fn same_policy(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
     } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid retry policy") }
 }
 
-priv fn matches_command(record: Record, kind: Operation, data: [u8]) -> bool fails { grpc.Status } {
+priv fn matches_command(record: Record, kind: Operation, data: [u8], run: ReplayTimeout) -> bool
+    fails { grpc.Status } {
     let a = record.attrs
     if record.kind == .CanceledBeforeStart { return std.bytes.eq(a, data) }
     if record.kind != kind { return false }
@@ -42,8 +76,7 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8]) -> bool fai
                 text_field(bytes_field(a, 2)?, 1)? == text_field(bytes_field(b, 2)?, 1)? &&
                 text_field(bytes_field(a, 4)?, 1)? == text_field(bytes_field(b, 4)?, 1)? &&
                 std.bytes.eq(bytes_field(a, 6)?, bytes_field(b, 6)?) &&
-                same_duration(a, b, 7)? && same_duration(a, b, 8)? &&
-                same_duration(a, b, 9)? && same_duration(a, b, 10)? &&
+                same_activity_timeouts(a, b, run)? &&
                 same_policy(bytes_field(a, 12)?, bytes_field(b, 11)?)?
         }
         .Child => {

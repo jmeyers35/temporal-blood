@@ -60,6 +60,7 @@ priv struct Signal {
 pub struct Workflow {
     pub info: WorkflowInfo = WorkflowInfo {}
     priv rng: std.rand.Rng = std.rand.seeded(0)
+    priv run_timeout: ReplayTimeout = ReplayTimeout {}
     priv tasks: Vec<Activation> = []
     priv epoch: u64 = 0
     priv patches: Map<str, bool> = Map.new()
@@ -91,7 +92,7 @@ priv fn start_operation<T>(mut wf: Workflow, kind: Operation, move data: Vec<u8>
         let command_index = wf.commands.len()
         wf.commands.push(data)
         wf.records.push(Record { event_id: 0, kind, attrs: [], command_index })
-    } else if !matches_command(wf.records[index], kind, data)? {
+    } else if !matches_command(wf.records[index], kind, data, wf.run_timeout)? {
         fail mismatch(index)
     }
     wf.cursor += 1
@@ -246,9 +247,11 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
     if events.is_empty() || number_field(events[0], 3)? != 1 {
         fail grpc.Status.data_loss("expected full workflow history")
     }
-    let input = bytes_field(bytes_field(events[0], 6)?, 6)?
+    let start = bytes_field(events[0], 6)?
+    let input = bytes_field(start, 6)?
     let wf = Workflow { name, queue: queue.clone(), input }
-    wf.info = info_from_start(bytes_field(events[0], 6)?, queue)?
+    wf.info = info_from_start(start, queue)?
+    wf.run_timeout = cap_timeout(replay_timeout(start, 8)?, replay_timeout(start, 7)?)
     wf.rng = std.rand.seeded(std.hash.fnv1a(wf.info.original_run_id))
     let task = Activation {}
     let ids: Map<u64, u64> = Map.new()
@@ -301,7 +304,7 @@ priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H)
     fails { grpc.Status } {
     if wf.canceled { return [command(7, 8, proto.Writer.new())] }
     let next = try {
-        complete(handler.run(mut wf)?)
+        complete(WorkflowHandler.run(handler, mut wf)?)
     } catch {
         Suspended { pending } => pending
         Failure { message } => failed(message)

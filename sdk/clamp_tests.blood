@@ -1,0 +1,66 @@
+namespace temporal
+
+priv struct GreetWithTimeout {
+    options: ActivityOptions
+}
+
+impl WorkflowHandler<str> for GreetWithTimeout {
+    fn run(h: GreetWithTimeout, mut wf: Workflow) -> str fails { grpc.Status, Suspended, Failure } {
+        let task = wf.start_activity<str, str>("Greet", "Ada", h.options)?
+        wf.wait(task)?
+    }
+}
+
+priv fn greet_history(limit: [u8], close: [u8], start: [u8], finish: [u8], heartbeat: [u8]) -> Vec<Vec<u8>> {
+    let workflow = proto.Writer.new()
+    workflow.message(5, named("pool"))
+    workflow.message(7, duration(30))
+    workflow.message(8, limit)
+    let activity = proto.Writer.new()
+    activity.string(1, "activity-0")
+    activity.message(2, named("Greet"))
+    activity.message(4, named("pool"))
+    activity.message(6, payloads("Ada"))
+    activity.message(7, close)
+    activity.message(8, start)
+    activity.message(9, finish)
+    activity.message(10, heartbeat)
+    [
+        runtime_event(1, 1, 6, workflow.view_of())
+        runtime_event(5, 10, 15, activity.view_of())
+    ]
+}
+
+test "replay accepts a start-to-close timeout capped at the run limit but rejects smaller changes" {
+    let events = greet_history(duration(12), duration(12), duration(12), duration(12), b"")
+    let handler = GreetWithTimeout { options: ActivityOptions { start_to_close_seconds: 20 } }
+    replay_history<str, GreetWithTimeout>(events, handler)?
+    handler.options.start_to_close_seconds = 11
+    assert try {
+        replay_history<str, GreetWithTimeout>(events, handler)?
+        false
+    } catch { grpc.Status { code, .. } => code is .FailedPrecondition }
+}
+
+test "activity schedule bounds queue time and start-to-close bounds heartbeat time" {
+    let events = greet_history(duration(12), duration(9), duration(9), duration(6), duration(6))
+    let options = ActivityOptions {
+        schedule_to_close_seconds: 9
+        schedule_to_start_seconds: 17
+        start_to_close_seconds: 6
+        heartbeat_seconds: 15
+    }
+    replay_history<str, GreetWithTimeout>(events, GreetWithTimeout { options })?
+}
+
+test "replay preserves fractional run limits and rejects unexplained truncation" {
+    let limit = activity_duration(12500)?
+    let handler = GreetWithTimeout { options: ActivityOptions { start_to_close_seconds: 20 } }
+    let events = greet_history(limit, limit, limit, limit, b"")
+    replay_history<str, GreetWithTimeout>(events, handler)?
+    let shorter = greet_history(limit, limit, limit, duration(12), b"")
+    assert try {
+        replay_history<str, GreetWithTimeout>(shorter, handler)?
+        false
+    } catch { grpc.Status { code, .. } => code is .FailedPrecondition }
+}
