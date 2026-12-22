@@ -91,12 +91,19 @@ def drive(port, queue, case, target):
                 workflow("signal", "--name", "add", "--input", "7")
                 if proc.wait(timeout=20):
                     raise ValueError(log.read_text())
-                expect("update", json.loads(log.read_text())["result"], 20)
+                expect("update", json.loads(log.read_text())["result"], expected)
         query(expected)
         workflow("signal", "--name", "finish", "--input", '"done"')
     result = workflow("result")
     history = workflow("show")
     target.write_text(render(history))
+    if case == "deposit":
+        order = [e["eventType"].removeprefix("EVENT_TYPE_") for e in history["events"]
+                 if e.get("workflowExecutionSignaledEventAttributes", {}).get("signalName", "add") == "add"]
+        required = ["TIMER_STARTED", "WORKFLOW_EXECUTION_SIGNALED", "TIMER_FIRED",
+                    "WORKFLOW_EXECUTION_UPDATE_COMPLETED"]
+        if [name for name in order if name in required] != required:
+            raise ValueError("deposit needs one signal between timer start and fire, then update completion")
     expect("status", result["status"], "COMPLETED")
     expect("result", result["result"], expected)
     return observations

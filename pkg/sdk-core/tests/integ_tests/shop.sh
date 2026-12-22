@@ -60,7 +60,7 @@ stop
 workflow signal --name add --input 7 >/dev/null
 start 10
 wait "$deposit"
-jq -e '.result == 20' bin/deposit.json >/dev/null
+jq -e '.result == 32' bin/deposit.json >/dev/null
 workflow query --type count | jq -e '.queryResult == [32]' >/dev/null
 workflow signal --name finish --input '"done"' >/dev/null
 workflow result | jq -e '.result == 32' >/dev/null

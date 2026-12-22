@@ -232,7 +232,8 @@ pub fn Workflow.cancel<T>(mut wf: Workflow, handle: Handle<T>) fails { grpc.Stat
         .Child => {
             let target = Run {
                 workflow_id: text_field(wf.records[i].attrs, 2)?
-                run_id: wf.records[i].child_run_id.clone()
+                // Follow the child execution chain across continue-as-new.
+                run_id: ""
             }
             external_cancel(target, "", true)
         }

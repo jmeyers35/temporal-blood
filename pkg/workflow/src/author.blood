@@ -105,6 +105,9 @@ pub fn Context.patched(mut ctx: Context, id: str) -> bool fails { WorkflowError 
 pub fn Context.continue_as_new<T: std.Json>(mut ctx: Context, input: T, options: ContinueAsNewOptions)
     fails { WorkflowError } {
     active(ctx)?
+    if !ctx.workflow.owner.is_empty() {
+        fail WorkflowError.application("an update cannot continue a workflow as new")
+    }
     ctx.workflow.continue_as_new(input, options) catch {
         Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))

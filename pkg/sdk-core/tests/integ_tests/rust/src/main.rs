@@ -69,7 +69,7 @@ impl Counter {
     pub async fn deposit(ctx: &mut WorkflowContext<Self>, amount: i64) -> i64 {
         ctx.timer(std::time::Duration::from_secs(2)).await;
         ctx.state_mut(|s| s.value += amount);
-        amount
+        ctx.state(|s| s.value)
     }
 
     #[update]

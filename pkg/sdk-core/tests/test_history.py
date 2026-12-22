@@ -42,6 +42,24 @@ class Comparison(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "first difference"):
             compare(normalize(raw), normalize(history("rust", "1", {"identity": 1})))
 
+    def test_cancellation_must_target_the_same_child_run(self):
+        def child(run):
+            raw = history("workflow", "1", 0)
+            raw["events"][2] = event(3, "CHILD_WORKFLOW_EXECUTION_STARTED",
+                                     workflowExecution={"workflowId": "review", "runId": run})
+            raw["events"][3] = event(4, "REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED",
+                                     workflowExecution={"workflowId": "review", "runId": run})
+            return raw
+        ref, other = child("actual-a"), child("actual-b")
+        compare(normalize(ref), normalize(other))
+        target = other["events"][3]["testEventAttributes"]["workflowExecution"]
+        target["runId"] = "unrelated"
+        with self.assertRaisesRegex(ValueError, "first difference"):
+            compare(normalize(ref), normalize(other))
+        del target["runId"]
+        with self.assertRaisesRegex(ValueError, "first difference"):
+            compare(normalize(ref), normalize(other))
+
     def test_incomplete_and_failed_histories_fail_closed(self):
         raw = history("blood", "timer-0", 1)
         with self.assertRaisesRegex(ValueError, "incomplete"):

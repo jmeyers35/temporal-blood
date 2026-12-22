@@ -37,3 +37,22 @@ test "update completion order follows intervening signals and excludes failures"
     assert events[2].input<i64>()? == 10
     assert events[2].visible_at == 7
 }
+
+test "a resumed update sees preceding reducers but cannot observe its own future" {
+    let wf = Workflow { name: "Counter", queue: "test", input: [] }
+    for id in ["a", "b", "c"] {
+        wf.inbox.push(WorkflowMessage { kind: .Update, name: "deposit", id: id.clone(), args: [], visible_at: 3 })
+    }
+    for i in 0..3 {
+        wf.completions.push(Completion { index: i, after: 3, visible_at: 6, value: .Ok(payloads(i)) })
+    }
+    assert wf.timeline().len() == 6
+    wf.owner = "b"
+    let snapshot = wf.timeline()
+    assert snapshot.len() == 4
+    assert snapshot[3].completed && snapshot[3].id == "a"
+    let ctx = Context { workflow: wf }
+    let result = try ctx.continue_as_new(0i64, ContinueAsNewOptions {})
+    assert result is .Err(error) && error.failure().is_some()
+    assert ctx.blocked.is_none()
+}

@@ -58,6 +58,9 @@ pub fn Workflow.timeline(wf: Workflow) -> Vec<WorkflowMessage> {
         out.push(wf.inbox[i].clone())
         while n < wf.completions.len() && wf.completions[n].after == i + 1 {
             let c = wf.completions[n]
+            // The running handler can see earlier completions in this task,
+            // never the outcome it is currently replaying or anything after it.
+            if !wf.owner.is_empty() && wf.inbox[c.index].id == wf.owner { return out }
             if c.value is .Ok(data) {
                 let m = wf.inbox[c.index].clone()
                 m.visible_at = c.visible_at

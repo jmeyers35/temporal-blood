@@ -6,7 +6,7 @@ import json
 # Never hide a workflow task failure, timeout, or unrecognized event.
 INFRA = {"WORKFLOW_TASK_SCHEDULED", "WORKFLOW_TASK_STARTED", "WORKFLOW_TASK_COMPLETED"}
 VOLATILE = {
-    "identity", "requestId", "originalExecutionRunId", "firstExecutionRunId", "runId",
+    "identity", "requestId", "originalExecutionRunId", "firstExecutionRunId",
     "workflowExecutionExpirationTime", "workflowTaskCompletedEventId", "workerVersion",
     "workerVersionStamp", "acceptedRequestSequencingEventId", "acceptedRequestMessageId",
     "clock", "workerDeploymentVersion", "lastWorkerDeploymentVersion", "buildIdRedirectCounter",
@@ -24,6 +24,7 @@ def normalize(history, strict=False):
     workflow_id = start["workflowId"]
     queue = start["taskQueue"]["name"]
     aliases, references, trace = {}, {}, []
+    runs = {start[k]: "$run" for k in ("originalExecutionRunId", "firstExecutionRunId") if start.get(k)}
 
     def canonical(obj, key=""):
         if isinstance(obj, list):
@@ -41,12 +42,16 @@ def normalize(history, strict=False):
             if str(obj) not in references:
                 raise ValueError(f"{key} points to absent event {obj}")
             return references[str(obj)]
-        if key == "workflowId" and obj.startswith(workflow_id):
+        if key == "runId":
+            return runs.get(obj, obj)
+        if key == "workflowId" and (obj == workflow_id or obj.startswith(workflow_id + "-")):
             return "$workflow" + obj[len(workflow_id):]
         if key == "name" and obj == queue:
             return "$queue"
         if key in ALIASES:
             group = ALIASES[key]
+            if group in ("activity", "timer") and not obj.removeprefix(group + "-").isdecimal():
+                return obj
             ids = aliases.setdefault(group, {})
             return ids.setdefault(obj, f"{group}-{len(ids) + 1}")
         return obj
@@ -69,7 +74,14 @@ def normalize(history, strict=False):
             if owner not in aliases.get("update", {}):
                 raise ValueError("orphaned Blood update marker")
             continue
+        if name == "CHILD_WORKFLOW_EXECUTION_STARTED":
+            run = attrs["workflowExecution"]["runId"]
+            if not run or run in runs:
+                raise ValueError("invalid child run ID")
+            runs[run] = f"$child-{len(trace) + 1}"
         row = canonical(attrs)
+        if event.get("links"):
+            row["links"] = canonical(event["links"])
         references[str(event["eventId"])] = len(trace) + 1
         trace.append({"event": name, "attributes": row})
     if trace[-1]["event"] not in {"WORKFLOW_EXECUTION_" + suffix for suffix in

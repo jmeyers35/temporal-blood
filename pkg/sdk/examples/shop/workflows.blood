@@ -98,9 +98,9 @@ pub fn Counter.validate_deposit(_counter: Counter, amount: i64) fails { temporal
 
 pub fn Counter.update_deposit(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
     wf.sleep(2)?
-    amount
+    Counter.state(wf)?.value + amount
 }
 
-pub fn Counter.apply_deposit(mut counter: Counter, amount: i64) {
-    counter.value += amount
+pub fn Counter.apply_deposit(mut counter: Counter, balance: i64) {
+    counter.value = balance
 }
