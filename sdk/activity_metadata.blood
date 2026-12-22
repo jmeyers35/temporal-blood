@@ -1,0 +1,61 @@
+namespace temporal
+
+pub struct ActivityPriority {
+    pub key: i32 = 0
+    pub fairness_key: str = ""
+    pub fairness_weight: f32 = 0.0
+}
+
+priv fn activity_ms(data: [u8], tag: u32) -> u64 fails { grpc.Status } {
+    let time = bytes_field(data, tag)?
+    let seconds = number_field(time, 1)?
+    let nanos = number_field(time, 2)?
+    if seconds > 315576000000 || nanos >= 1000000000 {
+        fail grpc.Status.data_loss("invalid activity time in field $tag")
+    }
+    seconds * 1000 + nanos / 1000000
+}
+
+priv fn activity_duration(ms: u64) -> Vec<u8> fails { grpc.Status } {
+    if ms > 315576000000000 { fail grpc.Status.invalid_argument("activity duration out of range") }
+    let w = proto.Writer.new()
+    w.uint64(1, ms / 1000)
+    w.uint64(2, ms % 1000 * 1000000)
+    w.finish()
+}
+
+priv fn activity_retry(data: [u8]) -> Option<RetryPolicy> fails { grpc.Status } {
+    if data.is_empty() { return .None }
+    let policy = RetryPolicy {
+        initial_interval_seconds: activity_ms(data, 1)? / 1000
+        maximum_interval_seconds: activity_ms(data, 3)? / 1000
+    }
+    try {
+        let r = proto.Reader.new(data, proto.Options.standard())?
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                2 => policy.backoff_coefficient = r.double(data, f)?
+                4 => policy.maximum_attempts = r.uint32(data, f)?
+                5 => policy.non_retryable_error_types.push(r.string(data, f)?)
+                _ => {}
+            }
+        }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid activity retry policy") }
+    .Some(policy)
+}
+
+priv fn activity_priority(data: [u8]) -> ActivityPriority fails { grpc.Status } {
+    let priority = ActivityPriority {}
+    try {
+        let r = proto.Reader.new(data, proto.Options.standard())?
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                1 => priority.key = r.int32(data, f)?
+                2 => priority.fairness_key = r.string(data, f)?
+                3 => priority.fairness_weight = r.float(data, f)?
+                _ => {}
+            }
+        }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid activity priority") }
+    priority
+}

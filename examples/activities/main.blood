@@ -1,0 +1,171 @@
+namespace activities
+
+priv fn activity_demo(port: u16, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "activity-worker")?
+    defer { c.close() }
+    let run = c.start(temporal.Start {
+        workflow_id: queue.clone()
+        workflow_type: "Quote"
+        task_queue: queue.clone()
+        request_id: "start-$queue"
+    }, "tea")?
+    let _ = c.work_once<str, example.Worker>(queue, example.Worker {})?
+    let .Some(task) = c.poll_activity(queue)? else { fail grpc.Status.not_found("no first attempt") }
+    if task.name != "LookupPrice" || task.attempt != 1 || task.run.run_id != run.run_id ||
+        task.heartbeat_details<str>()?.is_some() || task.deadline_ms().is_none() {
+        fail grpc.Status.data_loss("wrong initial activity metadata")
+    }
+    c.execute_activity<example.Quote>(move task) { mut conn, work =>
+        let beat = conn.record_heartbeat(work, "catalog-4")?
+        if beat.should_stop() { fail grpc.Status.cancelled("unexpected cancellation") }
+        .Failed(temporal.ActivityFailure {
+            message: "catalog unavailable"
+            error_type: "CatalogBusy"
+            next_retry_delay_ms: .Some(100)
+        })
+    }?
+    let .Some(retry) = c.poll_activity(queue)? else { fail grpc.Status.not_found("no retry") }
+    if retry.attempt != 2 || retry.heartbeat_details<str>()? != .Some("catalog-4") {
+        fail grpc.Status.data_loss("retry lost its checkpoint")
+    }
+    let item = retry.input<str>()?
+    let handle = temporal.AsyncActivityHandle.Workflow { run: run.clone(), activity_id: retry.id.clone() }
+    let token = retry.async_handle()
+    c.execute_activity<example.Quote>(move retry) { mut _conn, _work => .Async }?
+    let other = temporal.Client.connect_local(port, "default", "external-completer")?
+    defer { other.close() }
+    let beat = other.heartbeat_async_activity(token, "verified")?
+    if beat.should_stop() { fail grpc.Status.cancelled("unexpected external cancellation") }
+    other.complete_async_activity(handle, example.Quote { item, price: "19" })?
+    let _ = c.work_once<str, example.Worker>(queue, example.Worker {})?
+    let _ = c.work_once<str, example.Worker>(queue, example.Worker {})?
+    let result = c.result<str>(run)?
+    if result != "tea costs 19" { fail grpc.Status.data_loss("unexpected result $result") }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    let port = std.num.parse_u64(args[0]) ?? 0
+    if port == 0 || port > 65535 { return 2 }
+    activity_demo(port.to_u16(), args[1]) catch {
+        grpc.Status { code, message, .. } => {
+            std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("PASS  heartbeat, retry, recovered checkpoint, external completion by ID\n")?
+    standalone_demo(port.to_u16(), args[1]) catch {
+        grpc.Status { code, message, .. } => {
+            std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("PASS  standalone activity completion, cancellation, failure and termination\n")?
+    0
+}
+
+@derive(Copy)
+priv struct Catalog {}
+
+impl temporal.ActivityInterceptor<str> for Catalog {
+    fn before(_h: Catalog, mut task: temporal.Activity) -> Option<temporal.ActivityOutcome<str>> {
+        task.headers.put("catalog", "fruit")
+        .None
+    }
+
+    fn after(_h: Catalog, _task: temporal.Activity, move outcome: temporal.ActivityOutcome<str>) -> temporal.ActivityOutcome<str> {
+        match outcome {
+            .Complete(value) => .Complete("stock: $value")
+            other => other
+        }
+    }
+}
+
+priv fn start(mut c: temporal.Client, id: str, queue: str) -> temporal.ActivityHandle
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.start_activity(temporal.StandaloneActivityOptions {
+        id: id.clone()
+        name: "Fetch-$queue"
+        task_queue: queue.clone()
+        request_id: "start-$id"
+        start_to_close_ms: 15000
+        heartbeat_timeout_ms: 5000
+        retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 3 })
+        summary: "Fetch a catalog entry"
+    }, "apple")?
+}
+
+priv fn standalone_demo(port: u16, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "standalone-worker")?
+    defer { c.close() }
+
+    let handle = start(mut c, "fetch-$queue", queue)?
+    let .Some(work) = c.poll_activity(queue)? else { fail grpc.Status.not_found("no standalone task") }
+    if work.id != handle.id || work.input<str>()? != "apple" ||
+        (!work.activity_run_id.is_empty() && work.activity_run_id != handle.run_id) {
+        fail grpc.Status.data_loss("wrong standalone metadata")
+    }
+    let async_id = temporal.AsyncActivityHandle.Standalone(handle.clone())
+    let _ = c.heartbeat_async_activity(async_id, "loading")?
+    let view = c.describe_activity(handle, temporal.ActivityDescribeOptions {
+        include_input: true
+        include_heartbeat_details: true
+    })?
+    if !(view.info.status is .Running) || temporal.decode_payloads<str>(view.input_payloads)? != "apple" ||
+        temporal.decode_payloads<str>(view.heartbeat_payloads)? != "loading" {
+        fail grpc.Status.data_loss("unexpected standalone activity description")
+    }
+    c.execute_intercepted_activity<str, Catalog>(move work, Catalog {}) { mut _conn, task =>
+        let group = task.headers.get<str>("catalog")?
+        .Complete("$group/${task.input<str>()?}")
+    }?
+    let .Completed(result) = c.activity_result<str>(handle)? else { fail grpc.Status.data_loss("no result") }
+    if result != "stock: fruit/apple" { fail grpc.Status.data_loss("wrong standalone result") }
+
+    let cancel = start(mut c, "cancel-$queue", queue)?
+    let .Some(running) = c.poll_activity(queue)? else { fail grpc.Status.not_found("no task to cancel") }
+    c.cancel_activity(cancel, "changed order", "request-cancel-$queue")?
+    let heartbeat = c.record_heartbeat(running, "ready")?
+    if !heartbeat.cancel_requested { fail grpc.Status.data_loss("missing cancellation request") }
+    c.report_activity_cancellation(move running, "returned stock")?
+    let .Canceled(details) = c.activity_result<str>(cancel)? else { fail grpc.Status.data_loss("not canceled") }
+    if temporal.decode_payloads<str>(details)? != "returned stock" { fail grpc.Status.data_loss("wrong cancel details") }
+
+    let failed = start(mut c, "failed-$queue", queue)?
+    let .Some(bad) = c.poll_activity(queue)? else { fail grpc.Status.not_found("no task to fail") }
+    c.fail_activity_with(move bad, temporal.ActivityFailure {
+        message: "missing SKU"
+        error_type: "InvalidItem"
+        non_retryable: true
+        details: temporal.payloads("sku-1")
+    })?
+    let .Failed { message, .. } = c.activity_result<str>(failed)? else { fail grpc.Status.data_loss("no failure") }
+    if message != "missing SKU" { fail grpc.Status.data_loss("wrong failure message") }
+
+    let terminated = start(mut c, "terminated-$queue", queue)?
+    c.terminate_activity(terminated, "discontinued", "request-end-$queue")?
+    if !(c.activity_result<str>(terminated)? is .Terminated) { fail grpc.Status.data_loss("not terminated") }
+    let query = "ActivityType='Fetch-$queue'"
+    for _ in 0..50 {
+        if c.count_activities(query)?.count == 4 { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if c.count_activities(query)?.count != 4 { fail grpc.Status.data_loss("missing activities in count") }
+    let ids = Set.new<str>()
+    let token: Vec<u8> = []
+    for _ in 0..5 {
+        let page = c.list_activities(query, 2, token)?
+        for execution in page.executions { let _ = ids.insert(execution.handle.id.clone()) }
+        token = page.next_page_token
+        if token.is_empty() { break }
+    }
+    if !ids.contains(handle.id) || !ids.contains(cancel.id) || !ids.contains(failed.id) || !ids.contains(terminated.id) {
+        fail grpc.Status.data_loss("missing activities in listing")
+    }
+}

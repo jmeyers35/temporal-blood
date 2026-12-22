@@ -78,17 +78,48 @@ pub struct Activity {
     pub id: str
     pub attempt: u64
     pub run: Run
+    pub workflow_type: str
+    pub workflow_namespace: str
+    pub activity_run_id: str
+    pub task_queue: str
+    pub ns: str
+    pub scheduled_event_id: u64
+    pub scheduled_ms: u64
+    pub attempt_scheduled_ms: u64
+    pub started_ms: u64
+    pub schedule_to_close_ms: u64
+    pub start_to_close_ms: u64
+    pub heartbeat_timeout_ms: u64
+    pub retry_policy: Option<RetryPolicy>
+    pub priority: ActivityPriority
+    pub headers: PayloadFields
+    pub heartbeat_payloads: Vec<u8>
+    pub input_payloads: Vec<u8>
     priv token: Vec<u8>
-    priv input: Vec<u8>
 }
 
 pub fn Activity.input<T: std.Json>(task: Activity) -> T fails { grpc.Status } {
-    decode_payloads<T>(task.input)?
+    decode_payloads<T>(task.input_payloads)?
 }
 
-pub fn Client.poll_activity(mut c: Client, queue: str) -> Option<Activity>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let task = poll(mut c, "PollActivityTaskQueue", queue)?
+/// Return the last checkpoint delivered with this attempt, if any.
+pub fn Activity.heartbeat_details<T: std.Json>(task: Activity) -> Option<T> fails { grpc.Status } {
+    if task.heartbeat_payloads.is_empty() { return .None }
+    .Some(decode_payloads<T>(task.heartbeat_payloads)?)
+}
+
+pub fn Activity.deadline_ms(task: Activity) -> Option<u64> {
+    let schedule = task.scheduled_ms != 0 && task.schedule_to_close_ms != 0
+    let start = task.started_ms != 0 && task.start_to_close_ms != 0
+    if schedule && start {
+        return .Some(std.num.min(task.scheduled_ms + task.schedule_to_close_ms, task.started_ms + task.start_to_close_ms))
+    }
+    if start { return .Some(task.started_ms + task.start_to_close_ms) }
+    if schedule { return .Some(task.scheduled_ms + task.schedule_to_close_ms) }
+    .None
+}
+
+priv fn activity_task(task: [u8], ns: str, queue: str) -> Option<Activity> fails { grpc.Status } {
     let token = bytes_field(task, 1)?
     if token.is_empty() { return .None }
     let execution = bytes_field(task, 4)?
@@ -97,27 +128,29 @@ pub fn Client.poll_activity(mut c: Client, queue: str) -> Option<Activity>
         id: text_field(task, 6)?
         attempt: number_field(task, 13)?
         run: Run { workflow_id: text_field(execution, 1)?, run_id: text_field(execution, 2)? }
+        workflow_type: text_field(bytes_field(task, 3)?, 1)?
+        workflow_namespace: text_field(task, 2)?
+        activity_run_id: text_field(task, 20)?
+        task_queue: queue.clone()
+        ns: ns.clone()
+        scheduled_event_id: number_field(task, 24)?
+        scheduled_ms: activity_ms(task, 10)?
+        attempt_scheduled_ms: activity_ms(task, 11)?
+        started_ms: activity_ms(task, 12)?
+        schedule_to_close_ms: activity_ms(task, 14)?
+        start_to_close_ms: activity_ms(task, 15)?
+        heartbeat_timeout_ms: activity_ms(task, 16)?
+        retry_policy: activity_retry(bytes_field(task, 17)?)?
+        priority: activity_priority(bytes_field(task, 19)?)?
+        headers: PayloadFields.decode(bytes_field(task, 7)?)?
+        heartbeat_payloads: bytes_field(task, 9)?
+        input_payloads: bytes_field(task, 8)?
         token
-        input: bytes_field(task, 8)?
     })
 }
 
-priv fn respond_activity(mut c: Client, task: Activity, method: str, data: [u8])
+pub fn Client.poll_activity(mut c: Client, queue: str) -> Option<Activity>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let reply = proto.Writer.new()
-    reply.bytes(1, task.token)
-    reply.message(2, data)
-    reply.string(3, c.identity)
-    reply.string(4, c.ns)
-    let _ = call(mut c, method, reply)?
-}
-
-pub fn Client.complete_activity<T: std.Json>(mut c: Client, move task: Activity, value: T)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    respond_activity(mut c, task, "RespondActivityTaskCompleted", payloads(value))?
-}
-
-pub fn Client.fail_activity(mut c: Client, move task: Activity, message: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    respond_activity(mut c, task, "RespondActivityTaskFailed", application_failure(message))?
+    let task = poll(mut c, "PollActivityTaskQueue", queue)?
+    activity_task(task, c.ns, queue)?
 }

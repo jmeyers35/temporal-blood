@@ -1,0 +1,331 @@
+namespace temporal
+
+@derive(Copy)
+pub enum ActivityIdReusePolicy {
+    AllowDuplicate
+    AllowDuplicateFailedOnly
+    RejectDuplicate
+}
+
+@derive(Copy)
+pub enum ActivityIdConflictPolicy {
+    Fail
+    UseExisting
+}
+
+pub struct StandaloneActivityOptions {
+    pub id: str
+    pub name: str
+    pub task_queue: str
+    pub request_id: str
+    pub schedule_to_close_ms: u64 = 0
+    pub schedule_to_start_ms: u64 = 0
+    pub start_to_close_ms: u64 = 0
+    pub heartbeat_timeout_ms: u64 = 0
+    pub start_delay_ms: u64 = 0
+    pub retry_policy: Option<RetryPolicy> = .None
+    pub priority: ActivityPriority = ActivityPriority {}
+    pub id_reuse_policy: ActivityIdReusePolicy = .AllowDuplicate
+    pub id_conflict_policy: ActivityIdConflictPolicy = .Fail
+    pub headers: PayloadFields = PayloadFields {}
+    pub search_attributes: PayloadFields = PayloadFields {}
+    pub summary: str = ""
+    pub static_details: str = ""
+}
+
+priv fn activity_start_request(ns: str, identity: str, options: StandaloneActivityOptions, input: [u8])
+    -> proto.Writer fails { grpc.Status } {
+    if options.id.is_empty() || options.name.is_empty() || options.task_queue.is_empty() || options.request_id.is_empty() {
+        fail grpc.Status.invalid_argument("start requires an activity ID, type, queue and request ID")
+    }
+    if options.start_to_close_ms == 0 && options.schedule_to_close_ms == 0 {
+        fail grpc.Status.invalid_argument("activity requires a start-to-close or schedule-to-close timeout")
+    }
+    let request = proto.Writer.new()
+    request.string(1, ns)
+    request.string(2, identity)
+    request.string(3, options.request_id)
+    request.string(4, options.id)
+    request.message(5, named(options.name))
+    request.message(6, named(options.task_queue))
+    if options.schedule_to_close_ms != 0 { request.message(7, activity_duration(options.schedule_to_close_ms)?) }
+    if options.schedule_to_start_ms != 0 { request.message(8, activity_duration(options.schedule_to_start_ms)?) }
+    if options.start_to_close_ms != 0 { request.message(9, activity_duration(options.start_to_close_ms)?) }
+    if options.heartbeat_timeout_ms != 0 { request.message(10, activity_duration(options.heartbeat_timeout_ms)?) }
+    if options.retry_policy is .Some(policy) { request.message(11, retry_policy(policy)?) }
+    request.message(12, input)
+    request.enum_i32(13, match options.id_reuse_policy {
+        .AllowDuplicate => 1
+        .AllowDuplicateFailedOnly => 2
+        .RejectDuplicate => 3
+    })
+    request.enum_i32(14, match options.id_conflict_policy {
+        .Fail => 1
+        .UseExisting => 2
+    })
+    if !options.search_attributes.is_empty() { request.message(15, options.search_attributes.encode()) }
+    if !options.headers.is_empty() { request.message(16, options.headers.encode()) }
+    if !options.summary.is_empty() || !options.static_details.is_empty() {
+        let metadata = request.begin_message(17)
+        if !options.summary.is_empty() { request.message(1, payload(options.summary)) }
+        if !options.static_details.is_empty() { request.message(2, payload(options.static_details)) }
+        request.end_message(17, metadata)
+    }
+    let priority = options.priority
+    if priority.key != 0 || !priority.fairness_key.is_empty() || priority.fairness_weight != 0.0 {
+        let field = request.begin_message(18)
+        request.int32(1, priority.key)
+        request.string(2, priority.fairness_key)
+        request.float(3, priority.fairness_weight)
+        request.end_message(18, field)
+    }
+    if options.start_delay_ms != 0 { request.message(22, activity_duration(options.start_delay_ms)?) }
+    request
+}
+
+pub fn Client.start_activity<T: std.Json>(mut c: Client, options: StandaloneActivityOptions, input: T) -> ActivityHandle
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = activity_start_request(c.ns, c.identity, options, payloads(input))?
+    let reply = call(mut c, "StartActivityExecution", request)?
+    let run_id = text_field(reply, 1)?
+    if run_id.is_empty() { fail grpc.Status.data_loss("StartActivityExecution returned no run ID") }
+    ActivityHandle { id: options.id.clone(), run_id }
+}
+
+priv fn activity_request(ns: str, handle: ActivityHandle) -> proto.Writer fails { grpc.Status } {
+    if handle.id.is_empty() { fail grpc.Status.invalid_argument("expected an activity ID") }
+    let request = proto.Writer.new()
+    request.string(1, ns)
+    request.string(2, handle.id)
+    request.string(3, handle.run_id)
+    request
+}
+
+priv fn stop_activity(mut c: Client, method: str, handle: ActivityHandle, reason: str, request_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if request_id.is_empty() { fail grpc.Status.invalid_argument("expected a request ID") }
+    let request = activity_request(c.ns, handle)?
+    request.string(4, c.identity)
+    request.string(5, request_id)
+    request.string(6, reason)
+    let _ = call(mut c, method, request)?
+}
+
+pub fn Client.cancel_activity(mut c: Client, handle: ActivityHandle, reason: str, request_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    stop_activity(mut c, "RequestCancelActivityExecution", handle, reason, request_id)?
+}
+
+pub fn Client.terminate_activity(mut c: Client, handle: ActivityHandle, reason: str, request_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    stop_activity(mut c, "TerminateActivityExecution", handle, reason, request_id)?
+}
+
+pub enum ActivityResult<T> {
+    Completed(T)
+    Failed { message: str, failure: Vec<u8>, retry_state: u64 }
+    Canceled(Vec<u8>)
+    Terminated
+    TimedOut(Vec<u8>)
+}
+
+priv fn activity_result_value<T: std.Json>(data: [u8]) -> Option<ActivityResult<T>> fails { grpc.Status } {
+    let results = fields(data, 1)?
+    let failures = fields(data, 2)?
+    if results.len() + failures.len() > 1 { fail grpc.Status.data_loss("ambiguous activity outcome") }
+    if !results.is_empty() { return .Some(.Completed(decode_payloads<T>(results[0])?)) }
+    if failures.is_empty() { return .None }
+    let failure = failures[0]
+    if !fields(failure, 7)?.is_empty() { return .Some(.Canceled(bytes_field(bytes_field(failure, 7)?, 1)?)) }
+    if !fields(failure, 8)?.is_empty() { return .Some(.Terminated) }
+    if !fields(failure, 6)?.is_empty() { return .Some(.TimedOut(bytes_field(bytes_field(failure, 6)?, 2)?)) }
+    .Some(.Failed {
+        message: text_field(failure, 1)?
+        failure: failure.clone()
+        retry_state: number_field(data, 3)?
+    })
+}
+
+pub fn Client.activity_result<T: std.Json>(mut c: Client, handle: ActivityHandle) -> ActivityResult<T>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = activity_request(c.ns, handle)?
+    loop {
+        let reply = call(mut c, "PollActivityExecution", request)?
+        if activity_result_value<T>(bytes_field(reply, 2)?)? is .Some(outcome) { break outcome }
+    }
+}
+
+@derive(Copy)
+pub enum ActivityStatus {
+    Running
+    Completed
+    Failed
+    Canceled
+    Terminated
+    TimedOut
+    Paused
+    Unknown(u64)
+}
+
+priv fn activity_status(code: u64) -> ActivityStatus {
+    match code {
+        1 => .Running
+        2 => .Completed
+        3 => .Failed
+        4 => .Canceled
+        5 => .Terminated
+        6 => .TimedOut
+        7 => .Paused
+        n => .Unknown(n)
+    }
+}
+
+pub struct ActivityExecutionInfo {
+    pub handle: ActivityHandle
+    pub name: str
+    pub queue: str
+    pub status: ActivityStatus
+    pub scheduled_ms: u64
+    pub closed_ms: u64
+    pub execution_ms: u64
+    pub execution_duration_ms: u64
+    pub state_transition_count: u64
+    pub state_size_bytes: u64
+    pub search_attributes: PayloadFields
+}
+
+priv fn activity_info(data: [u8], listing: bool) -> ActivityExecutionInfo fails { grpc.Status } {
+    ActivityExecutionInfo {
+        handle: ActivityHandle { id: text_field(data, 1)?, run_id: text_field(data, 2)? }
+        name: text_field(bytes_field(data, 3)?, 1)?
+        queue: text_field(data, if listing { 8 } else { 6 })?
+        status: activity_status(number_field(data, if listing { 6 } else { 4 })?)
+        scheduled_ms: activity_ms(data, if listing { 4 } else { 17 })?
+        closed_ms: activity_ms(data, if listing { 5 } else { 19 })?
+        execution_ms: activity_ms(data, if listing { 12 } else { 38 })?
+        execution_duration_ms: activity_ms(data, if listing { 11 } else { 16 })?
+        state_transition_count: number_field(data, if listing { 9 } else { 27 })?
+        state_size_bytes: number_field(data, if listing { 10 } else { 28 })?
+        search_attributes: PayloadFields.decode(bytes_field(data, if listing { 7 } else { 29 })?)?
+    }
+}
+
+@derive(Copy)
+pub struct ActivityDescribeOptions {
+    pub include_input: bool = false
+    pub include_outcome: bool = false
+    pub include_heartbeat_details: bool = false
+    pub include_last_failure: bool = false
+}
+
+pub struct ActivityDescription {
+    pub info: ActivityExecutionInfo
+    pub run_state: u64
+    pub schedule_to_close_ms: u64
+    pub schedule_to_start_ms: u64
+    pub start_to_close_ms: u64
+    pub heartbeat_timeout_ms: u64
+    pub retry_policy: Option<RetryPolicy>
+    pub last_heartbeat_ms: u64
+    pub last_started_ms: u64
+    pub attempt: u64
+    pub expiration_ms: u64
+    pub last_failure: Vec<u8>
+    pub last_worker_identity: str
+    pub current_retry_interval_ms: u64
+    pub last_attempt_complete_ms: u64
+    pub next_attempt_schedule_ms: u64
+    pub priority: ActivityPriority
+    pub headers: PayloadFields
+    pub canceled_reason: str
+    pub start_delay_ms: u64
+    pub heartbeat_payloads: Vec<u8>
+    pub input_payloads: Vec<u8>
+    pub raw_outcome: Vec<u8>
+    pub raw_info: Vec<u8>
+}
+
+pub fn ActivityDescription.outcome<T: std.Json>(desc: ActivityDescription) -> Option<ActivityResult<T>>
+    fails { grpc.Status } {
+    activity_result_value<T>(desc.raw_outcome)?
+}
+
+pub fn Client.describe_activity(mut c: Client, handle: ActivityHandle, options: ActivityDescribeOptions)
+    -> ActivityDescription needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = activity_request(c.ns, handle)?
+    request.bool(4, options.include_input)
+    request.bool(5, options.include_outcome)
+    request.bool(7, options.include_heartbeat_details)
+    request.bool(8, options.include_last_failure)
+    let reply = call(mut c, "DescribeActivityExecution", request)?
+    let data = bytes_field(reply, 2)?
+    if data.is_empty() { fail grpc.Status.data_loss("missing activity info") }
+    ActivityDescription {
+        info: activity_info(data, false)?
+        run_state: number_field(data, 5)?
+        schedule_to_close_ms: activity_ms(data, 7)?
+        schedule_to_start_ms: activity_ms(data, 8)?
+        start_to_close_ms: activity_ms(data, 9)?
+        heartbeat_timeout_ms: activity_ms(data, 10)?
+        retry_policy: activity_retry(bytes_field(data, 11)?)?
+        last_heartbeat_ms: activity_ms(data, 13)?
+        last_started_ms: activity_ms(data, 14)?
+        attempt: number_field(data, 15)?
+        expiration_ms: activity_ms(data, 18)?
+        last_failure: bytes_field(data, 20)?
+        last_worker_identity: text_field(data, 21)?
+        current_retry_interval_ms: activity_ms(data, 22)?
+        last_attempt_complete_ms: activity_ms(data, 23)?
+        next_attempt_schedule_ms: activity_ms(data, 24)?
+        priority: activity_priority(bytes_field(data, 26)?)?
+        headers: PayloadFields.decode(bytes_field(data, 30)?)?
+        canceled_reason: text_field(data, 32)?
+        start_delay_ms: activity_ms(data, 37)?
+        heartbeat_payloads: bytes_field(data, 12)?
+        input_payloads: bytes_field(reply, 3)?
+        raw_outcome: bytes_field(reply, 4)?
+        raw_info: data
+    }
+}
+
+pub struct ActivityPage {
+    pub executions: Vec<ActivityExecutionInfo>
+    pub next_page_token: Vec<u8>
+}
+
+pub fn Client.list_activities(mut c: Client, query: str, page_size: u32, page_token: [u8]) -> ActivityPage
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if page_size > 2147483647 { fail grpc.Status.invalid_argument("activity page size out of range") }
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.uint32(2, page_size)
+    request.bytes(3, page_token)
+    request.string(4, query)
+    let reply = call(mut c, "ListActivityExecutions", request)?
+    let executions: Vec<ActivityExecutionInfo> = []
+    for data in fields(reply, 1)? { executions.push(activity_info(data, true)?) }
+    ActivityPage { executions, next_page_token: bytes_field(reply, 2)? }
+}
+
+pub struct ActivityCountGroup {
+    pub values: Vec<Vec<u8>>
+    pub count: u64
+}
+
+pub struct ActivityCount {
+    pub count: u64
+    pub groups: Vec<ActivityCountGroup>
+}
+
+pub fn Client.count_activities(mut c: Client, query: str) -> ActivityCount
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.string(2, query)
+    let reply = call(mut c, "CountActivityExecutions", request)?
+    let groups: Vec<ActivityCountGroup> = []
+    for data in fields(reply, 2)? {
+        groups.push(ActivityCountGroup { values: fields(data, 1)?, count: number_field(data, 2)? })
+    }
+    ActivityCount { count: number_field(reply, 1)?, groups }
+}

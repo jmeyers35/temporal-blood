@@ -1,0 +1,201 @@
+namespace temporal
+
+pub enum ActivityOutcome<T> {
+    Complete { value: T }
+    Failed { error: ActivityFailure }
+    Canceled { details: Vec<u8> }
+    Async
+}
+
+pub struct ActivityFailure {
+    pub message: str
+    pub error_type: str = "BloodError"
+    pub non_retryable: bool = false
+    pub next_retry_delay_ms: Option<u64> = .None
+    pub details: Vec<u8> = []
+    pub last_heartbeat_details: Vec<u8> = []
+}
+
+@derive(Copy)
+pub struct ActivityHeartbeat {
+    pub cancel_requested: bool
+    pub paused: bool
+    pub reset: bool
+}
+
+pub fn ActivityHeartbeat.should_stop(beat: ActivityHeartbeat) -> bool {
+    beat.cancel_requested || beat.paused || beat.reset
+}
+
+/// A token binds to a specific attempt. By ID, an empty run ID targets the latest execution.
+pub enum AsyncActivityHandle {
+    Token { token: Vec<u8> }
+    Workflow { run: Run, activity_id: str }
+    Standalone { activity: ActivityHandle }
+}
+
+pub struct ActivityHandle {
+    pub id: str
+    pub run_id: str = ""
+}
+
+pub fn Activity.async_handle(task: Activity) -> AsyncActivityHandle {
+    .Token(task.token.clone())
+}
+
+priv fn activity_failure(error: ActivityFailure) -> Vec<u8> fails { grpc.Status } {
+    let info = proto.Writer.new()
+    info.string(1, error.error_type)
+    info.bool(2, error.non_retryable)
+    if !error.details.is_empty() { info.message(3, error.details) }
+    if error.next_retry_delay_ms is .Some(ms) { info.message(4, activity_duration(ms)?) }
+    let failure = proto.Writer.new()
+    failure.string(1, error.message)
+    failure.string(2, "Blood")
+    failure.message(5, info.view_of())
+    failure.finish()
+}
+
+@derive(Copy)
+priv enum ActivityResponse {
+    Heartbeat
+    Complete
+    Fail
+    Cancel
+}
+
+priv fn activity_rpc(handle: AsyncActivityHandle, kind: ActivityResponse, ns: str, identity: str,
+    data: [u8], heartbeat: [u8]) -> proto.Writer fails { grpc.Status } {
+    let request = proto.Writer.new()
+    let resource_tag: u32 = if kind is .Cancel || kind is .Fail { 8 } else { 7 }
+    let id = match handle {
+        .Token(token) => {
+            if token.is_empty() { fail grpc.Status.invalid_argument("empty activity token") }
+            request.bytes(1, token)
+            if !data.is_empty() { request.message(2, data) }
+            request.string(3, identity)
+            request.string(4, ns)
+            if !heartbeat.is_empty() { request.message(5, heartbeat) }
+            return request
+        }
+        .Workflow { run, activity_id } => {
+            if run.workflow_id.is_empty() { fail grpc.Status.invalid_argument("empty workflow ID") }
+            request.string(2, run.workflow_id)
+            request.string(3, run.run_id)
+            request.string(resource_tag, "workflow:${run.workflow_id}")
+            activity_id
+        }
+        .Standalone(activity) => {
+            request.string(3, activity.run_id)
+            request.string(resource_tag, "activity:${activity.id}")
+            activity.id
+        }
+    }
+    request.string(1, ns)
+    if id.is_empty() { fail grpc.Status.invalid_argument("empty activity ID") }
+    request.string(4, id)
+    if !data.is_empty() { request.message(5, data) }
+    request.string(6, identity)
+    if !heartbeat.is_empty() { request.message(7, heartbeat) }
+    request
+}
+
+priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: ActivityResponse,
+    data: [u8], heartbeat: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let method = match kind {
+        .Heartbeat => "RecordActivityTaskHeartbeat"
+        .Complete => "RespondActivityTaskCompleted"
+        .Fail => "RespondActivityTaskFailed"
+        .Cancel => "RespondActivityTaskCanceled"
+    }
+    let request = activity_rpc(handle, kind, c.ns, c.identity, data, heartbeat)?
+    if !(handle is .Token(_)) { method.push("ById") }
+    call(mut c, method, request)?
+}
+
+pub fn Client.heartbeat_async_activity<T: std.Json>(mut c: Client, handle: AsyncActivityHandle, details: T) -> ActivityHeartbeat
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let reply = respond_activity(mut c, handle, .Heartbeat, payloads(details), b"")?
+    ActivityHeartbeat {
+        cancel_requested: number_field(reply, 1)? != 0
+        paused: number_field(reply, 2)? != 0
+        reset: number_field(reply, 3)? != 0
+    }
+}
+
+pub fn Client.complete_async_activity<T: std.Json>(mut c: Client, handle: AsyncActivityHandle, value: T)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let _ = respond_activity(mut c, handle, .Complete, payloads(value), b"")?
+}
+
+pub fn Client.fail_async_activity(mut c: Client, handle: AsyncActivityHandle, error: ActivityFailure)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let _ = respond_activity(mut c, handle, .Fail, activity_failure(error)?, error.last_heartbeat_details)?
+}
+
+pub fn Client.cancel_async_activity<T: std.Json>(mut c: Client, handle: AsyncActivityHandle, details: T)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let _ = respond_activity(mut c, handle, .Cancel, payloads(details), b"")?
+}
+
+pub fn Client.record_heartbeat<T: std.Json>(mut c: Client, task: Activity, details: T) -> ActivityHeartbeat
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.heartbeat_async_activity(task.async_handle(), details)?
+}
+
+pub fn Client.complete_activity<T: std.Json>(mut c: Client, move task: Activity, value: T)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.complete_async_activity(task.async_handle(), value)?
+}
+
+pub fn Client.fail_activity_with(mut c: Client, move task: Activity, error: ActivityFailure)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.fail_async_activity(task.async_handle(), error)?
+}
+
+pub fn Client.fail_activity(mut c: Client, move task: Activity, message: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.fail_activity_with(move task, ActivityFailure { message: message.clone(), non_retryable: true })?
+}
+
+pub fn Client.report_activity_cancellation<T: std.Json>(mut c: Client, move task: Activity, details: T)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.cancel_async_activity(task.async_handle(), details)?
+}
+
+pub fn Client.execute_activity<T: std.Json>(mut c: Client, move task: Activity,
+    handler: (mut Client, Activity) -> ActivityOutcome<T> fails E)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, E } {
+    let outcome = handler(mut c, task)?
+    c.finish_activity(move task, move outcome)?
+}
+
+pub trait ActivityInterceptor<T> {
+    fn before(h: Self, mut task: Activity) -> Option<ActivityOutcome<T>> from {}
+    fn after(h: Self, task: Activity, move outcome: ActivityOutcome<T>) -> ActivityOutcome<T> from {}
+}
+
+/// The interceptor may rewrite input or headers and return an outcome to skip the handler.
+pub fn Client.execute_intercepted_activity<T: std.Json, I: ActivityInterceptor<T>>(
+    mut c: Client, move task: Activity, interceptor: I, handler: (mut Client, Activity) -> ActivityOutcome<T> fails E)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, E } {
+    let outcome = match interceptor.before(mut task) {
+        .Some(early) => early
+        .None => handler(mut c, task)?
+    }
+    let final_outcome = interceptor.after(task, move outcome)
+    c.finish_activity(move task, move final_outcome)?
+}
+
+pub fn Client.finish_activity<T: std.Json>(mut c: Client, move task: Activity, move outcome: ActivityOutcome<T>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    match outcome {
+        .Complete(v) => c.complete_activity(move task, v)?
+        .Failed(error) => c.fail_activity_with(move task, error)?
+        .Canceled(details) => {
+            let _ = respond_activity(mut c, task.async_handle(), .Cancel, details, b"")?
+        }
+        .Async => {}
+    }
+}
