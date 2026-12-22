@@ -1,3 +1,4 @@
 .blood/
 bin/
 /tests/rust/target/
+__pycache__/

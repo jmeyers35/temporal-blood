@@ -14,3 +14,4 @@ worker=$!
 trap 'kill "$worker" 2>/dev/null || true; wait "$worker" 2>/dev/null || true' EXIT
 "$rust" "$port" "$queue" start
 echo 'PASS  Rust client against generated Blood worker'
+python3 tests/parity.py --skip-build --port "$port"

@@ -43,6 +43,8 @@ priv fn start_timer(id: str, seconds: u64) -> Vec<u8> {
 }
 
 pub struct ActivityOptions {
+    pub headers: PayloadFields = PayloadFields {}
+    pub use_workflow_build_id: Option<bool> = .None
     pub activity_id: str = ""
     pub task_queue: str = ""
     pub schedule_to_close_seconds: u64 = 0
@@ -60,6 +62,10 @@ pub enum ParentClosePolicy {
 }
 
 pub struct ChildWorkflowOptions {
+    pub headers: PayloadFields = PayloadFields {}
+    pub memo: PayloadFields = PayloadFields {}
+    pub search_attributes: PayloadFields = PayloadFields {}
+    pub inherit_build_id: Option<bool> = .None
     pub workflow_id: str
     pub task_queue: str = ""
     pub execution_timeout_seconds: u64 = 0
@@ -93,12 +99,14 @@ priv fn schedule(index: u64, name: str, queue: str, input: [u8], options: Activi
     attrs.string(1, if options.activity_id.is_empty() { "activity-$index" } else { options.activity_id.clone() })
     attrs.message(2, named(name))
     attrs.message(4, named(if options.task_queue.is_empty() { queue } else { options.task_queue }))
+    attrs.message(5, options.headers.encode())
     attrs.message(6, input)
     timeout_field(mut attrs, 7, options.schedule_to_close_seconds)?
     timeout_field(mut attrs, 8, options.schedule_to_start_seconds)?
     timeout_field(mut attrs, 9, options.start_to_close_seconds)?
     timeout_field(mut attrs, 10, options.heartbeat_seconds)?
     if options.retry_policy is .Some(policy) { attrs.message(11, retry_policy(policy)?) }
+    attrs.bool(13, options.use_workflow_build_id ?? (options.task_queue.is_empty() || options.task_queue == queue))
     command(1, 2, attrs)
 }
 
@@ -122,6 +130,10 @@ priv fn child_command(name: str, queue: str, input: [u8], options: ChildWorkflow
     })
     if options.retry_policy is .Some(policy) { attrs.message(12, retry_policy(policy)?) }
     if !options.cron_schedule.is_empty() { attrs.string(13, options.cron_schedule) }
+    attrs.message(14, options.headers.encode())
+    attrs.message(15, options.memo.encode())
+    if !options.search_attributes.is_empty() { attrs.message(16, options.search_attributes.encode()) }
+    attrs.bool(17, options.inherit_build_id ?? (options.task_queue.is_empty() || options.task_queue == queue))
     command(11, 12, attrs)
 }
 

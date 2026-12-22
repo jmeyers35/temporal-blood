@@ -1,3 +1,4 @@
+mod shop;
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowExecuteUpdateOptions,
     WorkflowGetResultOptions, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
@@ -20,7 +21,7 @@ impl Counter {
     #[run]
     pub async fn run(ctx: &mut WorkflowContext<Self>, value: i64) -> WorkflowResult<i64> {
         ctx.state_mut(|s| s.value += value);
-        ctx.wait_condition(|s| s.done).await?;
+        ctx.wait_condition(|s| s.done || s.value >= 100).await?;
         Ok(ctx.state(|s| s.value))
     }
 
@@ -52,6 +53,25 @@ impl Counter {
         }
     }
 
+    #[update_validator(deposit)]
+    fn validate_deposit(
+        &self,
+        _ctx: &WorkflowContextView,
+        amount: &i64,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if *amount <= 0 {
+            return Err("deposit must be positive".into());
+        }
+        Ok(())
+    }
+
+    #[update]
+    pub async fn deposit(ctx: &mut WorkflowContext<Self>, amount: i64) -> i64 {
+        ctx.timer(std::time::Duration::from_secs(2)).await;
+        ctx.state_mut(|s| s.value += amount);
+        amount
+    }
+
     #[update]
     pub fn set(&mut self, _ctx: &mut SyncWorkflowContext<Self>, value: i64) -> i64 {
         self.value = value;
@@ -70,6 +90,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.get(3).is_none() {
         let options = WorkerOptions::new(queue)
             .register_workflow::<Counter>()?
+            .register_workflow::<shop::Quote>()?
+            .register_workflow::<shop::Review>()?
+            .register_workflow::<shop::Checkout>()?
+            .register_activities(shop::Catalog)
             .build();
         Worker::new(&runtime, client, options)?.run().await?;
         return Ok(());

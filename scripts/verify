@@ -6,6 +6,7 @@ blood check
 blood lint sdk/*.blood examples/*/*.blood packages/*/*.blood
 blood test
 scripts/verify-properties
+python3 tests/test_history.py
 scripts/verify-generation
 blood build example.main -o bin/demo
 scripts/compiler-checks "$PWD/bin/changed-worker"

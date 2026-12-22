@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+futures = "0.3"
 temporalio-sdk = "=1.4.0"
 temporalio-client = "=1.4.0"
 temporalio-common = "=1.4.0"

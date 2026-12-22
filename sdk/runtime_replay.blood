@@ -76,6 +76,7 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
                 text_field(bytes_field(a, 2)?, 1)? == text_field(bytes_field(b, 2)?, 1)? &&
                 text_field(bytes_field(a, 4)?, 1)? == text_field(bytes_field(b, 4)?, 1)? &&
                 std.bytes.eq(bytes_field(a, 6)?, bytes_field(b, 6)?) &&
+                same_encoded_fields(bytes_field(a, 5)?, bytes_field(b, 5)?)? &&
                 same_activity_timeouts(a, b, run)? &&
                 same_policy(bytes_field(a, 12)?, bytes_field(b, 11)?)?
         }
@@ -88,6 +89,9 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
                 same_duration(a, b, 6)? && same_duration(a, b, 7)? && same_duration(a, b, 8)? &&
                 number_field(a, 9)? == number_field(b, 9)? &&
                 same_policy(bytes_field(a, 13)?, bytes_field(b, 12)?)? &&
+                same_encoded_fields(bytes_field(a, 15)?, bytes_field(b, 14)?)? &&
+                same_encoded_fields(bytes_field(a, 16)?, bytes_field(b, 15)?)? &&
+                same_encoded_fields(bytes_field(a, 17)?, bytes_field(b, 16)?)? &&
                 text_field(a, 14)? == text_field(b, 13)?
         }
         .SignalExternal => {
@@ -230,4 +234,9 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, kind: u64,
         }
         other => fail grpc.Status.unimplemented("unsupported workflow event $other")
     }
+}
+
+priv fn same_encoded_fields(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
+    if std.bytes.eq(saved, wanted) { return true }
+    same_fields(PayloadFields.decode(saved)?, PayloadFields.decode(wanted)?)?
 }
