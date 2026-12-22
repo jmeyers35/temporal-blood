@@ -1,5 +1,6 @@
 namespace shop
 
+@derive(Copy)
 pub struct Quote {}
 
 pub fn Quote.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
@@ -8,6 +9,7 @@ pub fn Quote.run(mut wf: temporal.Context, item: str) -> str fails { temporal.Wo
     "$item costs $price"
 }
 
+@derive(Copy)
 pub struct Counter {
     value: i64 = 0
     done: bool = false
@@ -33,18 +35,20 @@ pub fn Counter.update_set(mut counter: Counter, amount: i64) -> i64 {
     counter.value
 }
 
+@derive(Copy)
 pub struct Review {}
 
 pub fn Review.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
-    wf.sleep(1)?
+    wf.sleep(if item == "manual" { 30 } else { 1 })?
     "approved $item"
 }
 
+@derive(Copy)
 pub struct Checkout {}
 
 pub fn Checkout.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     let review = Review.start_child(mut wf, item, "${wf.id()}-review")?
-    let deadline = wf.timer(30)?
+    let deadline = wf.timer(3)?
     if wf.race(review, deadline)? is .First {
         wf.cancel(deadline)?
         return wf.wait(review)?

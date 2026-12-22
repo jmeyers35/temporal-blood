@@ -41,6 +41,7 @@ priv fn Counter.route(mut state: Counter, m: temporal.WorkflowMessage, validate:
         if validate { Counter.validate_set(state, input)? }
         return temporal.Answer.json(Counter.update_set(mut state, input))
     }
+    if m.kind is .Signal { return temporal.Answer.json(false) }
     fail temporal.Failure { message: "unknown message ${m.name}" }
 }
 
@@ -117,4 +118,11 @@ pub fn Workflows.activities(mut _client: temporal.Client, task: temporal.Activit
     } catch {
         temporal.Failure { message } => .Failed(temporal.ActivityFailure { message, non_retryable: true })
     }
+}
+
+pub fn Workflows.serve(options: temporal.WorkerOptions, stop: std.tasks.CancelSource,
+    observe: (temporal.WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, Catalog } fails { temporal.Failure } {
+    let worker = temporal.register(Workflows {})
+    worker.run(options, stop, Workflows.activities, observe)?
 }

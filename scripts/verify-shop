@@ -23,8 +23,8 @@ workflow() {
     temporal workflow "$@" --address "127.0.0.1:$port" --workflow-id "$queue-$kind" --command-timeout 12s -o json
 }
 begin() {
-    kind=$1
-    workflow start --type "$kind" --task-queue "$queue" --input "$2" --execution-timeout 60s >/dev/null
+    kind=${3:-$1}
+    workflow start --type "$1" --task-queue "$queue" --input "$2" --execution-timeout 60s >/dev/null
 }
 save() {
     bin/shop capture "$port" "$queue-$kind" >"bin/$kind.history"
@@ -37,6 +37,8 @@ if rejection=$(workflow update execute --name set --input=-1 2>&1); then exit 1;
 grep -Fq 'the counter cannot be negative' <<<"$rejection"
 stop
 start 10
+workflow query --type count | jq -e '.queryResult == [11]' >/dev/null
+workflow signal --name future_signal --input 1 >/dev/null
 workflow query --type count | jq -e '.queryResult == [11]' >/dev/null
 workflow signal --name add --input 89 >/dev/null
 workflow result | jq -e '.status == "COMPLETED" and .result == 100' >/dev/null
@@ -60,6 +62,10 @@ workflow result | jq -e '.status == "COMPLETED" and .result == "approved tea"' >
 workflow show | jq -e '[.events[].eventType | select(test("CHILD_WORKFLOW_EXECUTION_COMPLETED|TIMER_CANCELED"))] ==
     ["EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED","EVENT_TYPE_TIMER_CANCELED"]' >/dev/null
 save
+begin Checkout '"manual"' Timeout
+workflow result | jq -e '.status == "COMPLETED" and .result == "expired"' >/dev/null
+workflow show | jq -e 'any(.events[]; .eventType == "EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED")' >/dev/null
+save
 stop
-for kind in Counter Quote Checkout; do bin/shop replay "bin/$kind.history"; done
-echo 'PASS  child race, cancellation and offline replay of all three recorded runs'
+for kind in Counter Quote Checkout Timeout; do bin/shop replay "bin/$kind.history"; done
+echo 'PASS  both child race outcomes, cancellation and offline replay of four recorded runs'

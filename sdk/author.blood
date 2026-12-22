@@ -3,6 +3,7 @@ namespace temporal
 /// The deterministic capabilities available to workflow code.
 pub struct Context {
     priv workflow: Workflow
+    priv blocked: Option<Cause> = .None
 }
 
 pub struct WorkflowError {
@@ -27,21 +28,28 @@ priv fn status_error(move status: grpc.Status) -> WorkflowError {
     WorkflowError { cause: .Status(status) }
 }
 
-priv fn waiting(move pending: Vec<u8>) -> WorkflowError {
-    WorkflowError { cause: .Waiting(Suspended { pending }) }
+// A catch-all in application code must never turn suspension or an SDK error into success.
+priv fn block(mut ctx: Context, move cause: Cause) -> WorkflowError {
+    if ctx.blocked.is_none() { ctx.blocked = .Some(cause.clone()) }
+    WorkflowError { cause }
+}
+
+priv fn active(ctx: Context) fails { WorkflowError } {
+    if ctx.blocked is .Some(cause) { fail WorkflowError { cause: cause.clone() } }
 }
 
 pub fn Context.id(ctx: Context) -> str { ctx.workflow.info.workflow_id.clone() }
 pub fn Context.now(ctx: Context) -> WorkflowTime { ctx.workflow.now() }
 pub fn Context.random_u64(mut ctx: Context) -> u64 { ctx.workflow.random_u64() }
 
-pub fn Context.wait_until(_ctx: Context, ready: bool) fails { WorkflowError } {
-    if !ready { fail waiting([]) }
+pub fn Context.wait_until(mut ctx: Context, ready: bool) fails { WorkflowError } {
+    if !ready { fail block(mut ctx, .Waiting(Suspended { pending: [] })) }
 }
 
 pub fn Context.timer(mut ctx: Context, seconds: u64) -> Handle<bool> fails { WorkflowError } {
+    active(ctx)?
     ctx.workflow.timer(seconds) catch {
-        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
@@ -51,47 +59,54 @@ pub fn Context.sleep(mut ctx: Context, seconds: u64) fails { WorkflowError } {
 }
 
 pub fn Context.wait<T: std.Json>(mut ctx: Context, handle: Handle<T>) -> T fails { WorkflowError } {
+    active(ctx)?
     ctx.workflow.wait(handle) catch {
-        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
-        Suspended { pending } => fail waiting(pending)
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+        Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
         Failure { message } => fail WorkflowError.application(message)
     }
 }
 
 pub fn Context.cancel<T>(mut ctx: Context, handle: Handle<T>) fails { WorkflowError } {
+    active(ctx)?
     ctx.workflow.cancel(handle) catch {
-        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
 pub fn Context.race<A, B>(mut ctx: Context, a: Handle<A>, b: Handle<B>) -> Winner fails { WorkflowError } {
-    ctx.workflow.race(a, b) catch { Suspended { pending } => fail waiting(pending) }
+    active(ctx)?
+    ctx.workflow.race(a, b) catch { Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending })) }
 }
 
 pub fn Context.start_activity<I: std.Json, O: std.Json>(mut ctx: Context, name: str, input: I, options: ActivityOptions)
     -> Handle<O> fails { WorkflowError } {
+    active(ctx)?
     ctx.workflow.start_activity<I, O>(name, input, options) catch {
-        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
 pub fn Context.start_child<I: std.Json, O: std.Json>(mut ctx: Context, name: str, input: I, options: ChildWorkflowOptions)
     -> Handle<O> fails { WorkflowError } {
+    active(ctx)?
     ctx.workflow.start_child<I, O>(name, input, options) catch {
-        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
 pub fn Context.patched(mut ctx: Context, id: str) -> bool fails { WorkflowError } {
+    active(ctx)?
     ctx.workflow.patched(id) catch {
-        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.continue_as_new<T: std.Json>(ctx: Context, input: T, options: ContinueAsNewOptions)
+pub fn Context.continue_as_new<T: std.Json>(mut ctx: Context, input: T, options: ContinueAsNewOptions)
     fails { WorkflowError } {
+    active(ctx)?
     ctx.workflow.continue_as_new(input, options) catch {
-        Suspended { pending } => fail waiting(pending)
-        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+        Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }

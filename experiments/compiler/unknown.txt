@@ -1,0 +1,22 @@
+namespace probe
+
+@deriver(inspect)
+pub trait Workflow {
+    fn info() -> str
+}
+
+pub fn inspect(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let names: str = ""
+    for d in s.defs { names.push("[${d.path}/${d.name}]") }
+    let b = std.meta.builder(s)
+    let body = quote { $names }
+    std.meta.emit_one(b, "info", .Default, body)
+}
+
+@workflow
+pub struct Counter { pub value: u64 }
+pub fn Counter.run(c: Counter) -> u64 { c.value }
+
+pub fn main() {
+    dbg(Counter.info())
+}

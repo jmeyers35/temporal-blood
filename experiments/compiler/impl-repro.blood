@@ -1,0 +1,16 @@
+namespace temporal
+
+@derive(Copy)
+priv struct InlineDemo {}
+
+impl WorkflowHandler<i64> for InlineDemo {
+    fn run(_h: InlineDemo, mut wf: Workflow) -> i64 fails { grpc.Status, Suspended, Failure } {
+        invoke(mut wf, client_fun)?
+    }
+}
+
+test "fallible callback inside trait impl" {
+    let wf = Workflow { name: "Checkout", queue: "batch", input: payloads("item") }
+    let commands = decide<i64, InlineDemo>(mut wf, InlineDemo {})?
+    assert commands.len() == 1
+}

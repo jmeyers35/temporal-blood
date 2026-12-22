@@ -1,0 +1,38 @@
+namespace example
+
+priv const COST: temporal.Action<str, i64> = temporal.Action { name: "Cost" }
+priv const PURCHASE: temporal.Flow<str, i64> = temporal.Flow { name: "Purchase" }
+
+priv fn cost(sku: str) -> i64 needs { std.sys.Env } {
+    let currency = std.sys.Env.var("CURRENCY") ?? "USD"
+    currency.len().to_i64() + sku.len().to_i64()
+}
+
+priv fn purchase(mut wf: temporal.Workflow, sku: str) -> i64 fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    let price = wf.call(COST, sku, 8)?
+    wf.sleep(30)?
+    price
+}
+
+priv fn purchase_routes(mut wf: temporal.Workflow) -> std.json.Value fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    let jobs = temporal.Jobs {}
+    jobs.workflow(mut wf, PURCHASE, purchase)?
+    let .Some(out) = jobs.result else { fail temporal.Failure { message: "unknown workflow" } }
+    out
+}
+
+@derive(Copy)
+priv struct PurchaseWorker {}
+
+impl temporal.WorkflowHandler<std.json.Value> for PurchaseWorker {
+    fn run(_w: PurchaseWorker, mut wf: temporal.Workflow) -> std.json.Value fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        purchase_routes(mut wf)?
+    }
+}
+
+test "the activity runs with a system service outside the workflow package" {
+    provide { std.sys.Host } {
+        let _ = COST.execute("Cost", temporal.payloads("item"), cost)?
+        assert (try COST.execute("Other", temporal.payloads("item"), cost)).is_err()
+    }
+}

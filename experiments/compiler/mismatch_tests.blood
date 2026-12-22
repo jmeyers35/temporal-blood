@@ -1,0 +1,25 @@
+namespace temporal
+
+priv fn wrong(sku: str) -> str { sku.clone() }
+
+test "wrong return" {
+    let _ = QUOTE.execute("Quote", payloads("item"), wrong)?
+}
+
+test "wrong input" {
+    let wf = Workflow { name: "Checkout", queue: "batch", input: payloads("item") }
+    let _ = wf.call(QUOTE, true, 8)?
+}
+
+test "wrong workflow" {
+    let jobs = Jobs {}
+    let wf = Workflow { name: "Checkout", queue: "batch", input: payloads("item") }
+    jobs.workflow(mut wf, CHECKOUT, supervise)?
+}
+
+test "correct input" {
+    let wf = Workflow { name: "Checkout", queue: "batch", input: payloads("item") }
+    let out: Option<i64> = try wf.call(QUOTE, "item", 8)
+    assert out.is_none()
+    assert wf.commands.len() == 1
+}

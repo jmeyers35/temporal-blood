@@ -30,6 +30,7 @@ pub fn output<T: std.Json>(value: T) -> std.json.Value fails { Failure } {
     }
 }
 
+@derive(Copy)
 pub struct Registered<R> {
     pub registry: R
 }
@@ -41,13 +42,23 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
         let empty = Workflow { name: "", queue: "", input: [] }
         let ctx = Context { workflow: std.mem.replace(mut wf, empty) }
         defer { wf = move ctx.workflow }
-        h.registry.execute(mut ctx) catch {
-            WorkflowError { cause } => match cause {
-                .Application(error) => fail error
-                .Waiting(pause) => fail pause
-                .Status(status) => fail status
+        let outcome: Result<std.json.Value, Cause> = try {
+            .Ok(h.registry.execute(mut ctx)?)
+        } catch {
+            WorkflowError { cause } => .Err(cause)
+            Failure { message } => .Err(.Application(Failure { message }))
+        }
+        let cause = match ctx.blocked {
+            .Some(reason) => reason.clone()
+            .None => match outcome {
+                .Ok(value) => return value
+                .Err(reason) => reason
             }
-            _ => ?
+        }
+        match cause {
+            .Application(error) => fail error
+            .Waiting(pause) => fail pause
+            .Status(status) => fail status
         }
     }
 }

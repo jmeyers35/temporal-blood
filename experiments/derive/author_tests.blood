@@ -1,0 +1,179 @@
+namespace temporal
+
+@derive(Copy)
+priv struct Quote {}
+priv fn new_quote() -> Quote { Quote {} }
+
+@derive(RunWorkflow)
+priv fn Quote.price(_s: Quote, mut wf: Workflow, item: str) -> str fails { grpc.Status, Suspended, Failure } {
+    let result = wf.activity<str, str>("Price", item, 8)?
+    wf.sleep(2)?
+    result
+}
+
+priv fn started<I: std.Json>(input: I) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.message(6, payloads(input))
+    runtime_event(1, 1, 6, w.view_of())
+}
+
+test "derive quote" {
+    let def: Flow<Quote, str> = Flow { methods: Methods { initial: new_quote, all: [] }, call: RunWorkflow_for_price }
+    let events: Vec<Vec<u8>> = [started("item")]
+    let wf = replay("Quote", "batch", events)?
+    let first = decide<str, Flow<Quote, str>>(mut wf, def)?
+    assert first.len() == 1
+    assert number_field(first[0], 1)? == 1
+    events.push(recorded_activity(5, "Price", "activity-0"))
+    events.push(recorded_result(8, 5, "25"))
+    let delayed = replay("Quote", "batch", events)?
+    let timer = decide<str, Flow<Quote, str>>(mut delayed, def)?
+    assert timer.len() == 1
+    assert number_field(timer[0], 1)? == 3
+    events.push(runtime_event(9, 17, 20, bytes_field(timer[0], 3)?))
+    events.push(fire_timer(9))
+    let done = replay("Quote", "batch", events)?
+    let output = decide<str, Flow<Quote, str>>(mut done, def)?
+    assert output.len() == 1
+    assert closed<str>(output[0])? == "25"
+}
+
+
+
+@derive(Copy)
+priv struct Counter { value: i64 = 0 }
+
+@derive(RunWorkflow)
+priv fn Counter.count(c: Counter, mut _wf: Workflow, target: i64) -> i64 fails { Suspended } {
+    wait_condition(c.value >= target)?
+    c.value
+}
+
+@derive(OnSignal)
+priv fn Counter.increment(mut c: Counter, move amount: i64) { c.value += amount }
+
+@derive(OnQuery)
+priv fn Counter.current(c: Counter) -> i64 { c.value }
+
+@derive(OnUpdate)
+priv fn Counter.set_counter(mut c: Counter, move value: i64) -> Result<i64, str> {
+    if value < 0 { return .Err("negative value") }
+    let old = c.value
+    c.value = value
+    .Ok(old)
+}
+
+priv fn zero() -> Counter { Counter {} }
+
+priv fn counter_methods() -> Methods<Counter> {
+    Methods {
+        initial: zero
+        all: [OnSignal_for_increment, OnQuery_for_current, OnUpdate_for_set_counter]
+    }
+}
+
+
+
+test "derive counter" {
+    let signals = proto.Writer.new()
+    signals.string(1, "increment")
+    signals.message(2, payloads(3i64))
+    let events: Vec<Vec<u8>> = [started(10i64), runtime_event(3, 26, 26, signals.view_of())]
+    let wf = replay("Counter", "batch", events)?
+    let def: Flow<Counter, i64> = Flow { methods: counter_methods(), call: RunWorkflow_for_count }
+    let handler = counter_methods()
+    let query = WorkflowMessage { kind: .Query, name: "current", args: [] }
+    let result = handler.handle(wf, query)?
+    assert decode_payloads<i64>(result.data)? == 3
+    assert decide<i64, Flow<Counter, i64>>(mut wf, def)?.is_empty()
+    let rejected = WorkflowMessage { kind: .Update, name: "set_counter", args: payloads(-1i64) }
+    assert handle_message(handler, wf, rejected) is .Err("negative value")
+    assert decode_payloads<i64>(handler.handle(wf, query)?.data)? == 3
+    let accepted = WorkflowMessage { kind: .Update, name: "set_counter", args: payloads(10i64) }
+    assert decode_payloads<i64>(handler.handle(wf, accepted)?.data)? == 3
+    let input = proto.Writer.new()
+    input.string(2, "set_counter")
+    input.message(3, accepted.args)
+    let request = proto.Writer.new()
+    request.message(1, named("set-id"))
+    request.message(2, input.view_of())
+    let update = proto.Writer.new()
+    update.message(4, request.view_of())
+    events.push(runtime_event(8, 41, 46, update.view_of()))
+    let resumed = replay("Counter", "batch", events)?
+    assert decode_payloads<i64>(handler.handle(resumed, query)?.data)? == 10
+    let output = decide<i64, Flow<Counter, i64>>(mut resumed, def)?
+    assert output.len() == 1
+    assert closed<i64>(output[0])? == 10
+}
+
+@derive(Copy)
+priv struct Deadline {}
+
+@derive(RunWorkflow)
+priv fn Deadline.review(_s: Deadline, mut wf: Workflow, item: str) -> str fails { grpc.Status, Suspended, Failure } {
+    let child = wf.start_child<str, str>("Review", item, ChildWorkflowOptions { workflow_id: "child" })?
+    let timer = wf.timer(2)?
+    match wf.race(child, timer)? {
+        .First => {
+            wf.cancel(timer)?
+            wf.wait(child)?
+        }
+        .Second => {
+            wf.cancel(child)?
+            "timeout"
+        }
+    }
+}
+
+
+
+priv fn fire_timer(id: u64) -> Vec<u8> {
+    let fired = proto.Writer.new()
+    fired.string(1, "timer-1")
+    fired.uint64(2, id)
+    runtime_event(12, 18, 21, fired.view_of())
+}
+
+priv fn closed<T: std.Json>(cmd: [u8]) -> T fails { grpc.Status } {
+    decode_payloads<T>(bytes_field(bytes_field(cmd, 4)?, 1)?)?
+}
+
+priv fn new_deadline() -> Deadline { Deadline {} }
+
+test "derive deadline" {
+    let def: Flow<Deadline, str> = Flow { methods: Methods { initial: new_deadline, all: [] }, call: RunWorkflow_for_review }
+    let events: Vec<Vec<u8>> = [started("item")]
+    let initial = replay("Deadline", "batch", events)?
+    let first = decide<str, Flow<Deadline, str>>(mut initial, def)?
+    assert first.len() == 2
+    assert number_field(first[0], 1)? == 11
+    assert number_field(first[1], 1)? == 3
+    events.push(runtime_event(5, 29, 34, bytes_field(first[0], 12)?))
+    events.push(runtime_event(6, 17, 20, bytes_field(first[1], 3)?))
+    let execution = proto.Writer.new()
+    execution.string(1, "child")
+    execution.string(2, "run")
+    let launched = proto.Writer.new()
+    launched.uint64(2, 5)
+    launched.message(3, execution.view_of())
+    events.push(runtime_event(8, 31, 36, launched.view_of()))
+    let late = events.clone()
+    late.push(fire_timer(6))
+    let timeout = replay("Deadline", "batch", late)?
+    let cancel_child = decide<str, Flow<Deadline, str>>(mut timeout, def)?
+    assert cancel_child.len() == 2
+    assert number_field(cancel_child[0], 1)? == 8
+    assert text_field(bytes_field(cancel_child[0], 9)?, 3)? == "run"
+    assert closed<str>(cancel_child[1])? == "timeout"
+    let child = proto.Writer.new()
+    child.message(1, payloads("ok"))
+    child.uint64(5, 5)
+    events.push(runtime_event(10, 32, 37, child.view_of()))
+    let success = replay("Deadline", "batch", events)?
+    let cancel_timer = decide<str, Flow<Deadline, str>>(mut success, def)?
+    assert cancel_timer.len() == 2
+    assert number_field(cancel_timer[0], 1)? == 6
+    assert text_field(bytes_field(cancel_timer[0], 7)?, 1)? == "timer-1"
+    assert closed<str>(cancel_timer[1])? == "ok"
+}

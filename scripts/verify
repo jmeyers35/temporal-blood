@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p bin
 blood check
-blood lint sdk/*.blood example/*.blood
+blood lint sdk/*.blood example/*.blood examples/*/*.blood packages/*/*.blood
 blood test
 blood build example.main -o bin/demo
 scripts/compiler-checks "$PWD/bin/changed-worker"
@@ -11,7 +11,9 @@ scripts/compiler-checks "$PWD/bin/changed-worker"
 port=${TEMPORAL_TEST_PORT:-18233}
 address=127.0.0.1:$port
 log=$(mktemp)
-temporal server start-dev --headless --ip 127.0.0.1 --port "$port" >"$log" 2>&1 &
+temporal server start-dev --headless --ip 127.0.0.1 --port "$port" \
+    --dynamic-config-value history.enableChasm=true \
+    --dynamic-config-value activity.enableStandalone=true >"$log" 2>&1 &
 server=$!
 cleanup() {
     kill "$server" 2>/dev/null || true
@@ -102,3 +104,15 @@ expect worked workflow cli
 temporal workflow result --address "$address" --workflow-id cli -o json |
     jq -e '.status == "COMPLETED" and .result == "approved deploy"' >/dev/null
 echo 'PASS  official CLI starts, signals and decodes the Blood workflow'
+
+temporal operator search-attribute create --address "$address" --name BloodAuditTenant --type Keyword
+scripts/verify-shop "$port"
+scripts/verify-messages "$port"
+COUNTER_BIN=bin/counter scripts/verify-client "$port"
+scripts/verify-context "$port"
+scripts/verify-activity "$port"
+scripts/verify-runtime "$port"
+scripts/verify-worker "$port"
+scripts/verify-schedule "$port"
+scripts/verify-nexus "$port"
+if [[ ${RUST_INTEROP:-0} == 1 ]]; then scripts/verify-rust "$port"; fi

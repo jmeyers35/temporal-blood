@@ -1,0 +1,154 @@
+namespace temporal
+
+pub enum Step<T> {
+    Done { value: T }
+    Wait { pending: Vec<u8> }
+    Failed { message: str }
+    Bad { status: grpc.Status }
+}
+
+pub struct Flow<S, T> {
+    pub methods: Methods<S>
+    pub call: fn(move S, mut Workflow) -> Step<T>
+}
+
+impl<S: Clone, T: std.Json> WorkflowHandler<T> for Flow<S, T> {
+    fn run(h: Flow<S, T>, mut wf: Workflow) -> T fails { grpc.Status, Suspended, Failure } {
+        let state = h.methods.restore(wf)?
+        let call = h.call
+        match call(move state, mut wf) {
+            .Done(value) => decode_payloads<T>(payloads(value))?
+            .Wait(pending) => fail Suspended { pending: pending.clone() }
+            .Failed(message) => fail Failure { message: message.clone() }
+            .Bad(status) => fail status.clone()
+        }
+    }
+}
+
+@deriver(derive_run, uses: [Workflow.input, Step, Suspended, Failure])
+pub trait RunWorkflow { fn name() -> str }
+
+priv fn step_case(mut b: std.meta.Builder, kind: std.meta.Def, ty: std.meta.Ty, variant: str, field: str, value: std.meta.Expr) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .EnumInit { ty: kind, type_args: [ty], variant: variant.clone(), fields: [std.meta.FieldInit { name: field.clone(), value }] })
+}
+
+pub fn derive_run(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let .Fn { sig, .. } = std.meta.def_info(s, s.target).shape else { return .Refuse { field: "", reason: "expected run method" } }
+    let b = std.meta.builder(s)
+    let state = std.meta.param(mut b, 0)
+    let wf = std.meta.param(mut b, 1)
+    let ty = sig.params[2].ty
+    let target = s.target
+    let input = s.uses[0]
+    let result = quote { let x: $(ty) = $(input)::<$(ty)>($wf)?; $(target)($state, mut $wf, x)? }
+    let kind = s.uses[1]
+    let ret = sig.return_type
+    let done = step_case(mut b, kind, ret, "Done", "value", result)
+    let arms: Vec<std.meta.MatchArm> = []
+    for err in sig.fails {
+        if err.id == s.uses[2].id || err.id == s.uses[3].id {
+            let paused = err.id == s.uses[2].id
+            let name = if paused { "pending" } else { "message" }
+            let binding = std.meta.bind_pat(mut b, "reason")
+            let pat = std.meta.push_pat(mut b, .Struct { ty: err, fields: [std.meta.PatField { name: name.clone(), pat: binding }] })
+            let payload = std.meta.local(mut b, "reason")
+            let arm = step_case(mut b, kind, ret, if paused { "Wait" } else { "Failed" }, name, payload)
+            arms.push(std.meta.arm(mut b, pat, arm))
+        }
+    }
+    let other = std.meta.bind_pat(mut b, "status")
+    let status = std.meta.local(mut b, "status")
+    let bad = step_case(mut b, kind, ret, "Bad", "status", status)
+    arms.push(std.meta.arm(mut b, other, bad))
+    let body = std.meta.push_expr(mut b, .Try { body: done, arms, pass_on: false })
+    let wrapped = std.meta.push_ty(mut b, .Named { def: kind, args: [ret] })
+    let params = sig.params.slice(0, 2)
+    params[0].convention = .Move
+    std.meta.define(b, params, wrapped, body)
+}
+
+@deriver(derive_event, uses: [WorkflowMessage, Reply, forward_signal])
+pub trait OnSignal { fn name() -> str }
+@deriver(derive_event, uses: [WorkflowMessage, Reply, forward_query])
+pub trait OnQuery { fn name() -> str }
+@deriver(derive_event, uses: [WorkflowMessage, Reply, forward_update])
+pub trait OnUpdate { fn name() -> str }
+
+pub enum Reply {
+    Skip
+    Accepted { answer: Answer }
+    Rejected { message: str }
+}
+
+pub fn forward_signal<S, I: std.Json>(mut state: S, move m: WorkflowMessage, name: str, f: fn(mut S, move I) -> ()) -> Reply {
+    if m.kind != .Signal || m.name != name { return .Skip }
+    let input = m.input<I>() catch { grpc.Status { message, .. } => return .Rejected(message) }
+    f(mut state, move input)
+    .Accepted(Answer.json(true))
+}
+
+pub fn forward_query<S, O: std.Json>(mut state: S, move m: WorkflowMessage, name: str, f: fn(S) -> O) -> Reply {
+    if m.kind != .Query || m.name != name { return .Skip }
+    .Accepted(Answer.json(f(state)))
+}
+
+pub fn forward_update<S, I: std.Json, O: std.Json>(mut state: S, move m: WorkflowMessage, name: str, f: fn(mut S, move I) -> Result<O, str>) -> Reply {
+    if m.kind != .Update || m.name != name { return .Skip }
+    let input = m.input<I>() catch { grpc.Status { message, .. } => return .Rejected(message) }
+    match f(mut state, move input) {
+        .Ok(value) => .Accepted(Answer.json(value))
+        .Err(message) => .Rejected(message)
+    }
+}
+
+pub fn derive_event(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let .Fn { sig, .. } = info.shape else { return .Refuse { field: "", reason: "expected a method" } }
+    let b = std.meta.builder(s)
+    let state = std.meta.param(mut b, 0)
+    let msg = std.meta.param(mut b, 1)
+    let name = info.name
+    let forward = s.uses[2]
+    let target = std.meta.push_expr(mut b, .Def { target: s.target })
+    let body = quote { $(forward)(mut $state, move $msg, $name, $target) }
+    let params: Vec<std.meta.ParamSig> = [
+        std.meta.ParamSig { name: "state", ty: sig.params[0].ty, convention: .Inout, attrs: [], refined: .None }
+        std.meta.ParamSig { name: "msg", ty: std.meta.named_ty(mut b, s.uses[0]), convention: .Move, attrs: [], refined: .None }
+    ]
+    let ret = std.meta.named_ty(mut b, s.uses[1])
+    std.meta.define(b, params, ret, body)
+}
+
+pub struct Methods<S> {
+    pub initial: fn() -> S
+    pub all: Vec<fn(mut S, move WorkflowMessage) -> Reply>
+}
+
+pub fn Methods.dispatch<S>(h: Methods<S>, mut state: S, move m: WorkflowMessage) -> Answer fails { Failure } {
+    for route in h.all {
+        match route(mut state, m.clone()) {
+            .Skip => ()
+            .Rejected(message) => fail Failure { message: message.clone() }
+            .Accepted(answer) => return answer.clone()
+        }
+    }
+    fail Failure { message: "no handler for ${m.name}" }
+}
+
+pub fn Methods.restore<S: Clone>(h: Methods<S>, wf: Workflow) -> S fails { Failure } {
+    let init = h.initial
+    let state = init()
+    for i in 0..wf.inbox.len() { let _ = h.dispatch(mut state, wf.inbox[i].clone())? }
+    state.clone()
+}
+
+impl<S: Clone> MessageHandler for Methods<S> {
+    fn handle(h: Methods<S>, wf: Workflow, m: WorkflowMessage) -> Answer fails { grpc.Status, Failure } {
+        let state = h.restore(wf)?
+        h.dispatch(mut state, m.clone())?
+    }
+}
+
+pub fn wait_condition(ready: bool) fails { Suspended } {
+    if !ready { fail Suspended { pending: [] } }
+}

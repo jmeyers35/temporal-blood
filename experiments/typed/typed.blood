@@ -1,0 +1,84 @@
+namespace temporal
+
+pub struct Action<I, O> {
+    pub name: str
+}
+
+pub fn Workflow.call<I: std.Json, O: std.Json>(mut wf: Workflow, action: Action<I, O>, input: I, timeout: u64) -> O
+    fails { grpc.Status, Suspended, Failure } {
+    wf.activity<I, O>(action.name, input, timeout)?
+}
+
+pub fn Action.execute<I: std.Json, O: std.Json>(action: Action<I, O>, name: str, args: [u8], handler: I -> O fails E)
+    -> Answer fails { grpc.Status, E } {
+    if name != action.name { fail grpc.Status.invalid_argument("unknown activity") }
+    Answer.json(handler(decode_payloads<I>(args)?)?)
+}
+
+pub struct Flow<I, O> { pub name: str }
+
+pub fn Workflow.child<I: std.Json, O: std.Json>(mut wf: Workflow, flow: Flow<I, O>, arg: I, id: str)
+    -> Handle<O> fails { grpc.Status } {
+    wf.start_child<I, O>(flow.name, arg, ChildWorkflowOptions { workflow_id: id.clone() })?
+}
+
+pub struct Jobs { pub result: Option<std.json.Value> = .None }
+
+pub fn Jobs.workflow<I: std.Json, O: std.Json>(mut r: Jobs, mut wf: Workflow, flow: Flow<I, O>,
+    handler: (mut Workflow, I) -> O fails E) fails { grpc.Status, E } {
+    if wf.name != flow.name { return }
+    if r.result.is_some() { fail grpc.Status.invalid_argument("duplicate workflow") }
+    let input = wf.input<I>()?
+    let value = handler(mut wf, input)?
+    let output = std.json.Value.parse(std.json.encode(value)) catch {
+        std.json.Bad { .. } => fail grpc.Status.data_loss("invalid result")
+    }
+    r.result = .Some(output)
+}
+
+pub struct Handlers<S> {
+    state: S
+    event: WorkflowMessage
+    live: bool = false
+    reply: Option<Answer> = .None
+}
+
+pub fn Handlers.signal<S, T: std.Json>(mut h: Handlers<S>, name: str, apply: (mut S, move T) -> () from {}) fails { grpc.Status } {
+    if h.event.kind == .Signal && h.event.name == name { apply(mut h.state, h.event.input<T>()?) }
+}
+
+pub fn Handlers.query<S, O: std.Json>(mut h: Handlers<S>, name: str, get: S -> O) {
+    if h.event.kind == .Query && h.event.name == name { h.reply = .Some(Answer.json(get(h.state))) }
+}
+
+pub fn Handlers.update<S, T: std.Json, O: std.Json>(mut h: Handlers<S>, name: str,
+    validate: (S, T) -> () fails E, apply: (mut S, move T) -> O from {}) fails { grpc.Status, E } {
+    if h.event.kind != .Update || h.event.name != name { return }
+    let value = h.event.input<T>()?
+    if h.live { validate(h.state, value)? }
+    let previous = apply(mut h.state, move value)
+    if h.live { h.reply = .Some(Answer.json(previous)) }
+}
+
+pub fn Workflow.state<S>(wf: Workflow, move seed: S, f: (mut Handlers<S>) -> () fails E) -> S fails E {
+    for event in wf.inbox {
+        let h = Handlers { state: seed, event: event.clone() }
+        f(mut h)?
+        seed = h.state
+    }
+    seed
+}
+
+pub fn Workflow.answer<S>(wf: Workflow, request: WorkflowMessage, move seed: S, f: (mut Handlers<S>) -> () fails E)
+    -> Answer fails { Failure, E } {
+    let state = wf.state(move seed, f)?
+    let h = Handlers { state, event: request.clone(), live: true }
+    f(mut h)?
+    let .Some(answer) = h.reply else { fail Failure { message: "unknown request" } }
+    answer
+}
+
+pub fn wait_condition(predicate: () -> bool) fails { Suspended } {
+    if !predicate() { fail Suspended { pending: [] } }
+}
+

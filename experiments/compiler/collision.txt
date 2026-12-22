@@ -1,0 +1,30 @@
+namespace probe
+
+@deriver(inspect)
+pub trait Run {
+    fn info() -> str
+}
+
+pub fn inspect(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let target = s.target
+    let .Fn { sig, .. } = std.meta.def_info(s, target).shape else { return .Refuse { field:"",reason:"fn" } }
+    let c = std.meta.param(mut b, 0)
+    let body = quote { $(target)($c)? }
+    std.meta.define(b, sig.params, sig.return_type, body)
+}
+
+pub struct Counter { pub value: u64 }
+pub struct Bad {}
+@derive(Run)
+pub fn Counter.run(c: Counter) -> u64 fails { Bad } {
+    if c.value == 0 { fail Bad {} }
+    c.value
+}
+
+pub struct Other {}
+@derive(Run)
+pub fn Other.run(c: Other) -> u64 fails { Bad } { 42 }
+pub fn main() {
+    let _ = dbg(Run_for_run(Counter { value: 42 }) ?? 0)
+}

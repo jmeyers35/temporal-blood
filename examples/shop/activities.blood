@@ -10,6 +10,7 @@ pub layer Catalog.Fixed(move tea: str): Catalog {
     }
 }
 
+@derive(Copy)
 pub struct LookupPrice {}
 
 pub fn LookupPrice.activity(item: str) -> str needs { Catalog } fails { temporal.Failure } {
