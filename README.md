@@ -57,72 +57,63 @@ pub fn Counter.query_count(counter: Counter) -> i64 { counter.value }
 
 The SDK reconstructs state at the current point in history. Use `Counter.state(wf)?` for a snapshot and `Counter.wait_until` to wait for a change. Keep handlers deterministic. A validator can reject an update before it is recorded. Use [Checkout](pkg/sdk/examples/shop/workflows.blood) to see how to race a child against a deadline and cancel the loser.
 
-## What the compiler catches
+An update can also take `mut wf: temporal.Context` and wait for an activity or timer. Return a result and use `apply_*` to commit it to state. In the [deposit example](pkg/sdk/examples/shop/workflows.blood), a signal can change the balance while the update waits. The update reads the balance after the timer fires. Replay applies that result once, in history order. Define `on_cancel` for cleanup that can itself suspend.
 
-Blood tracks access to host services in function signatures. In the [low-level example](pkg/sdk-core/tests/fixtures/basic/quote.blood), the [workflow handler](pkg/sdk-core/tests/fixtures/basic/main.blood) has no host capabilities. The activity helper `lookup_price` declares `needs { std.sys.Env }`. That difference matters even when a refactor moves the read into a helper.
+## Find an example
 
-| Change to the quote example | What Blood checks |
+| Example | What to look for |
 | --- | --- |
-| Call `std.sys.Env.var("ITEM_PRICE")` inside `quote` | The compiler rejects the read because `quote` lacks `std.sys.Env`. |
-| Call `lookup_price(item)?` directly instead of scheduling the activity | The helper requires the same capability at its call site. Wrapping the read in a function preserves that requirement. |
-| Add `needs { std.sys.Env }` to `WorkflowHandler.run` | Blood rejects the extra requirement on the trait implementation. |
+| [Shop](pkg/sdk/examples/shop) | Typed activities, signals, validated updates, queries, cancellation, child races and offline replay |
+| [Workflow context](pkg/sdk/examples/workflow_context/workflows.blood) | Workflow time, seeded randomness, patch markers, headers, memo and search attributes |
+| [Activity heartbeats](pkg/sdk/examples/activity_heartbeating) | Automatic heartbeats, restoring a checkpoint and cooperative cancellation |
+| [Local activities](pkg/sdk/examples/local_activities) | Inline retries and long backoffs that survive worker restarts |
+| [Timers](pkg/sdk/examples/timer_examples) | Subsecond deadlines and generated child IDs |
+| [Worker tuning](pkg/sdk/examples/worker_tuning) | A bounded sticky cache, adaptive concurrency, Prometheus text and OpenTelemetry spans |
+| [Deployment routing](pkg/sdk/examples/deployment) | Stable and canary versions, traffic ramping and a pinned override |
+| [Eager start](pkg/sdk/examples/eager_start) | Scoped RPC settings, links and inline dispatch |
+| [Data converter](pkg/sdk/examples/data_converter) | Binary data, null, positional input, compression and external references |
+| [mTLS](pkg/sdk/examples/mtls) | Scoped client calls with OpenSSL 3 and a client identity |
+| [Schedules](pkg/sdk/examples/schedules) and [Nexus](pkg/sdk/examples/hello_nexus) | Calendar changes, typed operations and workflow-backed callbacks |
 
-In ordinary Go and Rust builds, [`os.Getenv`](https://pkg.go.dev/os#Getenv) and [`std::env::var`](https://doc.rust-lang.org/std/env/fn.var.html) are legal calls inside workflow code. Neither compiler requires the caller to declare environment access. Go offers [`workflowcheck`](https://github.com/temporalio/sdk-go/tree/main/contrib/tools/workflowcheck) as a separate static analyzer. The [Rust SDK](https://docs.rs/temporalio-sdk/1.4.0/temporalio_sdk/struct.WorkerOptions.html#structfield.detect_nondeterministic_futures) detects unexpected async wake-ups at runtime. A synchronous environment read produces no such wake-up.
+## Compare Blood with Rust
 
-Blood also checks ownership on the activity side. After `complete_activity(move task, offer)`, trying to fail the same task is a use-after-move error. Rust can enforce this too. Temporal can still redeliver an activity, so its external effects must be idempotent.
+The [history harness](pkg/sdk-core/tests/parity.py) uses the official [Rust SDK 1.4.0](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6). Install Python 3.9+, Cargo with Rust 2024 support, and protoc. From the workspace root, run all five scenarios or select a subset.
 
-Run [`pkg/sdk-core/tests/workflows_trybuild/check`](pkg/sdk-core/tests/workflows_trybuild/check) to reproduce the direct read, handler signature and ownership errors. [The activity test](pkg/sdk-core/tests/fixtures/basic/quote_tests.blood) supplies a private environment with `std.sys.Env.Test`. Replay tests still matter. Changing the activity timeout compiles, but [the live test](etc/verify) shows how it conflicts with recorded history.
+```sh
+python3 pkg/sdk-core/tests/parity.py
+python3 pkg/sdk-core/tests/parity.py counter deposit
+python3 pkg/sdk-core/tests/parity.py --port 7233 quote child timeout
+```
 
-## Run the examples
+By default the harness builds both workers, starts a disposable loopback server on port 19473, uses distinct queues and stops the processes it started. Pass `--port` to use a running local server. Raw histories, normalized traces, worker logs and client observations stay in `bin/parity/<run>/`.
 
-For the full suite, also install Bash, jq, uuidgen and Python 3.9 or newer. The tested environment was Apple Silicon with Temporal CLI 1.6.0 and Server 1.30.0.
+The comparator checks ordered application events, payloads, durations, causal references and terminal outcomes. Client assertions cover queries and rejected updates, which need not appear in history. It ignores successful workflow-task bookkeeping, worker identity and wall time, and maps generated identifiers by role. Use `--strict-markers` to include Blood's private update ownership markers. A task failure, truncated run or semantic difference fails the check. The first differing event and a unified diff show where to look.
+
+Compare existing CLI exports without starting a server, or replay a Blood history against the shop implementation.
+
+```sh
+python3 pkg/sdk-core/tests/parity.py --compare blood.json rust.json
+bin/shop replay blood.json
+```
+
+Equal normalized histories do not establish cross-language replay compatibility. Test recorded histories before moving a deployment.
+
+## Verify the SDK
 
 ```sh
 blood pkg fetch
 etc/verify
+BLOOD_NO_VERDICT_CACHE=1 FUZZ_CASES=1024 RUST_INTEROP=1 MTLS_TEST=1 etc/verify
 ```
 
-The script checks generation, compilation, properties and model proofs. It runs the examples against a temporary in-memory Temporal server on loopback port 18233 and stops it on exit. Set `TEMPORAL_TEST_PORT` to use a different port. Set `RUST_INTEROP=1` for the optional [Rust interoperability test](pkg/sdk-core/tests/integ_tests/rust). That test also requires Cargo and protoc. Set `FUZZ_CASES=1024` to increase the VM property test budget.
+The default suite requires Bash, Python 3.9+, jq, uuidgen, netcat and the Temporal CLI. It starts an in-memory server on port 18233. Override it with `TEMPORAL_TEST_PORT`. The optional mTLS test uses Node.js and OpenSSL 3, with Homebrew on macOS. The tested environment used Apple Silicon, Blood 0.0.19, Temporal CLI 1.6.0 and Server 1.30.0.
 
-If an older Apple linker refuses the `arm64e.x1` target in the macOS 27.3 SDK, select a compatible installed SDK. This worked on the test machine.
+- [Compiler checks](pkg/sdk-core/tests/workflows_trybuild/check) reject host reads and sleeps in workflows, direct catalog access, mutable queries, bad activity arguments and reuse of a consumed activity task.
+- [Blood verification](pkg/sdk-core/tests/integ_tests/properties.sh) exercises race safety, fair progress, update visibility, linearizability and fuzzing. The saved decoder witness is expected to pass against the repaired decoder.
+- [Live tests](pkg/sdk-core/tests/integ_tests) restart workers, replay saved histories and ensure changed decisions fail.
 
-```sh
-export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
-```
+## Package layout and scope
 
-## Replay a quote by hand
+The [workspace](workspace.blood) uses the Blood `pkg/` convention. [Client](pkg/client/src), [workflow](pkg/workflow/src), [SDK](pkg/sdk/src), [core](pkg/sdk-core/src), [common](pkg/common/src) and [protocol](pkg/protos/src) sources share the [temporal package](pkg/package.blood). The [generator](pkg/macros/src/temporal-gen) reads compiler signatures. Generic [ProtoJSON](pkg/protojson), [well-known types](pkg/wellknown) and [mTLS](pkg/grpcmtls) have separate manifests.
 
-After `etc/verify`, start a fresh server in a separate terminal.
-
-```sh
-temporal server start-dev --headless --ip 127.0.0.1 --port 7233
-```
-
-Each invocation below starts a new process. The example uses a fresh queue name as its workflow ID.
-
-```sh
-q=quote-$(date +%s)
-run=$(bin/demo 7233 start "$q" Quote tea)
-bin/demo 7233 workflow "$q"
-ITEM_PRICE=10 bin/demo 7233 activity "$q"
-bin/demo 7233 workflow "$q"
-ITEM_PRICE=99 bin/demo 7233 workflow "$q"
-bin/demo 7233 result "$q" "$run"
-```
-
-The result is `tea costs 10`. The activity recorded its price before the timer fired. The last worker reads the recorded quote. [The live test](etc/verify) also runs a worker with a different activity timeout. Temporal records a failed workflow task. The compatible worker resumes the same run.
-
-## Approve a change
-
-[Approval](pkg/sdk-core/tests/fixtures/basic/approval.blood) waits for a signal. The first worker exits while the workflow waits. A different worker handles the decision.
-
-```sh
-q=review-$(date +%s)
-run=$(bin/demo 7233 start "$q" Approval release)
-bin/demo 7233 workflow "$q"
-bin/demo 7233 signal "$q" "$run" yes
-bin/demo 7233 workflow "$q"
-bin/demo 7233 result "$q" "$run"
-```
-
-Expect `approved release`. To exercise the failure path, repeat with a fresh queue and send `no`. To cancel, replace the signal command with `bin/demo 7233 cancel "$q" "$run"`. Stop the dev server with Control-C when done.
+This is an experimental SDK. Blood checks declared effects and ownership. Replay is still required to catch changes in workflow decisions. The sticky cache stores histories and reconstructs state. Local work is sequential, and cancellation is cooperative. Generated results use JSON. The external storage example uses a loopback store. Scoped mTLS clients do not configure the worker pool. The suite covers selected Rust behavior and does not certify production or Temporal Cloud compatibility.
