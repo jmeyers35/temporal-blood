@@ -28,6 +28,7 @@ begin() {
 }
 save() {
     bin/shop capture "$port" "$queue-$kind" >"bin/$kind.history"
+    workflow show >"bin/$kind.history.json"
 }
 start 10
 begin Counter 5
@@ -142,3 +143,11 @@ echo 'PASS  later signal leaves earlier timer unchanged across a restart'
 stop
 for kind in Counter Quote Checkout Timeout LocalPrice Reminder; do bin/shop replay "bin/$kind.history"; done
 echo 'PASS  both child race outcomes, cancellation and offline replay of six recorded runs'
+for kind in Counter Deposit Order Quote Cleanup Checkout Timeout LocalPrice Reminder; do
+    bin/shop replay "bin/$kind.history.json"
+done
+jq '.events[-1].workflowExecutionCompletedEventAttributes.result.payloads[0].data = ("\"changed\"" | @base64)' \
+    bin/Quote.history.json >bin/changed.history.json
+if bin/shop replay bin/changed.history.json 2>bin/changed.error; then exit 1; fi
+grep -Fq 'workflow close decision changed' bin/changed.error
+echo 'PASS  replayed nine Temporal CLI histories offline and rejected a changed result'

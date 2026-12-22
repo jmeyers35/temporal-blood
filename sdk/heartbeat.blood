@@ -1,0 +1,88 @@
+namespace temporal
+
+/// An attempt-scoped context for remote activities. The SDK sends the latest
+/// checkpoint periodically and acknowledges server cancellation after return.
+pub linear struct ActivityContext {
+    priv task: Activity
+    priv checkpoint: std.sync.Shared<std.sync.Mutex<Vec<u8>>>
+    priv cancelled: std.tasks.CancelSource
+}
+
+pub fn ActivityContext.info(ctx: ActivityContext) -> view Activity { ctx.task }
+
+/// The checkpoint received when this attempt started.
+pub fn ActivityContext.heartbeat_details<T: std.Json>(ctx: ActivityContext) -> Option<T> fails { Failure } {
+    ctx.task.heartbeat_details<T>() catch { grpc.Status { message, .. } => fail Failure { message } }
+}
+
+/// Coalesce updates until the next automatic heartbeat.
+pub fn ActivityContext.record_heartbeat<T: std.Json>(ctx: ActivityContext, details: T) {
+    let data = payloads(details)
+    ctx.checkpoint.with_mutex { mut latest => latest = move data }
+}
+
+pub fn ActivityContext.is_cancelled(ctx: ActivityContext) -> bool { ctx.cancelled.is_cancelled() }
+
+pub fn ActivityContext.wait_cancelled(ctx: ActivityContext, timeout_ms: u64) -> bool needs { std.tasks.Tasks } {
+    ctx.cancelled.token().wait_timeout(std.num.min(timeout_ms, std.u64.MAX / 1_000_000) * 1_000_000)
+}
+
+priv fn heartbeat_interval_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0 { return 30_000 }
+    std.num.clamp(timeout_ms / 2, 1, 30_000)
+}
+
+priv fn close_activity_context(move ctx: ActivityContext) {
+    let ActivityContext { task: _, checkpoint, cancelled } = move ctx
+    cancelled.close()
+    checkpoint.release_mutex()
+}
+
+priv fn heartbeat_snapshot(checkpoint: std.sync.Shared<std.sync.Mutex<Vec<u8>>>) -> Vec<u8> {
+    let snapshot: Vec<u8> = []
+    checkpoint.with_mutex { mut latest => snapshot = latest.clone() }
+    snapshot
+}
+
+pub fn Client.with_heartbeat<T: std.Portable>(mut c: Client, task: Activity,
+    handler: (ActivityContext) -> Result<T, Failure>) -> ActivityOutcome<T>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let checkpoint = std.sync.Shared.new_mutex(task.heartbeat_payloads.clone())
+    defer { checkpoint.release_mutex() }
+    let cancelled = std.tasks.CancelSource.new()
+    defer { cancelled.close() }
+    let done = std.tasks.CancelSource.new()
+    defer { done.close() }
+    let interval = heartbeat_interval_ms(task.heartbeat_timeout_ms) * 1_000_000
+    let result = scope {
+        let work = fork {
+            defer { done.cancel() }
+            let ctx = ActivityContext {
+                task: task.clone()
+                checkpoint: checkpoint.share()
+                cancelled: cancelled.share()
+            }
+            defer { close_activity_context(move ctx) }
+            handler(ctx)
+        }
+        while !done.token().wait_timeout(interval) {
+            let reply = try send_heartbeat(mut c, task.async_handle(), heartbeat_snapshot(checkpoint))
+            match reply {
+                .Ok(beat) if beat.should_stop() => cancelled.cancel()
+                .Err(error) if error.code is .NotFound => cancelled.cancel()
+                _ => continue
+            }
+            break
+        }
+        work.join_ok()
+    }
+    if cancelled.is_cancelled() { return .Canceled([]) }
+    match result {
+        .Ok(value) => .Complete(value)
+        .Err(error) => .Failed(ActivityFailure {
+            message: error.message
+            non_retryable: true
+            last_heartbeat_details: heartbeat_snapshot(checkpoint)
+        })
+    }
+}

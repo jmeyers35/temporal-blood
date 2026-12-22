@@ -1,0 +1,60 @@
+namespace temporal
+
+test "CLI histories preserve arbitrary payload bytes, nanoseconds and signed 64-bit task IDs" {
+    verify.property(name: "history.cli", seed: 0x1467, trials: 128) { mut t =>
+        let task = t.draw<i64>()
+        let data = t.bytes(128)
+        let digits = 100_000_000 + t.draw<u32>() % 900_000_000
+        let base64 = std.enc.base64_str(data, .Standard)
+        let source = """
+            {"events":[{"eventId":"1","eventType":"EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+             "eventTime":"1970-01-01T00:00:03.${digits}Z","taskId":"$task",
+             "workflowExecutionStartedEventAttributes":{
+               "workflowRunTimeout":"2.${digits}s",
+               "input":{"payloads":[{"data":"$base64","metadata":{"encoding":"YmluYXJ5L3BsYWlu"}}]}
+             }}]}
+            """
+        let payload = proto.Writer.new()
+        payload.message(1, b"\x0a\x08encoding\x12\x0cbinary/plain")
+        payload.present_bytes(2, data)
+        let args = proto.Writer.new()
+        args.message(1, payload.view_of())
+        let start = proto.Writer.new()
+        start.message(6, args.view_of())
+        let timeout = start.begin_message(8)
+        start.int64(1, 2)
+        start.uint32(2, digits)
+        start.end_message(8, timeout)
+        let event = proto.Writer.new()
+        event.int64(1, 1)
+        let timestamp = event.begin_message(2)
+        event.int64(1, 3)
+        event.uint32(2, digits)
+        event.end_message(2, timestamp)
+        event.uint32(3, 1)
+        event.present_int64(5, task)
+        event.message(6, start.view_of())
+        match (try history_from_json(source)) {
+            .Ok(events) => events.len() == 1 && events[0] == event.finish()
+            .Err(_) => false
+        }
+    }
+}
+
+test "CLI import rejects malformed JSON, truncated runs, duplicate attributes and bad scalar values" {
+    let start = r#"{"eventId":"1","eventType":1,"workflowExecutionStartedEventAttributes":{}}"#
+    assert history_from_json("{\"events\":[$start]}")?.len() == 1
+    for bad in [
+        "{"
+        r#"{"events":[]}"#
+        r#"{"events":[{"eventId":"1","eventType":1,"timerFiredEventAttributes":{}}]}"#
+        r#"{"events":[{"eventId":"1","eventType":1,"eventType":1,"workflowExecutionStartedEventAttributes":{}}]}"#
+        r#"{"events":[{"eventId":"1","eventType":1,"workflowExecutionStartedEventAttributes":{},"timerFiredEventAttributes":{}}]}"#
+        r#"{"events":[{"eventId":"1","eventType":1,"workflowExecutionStartedEventAttributes":{"workflowRunTimeout":"1.2345678901s"}}]}"#
+        r#"{"events":[{"eventId":"1","eventType":1,"workflowExecutionStartedEventAttributes":{"input":{"payloads":[{"data":"!!"}]}}}]}"#
+        "{\"events\":[$start,$start]}"
+        "{\"events\":[$start,{\"eventId\":3,\"eventType\":2,\"workflowExecutionCompletedEventAttributes\":{}}]}"
+    ] {
+        assert (try history_from_json(bad)).is_err()
+    }
+}

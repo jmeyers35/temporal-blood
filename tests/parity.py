@@ -166,6 +166,10 @@ def main():
                     path.with_suffix(".observed.json").write_text(render(observed[-1]))
                     trace = normalize(json.loads(path.read_text()), args.strict_markers)
                     path.with_suffix(".trace.json").write_text(render(trace))
+                replay = sp.run([binaries["blood"], "replay", paths[0]], timeout=15,
+                                capture_output=True, text=True)
+                if replay.returncode:
+                    raise ValueError(f"Blood replay failed: {replay.stderr}")
                 compare(*observed)
                 count = check(paths, args.strict_markers)
                 print(f"PASS  {case}: {count} history events and {len(observed[0])} observations", flush=True)

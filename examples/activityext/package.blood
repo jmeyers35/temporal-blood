@@ -1,0 +1,9 @@
+Package {
+    name: "activityext"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    entry: "activityext.main"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    deps: [
+        Dep { name: "temporal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

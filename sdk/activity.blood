@@ -124,7 +124,12 @@ priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: Activ
 
 pub fn Client.heartbeat_async_activity<T: std.Json>(mut c: Client, handle: AsyncActivityHandle, details: T) -> ActivityHeartbeat
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let reply = respond_activity(mut c, handle, .Heartbeat, payloads(details), b"")?
+    send_heartbeat(mut c, handle, payloads(details))?
+}
+
+priv fn send_heartbeat(mut c: Client, handle: AsyncActivityHandle, details: [u8]) -> ActivityHeartbeat
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let reply = respond_activity(mut c, handle, .Heartbeat, details, b"")?
     ActivityHeartbeat {
         cancel_requested: number_field(reply, 1)? != 0
         paused: number_field(reply, 2)? != 0

@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "grpcmtls", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "wellknown", caps: [] }
+        Dep { name: "protojson", caps: [] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "proto", source: .Blood }
         Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

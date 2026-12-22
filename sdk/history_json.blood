@@ -1,0 +1,23 @@
+namespace temporal
+
+/// Convert `temporal workflow show -o json` to events for Registered.replay or replay_history.
+pub fn history_from_json(text: str) -> Vec<Vec<u8>> fails { Failure } {
+    let data = protojson.encode(HISTORY_SCHEMA, "History", text) catch {
+        protojson.Error { message } => fail Failure { message }
+    }
+    try {
+        let events = fields(data, 1)?
+        if events.is_empty() { fail Failure { message: "missing workflow history" } }
+        for i in 0..events.len() {
+            let event = events[i]
+            let kind = number_field(event, 3)?
+            if number_field(event, 1)? != i + 1 || (kind == 1) != (i == 0) {
+                fail Failure { message: "expected complete history at event ${i + 1}" }
+            }
+            if kind == 0 || kind >= ATTRIBUTE_TAGS.len() || fields(event, ATTRIBUTE_TAGS[kind])?.is_empty() {
+                fail Failure { message: "missing or mismatched attributes at event ${i + 1}" }
+            }
+        }
+        events
+    } catch { grpc.Status { message, .. } => fail Failure { message }, _ => ? }
+}

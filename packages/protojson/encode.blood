@@ -1,0 +1,172 @@
+namespace protojson
+
+@derive(std.Json)
+priv struct Field {
+    name: str
+    tag: u32
+    kind: str
+    mode: str
+    group: u32
+}
+
+@derive(std.Json)
+priv struct Schema {
+    messages: Map<str, Vec<Field>>
+    enums: Map<str, Map<str, i32>>
+}
+
+pub struct Error {
+    pub message: str
+}
+
+priv fn invalid(expected: str) -> Error { Error { message: "expected $expected" } }
+
+/// Encode CLI-style ProtoJSON using a field table in tag order. Supports string keys
+/// for maps, standard base64, RFC3339 timestamps and protobuf duration strings.
+pub fn encode(schema: str, root: str, text: str) -> Vec<u8> fails { Error } {
+    let .Ok(s) = try std.json.decode<Schema>(schema) else { fail invalid("a protobuf field table") }
+    let .Ok(doc) = try std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 96, surrogates: .Reject }) else {
+        fail invalid("valid JSON")
+    }
+    let out = proto.Writer.new()
+    message(s, mut out, root, doc.root())?
+    out.finish()
+}
+
+priv fn message(s: Schema, mut out: proto.Writer, kind: str, node: std.json.DocNode) fails { Error } {
+    let .Some(fields) = s.messages.get_view(kind) else { fail invalid("known message $kind") }
+    if !node.is_object() { fail invalid("$kind object") }
+    let count: u64 = 0
+    let groups: Set<u32> = Set.new()
+    for field in fields.view_of() {
+        let .Some(value) = node.get(field.name) else { continue }
+        count += 1
+        if value.is_null() { continue }
+        if field.group != 0 && !groups.insert(field.group) { fail invalid("one choice in $kind") }
+        encode_field(s, mut out, field, value) catch {
+            Error { message: reason } => fail Error { message: "$kind.${field.name}: $reason" }
+        }
+    }
+    if count != node.len() { fail invalid("known, unique fields in $kind") }
+}
+
+priv fn encode_field(s: Schema, mut out: proto.Writer, field: Field, value: std.json.DocNode) fails { Error } {
+    let .Some(tag) = proto.FieldNumber.check(field.tag) else { fail invalid("valid field number") }
+    match field.mode {
+        "many" => {
+            if !value.is_array() { fail invalid("array") }
+            let it = value.elems()
+            while it.next(value) is .Some(item) { scalar(s, mut out, tag, field.kind, item)? }
+        }
+        "map" => {
+            if !value.is_object() { fail invalid("map") }
+            let keys: Set<str> = Set.new()
+            let it = value.fields()
+            while it.next(value) is .Some(pair) {
+                let key = pair.key_str()
+                if !keys.insert(key.clone()) { fail invalid("unique keys") }
+                let entry = out.begin_message(tag)
+                out.present_string(1, key)
+                scalar(s, mut out, 2, field.kind, pair.value)?
+                out.end_message(tag, entry)
+            }
+        }
+        "one" => scalar(s, mut out, tag, field.kind, value)?
+        _ => fail invalid("valid field mode")
+    }
+}
+
+priv fn text_value(n: std.json.DocNode) -> str fails { Error } {
+    let .Some(value) = n.as_str() else { fail invalid("string") }
+    value
+}
+
+priv fn integer(n: std.json.DocNode) -> str fails { Error } {
+    if n.is_number() { return n.encode() }
+    text_value(n)?
+}
+
+priv fn scalar(s: Schema, mut out: proto.Writer, tag: proto.FieldNumber, kind: str, n: std.json.DocNode)
+    fails { Error } {
+    match kind {
+        "string" => out.present_string(tag, text_value(n)?)
+        "bytes" => {
+            let .Ok(data) = try std.enc.base64_decode_vec(text_value(n)?, .Standard) else { fail invalid("base64") }
+            out.present_bytes(tag, data)
+        }
+        "bool" => {
+            let .Some(v) = n.as_bool() else { fail invalid(kind) }
+            out.present_bool(tag, v)
+        }
+        "int32" => {
+            let v = std.num.parse_i32(integer(n)?) catch { std.Malformed { .. } | std.Overflow { .. } => fail invalid(kind), _ => ? }
+            out.present_int32(tag, v)
+        }
+        "int64" => {
+            let v = std.num.parse_i64(integer(n)?) catch { std.Malformed { .. } | std.Overflow { .. } => fail invalid(kind), _ => ? }
+            out.present_int64(tag, v)
+        }
+        "uint32" => {
+            let v = std.num.parse_u32(integer(n)?) catch { std.Malformed { .. } | std.Overflow { .. } => fail invalid(kind), _ => ? }
+            out.present_uint32(tag, v)
+        }
+        "uint64" => {
+            let v = std.num.parse_u64(integer(n)?) catch { std.Malformed { .. } | std.Overflow { .. } => fail invalid(kind), _ => ? }
+            out.present_uint64(tag, v)
+        }
+        "float" | "double" => {
+            let .Some(v) = n.as_f64() else { fail invalid(kind) }
+            if !v.is_finite() || (kind == "float" && !v.to_f32().is_finite()) { fail invalid(kind) }
+            if kind == "float" { out.present_float(tag, v.to_f32()) }
+            else { out.present_double(tag, v) }
+        }
+        "google.protobuf.Timestamp" => {
+            let .Ok(t) = try std.time.parse_rfc3339(text_value(n)?) else { fail invalid(kind) }
+            let entry = out.begin_message(tag)
+            let sec = t.ns / 1_000_000_000
+            let ns = t.ns % 1_000_000_000
+            if ns < 0 { sec -= 1; ns += 1_000_000_000 }
+            out.int64(1, sec)
+            out.int32(2, ns.to_i32())
+            out.end_message(tag, entry)
+        }
+        "google.protobuf.Duration" => duration(mut out, tag, text_value(n)?)?
+        _ => {
+            if s.enums.get_view(kind) is .Some(values) {
+                if n.as_str() is .Some(name) {
+                    let .Some(v) = values.lookup(name) else { fail invalid(kind) }
+                    out.present_enum_i32(tag, v)
+                } else {
+                    let v = std.num.parse_i32(n.encode()) catch { std.Malformed { .. } | std.Overflow { .. } => fail invalid(kind) }
+                    out.present_enum_i32(tag, v)
+                }
+            } else {
+                let entry = out.begin_message(tag)
+                message(s, mut out, kind, n)?
+                out.end_message(tag, entry)
+            }
+        }
+    }
+}
+
+priv fn duration(mut out: proto.Writer, tag: proto.FieldNumber, value: str) fails { Error } {
+    let bad = invalid("protobuf duration")
+    if !value.ends_with("s") { fail bad }
+    let sign: i64 = if value.starts_with("-") { -1 } else { 1 }
+    let start: u64 = if sign < 0 { 1 } else { 0 }
+    let parts = value[start..value.len() - 1].clone().split(".")
+    if parts.is_empty() || parts.len() > 2 { fail bad }
+    let sec = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => fail bad }
+    if sec > 315_576_000_000 { fail bad }
+    let ns: u32 = 0
+    if parts.len() == 2 {
+        if parts[1].is_empty() || parts[1].len() > 9 { fail bad }
+        let raw = std.num.parse_u32(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => fail bad }
+        ns = raw
+        for _ in parts[1].len()..9 { ns *= 10 }
+    }
+    let entry = out.begin_message(tag)
+    out.int64(1, sign * sec.to_i64())
+    out.int32(2, sign.to_i32() * ns.to_i32())
+    out.end_message(tag, entry)
+}

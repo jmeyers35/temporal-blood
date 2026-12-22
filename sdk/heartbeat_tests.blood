@@ -1,0 +1,47 @@
+namespace temporal
+
+priv fn heartbeat_trace(mut tape: std.Tape) -> bool fails { grpc.Status, Failure } {
+    let wire = proto.Writer.new()
+    wire.bytes(1, "attempt")
+    let saved: Option<u64> = if tape.draw<bool>() { .Some(tape.draw<u64>()) } else { .None }
+    if saved is .Some(value) { wire.message(9, peer_payloads(value, tape.bytes(24), .Valid)) }
+    let .Some(task) = activity_task(wire.view_of(), "default", "q")? else { return false }
+    let checkpoint = std.sync.Shared.new_mutex(task.heartbeat_payloads.clone())
+    defer { checkpoint.release_mutex() }
+    let cancelled = std.tasks.CancelSource.new()
+    defer { cancelled.close() }
+    let ctx = ActivityContext {
+        task: task.clone()
+        checkpoint: checkpoint.share()
+        cancelled: cancelled.share()
+    }
+    defer { close_activity_context(move ctx) }
+    let expected = task.heartbeat_payloads.clone()
+    for step in 0..16 {
+        if step > 0 && tape.draw<bool>() {
+            let update = tape.draw<u64>()
+            ctx.record_heartbeat(update)
+            expected = payloads(update)
+        }
+        if tape.draw<bool>() { cancelled.cancel() }
+        if ctx.is_cancelled() != cancelled.is_cancelled() || ctx.heartbeat_details<u64>()? != saved { return false }
+        let data = heartbeat_snapshot(checkpoint)
+        let request = activity_rpc(task.async_handle(), .Heartbeat, "default", "worker", data, b"")?
+        if bytes_field(request.view_of(), 2)? != expected { return false }
+    }
+    true
+}
+
+test "periodic heartbeats retain opaque retry metadata until the handler advances its checkpoint" {
+    verify.property(name: "heartbeat.progress", seed: 1612, trials: 256) { mut tape =>
+        heartbeat_trace(mut tape) ?? false
+    }
+}
+
+test "heartbeat interval is positive, bounded and below the timeout when milliseconds allow" {
+    verify.property(name: "heartbeat.timeout", seed: 1832, trials: 256) { mut t =>
+        let ms = if t.draw<bool>() { t.uint_span(0, 65_535) } else { t.draw<u64>() }
+        let interval = heartbeat_interval_ms(ms)
+        interval > 0 && interval <= 30_000 && (ms <= 1 || interval < ms)
+    }
+}
