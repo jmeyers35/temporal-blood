@@ -42,7 +42,7 @@ impl MessageHandler for NoMessages {
     }
 }
 
-priv fn update_request(request: [u8]) -> WorkflowMessage fails { grpc.Status } {
+priv fn incoming_update(request: [u8]) -> WorkflowMessage fails { grpc.Status } {
     let id = text_field(bytes_field(request, 1)?, 1)?
     let input = bytes_field(request, 2)?
     let name = text_field(input, 2)?
@@ -127,7 +127,7 @@ priv fn handle_updates<M: MessageHandler>(mut reply: proto.Writer, handler: M, m
         if !any.matches("temporal.api.update.v1.Request") {
             fail grpc.Status.unimplemented("unsupported protocol ${any.type_url}")
         }
-        let update = update_request(any.value)?
+        let update = incoming_update(any.value)?
         let ack = proto.Writer.new()
         ack.string(1, request_id)
         ack.uint64(2, number_field(message, 3)?)

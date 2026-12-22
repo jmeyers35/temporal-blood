@@ -1,0 +1,175 @@
+namespace temporal
+
+pub struct WorkflowInfo {
+    pub workflow_id: str = ""
+    pub original_run_id: str = ""
+    pub first_run_id: str = ""
+    pub continued_from: str = ""
+    pub parent: Option<Run> = .None
+    pub attempt: u64 = 0
+    pub task_queue: str = ""
+    pub cron_schedule: str = ""
+    pub header: PayloadFields = PayloadFields {}
+    pub memo: PayloadFields = PayloadFields {}
+    pub search_attributes: PayloadFields = PayloadFields {}
+    pub last_completion_result: Vec<u8> = []
+}
+
+@derive(Copy)
+pub struct WorkflowTime {
+    pub seconds: u64 = 0
+    pub nanos: u64 = 0
+}
+
+@derive(Copy)
+priv struct Activation {
+    id: u64 = 0
+    time: WorkflowTime = WorkflowTime {}
+    suggest: bool = false
+    size: u64 = 0
+    recorded: bool = false
+}
+
+priv fn info_from_start(attrs: [u8], queue: str) -> WorkflowInfo fails { grpc.Status } {
+    let parent = bytes_field(attrs, 3)?
+    let info = WorkflowInfo {
+        workflow_id: text_field(attrs, 28)?
+        original_run_id: text_field(attrs, 14)?
+        first_run_id: text_field(attrs, 16)?
+        continued_from: text_field(attrs, 10)?
+        attempt: number_field(attrs, 18)?
+        task_queue: queue.clone()
+        cron_schedule: text_field(attrs, 20)?
+        header: PayloadFields.decode(bytes_field(attrs, 25)?)?
+        memo: PayloadFields.decode(bytes_field(attrs, 22)?)?
+        search_attributes: PayloadFields.decode(bytes_field(attrs, 23)?)?
+        last_completion_result: bytes_field(attrs, 13)?
+    }
+    if !parent.is_empty() {
+        info.parent = .Some(Run { workflow_id: text_field(parent, 1)?, run_id: text_field(parent, 2)? })
+    }
+    info
+}
+
+priv fn activation(event: [u8], id: u64) -> Activation fails { grpc.Status } {
+    let ts = bytes_field(event, 2)?
+    let a = bytes_field(event, 11)?
+    Activation {
+        id
+        time: WorkflowTime { seconds: number_field(ts, 1)?, nanos: number_field(ts, 2)? }
+        suggest: number_field(a, 4)? != 0
+        size: number_field(a, 5)?
+    }
+}
+
+priv fn advance(mut wf: Workflow, event_id: u64) {
+    if event_id == std.u64.MAX { return }
+    while wf.epoch + 1 < wf.tasks.len() && wf.tasks[wf.epoch].id <= event_id {
+        wf.epoch += 1
+    }
+}
+
+priv fn current_task(wf: Workflow) -> Activation {
+    if wf.tasks.is_empty() { Activation {} } else { wf.tasks[wf.epoch] }
+}
+
+pub fn Workflow.now(wf: Workflow) -> WorkflowTime { current_task(wf).time }
+pub fn Workflow.history_length(wf: Workflow) -> u64 { current_task(wf).id }
+pub fn Workflow.history_size_bytes(wf: Workflow) -> u64 { current_task(wf).size }
+pub fn Workflow.continue_as_new_suggested(wf: Workflow) -> bool { current_task(wf).suggest }
+pub fn Workflow.is_replaying(wf: Workflow) -> bool { current_task(wf).recorded }
+pub fn Workflow.random_u64(mut wf: Workflow) -> u64 { wf.rng.next() }
+
+@derive(std.Json)
+priv struct Patch {
+    id: str
+    deprecated: bool
+}
+
+priv fn read_patch(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } {
+    for entry in fields(attrs, 2)? {
+        if text_field(entry, 1)? == "patch-data" {
+            let patch = decode_payloads<Patch>(bytes_field(entry, 2)?)?
+            wf.patches.insert(move patch.id, patch.deprecated)
+            return
+        }
+    }
+    fail grpc.Status.data_loss("missing patch-data")
+}
+
+priv fn patch_version(mut wf: Workflow, id: str, deprecated: bool) -> bool fails { grpc.Status } {
+    if id.is_empty() { fail grpc.Status.invalid_argument("empty patch ID") }
+    if wf.patches.contains(id) {
+        wf.used.insert(id.clone(), true)
+        return true
+    }
+    if wf.is_replaying() { return false }
+    let attrs = proto.Writer.new()
+    attrs.string(1, "core_patch")
+    let entry = attrs.begin_message(2)
+    attrs.string(1, "patch-data")
+    attrs.message(2, payloads(Patch { id: id.clone(), deprecated }))
+    attrs.end_message(2, entry)
+    wf.commands.push(command(9, 10, attrs))
+    wf.patches.insert(id.clone(), deprecated)
+    wf.used.insert(id.clone(), true)
+    true
+}
+
+pub fn Workflow.patched(mut wf: Workflow, id: str) -> bool fails { grpc.Status } {
+    patch_version(mut wf, id, false)?
+}
+
+pub fn Workflow.deprecate_patch(mut wf: Workflow, id: str) fails { grpc.Status } {
+    let _ = patch_version(mut wf, id, true)?
+}
+
+priv struct Mutation {
+    search: bool
+    values: PayloadFields
+}
+
+priv fn same_fields(a: PayloadFields, b: PayloadFields) -> bool fails { grpc.Status } {
+    if a.values.len() != b.values.len() { return false }
+    for key in a.values.keys_view() {
+        let .Some(x) = a.values.lookup(key) else { return false }
+        let .Some(y) = b.values.lookup(key) else { return false }
+        if bytes_field(x, 2)? != bytes_field(y, 2)? { return false }
+        let left = PayloadFields.decode(x)?
+        let right = PayloadFields.decode(y)?
+        if left.values.len() != right.values.len() { return false }
+        for k in left.values.keys_view() {
+            if left.values.lookup(k) != right.values.lookup(k) { return false }
+        }
+    }
+    true
+}
+
+priv fn upsert(mut wf: Workflow, values: PayloadFields, search: bool) fails { grpc.Status } {
+    if values.is_empty() { fail grpc.Status.invalid_argument("empty workflow upsert") }
+    let i = wf.mutation_index
+    if i < wf.mutations.len() {
+        if wf.mutations[i].search != search || !same_fields(wf.mutations[i].values, values)? {
+            fail grpc.Status.failed_precondition("workflow metadata changed at upsert $i")
+        }
+        wf.mutation_index += 1
+    } else {
+        let attrs = proto.Writer.new()
+        attrs.message(1, values.encode())
+        wf.commands.push(if search { command(13, 14, attrs) } else { command(16, 17, attrs) })
+    }
+    for key in values.values.keys_view() {
+        if values.values.lookup(key) is .Some(v) {
+            if search { wf.info.search_attributes.values.insert(key.clone(), v) }
+            else { wf.info.memo.values.insert(key.clone(), v) }
+        }
+    }
+}
+
+pub fn Workflow.upsert_memo(mut wf: Workflow, values: PayloadFields) fails { grpc.Status } {
+    upsert(mut wf, values, false)?
+}
+
+pub fn Workflow.upsert_search_attributes(mut wf: Workflow, values: PayloadFields) fails { grpc.Status } {
+    upsert(mut wf, values, true)?
+}

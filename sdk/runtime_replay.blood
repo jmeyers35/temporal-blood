@@ -168,6 +168,7 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, kind: u64,
             let i = pending_index(records, ids, number_field(attrs, 2)?, .Child)?
             let execution = bytes_field(attrs, 3)?
             if text_field(records[i].attrs, 2)? != text_field(execution, 1)? { fail mismatch(i) }
+            records[i].child_started = event_id
             records[i].child_run_id = text_field(execution, 2)?
         }
         32 | 33 | 34 | 35 | 36 => {
