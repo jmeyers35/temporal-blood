@@ -1,0 +1,114 @@
+namespace temporal
+
+/// What to do with pending handlers when the workflow returns or continues as new.
+@derive(Copy, Eq)
+pub enum UnfinishedPolicy {
+    Abandon
+    Wait
+    Cancel
+}
+
+// A client can choose any update ID, including the string form of a signal's event ID.
+priv fn owner_key(m: WorkflowMessage) -> str {
+    if m.kind is .Signal { "s${m.visible_at}" } else { "u${m.id}" }
+}
+
+priv fn ownership_marker(owner: str) -> Vec<u8> fails { grpc.Status } {
+    let marker = proto.Writer.new()
+    if owner.starts_with("s") {
+        let id = std.num.parse_u64(owner[1..]) ?? 0
+        if id == 0 { fail grpc.Status.data_loss("invalid signal owner") }
+        marker.string(1, "blood-signal-owner")
+        local_detail(mut marker, "id", payloads(id))
+    } else {
+        marker.string(1, "blood-update")
+        local_detail(mut marker, "id", payloads(owner[1..]))
+    }
+    command(9, 10, marker)
+}
+
+priv fn restore_signal(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } {
+    let id: u64 = 0
+    let result: Vec<u8> = []
+    for entry in fields(attrs, 2)? {
+        match text_field(entry, 1)? {
+            "id" => id = decode_payloads<u64>(bytes_field(entry, 2)?)?
+            "result" => result = bytes_field(entry, 2)?
+            _ => ()
+        }
+    }
+    if id == 0 || result.is_empty() || wf.tasks.is_empty() {
+        fail grpc.Status.data_loss("invalid signal completion")
+    }
+    for i in 0..wf.inbox.len() {
+        if !(wf.inbox[i].kind is .Signal) || wf.inbox[i].visible_at != id { continue }
+        if completion_time(wf, i) != 0 { fail grpc.Status.data_loss("duplicate signal completion") }
+        wf.completions.push(Completion {
+            index: i, after: wf.inbox.len(), visible_at: wf.tasks[wf.tasks.len() - 1].id, value: .Ok(result)
+        })
+        return
+    }
+    fail grpc.Status.data_loss("signal completion without request")
+}
+
+priv fn completion_time(wf: Workflow, index: u64) -> u64 {
+    for result in wf.completions {
+        if result.index == index { return result.visible_at }
+    }
+    0
+}
+
+priv fn handler_pending(start: u64, finish: u64, through: u64) -> bool
+    ensures { pending => pending == (start <= through && (finish == 0 || finish > through)) } {
+    start <= through && (finish == 0 || finish > through)
+}
+
+/// Includes the current handler. Future requests never affect earlier workflow tasks.
+pub fn Context.all_handlers_finished(ctx: Context) -> bool {
+    if !ctx.workflow.owner.is_empty() { return false }
+    let through = ctx.history_length()
+    for i in ctx.handlers {
+        if handler_pending(ctx.workflow.inbox[i].visible_at, completion_time(ctx.workflow, i), through) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Context.wait_for_handlers(mut ctx: Context) fails { WorkflowError } {
+    active(ctx)?
+    if !ctx.workflow.owner.is_empty() { fail WorkflowError.application("a handler cannot wait for itself") }
+    while !ctx.all_handlers_finished() { ctx.next_task()? }
+}
+
+priv fn cancel_handler(mut wf: Workflow, index: u64) fails { grpc.Status } {
+    let owner = owner_key(wf.inbox[index])
+    for i in 0..wf.records.len() {
+        if wf.records[i].owner != owner { continue }
+        // External signals and cancellation requests cannot be recalled after delivery.
+        let kind = wf.records[i].kind
+        if wf.records[i].event_id != 0 && (kind == .SignalExternal || kind == .CancelExternal) { continue }
+        wf.cancel(Handle<bool> { index: i })?
+    }
+    if wf.inbox[index].kind is .Update && completion_time(wf, index) == 0 {
+        wf.completions.push(Completion {
+            index, after: wf.inbox.len(), visible_at: current_task(wf).id, value: .Err("handler canceled"), send: true
+        })
+    }
+}
+
+priv fn finish_handlers(mut ctx: Context) fails { WorkflowError } {
+    active(ctx)?
+    match ctx.policy {
+        .Abandon => {}
+        .Wait => ctx.wait_for_handlers()?
+        .Cancel => {
+            for i in ctx.handlers {
+                if completion_time(ctx.workflow, i) != 0 { continue }
+                cancel_handler(mut ctx.workflow, i) catch {
+                    grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+                }
+            }
+        }
+    }
+}

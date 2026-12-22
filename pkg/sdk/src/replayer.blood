@@ -1,29 +1,97 @@
 namespace temporal
 
-/// Check an execution's recorded commands and terminal decision without opening a connection.
-pub fn replay_history<T: std.Json, H: WorkflowHandler<T>>(events: Vec<Vec<u8>>, handler: H)
+// Signals and completions delivered after the last committed task have never
+// reached workflow code. Keep its command events, but exclude that pending input.
+priv fn committed_prefix(events: Vec<Vec<u8>>, end: u64) -> u64 fails { grpc.Status } {
+    let through: u64 = 0
+    let accepting = false
+    for i in 0..end {
+        let kind = number_field(events[i], 3)?
+        match kind {
+            7 => { accepting = true; through = i + 1 }
+            10 | 15 | 17 | 19 | 22 | 25 | 29 | 37 | 40 | 41 | 43 | 46 | 48 | 54 => {
+                if !accepting { fail grpc.Status.data_loss("command outside completed workflow task") }
+                through = i + 1
+            }
+            2 | 3 | 4 | 21 | 27 | 28 => fail grpc.Status.data_loss("events after workflow close")
+            _ => accepting = false
+        }
+    }
+    through
+}
+
+priv fn replay_committed<T: std.Json, H: WorkflowHandler<T>>(events: Vec<Vec<u8>>, end: u64, handler: H)
     fails { grpc.Status } {
-    if events.is_empty() { fail grpc.Status.invalid_argument("missing workflow history") }
+    let count = committed_prefix(events, end)?
+    if count == 0 { return }
+    let prefix: Vec<Vec<u8>> = []
+    for i in 0..count { prefix.push(events[i].clone()) }
+    let wf = offline_workflow(prefix)?
+    let pending = decide<T, H>(mut wf, handler)?
+    // Renewal completes a workflow task without sending the local placeholders.
+    // External closure can preempt the batch before any result marker exists.
+    let placeholders: u64 = 0
+    for item in wf.locals {
+        let record = wf.records[item.index]
+        if record.event_id == 0 && !record.canceled_by_handler && record.command_index == placeholders {
+            placeholders += 1
+        }
+    }
+    if pending.len() != placeholders {
+        fail grpc.Status.failed_precondition("workflow produced an unrecorded command")
+    }
+}
+
+// Rust defaults use separate one-based timer and activity sequences. Only
+// select them for offline histories explicitly identified by their first worker.
+priv fn offline_workflow(events: Vec<Vec<u8>>) -> Workflow fails { grpc.Status } {
     let start = bytes_field(events[0], 6)?
     let name = text_field(bytes_field(start, 1)?, 1)?
     let queue = text_field(bytes_field(start, 5)?, 1)?
     let wf = replay(name, queue, events)?
+    for event in events {
+        if number_field(event, 3)? == 7 {
+            let metadata = bytes_field(bytes_field(event, 12)?, 6)?
+            wf.rust_replay = text_field(metadata, 3)? == "temporal-rust"
+            break
+        }
+    }
+    wf
+}
+
+/// Check an execution's recorded commands and terminal decision without opening a connection.
+pub fn replay_history<T: std.Json, H: WorkflowHandler<T>>(events: Vec<Vec<u8>>, handler: H)
+    fails { grpc.Status } {
+    if events.is_empty() { fail grpc.Status.invalid_argument("missing workflow history") }
+    let wf = offline_workflow(events)?
     let last = events[events.len() - 1]
     let kind = number_field(last, 3)?
     if kind == 4 || kind == 27 {
-        fail grpc.Status.unimplemented("history closed outside workflow code")
+        replay_committed<T, H>(events, events.len() - 1, handler)?
+        return
+    }
+    if wf.canceled {
+        for i in 0..events.len() {
+            if number_field(events[i], 3)? == 20 {
+                replay_committed<T, H>(events, i, handler)?
+                break
+            }
+        }
     }
     let next = decide<T, H>(mut wf, handler)?
     if kind != 2 && kind != 3 && kind != 21 && kind != 28 {
         if !next.is_empty() { fail grpc.Status.failed_precondition("history ends before workflow decision") }
         return
     }
+    for completion in wf.completions {
+        if completion.send { fail grpc.Status.failed_precondition("missing recorded handler completion") }
+    }
     if next.len() != 1 { fail grpc.Status.failed_precondition("workflow command count changed") }
     let decision = number_field(next[0], 1)?
     let matches = match kind {
         2 => decision == 4 && bytes_field(bytes_field(last, 7)?, 1)? == bytes_field(bytes_field(next[0], 4)?, 1)?
-        3 => decision == 5 && text_field(bytes_field(bytes_field(last, 8)?, 1)?, 1)? ==
-            text_field(bytes_field(bytes_field(next[0], 5)?, 1)?, 1)?
+        3 => decision == 5 && bytes_field(bytes_field(last, 8)?, 1)? ==
+            bytes_field(bytes_field(next[0], 5)?, 1)?
         21 => decision == 7
         28 => {
             let a = bytes_field(last, 33)?
@@ -35,4 +103,18 @@ pub fn replay_history<T: std.Json, H: WorkflowHandler<T>>(events: Vec<Vec<u8>>, 
         _ => false
     }
     if !matches { fail grpc.Status.failed_precondition("workflow close decision changed") }
+}
+
+/// Decode recorded payloads before entering deterministic workflow code.
+/// Only a configured external storage driver can perform network I/O here.
+pub fn Registered.replay_with_converter<R: Registry>(h: Registered<R>, history: Vec<Vec<u8>>, converter: DataConverter)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    let decoded: Vec<Vec<u8>> = []
+    for event in history {
+        let data = convert_fields(converter, "history.HistoryEvent", event, false, 0) catch {
+            grpc.Status { message, .. } => fail Failure { message }
+        }
+        decoded.push(move data)
+    }
+    h.replay(decoded)?
 }

@@ -8,12 +8,10 @@ pub fn Sum.start_child(mut wf: temporal.Context, input: i64, move id: str)
 }
 
 priv fn Sum.restore(wf: temporal.Workflow, through: u64) -> Sum fails { temporal.WorkflowError, temporal.Failure } {
-    let state = Sum.init(wf.argument<i64>()?)
-    for event in wf.inbox {
-        if event.visible_at > through { continue }
+    wf.reduce<Sum>(through, wf.inbox, { => Sum.init(wf.argument<i64>()?) }) { move state, event =>
         let _ = Sum.route(mut state, event, false)?
-    }
-    state
+        state
+    }?
 }
 
 pub fn Sum.state(wf: temporal.Context) -> Sum fails { temporal.WorkflowError } {
@@ -26,12 +24,13 @@ pub fn Sum.state(wf: temporal.Context) -> Sum fails { temporal.WorkflowError } {
 
 pub fn Sum.wait_until(mut wf: temporal.Context, ready: Sum -> bool) -> Sum
     fails { temporal.WorkflowError } {
-    while true {
-        let state = Sum.state(wf)?
-        if ready(state) { return state }
-        wf.next_task()?
+    wf.wait_state<Sum>(false, { wf => Sum.init(wf.argument<i64>()?) }, { move state, event =>
+        let _ = Sum.route(mut state, event, false)?
+        state
+    }, ready) catch {
+        temporal.Failure { message } => fail temporal.WorkflowError.application(message)
+        _ => ?
     }
-    Sum.state(wf)?
 }
 
 priv fn Sum.route(mut state: Sum, m: temporal.WorkflowMessage, _validate: bool)
@@ -53,6 +52,14 @@ priv fn Sum.route(mut state: Sum, m: temporal.WorkflowMessage, _validate: bool)
 }
 
 impl temporal.Registry for Workflows {
+    fn snapshot(_r: Workflows, wf: temporal.Workflow) -> Option<temporal.WorkflowSnapshot> {
+        if wf.name == "Sum" {
+            let state: Option<Sum> = try Sum.restore(wf, std.u64.MAX)
+            return temporal.WorkflowSnapshot.new(state?, wf.inbox.len())
+        }
+        .None
+    }
+
     fn execute(_r: Workflows, mut ctx: temporal.Context) -> std.json.Value
         fails { temporal.WorkflowError, temporal.Failure } {
         let name = ctx.history().name.clone()

@@ -24,35 +24,88 @@ priv fn unexpected_load() -> Result<Vec<Vec<u8>>, grpc.Status> {
     .Err(grpc.Status.internal("unexpected history fetch"))
 }
 
-test "partial histories match a full task snapshot after misses, stale entries and later signals" {
+priv fn signal_event(id: u64, value: i64) -> Vec<u8> {
+    let attrs = proto.Writer.new()
+    attrs.string(1, "add")
+    attrs.message(2, payloads(value))
+    runtime_event(id, 26, 26, attrs.view_of())
+}
+
+priv fn sum_signals(wf: Workflow, through: u64) -> i64 fails { grpc.Status } {
+    wf.reduce<i64>(through, wf.inbox, { => 0i64 }) { move sum, m =>
+        sum + m.input<i64>()?
+    }?
+}
+
+@derive(Copy)
+priv struct StickySum {}
+
+impl WorkflowHandler<i64> for StickySum {
+    fn snapshot(_h: Self, wf: Workflow) -> Option<WorkflowSnapshot> {
+        let .Ok(total) = try sum_signals(wf, std.u64.MAX) else { return .None }
+        WorkflowSnapshot.new(total, wf.inbox.len())
+    }
+
+    fn run(_h: Self, mut wf: Workflow) -> i64 fails { grpc.Status, Suspended, Failure } {
+        sum_signals(wf, std.u64.MAX)?
+    }
+}
+
+test "sticky activation matches a cold replay after misses, stale entries and later signals" {
     verify.property(name: "slots.history", seed: 8102, trials: 256) { mut t =>
-        let previous = t.uint_span(1, 20)
-        let started = previous + t.uint_span(1, 6)
-        let events: Vec<Vec<u8>> = []
-        let bytes: u64 = 0
-        for id in 1..=started {
-            let event = runtime_event(id, 26, 26, t.bytes(12))
-            bytes += event.len()
-            events.push(event)
+        let previous = t.uint_span(2, 16)
+        let started = previous + t.uint_span(3, 9)
+        let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+        let expected: i64 = 0
+        for id in 2..=started {
+            if id == previous || id == started { events.push(runtime_event(id, 6, 11, b"")) }
+            else if id == previous + 1 { events.push(runtime_event(id, 7, 12, b"")) }
+            else {
+                let value = t.draw<i8>().to_i64()
+                expected += value
+                events.push(signal_event(id, value))
+            }
         }
         let delta = events.slice(previous, started)
         let server = events.clone()
-        server.push(runtime_event(started + 1, 26, 26, b"later signal"))
-        let stale = events.slice(0, t.pick(previous))
+        server.push(signal_event(started + 1, 9999))
         try {
-            let hit = sticky_history(events.slice(0, previous), delta.clone(), previous, started, unexpected_load, { _ => () })?
-            let miss = sticky_history(move stale, move delta, previous, started, { => .Ok(server.clone()) }, { _ => () })?
-            hit.events == events && miss.events == events && hit.bytes == bytes && miss.bytes == bytes
+            let full = sticky_history(.None, events.clone(), 0, started, "Sum", unexpected_load, { _ => () })?
+            let initial = sticky_history(.None, events.slice(0, previous), 0, previous, "Sum", unexpected_load, { _ => () })?
+            let state = resume_task(move initial, "Sum", "q")?
+            let prefix = sum_signals(state.wf, previous)?
+            checkpoint<i64, StickySum>(mut state, StickySum {}, std.u64.MAX)
+            let stale = replay_state("Sum", "q", events.slice(0, 1))?
+            let hit = sticky_history(.Some(state), delta.clone(), previous, started, "Sum", unexpected_load, { _ => () })?
+            let miss = sticky_history(.Some(stale), move delta, previous, started, "Sum", { => .Ok(server.clone()) }, { _ => () })?
+            let warm = resume_task(move hit, "Sum", "q")?
+            let cold = resume_task(move miss, "Sum", "q")?
+            let folded: u64 = 0
+            let actual = warm.wf.reduce<i64>(started, warm.wf.inbox, { => 0i64 }) { move sum, m =>
+                folded += 1
+                sum + m.input<i64>()?
+            }?
+            checkpoint<i64, StickySum>(mut warm, StickySum {}, std.u64.MAX)
+            warm.bytes > full.bytes && cold.bytes == full.bytes &&
+                warm.wf.tasks.len() == 2 && warm.wf.tasks[0].recorded && !warm.wf.tasks[1].recorded &&
+                actual == expected && folded == started - previous - 2 &&
+                sum_signals(warm.wf, previous)? == prefix &&
+                sum_signals(warm.wf, std.u64.MAX)? == expected && sum_signals(cold.wf, std.u64.MAX)? == expected
         } catch { grpc.Status { .. } => false }
     }
 }
 
 test "an empty sticky query needs the right run prefix and malformed histories cannot replay" {
     let first = runtime_event(1, 1, 6, b"")
-    let query = sticky_history([first.clone()], [], 1, 0, unexpected_load, { _ => () })?
-    assert query.events == [first.clone()]
+    let events: Vec<Vec<u8>> = [first.clone(), signal_event(2, 9), runtime_event(3, 6, 11, b"")]
+    let state = replay_state("Sum", "q", events)?
+    events.push(runtime_event(4, 7, 12, b""))
+    events.push(signal_event(5, 4))
+    let query = sticky_history(.Some(state), [], 3, 0, "Sum", { => .Ok(events.clone()) }, { _ => () })?
+    let answer = resume_task(move query, "Sum", "q")?
+    assert sum_signals(answer.wf, std.u64.MAX)? == 13
     let gap: Vec<Vec<u8>> = [first, runtime_event(3, 5, 10, b"")]
-    assert (try sticky_history([], move gap, 0, 2, unexpected_load, { _ => () })) is .Err(e) && e.code is .DataLoss
+    assert (try sticky_history(.None, move gap, 0, 2, "Sum", unexpected_load, { _ => () })) is .Err(e) && e.code is .DataLoss
 }
 
 // The reference queue keeps the most recently touched runs in a plain list.
@@ -60,6 +113,11 @@ test "an empty sticky query needs the right run prefix and malformed histories c
 priv struct CacheLine {
     run: str
     data: Vec<u8>
+}
+
+priv fn cached_input(move cached: Option<ExecutionState>) -> Vec<Vec<u8>> {
+    if cached is .Some(entry) { return [entry.wf.input] }
+    []
 }
 
 priv fn check_cache(mut tape: std.Tape) -> bool {
@@ -79,10 +137,12 @@ priv fn check_cache(mut tape: std.Tape) -> bool {
                 break
             }
         }
-        if take_history(mut cache, run) != expected { return false }
+        let claim = checkout(mut cache, run)
+        if cached_input(move claim.1) != expected { return false }
         let data = tape.bytes(20)
         data.push(1)
-        let evicted = save_history(mut cache, limit, run, CachedHistory { events: [data.clone()], bytes: data.len() })
+        let wf = Workflow { name: "Sum", queue: "q", input: data.clone() }
+        let evicted = save_history(mut cache, limit, run, claim.0, ExecutionState { wf, bytes: data.len() })
         let count: u64 = 0
         if data.len() <= limit.max_history_bytes {
             model.push(CacheLine { run, data })
@@ -97,7 +157,7 @@ priv fn check_cache(mut tape: std.Tape) -> bool {
         if evicted != count { return false }
     }
     for line in model {
-        if take_history(mut cache, line.run) != [line.data.clone()] { return false }
+        if cached_input(take_history(mut cache, line.run)) != [line.data.clone()] { return false }
     }
     true
 }
@@ -153,4 +213,141 @@ test "worker counters isolate task kinds and count evictions by size" {
             text.contains("temporal_activity_task_received_total 0\n") &&
             text.contains("temporal_activity_task_finished_total 1\n")
     }
+}
+
+// Exhaust all interleavings of a task and its replacement on another poller.
+@derive(Copy, Eq, Hash)
+priv struct CacheOrder {
+    started: u64 = 0
+    first: u64 = 0
+    second: u64 = 0
+    discard_first: bool = false
+    discard_second: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum CacheStep { Observe, Start, AckFirst, AckSecond, DropFirst, DropSecond }
+
+@derive(Copy)
+priv struct CacheModel {}
+
+impl verify.Named<CacheStep> for CacheModel {
+    fn action_name(_m: Self, a: CacheStep) -> str { "$a" }
+}
+
+impl verify.Model<CacheOrder, CacheStep> for CacheModel {
+    fn init(_m: Self, mut out: Vec<CacheOrder>) { out.push(CacheOrder {}) }
+
+    fn actions(_m: Self, s: CacheOrder, mut out: Vec<CacheStep>) {
+        out.push(.Observe)
+        if s.started == 0 { out.push(.Start) }
+        if s.first == 0 { out.push(.AckFirst); out.push(.DropFirst) }
+        if s.started > 0 && s.second == 0 { out.push(.AckSecond); out.push(.DropSecond) }
+    }
+
+    fn step(_m: Self, s: CacheOrder, action: CacheStep) -> Option<CacheOrder> {
+        let next = s
+        let rank = std.num.max(std.num.max(s.first, s.second), s.started) + 1
+        match action {
+            .Observe => {}
+            .Start => next.started = rank
+            .AckFirst | .DropFirst => { next.first = rank; next.discard_first = action == .DropFirst }
+            .AckSecond | .DropSecond => { next.second = rank; next.discard_second = action == .DropSecond }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: CacheOrder, mut broken: Vec<verify.FailureId>) {
+        let cache = HistoryCache {}
+        let limits = StickyOptions { max_cached_workflows: 1 }
+        let first = checkout(mut cache, "run").0
+        let second: u64 = 0
+        for rank in 1..4 {
+            if rank == s.started {
+                second = checkout(mut cache, "run").0
+                continue
+            }
+            if rank != s.first && rank != s.second { continue }
+            let ticket = if rank == s.first { first } else { second }
+            let discard = if rank == s.first { s.discard_first } else { s.discard_second }
+            if !discard {
+                let wf = Workflow { name: "$ticket", queue: "q", input: [] }
+                let _ = save_history(mut cache, limits, "run", ticket, ExecutionState { wf, bytes: 1 })
+            }
+            release_checkout(mut cache, "run", ticket)
+        }
+        let expected = if s.started == 0 {
+            if s.first != 0 && !s.discard_first { "$first" } else { "" }
+        } else if s.second != 0 && !s.discard_second { "$second" } else { "" }
+        let actual = match take_history(mut cache, "run") {
+            .Some(saved) => saved.wf.name
+            .None => ""
+        }
+        if expected != actual || cache.bytes != 0 {
+            broken.push(verify.FailureId.invariant("sticky", .Custom("a stale execution was published")))
+        }
+    }
+}
+
+test "only the last successful checkout may publish state even after close, failure or reset" {
+    let spec = verify.spec<CacheModel, CacheOrder, CacheStep>(CacheModel {})
+    let proof = spec.try_explore(.{ deadlock: true })
+    proof.verdict.assert_proved()
+    assert proof.space.states_len() == 22
+}
+
+test "a generated wait stops at the first matching task and folds only uncached messages once" {
+    verify.property(name: "slots.wait", seed: 0x9120, trials: 256) { mut t =>
+        let count = t.uint_span(2, 24)
+        let cached = t.uint_span(1, count)
+        let target = t.uint_span(1, count)
+        let with_results = t.bool()
+        let state = ExecutionState { wf: Workflow { name: "Sum", queue: "q", input: [] } }
+        let total: i64 = 0
+        let expected: i64 = 0
+        for i in 1..=count {
+            let amount = t.uint_span(1, 17).to_i64()
+            total += amount
+            if i == target { expected = total }
+            state.last = 3 * i
+            state.wf.tasks.push(Activation { id: state.last })
+            state.wf.inbox.push(WorkflowMessage {
+                kind: .Signal, name: "add", visible_at: state.last - 1, args: payloads(amount)
+            })
+            if i <= cached { checkpoint<i64, StickySum>(mut state, StickySum {}, std.u64.MAX) }
+        }
+        let warm = Context { workflow: state.wf.clone() }
+        state.wf.snapshots.clear()
+        let cold = Context { workflow: state.wf }
+        let warm_calls: u64 = 0
+        let cold_calls: u64 = 0
+        try {
+            let found = warm.wait_state<i64>(with_results, { _ => 0i64 }, { move sum, m =>
+                warm_calls += 1
+                sum + m.input<i64>()?
+            }, { sum => sum >= expected })?
+            let replayed = cold.wait_state<i64>(with_results, { _ => 0i64 }, { move sum, m =>
+                cold_calls += 1
+                sum + m.input<i64>()?
+            }, { sum => sum >= expected })?
+            found == expected && replayed == expected && cold_calls == target &&
+                warm_calls == target - std.num.min(target, cached) &&
+                warm.history_length() == target * 3 && cold.history_length() == target * 3
+        } catch { grpc.Status { .. } | WorkflowError { .. } => false }
+    }
+}
+
+test "a late completion visible before a signal keeps its original reduction order" {
+    let wf = Workflow { name: "Counter", queue: "q", input: [] }
+    wf.tasks.push(Activation { id: 3 })
+    wf.tasks.push(Activation { id: 7 })
+    wf.inbox.push(WorkflowMessage { kind: .Update, name: "set", visible_at: 3, args: payloads(1i64) })
+    wf.inbox.push(WorkflowMessage { kind: .Signal, name: "add", visible_at: 6, args: payloads(2i64) })
+    wf.completions.push(Completion { index: 0, after: 2, visible_at: 3, value: .Ok(payloads(3i64)) })
+    let ctx = Context { workflow: wf }
+    let seen: Vec<i64> = []
+    let found = ctx.wait_state<i64>(true, { _ => 0i64 }, { move n, m =>
+        10 * n + m.input<i64>()?
+    }, { n => seen.push(n); n >= 100 })?
+    assert found == 123 && seen == [13i64, 123i64] && ctx.history_length() == 7
 }

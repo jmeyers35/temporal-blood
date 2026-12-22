@@ -1,0 +1,62 @@
+namespace temporal
+
+@derive(Copy, Eq)
+pub enum ActivityExit { Failed, TimedOut, Canceled }
+
+/// A failed remote attempt with the original service cause for propagation.
+pub struct ActivityError {
+    pub kind: ActivityExit
+    pub message: str
+    pub name: str
+    pub id: str
+    pub retry_state: u64
+    pub error_type: str
+    pub non_retryable: bool
+    priv wire: Vec<u8>
+}
+
+pub fn WorkflowError.activity(error: WorkflowError) -> Option<ActivityError> {
+    if error.cause is .Activity(detail) { .Some(detail.clone()) } else { .None }
+}
+
+priv fn activity_error(record: Record, attrs: [u8], kind: ActivityExit) -> ActivityError fails { grpc.Status } {
+    let canceled = kind == .Canceled
+    let id = text_field(record.attrs, 1)?
+    let name = bytes_field(record.attrs, 2)?
+    let retry = match kind {
+        .Failed => number_field(attrs, 5)?
+        .TimedOut => number_field(attrs, 4)?
+        .Canceled => 7
+    }
+    let info = proto.Writer.new()
+    info.uint64(1, record.event_id)
+    let started = number_field(attrs, if canceled { 4 } else { 3 })?
+    if started > 0 { info.uint64(2, started) }
+    if kind != .TimedOut { info.string(3, text_field(attrs, if canceled { 5 } else { 4 })?) }
+    info.message(4, name)
+    info.string(5, id)
+    info.uint64(6, retry)
+    let failure = proto.Writer.new()
+    failure.string(1, match kind {
+        .Failed => "Activity task failed"
+        .TimedOut => "Activity task timed out"
+        .Canceled => "Activity cancelled"
+    })
+    let cause = bytes_field(attrs, 1)?
+    if canceled {
+        let details = proto.Writer.new()
+        if !cause.is_empty() { details.message(1, cause) }
+        let cancellation = proto.Writer.new()
+        cancellation.message(7, details.view_of())
+        cause = cancellation.finish()
+    }
+    if !cause.is_empty() { failure.message(4, cause) }
+    failure.message(11, info.view_of())
+    let application = bytes_field(cause, 5)?
+    ActivityError {
+        kind, id, name: text_field(name, 1)?, retry_state: retry
+        message: if canceled { "activity canceled" } else { text_field(cause, 1)? }
+        error_type: text_field(application, 1)?, non_retryable: number_field(application, 2)? != 0
+        wire: failure.finish()
+    }
+}

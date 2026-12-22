@@ -29,10 +29,11 @@ await_log finished
 workflow A signal --name add --input 6 >/dev/null
 await_log finished 2
 await_log hit
+workflow A query --type value | jq -e '.queryResult == [10]' >/dev/null
 workflow B start --type Sum --input 91 --task-queue "$queue" --execution-timeout 45s >/dev/null
 await_log 'evicted 1'
 workflow A signal --name add --input 5 >/dev/null
-await_log finished 4
+await_log finished 5
 await_log miss
 workflow A query --type value | jq -e '.queryResult == [15]' >/dev/null
 workflow A signal --name finish >/dev/null

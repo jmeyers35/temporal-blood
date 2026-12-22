@@ -47,7 +47,7 @@ test "a resumed update sees preceding reducers but cannot observe its own future
         wf.completions.push(Completion { index: i, after: 3, visible_at: 6, value: .Ok(payloads(i)) })
     }
     assert wf.timeline().len() == 6
-    wf.owner = "b"
+    wf.owner = "ub"
     let snapshot = wf.timeline()
     assert snapshot.len() == 4
     assert snapshot[3].completed && snapshot[3].id == "a"
@@ -119,7 +119,7 @@ impl verify.Model<UpdateOrder, UpdateStep> for UpdateModel {
             })
         }
         for owner in ["", "a", "b"] {
-            wf.owner = owner.clone()
+            wf.owner = if owner.is_empty() { "" } else { "u$owner" }
             let limit = if owner == "a" { s.a } else if owner == "b" { s.b } else { 0 }
             let expected = ""
             for rank in 1..4 {

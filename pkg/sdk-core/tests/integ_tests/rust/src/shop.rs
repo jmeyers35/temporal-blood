@@ -72,3 +72,17 @@ impl Checkout {
         }
     }
 }
+
+#[workflow]
+#[derive(Default)]
+pub struct LocalPrice;
+
+#[workflow_methods]
+impl LocalPrice {
+    #[run]
+    pub async fn run(ctx: &mut WorkflowContext<Self>, item: String) -> WorkflowResult<String> {
+        Ok(ctx
+            .execute_local_activity(Catalog::lookup, item, Default::default())
+            .await?)
+    }
+}

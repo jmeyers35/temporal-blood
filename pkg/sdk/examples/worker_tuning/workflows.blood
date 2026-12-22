@@ -1,6 +1,6 @@
 namespace slots
 
-@derive(Copy)
+@derive(Copy, Eq, std.Json)
 pub struct Sum {
     value: i64 = 0
     done: bool = false

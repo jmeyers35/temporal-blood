@@ -9,7 +9,7 @@ pub fn Quote.run(mut wf: temporal.Context, item: str) -> str fails { temporal.Wo
     "$item costs $price"
 }
 
-@derive(Copy)
+@derive(Copy, Eq, std.Json)
 pub struct Counter {
     value: i64 = 0
     done: bool = false
@@ -18,9 +18,19 @@ pub struct Counter {
 pub fn Counter.init(initial: i64) -> Counter { Counter { value: initial } }
 
 pub fn Counter.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
-    let counter = Counter.wait_until(mut wf) { c => c.done || c.value >= 100 }?
-    counter.value
+    let _ = Counter.wait_until(mut wf) { c => c.done || c.value >= 100 }?
+    wf.wait_for_handlers()?
+    Counter.state(wf)?.value
 }
+
+pub fn Counter.unfinished_policy() -> temporal.UnfinishedPolicy { .Wait }
+
+pub fn Counter.signal_delayed_add(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
+    wf.sleep(1)?
+    amount
+}
+
+pub fn Counter.apply_delayed_add(mut counter: Counter, amount: i64) { counter.value += amount }
 
 pub fn Counter.signal_add(mut counter: Counter, amount: i64) { counter.value += amount }
 pub fn Counter.signal_finish(mut counter: Counter, _reason: str) { counter.done = true }
@@ -51,17 +61,14 @@ pub fn Review.on_cancel(mut wf: temporal.Context) fails { temporal.WorkflowError
 pub struct Checkout {}
 
 pub fn Checkout.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
-    let review = Review.start_child(mut wf, item, "${wf.id()}-review")?
-    let deadline = wf.timer(3)?
-    if wf.race(review, deadline)? is .First {
-        wf.cancel(deadline)?
-        return wf.wait(review)?
-    }
-    wf.cancel(review)?
-    "expired"
+    wf.scoped<str> { mut group =>
+        let review = Review.start_child(mut group, item, "${group.id()}-review")?
+        let deadline = group.timer(3)?
+        if group.race(review, deadline)? is .First { group.wait(review)? } else { "expired" }
+    }?
 }
 
-@derive(Copy)
+@derive(Copy, Eq, std.Json)
 pub struct Reminder {
     seconds: u64 = 2
 }
@@ -103,4 +110,8 @@ pub fn Counter.update_deposit(mut wf: temporal.Context, amount: i64) -> i64 fail
 
 pub fn Counter.apply_deposit(mut counter: Counter, balance: i64) {
     counter.value = balance
+}
+
+pub fn Counter.update_wait_for(mut wf: temporal.Context, minimum: i64) -> i64 fails { temporal.WorkflowError } {
+    Counter.wait_until(mut wf) { c => c.value >= minimum }?.value
 }

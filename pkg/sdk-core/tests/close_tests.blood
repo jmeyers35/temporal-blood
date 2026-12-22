@@ -1,0 +1,113 @@
+namespace temporal
+
+@derive(Copy)
+priv struct PendingTimer {
+    seconds: u64
+}
+
+impl WorkflowHandler<str> for PendingTimer {
+    fn run(h: PendingTimer, mut wf: Workflow) -> str fails { grpc.Status, Suspended, Failure } {
+        wf.sleep(h.seconds)?
+        "finished"
+    }
+}
+
+priv fn timer_prefix(seconds: u64) -> Vec<Vec<u8>> {
+    let attrs = proto.Writer.new()
+    attrs.string(1, "timer-0")
+    attrs.message(2, duration(seconds))
+    [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(2, 5, 10, b"")
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, b"")
+        runtime_event(5, 17, 20, attrs.view_of())
+    ]
+}
+
+test "external close checks the last committed timer even with undelivered input" {
+    verify.property(name: "external.close", seed: 993, trials: 128) { mut t =>
+        let seconds = 1 + t.draw<u64>() % 600
+        let events = timer_prefix(seconds)
+        let fire = proto.Writer.new()
+        fire.string(1, "timer-0")
+        fire.uint64(2, 5)
+        events.push(runtime_event(6, 18, 21, fire.view_of()))
+        events.push(runtime_event(7, 5, 10, b""))
+        if t.draw<bool>() { events.push(runtime_event(8, 4, 9, b"")) }
+        else { events.push(runtime_event(8, 27, 27, b"")) }
+        let same = try replay_history<str, PendingTimer>(events, PendingTimer { seconds })
+        let drift = try replay_history<str, PendingTimer>(events, PendingTimer { seconds: seconds + 1 })
+        same is .Ok(_) && drift is .Err(e) && e.code is .FailedPrecondition
+    }
+}
+
+test "termination before the first task has no workflow decisions" {
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(2, 27, 27, b"")]
+    replay_history<str, PendingTimer>(events, PendingTimer { seconds: 2 })?
+}
+
+test "cancellation cleanup cannot mask earlier timer drift" {
+    let events = timer_prefix(3)
+    events.push(runtime_event(6, 20, 28, b""))
+    events.push(runtime_event(7, 6, 11, b""))
+    events.push(runtime_event(8, 7, 12, b""))
+    events.push(runtime_event(9, 21, 29, b""))
+    replay_history<str, PendingTimer>(events, PendingTimer { seconds: 3 })?
+    let changed = try replay_history<str, PendingTimer>(events, PendingTimer { seconds: 4 })
+    assert changed is .Err(e) && e.code is .FailedPrecondition
+}
+
+test "offline worker metadata selects the timer sequence without accepting arbitrary IDs" {
+    let sdk = proto.Writer.new()
+    sdk.string(3, "temporal-rust")
+    let completed = proto.Writer.new()
+    completed.message(6, sdk.view_of())
+    let attrs = proto.Writer.new()
+    attrs.string(1, "1")
+    attrs.message(2, duration(3))
+    let events = timer_prefix(3)
+    events[4] = runtime_event(5, 17, 20, attrs.view_of())
+    let handler = PendingTimer { seconds: 3 }
+    assert (try replay_history<str, PendingTimer>(events, handler)) is .Err(_)
+    events[3] = runtime_event(4, 7, 12, completed.view_of())
+    replay_history<str, PendingTimer>(events, handler)?
+    let drift = proto.Writer.new()
+    drift.string(1, "2")
+    drift.message(2, duration(3))
+    events[4] = runtime_event(5, 17, 20, drift.view_of())
+    assert (try replay_history<str, PendingTimer>(events, handler)) is .Err(_)
+}
+
+test "a nested scope preserves outer operations and leaves suspension pending" {
+    let ctx = Context { workflow: Workflow { name: "Scopes", queue: "q", input: [] } }
+    let _ = ctx.timer(1)?
+    let _ = ctx.scoped<bool> { mut group =>
+        let _ = group.timer(2)?
+        true
+    }?
+    assert !ctx.workflow.records[0].canceled_by_handler
+    assert ctx.workflow.records[1].canceled_by_handler
+    let blocked = try ctx.scoped<bool> { mut group =>
+        group.sleep(3)?
+        true
+    }
+    assert blocked is .Err(_)
+    assert !ctx.workflow.records[2].canceled_by_handler
+}
+
+test "patch visibility is sorted, idempotent and bounded" {
+    let wf = Workflow { name: "Patch", queue: "q", input: [] }
+    assert wf.patched("z")?
+    assert wf.patched("a")?
+    assert wf.patched("a")?
+    assert wf.commands.len() == 4
+    let changes = bytes_field(wf.commands[3], 14)?
+    let fields = PayloadFields.decode(bytes_field(changes, 1)?)?
+    let versions: Vec<str> = ["a", "z"]
+    assert fields.get<Vec<str>>("TemporalChangeVersion")? == versions
+    let large = "abcdefgh"
+    for _ in 0..8 { large = "$large$large" }
+    assert wf.patched(large)?
+    assert wf.commands.len() == 5
+}

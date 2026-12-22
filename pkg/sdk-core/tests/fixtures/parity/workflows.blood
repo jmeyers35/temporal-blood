@@ -1,0 +1,86 @@
+namespace parity
+
+@derive(Copy)
+pub struct Lifecycle {}
+
+pub fn Lifecycle.run(mut wf: temporal.Context, scenario: str) -> str fails { temporal.WorkflowError } {
+    match scenario {
+        _ if scenario.starts_with("nexus-") => order(mut wf, scenario)?
+        "continue" => {
+            wf.continue_as_new("resumed", temporal.ContinueAsNewOptions {})?
+            "unexpected"
+        }
+        "resumed" => "resumed"
+        "patch" => if wf.patched("price-v2")? { "v2" } else { "v1" }
+        "reject" => fail temporal.WorkflowError.application("out of stock")
+        "blocked" => { wf.sleep(60)?; "expired" }
+        "cancel" => { wf.wait_until(false)?; "unreachable" }
+        "parallel" => {
+            let fast = Validate.start_local(mut wf, "fast", temporal.LocalActivityOptions {})?
+            let slow = Validate.start_local(mut wf, "slow", temporal.LocalActivityOptions {})?
+            "${wf.wait(fast)?}/${wf.wait(slow)?}"
+        }
+        "propagate" => Validate.call(mut wf, "empty", 10)?
+        "codec" => Validate.call(mut wf, "packed", 10)?
+        "failure" => Validate.call(mut wf, "empty", 10) ?? "rejected"
+        "heartbeat" | "deadline" | "activity-cancel" => {
+            let handle = Transfer.start(mut wf, scenario, temporal.ActivityOptions {
+                start_to_close_seconds: if scenario == "deadline" { 1 } else { 10 }
+                heartbeat_seconds: 2
+                retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: if scenario == "heartbeat" { 2 } else { 1 } })
+            })?
+            if scenario == "activity-cancel" {
+                wf.sleep(2)?
+                wf.cancel(handle)?
+            }
+            wf.wait(handle) ?? "stopped"
+        }
+        _ => fail temporal.WorkflowError.application("unknown scenario")
+    }
+}
+
+@derive(Copy)
+pub struct Validate {}
+
+pub fn Validate.activity(item: str) -> str needs { std.sys.Clock } fails { temporal.Failure } {
+    if item == "fast" || item == "slow" {
+        std.time.sleep(std.time.millis(if item == "fast" { 1600 } else { 1900 }))
+    }
+    if item == "empty" { fail temporal.Failure { message: "out of stock" } }
+    item.clone()
+}
+
+@derive(Copy)
+pub struct Transfer {}
+
+pub fn Transfer.activity(ctx: temporal.ActivityContext, scenario: str) -> str
+    needs { std.tasks.Tasks } fails { temporal.Failure } {
+    if ctx.info().attempt == 1 {
+        if scenario == "heartbeat" { ctx.record_heartbeat("page-7") }
+        let _ = ctx.wait_cancelled(8000)
+        return "late"
+    }
+    let .Some(saved) = ctx.heartbeat_details<str>()? else { fail temporal.Failure { message: "missing checkpoint" } }
+    "resumed $saved"
+}
+
+priv fn order(mut wf: temporal.Context, endpoint: str) -> str
+    fails { temporal.WorkflowError } {
+    let options = temporal.NexusOptions {
+        endpoint: endpoint.clone()
+        service: "Shop"
+        schedule_to_close_seconds: 30
+    }
+    options.headers.insert("shop-zone", "east")
+    let item = wf.start_nexus<str, str>("Select", "tea", options)?
+    let selected = wf.wait(item)?
+    let discount = wf.start_nexus<str, str>("Discount", selected, options)?
+    let .Failed(_) = wf.nexus_result(discount)? else { fail temporal.WorkflowError.application("expected expired discount") }
+    let package = wf.start_nexus<str, str>("Prepare", selected, options)?
+    let receipt = wf.wait(package)?
+    let hold = wf.start_nexus<str, str>("Hold", receipt, options)?
+    let .Some(_) = wf.nexus_token(hold)? else { fail temporal.WorkflowError.application("expected async hold") }
+    wf.cancel(hold)?
+    let .Canceled(_) = wf.nexus_result(hold)? else { fail temporal.WorkflowError.application("hold was not canceled") }
+    "$receipt, hold canceled"
+}

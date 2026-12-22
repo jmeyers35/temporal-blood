@@ -27,7 +27,8 @@ priv fn write_timeout(mut attrs: proto.Writer, tag: proto.FieldNumber, seconds: 
 priv fn schedule_timer(mut wf: Workflow, value: ReplayTimeout) -> Handle<bool> fails { grpc.Status } {
     if value.seconds == 0 && value.nanos == 0 { fail grpc.Status.invalid_argument("invalid timer duration") }
     let attrs = proto.Writer.new()
-    attrs.string(1, "timer-${wf.cursor}")
+    wf.timer_sequence += 1
+    attrs.string(1, if wf.rust_replay { "${wf.timer_sequence}" } else { "timer-${wf.cursor}" })
     attrs.message(2, encode_timeout(value))
     start_operation<bool>(mut wf, .Timer, command(3, 3, attrs))?
 }

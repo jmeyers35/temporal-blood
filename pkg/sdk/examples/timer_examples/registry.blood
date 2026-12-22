@@ -6,9 +6,14 @@ pub fn Confirm.start(mut wf: temporal.Context, input: str, options: temporal.Act
     wf.start_activity<str, str>("Confirm", input, options)?
 }
 
+pub fn Confirm.start_local(mut wf: temporal.Context, input: str, options: temporal.LocalActivityOptions)
+    -> temporal.Handle<str> fails { temporal.WorkflowError } {
+    wf.start_local_activity<str, str>("Confirm", input, options)?
+}
+
 pub fn Confirm.local(mut wf: temporal.Context, input: str, options: temporal.LocalActivityOptions)
     -> str fails { temporal.WorkflowError } {
-    let handle = wf.start_local_activity<str, str>("Confirm", input, options)?
+    let handle = Confirm.start_local(mut wf, input, options)?
     wf.wait(handle)?
 }
 

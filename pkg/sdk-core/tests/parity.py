@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drive paired Blood and Rust workers against one local Temporal server."""
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
@@ -10,14 +11,34 @@ import time
 import uuid
 from contextlib import contextmanager, ExitStack
 
+from deployment import ROUTES, deployment_pair
 from history import normalize, render, compare
 
 ROOT = Path(__file__).resolve().parents[3]
 CASES = {
+    "deployment": ("Route", None, None),
     "quote": ("Quote", "tea", "tea costs 10"),
     "counter": ("Counter", 5, 14),
     "deposit": ("Counter", 5, 32),
     "child": ("Checkout", "tea", "approved tea"),
+    "restart": ("Counter", 5, 18),
+    "overlap": ("Counter", 5, 32),
+    "async-signal": ("Counter", 5, 17),
+    "parallel": ("Lifecycle", "parallel", "fast/slow"),
+    "local": ("LocalPrice", "tea", "10"),
+    "nexus": ("Lifecycle", None, "packed tea in east, hold canceled"),
+    "terminate": ("Lifecycle", "blocked", None),
+    "run-timeout": ("Lifecycle", "blocked", None),
+    "cancel": ("Lifecycle", "cancel", None),
+    "reject": ("Lifecycle", "reject", None),
+    "continue": ("Lifecycle", "continue", "resumed"),
+    "patch": ("Lifecycle", "patch", "v2"),
+    "codec": ("Lifecycle", "codec", "packed"),
+    "propagate": ("Lifecycle", "propagate", None),
+    "failure": ("Lifecycle", "failure", "rejected"),
+    "deadline": ("Lifecycle", "deadline", "stopped"),
+    "heartbeat": ("Lifecycle", "heartbeat", "resumed page-7"),
+    "activity-cancel": ("Lifecycle", "activity-cancel", "stopped"),
     "timeout": ("Checkout", "manual", "expired"),
 }
 
@@ -39,8 +60,28 @@ def process(args, log):
                     proc.wait()
 
 
-def drive(port, queue, case, target):
+@contextmanager
+def nexus_endpoint(port, endpoint, out):
+    def operator(action, *args):
+        sp.run(["temporal", "operator", "nexus", "endpoint", action, "--name", endpoint,
+                "--address", f"127.0.0.1:{port}", *args], check=True, timeout=15,
+               stdout=sp.DEVNULL)
+
+    operator("create", "--target-namespace", "default", "--target-task-queue", endpoint)
+    try:
+        with ExitStack() as workers:
+            for mode in ("workflow", "nexus"):
+                workers.enter_context(process([ROOT / "bin/nexus", str(port), mode, endpoint],
+                                              out / f"endpoint-{mode}.log"))
+            yield
+    finally:
+        operator("delete")
+
+
+def drive(port, queue, case, target, restart):
     name, value, expected = CASES[case]
+    if case == "nexus":
+        value = f"nexus-{target.parent.name}"
     workflow_id = f"{queue}-{case}"
     observations = []
     def command(*args):
@@ -67,8 +108,66 @@ def drive(port, queue, case, target):
         reply = workflow("query", "--type", "count", "--input", "0")
         expect("query", reply["queryResult"], [want])
 
-    workflow("start", "--type", name, "--task-queue", queue, "--input", json.dumps(value),
-             "--execution-timeout", "60s")
+    def until(check, label):
+        for _ in range(100):
+            if check():
+                return
+            time.sleep(.05)
+        raise ValueError(f"never observed {label}")
+
+    def recorded(event, count=1):
+        until(lambda: sum(e["eventType"] == "EVENT_TYPE_" + event
+                          for e in workflow("show")["events"]) >= count, event)
+
+    start = workflow("start", "--type", name, "--task-queue", queue, "--input", json.dumps(value),
+                     *(["--task-timeout", "1s"] if case == "parallel" else []),
+                     "--execution-timeout", "3s" if case == "run-timeout" else "60s")
+    if case == "terminate":
+        recorded("TIMER_STARTED")
+        workflow("terminate", "--reason", "inventory unavailable")
+    if case == "cancel":
+        recorded("WORKFLOW_TASK_COMPLETED")
+        workflow("cancel")
+    if case == "heartbeat":
+        until(lambda: any(a.get("lastHeartbeatTime") for a in
+                          workflow("describe").get("pendingActivities", [])), "checkpoint")
+        restart()
+    if case == "restart":
+        query(5)
+        for delta in [3, 4]:
+            workflow("signal", "--name", "add", "--input", str(delta))
+        query(12)
+        restart()
+        query(12)
+        workflow("signal", "--name", "add", "--input", "6")
+        query(18)
+        workflow("signal", "--name", "finish", "--input", '"done"')
+    if case == "async-signal":
+        query(5)
+        workflow("signal", "--name", "delayed_add", "--input", "9")
+        recorded("TIMER_STARTED")
+        workflow("signal", "--name", "add", "--input", "3")
+        query(8)
+        workflow("signal", "--name", "finish", "--input", '"done"')
+    if case == "overlap":
+        query(5)
+        handles = []
+        with ExitStack() as pending:
+            for index, amount in enumerate((10, 15), 1):
+                log = target.with_suffix(f".{index}.update")
+                proc = pending.enter_context(process(command("update", "execute", "--name",
+                    "deposit", "--input", str(amount)), log))
+                handles.append((proc, log))
+                recorded("TIMER_STARTED", index)
+                time.sleep(.2)
+            workflow("signal", "--name", "add", "--input", "2")
+            query(7)
+            for (proc, log), balance in zip(handles, [17, 32]):
+                if proc.wait(timeout=20):
+                    raise ValueError(log.read_text())
+                expect("balance", json.loads(log.read_text())["result"], balance)
+        query(expected)
+        workflow("signal", "--name", "finish", "--input", '"done"')
     if case in ("counter", "deposit"):
         query(5)
         update = "deposit" if case == "deposit" else "set"
@@ -94,9 +193,67 @@ def drive(port, queue, case, target):
                 expect("update", json.loads(log.read_text())["result"], expected)
         query(expected)
         workflow("signal", "--name", "finish", "--input", '"done"')
-    result = workflow("result")
+    external = {"terminate": "TERMINATED", "run-timeout": "TIMED_OUT", "cancel": "CANCELED", "reject": "FAILED", "propagate": "FAILED"}
+    if case in external:
+        recorded("WORKFLOW_EXECUTION_" + external[case])
+    elif case == "codec":
+        recorded("WORKFLOW_EXECUTION_COMPLETED")
+    else:
+        result = workflow("result")
     history = workflow("show")
     target.write_text(render(history))
+    types = [e["eventType"].removeprefix("EVENT_TYPE_") for e in history["events"]]
+    if case == "parallel":
+        expect("markers", types.count("MARKER_RECORDED"), 2)
+        expect("renewed", types.count("WORKFLOW_TASK_COMPLETED") >= 2, True)
+    if case == "codec":
+        trace = normalize(history)
+        # Verify the exact inner Payload including the original encoding. The command
+        # and both results must be compressed even though the CLI input was plain.
+        for event, field in [("ACTIVITY_TASK_SCHEDULED", "input"), ("ACTIVITY_TASK_COMPLETED", "result"),
+                             ("WORKFLOW_EXECUTION_COMPLETED", "result")]:
+            row, = [row for row in trace if row["event"] == event]
+            payload, = row["attributes"][field]["payloads"]
+            expect(event, base64.b64decode(payload["metadata"]["encoding"]).decode(), "binary/zlib")
+            inner = base64.b64decode(payload["data"])
+            expect(field, inner == b'\x0a\x16\x0a\x08encoding\x12\x0ajson/plain\x12\x08"packed"', True)
+        return observations
+    if case in external:
+        expect("status", types[-1], "WORKFLOW_EXECUTION_" + external[case])
+        if case in ("terminate", "run-timeout"):
+            expect("pending timer", types.count("TIMER_STARTED"), 1)
+        if case in ("reject", "propagate"):
+            failure = history["events"][-1]["workflowExecutionFailedEventAttributes"]["failure"]
+            if case == "propagate":
+                expect("activity", failure["activityFailureInfo"]["activityType"]["name"], "Validate")
+                failure = failure["cause"]
+            expect("failure", failure["message"], "out of stock")
+        return observations
+    required_event = {"failure": "ACTIVITY_TASK_FAILED", "deadline": "ACTIVITY_TASK_TIMED_OUT",
+                      "activity-cancel": "ACTIVITY_TASK_CANCELED", "patch": "MARKER_RECORDED",
+                      "local": "MARKER_RECORDED"}.get(case)
+    if required_event:
+        expect(required_event, types.count(required_event), 1)
+    if case == "nexus":
+        operations = [event["nexusOperationScheduledEventAttributes"] for event in history["events"]
+                      if "nexusOperationScheduledEventAttributes" in event]
+        expect("operations", [op["operation"] for op in operations], ["Select", "Discount", "Prepare", "Hold"])
+        for op in operations:
+            expect("target", [op["endpoint"], op["service"], op["nexusHeader"]["shop-zone"],
+                              op["scheduleToCloseTimeout"]], [value, "Shop", "east", "30s"])
+        for event, count in (("STARTED", 2), ("COMPLETED", 2), ("FAILED", 1), ("CANCEL_REQUESTED", 1),
+                             ("CANCEL_REQUEST_COMPLETED", 1), ("CANCELED", 1)):
+            expect(event, types.count("NEXUS_OPERATION_" + event), count)
+    if case == "heartbeat":
+        attrs = history["events"][types.index("ACTIVITY_TASK_STARTED")]["activityTaskStartedEventAttributes"]
+        expect("attempt", attrs["attempt"], 2)
+    if case == "continue":
+        original = workflow("show", "--run-id", start["runId"])
+        target.with_suffix(".first.json").write_text(render(original))
+        close = original["events"][-1]["workflowExecutionContinuedAsNewEventAttributes"]
+        resumed = history["events"][0]["workflowExecutionStartedEventAttributes"]
+        expect("linked", close["newExecutionRunId"] == resumed["originalExecutionRunId"] and
+               resumed["continuedExecutionRunId"] == start["runId"], True)
     if case == "deposit":
         order = [e["eventType"].removeprefix("EVENT_TYPE_") for e in history["events"]
                  if e.get("workflowExecutionSignaledEventAttributes", {}).get("signalName", "add") == "add"]
@@ -109,21 +266,73 @@ def drive(port, queue, case, target):
     return observations
 
 
-def check(paths, strict):
+def replay_rust(lifecycle, rust, queue, saved):
+    # WorkflowHistory.from_json expects Rust serde JSON. Feed the SDK the recorded
+    # protobuf instead so neither replayer sees a normalized comparison trace.
+    wire = sp.run([lifecycle, "protobuf", saved], timeout=15, capture_output=True)
+    if wire.returncode:
+        raise ValueError(f"History conversion failed: {wire.stderr.decode()}")
+    replay = sp.run([rust, "replay", queue], input=wire.stdout, timeout=15, capture_output=True)
+    if replay.returncode:
+        raise ValueError(f"Rust replay failed for {saved.name}: {replay.stderr.decode()}")
+
+
+def replay_blood(blood, saved, mode="replay"):
+    replay = sp.run([blood, mode, saved], timeout=15, capture_output=True, text=True)
+    if replay.returncode:
+        raise ValueError(f"Blood replay failed for {saved.name}: {replay.stderr}")
+
+
+def check(paths, strict, restart=False):
     traces = []
     for path in paths:
-        trace = normalize(json.loads(path.read_text()), strict)
+        trace = normalize(json.loads(path.read_text()), strict, restart=restart)
         traces.append(trace)
     compare(*traces)
     return len(traces[0])
+
+
+def replay_pairs(directory, cases, binaries, lifecycle, deployment):
+    """Check both migration directions offline, including every run and route."""
+    failed = 0
+    for case in cases:
+        blood = lifecycle if CASES[case][0] == "Lifecycle" else binaries["blood"]
+        runs = [(case, "")]
+        if case == "deployment":
+            blood = deployment
+            runs = [(f"deployment-{route}", "") for route in ROUTES]
+        elif case == "continue":
+            runs.insert(0, (case, ".first"))
+        for name, suffix in runs:
+            for source in ("blood", "rust"):
+                path = directory / f"{name}.{source}{suffix}.json"
+                try:
+                    if source == "rust":
+                        replay_blood(blood, path, "replay-zlib" if case == "codec" else "replay")
+                    else:
+                        first = json.loads(path.read_text())["events"][0]
+                        queue = first["workflowExecutionStartedEventAttributes"]["taskQueue"]["name"]
+                        replay_rust(lifecycle, binaries["rust"], queue, path)
+                except (OSError, IndexError, KeyError, ValueError, sp.TimeoutExpired) as error:
+                    print(f"FAIL  {path.name}: {error}", file=sys.stderr)
+                    failed += 1
+                else:
+                    print(f"PASS  {path.name}", flush=True)
+    if failed:
+        raise SystemExit(1)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("cases", nargs="*", metavar="CASE", help=", ".join(CASES))
     p.add_argument("--port", type=int, help="use a running loopback server")
-    p.add_argument("--compare", nargs=2, type=Path, metavar=("BLOOD", "RUST"))
-    p.add_argument("--strict-markers", action="store_true", help="also compare Blood update ownership markers")
+    offline = p.add_mutually_exclusive_group()
+    offline.add_argument("--compare", nargs=2, type=Path, metavar=("BLOOD", "RUST"))
+    offline.add_argument("--replay-pairs", type=Path, metavar="DIR",
+                         help="use existing binaries to replay each saved history on the other SDK")
+    p.add_argument("--strict-markers", action="store_true", help="also compare private handler markers")
+    p.add_argument("--cross-replay", action="store_true",
+                   help="also require Rust histories with async handlers to replay on Blood")
     p.add_argument("--skip-build", action="store_true")
     p.add_argument("--output", type=Path, default=ROOT / "bin" / "parity")
     args = p.parse_args()
@@ -135,14 +344,24 @@ def main():
     for case in args.cases:
         if case not in CASES:
             p.error(f"unknown case {case}")
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "bin" / "rust")).resolve()
+    binaries = {"blood": ROOT / "bin/shop", "rust": target / "release/counter-interop"}
+    lifecycle = ROOT / "bin/lifecycle"
+    deployment = ROOT / "bin/deployment"
+    if args.replay_pairs:
+        return replay_pairs(args.replay_pairs, args.cases or CASES, binaries, lifecycle, deployment)
     tag = uuid.uuid4().hex[:12]
     out = (args.output / tag).resolve()
     out.mkdir(parents=True)
     print(f"Histories and worker logs: {out}", flush=True)
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "bin" / "rust")).resolve()
-    binaries = {"blood": ROOT / "bin/shop", "rust": target / "release/counter-interop"}
     binaries["blood"].parent.mkdir(exist_ok=True)
+    nexus = "nexus" in (args.cases or CASES)
     if not args.skip_build:
+        if not args.cases or "deployment" in args.cases:
+            sp.run(["blood", "build", "--dev", "deployment.main", "-o", str(deployment)], cwd=ROOT, check=True)
+        if nexus:
+            sp.run(["blood", "build", "--dev", "nexusdemo.main", "-o", "bin/nexus"], cwd=ROOT, check=True)
+        sp.run(["blood", "build", "--dev", "parity.main", "-o", str(lifecycle)], cwd=ROOT, check=True)
         sp.run(["blood", "build", "--dev", "shop.main", "-o", str(binaries["blood"])], cwd=ROOT, check=True)
         sp.run(["cargo", "build", "--manifest-path", "pkg/sdk-core/tests/integ_tests/rust/Cargo.toml",
                 "--target-dir", target, "--locked", "--release"], cwd=ROOT, check=True)
@@ -159,26 +378,58 @@ def main():
                 time.sleep(.1)
             else:
                 raise ValueError("dev server did not start")
-        queues = {sdk: f"parity-{sdk}-{tag}" for sdk in binaries}
-        for sdk, binary in binaries.items():
-            stack.enter_context(process([binary, str(port), queues[sdk]], out / f"{sdk}.log"))
+        workers = {}
+
+        def ensure_worker(binary, queue, restart=False):
+            if queue in workers:
+                if not restart:
+                    return
+                proc = workers[queue]
+                if proc.poll() is not None:
+                    raise ValueError(f"{queue} exited before restart")
+                proc.kill()
+                proc.wait(timeout=5)
+            log = out / (queue + (".restart.log" if restart else ".log"))
+            workers[queue] = stack.enter_context(process([binary, str(port), queue], log))
+
         failed = 0
         for case in args.cases or CASES:
+            if case == "nexus":
+                stack.enter_context(nexus_endpoint(port, f"nexus-{tag}", out))
             paths, observed = [], []
             try:
-                for sdk, queue in queues.items():
+                if case == "deployment":
+                    deployment_pair(port, out, deployment, binaries["rust"], process,
+                                    lambda queue, path: replay_rust(lifecycle, binaries["rust"], queue, path))
+                    continue
+                blood = lifecycle if CASES[case][0] == "Lifecycle" else binaries["blood"]
+                for sdk, binary in (("blood", blood), ("rust", binaries["rust"])):
+                    queue = f"parity-{sdk}-{binary.name}-{tag}"
+                    if case == "codec":
+                        queue = f"parity-codec-{sdk}-{tag}"
+                    ensure_worker(binary, queue)
                     path = out / f"{case}.{sdk}.json"
                     paths.append(path)
-                    observed.append(drive(port, queue, case, path))
+                    observed.append(drive(port, queue, case, path,
+                                          lambda: ensure_worker(binary, queue, restart=True)))
                     path.with_suffix(".observed.json").write_text(render(observed[-1]))
-                    trace = normalize(json.loads(path.read_text()), args.strict_markers)
+                    trace = normalize(json.loads(path.read_text()), args.strict_markers, restart=case == "heartbeat")
                     path.with_suffix(".trace.json").write_text(render(trace))
-                replay = sp.run([binaries["blood"], "replay", paths[0]], timeout=15,
-                                capture_output=True, text=True)
-                if replay.returncode:
-                    raise ValueError(f"Blood replay failed: {replay.stderr}")
+                first = [path.with_suffix(".first.json") for path in paths] if case == "continue" else []
+                mode = "replay-zlib" if case == "codec" else "replay"
+                for saved in [paths[0], *first[:1]]:
+                    replay_blood(blood, saved, mode)
+                # Rust histories lack the ownership and completion markers used by
+                # suspended Blood handlers. Keep portability separate from parity.
+                portable = case not in {"deposit", "overlap", "async-signal"}
+                for saved in [paths[1], *first[1:]]:
+                    replay_rust(lifecycle, binaries["rust"], queue, saved)
+                    if portable or args.cross_replay:
+                        replay_blood(blood, saved, mode)
                 compare(*observed)
-                count = check(paths, args.strict_markers)
+                count = check(paths, args.strict_markers, restart=case == "heartbeat")
+                if first:
+                    count += check(first, args.strict_markers)
                 print(f"PASS  {case}: {count} history events and {len(observed[0])} observations", flush=True)
             except (ValueError, KeyError, sp.TimeoutExpired) as exc:
                 print(f"FAIL  {case}: {exc}", file=sys.stderr, flush=True)

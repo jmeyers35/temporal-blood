@@ -1,0 +1,9 @@
+Package {
+    name: "parity"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    entry: "parity.main"
+    deps: [
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "temporal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

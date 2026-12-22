@@ -6,9 +6,14 @@ pub fn ReportBuild.start(mut wf: temporal.Context, input: str, options: temporal
     wf.start_activity<str, str>("ReportBuild", input, options)?
 }
 
+pub fn ReportBuild.start_local(mut wf: temporal.Context, input: str, options: temporal.LocalActivityOptions)
+    -> temporal.Handle<str> fails { temporal.WorkflowError } {
+    wf.start_local_activity<str, str>("ReportBuild", input, options)?
+}
+
 pub fn ReportBuild.local(mut wf: temporal.Context, input: str, options: temporal.LocalActivityOptions)
     -> str fails { temporal.WorkflowError } {
-    let handle = wf.start_local_activity<str, str>("ReportBuild", input, options)?
+    let handle = ReportBuild.start_local(mut wf, input, options)?
     wf.wait(handle)?
 }
 

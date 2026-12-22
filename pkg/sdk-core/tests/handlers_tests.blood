@@ -1,0 +1,156 @@
+namespace temporal
+
+@derive(Copy)
+priv struct HandlerProbe {
+    policy: UnfinishedPolicy
+}
+
+impl Registry for HandlerProbe {
+    fn resume_handler(_r: HandlerProbe, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+        if ctx.all_handlers_finished() { fail WorkflowError.application("missing current handler") }
+        ctx.sleep(if m.kind is .Signal { 1 } else { 2 })?
+        Answer.json(m.kind is .Signal)
+    }
+
+    fn execute(r: HandlerProbe, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+        for i in 0..ctx.history().inbox.len() { ctx.run_handler(i, r, r.policy)? }
+        ctx.next_task()?
+        output(ctx.all_handlers_finished())?
+    }
+
+    fn dispatch(_r: HandlerProbe, _wf: Workflow, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+        Answer.deferred()
+    }
+}
+
+// The update ID deliberately matches the signal event ID. Both use the same handler name.
+priv fn handler_events() -> Vec<Vec<u8>> fails { grpc.Status } {
+    let request = proto.Writer.new()
+    request.message(1, named("2"))
+    let input = proto.Writer.new()
+    input.string(2, "change")
+    request.message(2, input.view_of())
+    let accepted = proto.Writer.new()
+    accepted.string(1, "2")
+    accepted.message(4, request.view_of())
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(2, 26, 26, named("change"))
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, b"")
+        runtime_event(5, 41, 46, accepted.view_of())
+    ]
+    let wf = replay("HandlerProbe", "q", events)?
+    let worker = register(HandlerProbe { policy: .Wait })
+    let commands = decide<std.json.Value, Registered<HandlerProbe>>(mut wf, worker)?
+    if commands.len() != 4 { fail grpc.Status.failed_precondition("expected two owned timers") }
+    for i in 0..2 {
+        events.push(runtime_event(6 + 2 * i, 25, 25, bytes_field(commands[2 * i], 10)?))
+        events.push(runtime_event(7 + 2 * i, 17, 20, bytes_field(commands[2 * i + 1], 3)?))
+    }
+    events
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Settled {
+    signal: u64 = 0
+    update: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum HandlerAction { Replay, Signal, Update }
+
+@derive(Copy)
+priv struct HandlerModel {}
+
+priv fn check_handlers(s: Settled, policy: UnfinishedPolicy) -> bool fails { grpc.Status } {
+    let events = handler_events()?
+    for rank in 1..3 {
+        if s.signal != rank && s.update != rank { continue }
+        let attrs = proto.Writer.new()
+        let i: u64 = if s.signal == rank { 0 } else { 1 }
+        attrs.string(1, "timer-$i")
+        attrs.uint64(2, 7 + 2 * i)
+        events.push(runtime_event(9 + rank, 18, 21, attrs.view_of()))
+    }
+    events.push(runtime_event(12, 6, 11, b""))
+    let wf = replay("HandlerProbe", "q", events)?
+    let worker = register(HandlerProbe { policy })
+    let commands = decide<std.json.Value, Registered<HandlerProbe>>(mut wf, worker)?
+    let both = s.signal != 0 && s.update != 0
+    if !both && policy == .Wait { return commands.is_empty() }
+    let expected: Vec<str> = []
+    if policy == .Cancel {
+        if s.signal == 0 { expected.push("timer-0") }
+        if s.update == 0 { expected.push("timer-1") }
+    }
+    if commands.len() != expected.len() + 1 { return false }
+    for i in 0..expected.len() {
+        if number_field(commands[i], 1)? != 6 || text_field(bytes_field(commands[i], 7)?, 1)? != expected[i] {
+            return false
+        }
+    }
+    let close = commands[expected.len()]
+    number_field(close, 1)? == 4 && decode_payloads<bool>(bytes_field(bytes_field(close, 4)?, 1)?)? == both
+}
+
+impl verify.Named<HandlerAction> for HandlerModel {
+    fn action_name(_m: Self, a: HandlerAction) -> str { "$a" }
+}
+
+impl verify.Model<Settled, HandlerAction> for HandlerModel {
+    fn init(_m: Self, mut out: Vec<Settled>) { out.push(Settled {}) }
+    fn actions(_m: Self, s: Settled, mut out: Vec<HandlerAction>) {
+        out.push(.Replay)
+        if s.signal == 0 { out.push(.Signal) }
+        if s.update == 0 { out.push(.Update) }
+    }
+    fn step(_m: Self, s: Settled, action: HandlerAction) -> Option<Settled> {
+        let rank = std.num.max(s.signal, s.update) + 1
+        let next = s
+        match action {
+            .Signal => next.signal = rank
+            .Update => next.update = rank
+            .Replay => {}
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: Settled, mut broken: Vec<verify.FailureId>) {
+        for policy in [UnfinishedPolicy.Wait, UnfinishedPolicy.Abandon, UnfinishedPolicy.Cancel] {
+            if !(check_handlers(s, policy) ?? false) {
+                broken.push(verify.FailureId.invariant("handlers", .Custom("incorrect close or cancellation")))
+            }
+        }
+    }
+}
+
+test "every timer ordering and close policy respects handler ownership" {
+    let spec = verify.spec<HandlerModel, Settled, HandlerAction>(HandlerModel {})
+    let proof = spec.try_explore(.{ deadlock: true })
+    proof.verdict.assert_proved()
+    assert proof.space.states_len() == 5 && proof.space.generated_edges() == 9
+}
+
+test "all_handlers_finished ignores future starts and future completions" {
+    verify.property(name: "handlers.visibility", seed: 742, trials: 256) { mut t =>
+        let wf = Workflow { name: "HandlerProbe", queue: "q", input: [] }
+        let now = t.pick(20) + 1
+        wf.tasks.push(Activation { id: now })
+        let active: Vec<u64> = []
+        let count: u64 = 0
+        for i in 0..8 {
+            let start = t.pick(20) + 1
+            let end = start + t.pick(20)
+            let finished = t.draw<bool>()
+            wf.inbox.push(WorkflowMessage { kind: .Signal, name: "work", visible_at: start, args: [] })
+            active.push(i)
+            if start <= now { count += 1 }
+            if finished {
+                wf.completions.push(Completion { index: i, after: i + 1, visible_at: end, value: .Ok([]) })
+                if end <= now { count -= 1 }
+            }
+        }
+        let ctx = Context { workflow: wf, handlers: active }
+        ctx.all_handlers_finished() == (count == 0)
+    }
+}

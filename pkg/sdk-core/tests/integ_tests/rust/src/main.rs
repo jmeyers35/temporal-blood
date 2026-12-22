@@ -1,3 +1,6 @@
+mod codec;
+mod deployment;
+mod lifecycle;
 mod shop;
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowExecuteUpdateOptions,
@@ -22,7 +25,16 @@ impl Counter {
     pub async fn run(ctx: &mut WorkflowContext<Self>, value: i64) -> WorkflowResult<i64> {
         ctx.state_mut(|s| s.value += value);
         ctx.wait_condition(|s| s.done || s.value >= 100).await?;
+        let handlers = ctx.clone();
+        ctx.wait_condition(move |_| handlers.all_handlers_finished())
+            .await?;
         Ok(ctx.state(|s| s.value))
+    }
+
+    #[signal]
+    pub async fn delayed_add(ctx: &mut WorkflowContext<Self>, amount: i64) {
+        ctx.timer(std::time::Duration::from_secs(1)).await;
+        ctx.state_mut(|s| s.value += amount);
     }
 
     #[query]
@@ -83,16 +95,59 @@ impl Counter {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     let runtime = Runtime::from_current_tokio(Default::default())?;
+    let coded = args[2].starts_with("parity-codec-");
+    let converter = if coded {
+        codec::converter()
+    } else {
+        Default::default()
+    };
+    if args[1] == "replay" {
+        use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
+        let options = WorkflowReplayerOptions::new()
+            .namespace("default")
+            .task_queue(args[2].clone())
+            .data_converter(converter)
+            .register_workflow::<deployment::Route>()?
+            .register_workflow::<Counter>()?
+            .register_workflow::<shop::Quote>()?
+            .register_workflow::<shop::Review>()?
+            .register_workflow::<shop::Checkout>()?
+            .register_workflow::<shop::LocalPrice>()?
+            .register_workflow::<lifecycle::Lifecycle>()?
+            .build();
+        let replay = WorkflowReplayer::new(options)?;
+        use prost::Message;
+        use std::io::Read;
+        use temporalio_common::protos::temporal::api::history::v1::History;
+        let mut data = Vec::new();
+        std::io::stdin().read_to_end(&mut data)?;
+        replay
+            .replay_workflow(History::decode(&data[..])?.into())
+            .await?;
+        return Ok(());
+    }
     let url = Url::parse(&format!("http://127.0.0.1:{}", args[1]))?;
     let conn = Connection::connect(ConnectionOptions::new(url).build()).await?;
-    let client = Client::new(conn, ClientOptions::new("default").build())?;
+    let client = Client::new(
+        conn,
+        ClientOptions::new("default")
+            .data_converter(converter)
+            .build(),
+    )?;
     let queue = args[2].clone();
+    if args.get(3).is_some_and(|mode| mode == "deployment") {
+        let build = args.get(4).ok_or("missing deployment build")?;
+        return deployment::run(&runtime, client, queue, build).await;
+    }
     if args.get(3).is_none() {
         let options = WorkerOptions::new(queue)
             .register_workflow::<Counter>()?
             .register_workflow::<shop::Quote>()?
             .register_workflow::<shop::Review>()?
             .register_workflow::<shop::Checkout>()?
+            .register_workflow::<shop::LocalPrice>()?
+            .register_workflow::<lifecycle::Lifecycle>()?
+            .register_activities(lifecycle::Inventory)
             .register_activities(shop::Catalog)
             .build();
         Worker::new(&runtime, client, options)?.run().await?;

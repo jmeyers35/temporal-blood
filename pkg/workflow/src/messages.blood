@@ -138,6 +138,11 @@ priv fn handle_updates<M: MessageHandler>(mut reply: proto.Writer, handler: M, m
         ack.string(1, request_id)
         ack.uint64(2, number_field(message, 3)?)
         ack.message(3, any.value)
+        if wf.canceled {
+            ack.message(4, application_failure("workflow canceled"))
+            send_update(mut reply, instance, "$request_id/reject", "Rejection", move ack)
+            continue
+        }
         match handle_message(handler, wf, update) {
             .Err(reason) => {
                 ack.message(4, application_failure(reason))

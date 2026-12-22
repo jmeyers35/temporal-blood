@@ -44,6 +44,7 @@ priv struct Record {
     kind: Operation
     attrs: Vec<u8>
     outcome: Outcome = .Pending
+    error: Option<ActivityError> = .None
     completion_id: u64 = 0
     cancel_requested: bool = false
     canceled_by_handler: bool = false
@@ -64,8 +65,10 @@ priv struct Signal {
 pub struct Workflow {
     pub info: WorkflowInfo = WorkflowInfo {}
     priv rng: std.rand.Rng = std.rand.seeded(0)
+    priv task_timeout: ReplayTimeout = ReplayTimeout {}
     priv run_timeout: ReplayTimeout = ReplayTimeout {}
     priv tasks: Vec<Activation> = []
+    priv snapshots: Vec<WorkflowSnapshot> = []
     priv epoch: u64 = 0
     priv patches: Map<str, bool> = Map.new()
     priv used: Map<str, bool> = Map.new()
@@ -79,6 +82,9 @@ pub struct Workflow {
     priv cursor: u64 = 0
     priv owner: str = ""
     priv completions: Vec<Completion> = []
+    priv wake_handlers: bool = false
+    priv rust_replay: bool = false
+    priv timer_sequence: u64 = 0
     priv activity_sequence: u64 = 0
     priv locals: Vec<PendingLocal> = []
     priv signals: Vec<Signal> = []
@@ -99,10 +105,7 @@ priv fn start_operation<T>(mut wf: Workflow, kind: Operation, move data: Vec<u8>
     let index = wf.cursor
     if index == wf.records.len() {
         if !wf.owner.is_empty() {
-            let marker = proto.Writer.new()
-            marker.string(1, "blood-update")
-            local_detail(mut marker, "id", payloads(wf.owner))
-            wf.commands.push(command(9, 10, marker))
+            wf.commands.push(ownership_marker(wf.owner)?)
         }
         let command_index = wf.commands.len()
         wf.commands.push(data)
@@ -123,7 +126,11 @@ pub fn Workflow.timer(mut wf: Workflow, seconds: u64) -> Handle<bool> fails { gr
 
 pub fn Workflow.start_activity<I: std.Json, O: std.Json>(mut wf: Workflow, name: str, input: I, options: ActivityOptions)
     -> Handle<O> fails { grpc.Status } {
-    let data = schedule(wf.cursor, name, wf.queue, payloads(input), options)?
+    let configured = options.clone()
+    if wf.rust_replay && configured.activity_id.is_empty() {
+        configured.activity_id = "${wf.activity_sequence + 1}"
+    }
+    let data = schedule(wf.cursor, name, wf.queue, payloads(input), configured)?
     start_operation<O>(mut wf, .Activity, data)?
 }
 
@@ -155,6 +162,11 @@ pub fn Workflow.cancel_external(mut wf: Workflow, target: Run, reason: str) -> H
 }
 
 pub fn Workflow.wait<T: std.Json>(mut wf: Workflow, handle: Handle<T>) -> T fails { grpc.Status, Suspended, Failure } {
+    // Parent cancellation runs after the suspended handler. Do not deliver that
+    // cancellation to the handler as though it had canceled its own operation.
+    if !wf.owner.is_empty() && wf.records[handle.index].cancel_requested && !wf.records[handle.index].canceled_by_handler {
+        fail Suspended { pending: [] }
+    }
     let completion = wf.records[handle.index].completion_id
     advance(mut wf, completion)
     match wf.records[handle.index].outcome {
@@ -223,7 +235,7 @@ pub fn Workflow.cancel<T>(mut wf: Workflow, handle: Handle<T>) fails { grpc.Stat
         .Timer => {
             wf.records[i].outcome = .Failed("timer canceled")
             wf.records[i].completion_id = std.u64.MAX
-            attrs.string(1, "timer-$i")
+            attrs.string(1, text_field(wf.records[i].attrs, 1)?)
             command(6, 7, attrs)
         }
         .LocalActivity => {
@@ -280,7 +292,22 @@ pub fn Workflow.signal<T: std.Json>(mut wf: Workflow, name: str) -> T fails { gr
     fail Suspended { pending: [] }
 }
 
+// Only server events enter this state. A decision runs on an isolated copy,
+// so commands and tentative updates cannot leak into the next activation.
+priv struct ExecutionState {
+    wf: Workflow
+    ids: Map<u64, u64> = Map.new()
+    local: LocalHistory = LocalHistory {}
+    last: u64 = 0
+    bytes: u64 = 0
+}
+
 priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fails { grpc.Status } {
+    let state = replay_state(move name, queue, events)?
+    state.wf
+}
+
+priv fn replay_state(move name: str, queue: str, events: Vec<Vec<u8>>) -> ExecutionState fails { grpc.Status } {
     if events.is_empty() || number_field(events[0], 3)? != 1 {
         fail grpc.Status.data_loss("expected full workflow history")
     }
@@ -289,11 +316,24 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
     let wf = Workflow { name, queue: queue.clone(), input }
     wf.info = info_from_start(start, queue)?
     wf.run_timeout = cap_timeout(replay_timeout(start, 8)?, replay_timeout(start, 7)?)
+    wf.task_timeout = replay_timeout(start, 9)?
     wf.rng = std.rand.seeded(std.hash.fnv1a(wf.info.original_run_id))
+    let state = ExecutionState { wf }
+    append_events(mut state, events)?
+    state
+}
+
+priv fn append_events(mut state: ExecutionState, events: Vec<Vec<u8>>) fails { grpc.Status } {
+    apply_history(mut state.wf, mut state.ids, mut state.local, mut state.last, events)?
+}
+
+priv fn apply_history(mut wf: Workflow, mut ids: Map<u64, u64>, mut local: LocalHistory,
+    mut previous: u64, events: Vec<Vec<u8>>) fails { grpc.Status } {
     let task = Activation {}
-    let ids: Map<u64, u64> = Map.new()
-    let local = LocalHistory {}
-    let previous: u64 = 0
+    // The next delta records or discards the outstanding task.
+    if !wf.tasks.is_empty() && !wf.tasks[wf.tasks.len() - 1].recorded {
+        task = wf.tasks.pop() ?? Activation {}
+    }
     let owner = ""
     for event in events {
         let event_id = number_field(event, 1)?
@@ -311,16 +351,25 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
             8 | 9 => task = Activation {}
             25 => {
                 let attrs = bytes_field(event, 25)?
-                if text_field(attrs, 1)? == "blood-update" {
+                let marker = text_field(attrs, 1)?
+                if marker == "blood-update" || marker == "blood-signal-owner" {
                     if !owner.is_empty() { fail mismatch(before) }
-                    owner = decode_payloads<str>(bytes_field(bytes_field(attrs, 2)?, 2)?)?
-                    if owner.is_empty() { fail mismatch(before) }
-                } else if text_field(attrs, 1)? == "core_patch" { read_patch(mut wf, attrs)? }
+                    let data = bytes_field(bytes_field(attrs, 2)?, 2)?
+                    if marker == "blood-update" {
+                        let id = decode_payloads<str>(data)?
+                        if id.is_empty() { fail mismatch(before) }
+                        owner = "u$id"
+                    } else {
+                        let id = decode_payloads<u64>(data)?
+                        owner = "s$id"
+                    }
+                } else if marker == "blood-signal" { restore_signal(mut wf, attrs)? }
+                else if marker == "core_patch" { read_patch(mut wf, attrs)? }
                 else { apply_event(mut wf.records, mut ids, mut local, kind, event_id, event)? }
             }
             40 | 46 => {
                 let attrs = bytes_field(event, if kind == 40 { 45 } else { 51 })?
-                wf.mutations.push(Mutation { search: kind == 40, values: PayloadFields.decode(bytes_field(attrs, 2)?)? })
+                replay_mutation(mut wf, kind == 40, PayloadFields.decode(bytes_field(attrs, 2)?)?)?
             }
             20 => { wf.canceled = true; wf.canceled_at = event_id }
             26 => {
@@ -350,10 +399,10 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
     if !local.timers.is_empty() { fail grpc.Status.data_loss("missing local retry timer") }
     if !owner.is_empty() { fail mismatch(wf.records.len()) }
     if task.id != 0 { wf.tasks.push(task) }
-    wf
 }
 
 pub trait WorkflowHandler<T> {
+    fn snapshot(_h: Self, _wf: Workflow) -> Option<WorkflowSnapshot> { .None }
     fn on_cancel(_h: Self, mut _wf: Workflow) fails { grpc.Status, Suspended, Failure } {}
     fn run(h: Self, mut wf: Workflow) -> T from {} fails { grpc.Status, Suspended, Failure }
 }
@@ -367,6 +416,7 @@ priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H)
         while wf.cursor < wf.records.len() && wf.records[wf.cursor].event_id < wf.canceled_at {
             let kind = wf.records[wf.cursor].kind
             if kind == .Activity || kind == .LocalActivity { wf.activity_sequence += 1 }
+            if kind == .Timer { wf.timer_sequence += 1 }
             wf.cursor += 1
         }
         let close = try {

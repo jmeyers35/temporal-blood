@@ -17,7 +17,7 @@ temporal workflow show --address 127.0.0.1:"$port" --workflow-id "$queue" -o jso
         ([.events[].markerRecordedEventAttributes | select(.markerName == "core_local_activity")] as $m |
             ($m | length) == 2 and
             (all($m[].details.data.payloads[0].data | @base64d | fromjson;
-                has("backoff") and .backoff == null and .complete_time.seconds > 0 and .original_schedule_time.seconds > 0)) and
+                has("backoff") and .activation_index == 1 and .backoff == null and .complete_time.seconds > 0 and .original_schedule_time.seconds > 0)) and
             ($m[0].details.input != null) and ($m[0].details.result != null) and
             ($m[1].details.input == null) and ($m[1].failure.message == "no discount") and
             ([$m[].details.data.payloads[0].data | @base64d | fromjson | [.seq, .attempt, .activity_type]] ==
@@ -42,3 +42,43 @@ temporal workflow show --address 127.0.0.1:"$port" --workflow-id "$queue" -o jso
             ([$data[] | [.seq, .attempt, .activity_type]] ==
                 [[1, 2, "price"], [1, 3, "price"], [2, 1, "discount"]]))' >/dev/null
 echo 'PASS  local retry survives a worker restart across a server timer and replays offline'
+
+address="127.0.0.1:$port"
+for mode in parallel cancel; do
+    queue="local-$mode-$(uuidgen)"
+    log="bin/$queue.log"
+    bin/localdemo "$port" "$queue" "$mode" >"$log" 2>&1 &
+    worker=$!
+    trap 'kill "$worker" 2>/dev/null || true; wait "$worker" 2>/dev/null || true' EXIT
+    for i in {1..60}; do
+        if grep -q 'slow ' "$log" && grep -q 'fast ' "$log"; then break; fi
+        sleep 0.05
+    done
+    grep -q 'slow ' "$log"
+    grep -q 'fast ' "$log"
+    workflow() { temporal workflow "$@" --address "$address" --workflow-id "$queue"; }
+    if [[ $mode == parallel ]]; then
+        workflow signal --name note --input '"hello"' >/dev/null
+    else
+        workflow cancel >/dev/null
+    fi
+    wait "$worker" || { cat "$log"; exit 1; }
+    trap - EXIT
+    if [[ $mode == parallel ]]; then
+        [[ $(bin/localdemo "$port" "$queue" finish) == 'slow fast hello' ]]
+        workflow show -o json | jq -e '
+            ([.events[] | select(.eventType | test("WORKFLOW_TASK_COMPLETED"))] | length) >= 4 and
+            ([.events[] | select(.eventType | test("TIMED_OUT|FAILED|ACTIVITY_TASK"))] == []) and
+            ([.events[].markerRecordedEventAttributes | select(.markerName == "core_local_activity") |
+              .details.data.payloads[0].data | @base64d | fromjson | [.seq, .activity_type]] ==
+                [[1,"slow"], [2,"fast"]])' >/dev/null
+        echo 'PASS  long local activities renew workflow tasks, retain signals and replay after restart'
+    else
+        grep -q '^canceled$' "$log"
+        bin/localdemo "$port" "$queue" cancel-finish
+        workflow show -o json | jq -e '
+            ([.events[] | select(.eventType | test("MARKER_RECORDED|TIMED_OUT|FAILED"))] == []) and
+            (.events[-1].eventType | test("WORKFLOW_EXECUTION_CANCELED"))' >/dev/null
+        echo 'PASS  cancellation interrupts a local attempt during workflow task renewal'
+    fi
+done

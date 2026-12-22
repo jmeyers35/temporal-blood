@@ -101,7 +101,10 @@ workflow cancel >/dev/null
 await_timer 2
 stop
 start 99
-for i in {1..60}; do
+# The cleanup timer can fire on the stopped worker’s sticky queue. Allow its
+# five-second schedule-to-start timeout and reassignment to the new worker.
+deadline=$((SECONDS + 12))
+while (( SECONDS < deadline )); do
     if workflow show | jq -e '.events[-1].eventType == "EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED"' >/dev/null; then break; fi
     sleep .05
 done

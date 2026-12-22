@@ -52,7 +52,7 @@ test "fractional local retry backoff respects the cap before the schedule expire
     }
     let _ = wf.start_local_activity<str, str>("Read", "key", options)?
     let commands = std.mem.take(mut wf.commands)
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
         std.sys.Clock.Test.set_step(std.time.millis(0))
         let before = std.sys.Clock.now()
         assert run_local_activities<str>(wf, mut commands, { task =>

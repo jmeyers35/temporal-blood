@@ -1,0 +1,84 @@
+namespace temporal
+
+/// Process-local reducer state at a workflow task boundary.
+pub struct WorkflowSnapshot {
+    priv through: u64 = 0
+    priv count: u64
+    priv data: str
+}
+
+pub fn WorkflowSnapshot.new<T: std.Json + Eq>(state: T, count: u64) -> Option<WorkflowSnapshot> {
+    let data = std.json.encode(state)
+    let .Ok(decoded) = try std.json.decode<T>(data) else { return .None }
+    if decoded != state { return .None }
+    .Some(WorkflowSnapshot { count, data })
+}
+
+/// A deferred handler sees its own prefix, which can end before the main timeline.
+priv fn Workflow.saved_state<T: std.Json>(wf: Workflow, through: u64) -> Option<(T, u64)> {
+    if !wf.owner.is_empty() { return .None }
+    let lo: u64 = 0
+    let hi = wf.snapshots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if wf.snapshots[mid].through <= through { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .None }
+    let saved = wf.snapshots[lo - 1]
+    let .Ok(state) = try std.json.decode<T>(saved.data) else { return .None }
+    .Some((state, saved.count))
+}
+
+/// Scan a single timeline across task boundaries until the predicate first succeeds.
+pub fn Context.wait_state<T: std.Json + Eq>(mut ctx: Context, include_results: bool,
+    init: Workflow -> T from {} fails E, apply: (move T, WorkflowMessage) -> T from {} fails E,
+    ready: T -> bool) -> T fails { WorkflowError, E } {
+    active(ctx)?
+    let events = if include_results { ctx.workflow.timeline() } else { ctx.workflow.inbox.clone() }
+    // A completion can refer back to an earlier activation. Such streams must
+    // be filtered in history order separately at each task boundary.
+    let ordered = for i in 1..events.len() {
+        if events[i].visible_at < events[i - 1].visible_at { break false }
+    } else { true }
+    let first = ctx.workflow.saved_state<T>(ctx.history_length()) ?? (init(ctx.workflow)?, 0u64)
+    let state = first.0
+    let index = first.1
+    loop {
+        let through = ctx.history_length()
+        while index < events.len() {
+            if events[index].visible_at <= through {
+                state = apply(move state, events[index])?
+            } else if ordered { break }
+            index += 1
+        }
+        if ready(state) { return state }
+        ctx.next_task()?
+        match ctx.workflow.saved_state<T>(ctx.history_length()) {
+            .Some(saved) if !ordered || saved.1 > index => { state = saved.0; index = saved.1 }
+            _ if !ordered => { state = init(ctx.workflow)?; index = 0 }
+            _ => {}
+        }
+    }
+}
+
+/// Restore generated workflow state through one activation boundary.
+pub fn Workflow.reduce<T: std.Json + Eq>(wf: Workflow, through: u64, events: Vec<WorkflowMessage>,
+    init: () -> T from {} fails E, apply: (move T, WorkflowMessage) -> T from {} fails E) -> T fails { E } {
+    let previous = wf.saved_state<T>(through) ?? (init()?, 0u64)
+    let state = previous.0
+    for i in previous.1..events.len() {
+        if events[i].visible_at <= through { state = apply(move state, events[i])? }
+    }
+    state
+}
+
+priv fn checkpoint<T, H: WorkflowHandler<T>>(mut state: ExecutionState, handler: H, budget: u64) {
+    let n = state.wf.snapshots.len()
+    if n > 0 && state.wf.snapshots[n - 1].through >= state.last { return }
+    let .Some(snapshot) = WorkflowHandler.snapshot(handler, state.wf) else { return }
+    if n > 0 && state.wf.snapshots[n - 1].count == snapshot.count { return }
+    if snapshot.data.len() > budget - state.bytes { return }
+    state.bytes += snapshot.data.len()
+    snapshot.through = state.last
+    state.wf.snapshots.push(snapshot)
+}

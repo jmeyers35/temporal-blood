@@ -47,17 +47,24 @@ Use a struct per workflow. The generator discovers `run`, optional `init`, and m
 
 ```blood
 pub fn Counter.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
-    let counter = Counter.wait_until(mut wf) { c => c.done || c.value >= 100 }?
-    counter.value
+    let _ = Counter.wait_until(mut wf) { c => c.done || c.value >= 100 }?
+    wf.wait_for_handlers()?
+    Counter.state(wf)?.value
 }
 
 pub fn Counter.signal_add(mut counter: Counter, amount: i64) { counter.value += amount }
 pub fn Counter.query_count(counter: Counter) -> i64 { counter.value }
 ```
 
-The SDK reconstructs state at the current point in history. Use `Counter.state(wf)?` for a snapshot and `Counter.wait_until` to wait for a change. Keep handlers deterministic. A validator can reject an update before it is recorded. Use [Checkout](pkg/sdk/examples/shop/workflows.blood) to see how to race a child against a deadline and cancel the loser.
+Read state again after waiting because a handler may have changed it. A validator can reject an update before it is recorded. In the [shop workflows](pkg/sdk/examples/shop/workflows.blood), the deposit update sleeps while other messages can change the balance. It reads the balance when its timer fires. The generated dispatcher applies the result once through `apply_deposit`. Signals can suspend too. See `signal_delayed_add` and `apply_delayed_add`.
 
-An update can also take `mut wf: temporal.Context` and wait for an activity or timer. Return a result and use `apply_*` to commit it to state. In the [deposit example](pkg/sdk/examples/shop/workflows.blood), a signal can change the balance while the update waits. The update reads the balance after the timer fires. Replay applies that result once, in history order. Define `on_cancel` for cleanup that can itself suspend.
+Use `unfinished_policy()` to select `.Wait`, `.Cancel` or the default `.Abandon` on return or continue-as-new. Define `on_cancel` for cleanup that can suspend. In `Checkout`, a `wf.scoped` block cancels the outstanding child or timer when the race ends. For remote activities, inspect `WorkflowError.activity()` to distinguish failure, timeout and cancellation, or propagate the error with its original cause.
+
+## Worker execution
+
+Sticky workers retain parsed history and append new events. Derive `Eq` and `std.Json` on a generated workflow to reuse reducer snapshots. Eviction and restart rebuild state from service history. Workflow functions still run again and can scan earlier messages. Keep them deterministic.
+
+Start independent local activities with `Validate.start_local(mut wf, item, options)?` and collect each result with `wf.wait(handle)?`. Use `Validate.local` to start and wait in one call. Local activities share a bounded pool (`WorkerOptions.local_activity_slots`, default 4). While a batch runs, the worker renews the workflow task at 80% of its timeout. Results commit in command order. New signals wait for the batch to finish. Cancellation is cooperative. A blocking activity can use `LocalActivity.wait_cancelled`. Provide `std.tasks.PoolTasks` for the `std.tasks.Tasks` effect on `Client.work_with_local`, `Client.work_with_local_activities` and `Registered.start_eager`.
 
 ## Find an example
 
@@ -77,17 +84,19 @@ An update can also take `mut wf: temporal.Context` and wait for an activity or t
 
 ## Compare Blood with Rust
 
-The [history harness](pkg/sdk-core/tests/parity.py) uses the official [Rust SDK 1.4.0](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6). Install Python 3.9+, Cargo with Rust 2024 support, and protoc. From the workspace root, run all five scenarios or select a subset.
+The [history harness](pkg/sdk-core/tests/parity.py) uses the official [Rust SDK 1.4.0](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6). Install Python 3.9+, Cargo with Rust 2024 support, and protoc. Run all 24 scenarios or select a subset.
 
 ```sh
 python3 pkg/sdk-core/tests/parity.py
-python3 pkg/sdk-core/tests/parity.py counter deposit
+python3 pkg/sdk-core/tests/parity.py overlap heartbeat parallel continue
 python3 pkg/sdk-core/tests/parity.py --port 7233 quote child timeout
 ```
 
 By default the harness builds both workers, starts a disposable loopback server on port 19473, uses distinct queues and stops the processes it started. Pass `--port` to use a running local server. Raw histories, normalized traces, worker logs and client observations stay in `bin/parity/<run>/`.
 
-The comparator checks ordered application events, payloads, durations, causal references and terminal outcomes. Client assertions cover queries and rejected updates, which need not appear in history. It ignores successful workflow-task bookkeeping, worker identity and wall time, and maps generated identifiers by role. Use `--strict-markers` to include Blood's private update ownership markers. A task failure, truncated run or semantic difference fails the check. The first differing event and a unified diff show where to look.
+The comparator checks ordered application events, payloads, durations, causal references and terminal outcomes. Client assertions cover queries and rejected updates. It ignores successful workflow-task bookkeeping, worker identity and wall time, and maps generated identifiers by role. Only the deliberate heartbeat crash allows a sticky schedule-to-start timeout followed by normal requeue. Use `--strict-markers` to include Blood's private handler markers. A task failure, truncated run or semantic difference fails the check.
+
+Both SDKs replay their own histories offline. Blood also replays Rust histories except for `deposit`, `overlap` and `async-signal`. Rust omits the markers Blood uses to associate commands with suspended handlers and restore signal results. Use `--cross-replay` to require those histories too. The Nexus case compares callers against one Blood endpoint. Deployment tests compare stable, canary and pinned routing.
 
 Compare existing CLI exports without starting a server, or replay a Blood history against the shop implementation.
 
@@ -96,7 +105,7 @@ python3 pkg/sdk-core/tests/parity.py --compare blood.json rust.json
 bin/shop replay blood.json
 ```
 
-Equal normalized histories do not establish cross-language replay compatibility. Test recorded histories before moving a deployment.
+To check migration in both directions offline, reuse the binaries from the live run and run `python3 pkg/sdk-core/tests/parity.py --replay-pairs bin/parity/<run>`. Supply scenario names for a partial recording. This stricter check reports every incompatible history and exits nonzero. In addition to suspended handlers, Rust replay can reject Blood timer IDs, child races and patch histories. Test recorded histories before moving a deployment.
 
 ## Verify the SDK
 
@@ -116,4 +125,4 @@ The default suite requires Bash, Python 3.9+, jq, uuidgen, netcat and the Tempor
 
 The [workspace](workspace.blood) uses the Blood `pkg/` convention. [Client](pkg/client/src), [workflow](pkg/workflow/src), [SDK](pkg/sdk/src), [core](pkg/sdk-core/src), [common](pkg/common/src) and [protocol](pkg/protos/src) sources share the [temporal package](pkg/package.blood). The [generator](pkg/macros/src/temporal-gen) reads compiler signatures. Generic [ProtoJSON](pkg/protojson), [well-known types](pkg/wellknown) and [mTLS](pkg/grpcmtls) have separate manifests.
 
-This is an experimental SDK. Blood checks declared effects and ownership. Replay is still required to catch changes in workflow decisions. The sticky cache stores histories and reconstructs state. Local work is sequential, and cancellation is cooperative. Generated results use JSON. The external storage example uses a loopback store. Scoped mTLS clients do not configure the worker pool. The suite covers selected Rust behavior and does not certify production or Temporal Cloud compatibility.
+This is an experimental SDK. Blood checks declared effects and ownership. Replay is still required to catch changes in workflow decisions. Generated results use JSON. The external storage example uses a loopback store. Scoped mTLS clients do not configure the worker pool. The suite covers selected Rust behavior and does not certify production or Temporal Cloud compatibility.

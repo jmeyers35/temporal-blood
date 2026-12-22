@@ -1,7 +1,7 @@
 namespace calls
 
 priv fn run(port: u16, id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let client = temporal.Client.connect_local(port, "default", "blood-calls")?
     defer { client.close() }
     let worker = temporal.register(Workflows {})
@@ -50,10 +50,12 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Ra
     if args.len() != 2 { return 2 }
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65535 { return 2 }
-    run(port.to_u16(), args[1]) catch {
-        grpc.Status { message, .. } => {
-            std.sys.Stdio.eprintln(message)
-            return 1
+    provide { std.tasks.PoolTasks } {
+        run(port.to_u16(), args[1]) catch {
+            grpc.Status { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
         }
     }
     0

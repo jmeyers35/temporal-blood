@@ -141,8 +141,14 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
         12 | 13 | 14 => {
             let attrs = bytes_field(event, kind.to_u32() + 5)?
             let result = bytes_field(attrs, 1)?
-            let outcome: Outcome = if kind == 12 { .Returned(result) } else { .Failed(text_field(result, 1)?) }
-            resolve(mut records, ids, number_field(attrs, 2)?, .Activity, event_id, outcome)?
+            let id = number_field(attrs, 2)?
+            let outcome: Outcome = if kind == 12 { .Returned(result) } else {
+                let i = pending_index(records, ids, id, .Activity)?
+                let error = activity_error(records[i], attrs, if kind == 13 { .Failed } else { .TimedOut })?
+                records[i].error = .Some(error)
+                .Failed(text_field(result, 1)?)
+            }
+            resolve(mut records, ids, id, .Activity, event_id, outcome)?
         }
         15 => {
             let id = number_field(bytes_field(event, 22)?, 1)?
@@ -150,7 +156,11 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
             records[i].cancel_requested = true
         }
         16 => {
-            let id = number_field(bytes_field(event, 23)?, 3)?
+            let attrs = bytes_field(event, 23)?
+            let id = number_field(attrs, 3)?
+            let i = pending_index(records, ids, id, .Activity)?
+            let error = activity_error(records[i], attrs, .Canceled)?
+            records[i].error = .Some(error)
             resolve(mut records, ids, id, .Activity, event_id, .Failed("activity canceled"))?
         }
         17 => {

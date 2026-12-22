@@ -3,6 +3,9 @@ namespace temporal
 /// The deterministic capabilities available to workflow code.
 pub struct Context {
     priv workflow: Workflow
+    priv handlers: Vec<u64> = []
+    priv has_state_waiter: bool = false
+    priv policy: UnfinishedPolicy = .Abandon
     priv blocked: Option<Cause> = .None
 }
 
@@ -14,6 +17,7 @@ priv enum Cause {
     Status(grpc.Status)
     Waiting(Suspended)
     Application(Failure)
+    Activity(ActivityError)
 }
 
 pub fn WorkflowError.application(move message: str) -> WorkflowError {
@@ -21,6 +25,7 @@ pub fn WorkflowError.application(move message: str) -> WorkflowError {
 }
 
 pub fn WorkflowError.failure(e: WorkflowError) -> Option<Failure> {
+    if e.cause is .Activity(a) { return .Some(Failure { message: a.message.clone() }) }
     if e.cause is .Application(f) { .Some(f.clone()) } else { .None }
 }
 
@@ -43,7 +48,10 @@ pub fn Context.now(ctx: Context) -> WorkflowTime { ctx.workflow.now() }
 pub fn Context.random_u64(mut ctx: Context) -> u64 { ctx.workflow.random_u64() }
 
 pub fn Context.wait_until(mut ctx: Context, ready: bool) fails { WorkflowError } {
-    if !ready { fail block(mut ctx, .Waiting(Suspended { pending: [] })) }
+    if !ready {
+        ctx.has_state_waiter = true
+        fail block(mut ctx, .Waiting(Suspended { pending: [] }))
+    }
 }
 
 pub fn Context.timer(mut ctx: Context, seconds: u64) -> Handle<bool> fails { WorkflowError } {
@@ -63,7 +71,12 @@ pub fn Context.wait<T: std.Json>(mut ctx: Context, handle: Handle<T>) -> T fails
     ctx.workflow.wait(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
         Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
-        Failure { message } => fail WorkflowError.application(message)
+        Failure { message } => {
+            if ctx.workflow.records[handle.index].error is .Some(error) {
+                fail WorkflowError { cause: .Activity(error.clone()) }
+            }
+            fail WorkflowError.application(message)
+        }
     }
 }
 
@@ -106,8 +119,9 @@ pub fn Context.continue_as_new<T: std.Json>(mut ctx: Context, input: T, options:
     fails { WorkflowError } {
     active(ctx)?
     if !ctx.workflow.owner.is_empty() {
-        fail WorkflowError.application("an update cannot continue a workflow as new")
+        fail WorkflowError.application("a handler cannot continue a workflow as new")
     }
+    finish_handlers(mut ctx)?
     ctx.workflow.continue_as_new(input, options) catch {
         Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
@@ -118,6 +132,7 @@ pub fn Context.continue_as_new<T: std.Json>(mut ctx: Context, input: T, options:
 pub fn Context.next_task(mut ctx: Context) fails { WorkflowError } {
     active(ctx)?
     if ctx.workflow.epoch + 1 == ctx.workflow.tasks.len() || ctx.workflow.tasks.is_empty() {
+        ctx.has_state_waiter = true
         fail block(mut ctx, .Waiting(Suspended { pending: [] }))
     }
     ctx.workflow.epoch += 1
@@ -194,4 +209,24 @@ pub fn Context.child_run<T>(mut ctx: Context, handle: Handle<T>) -> Run fails { 
         Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
         Failure { message } => fail WorkflowError.application(message)
     }
+}
+
+/// Request cancellation for unfinished work created in this scope on return or
+/// application failure. Suspension leaves it running until the next activation.
+pub fn Context.scoped<T>(mut ctx: Context, body: (mut Context) -> T from {} fails E)
+    -> T fails { WorkflowError, E } {
+    active(ctx)?
+    let first = ctx.workflow.cursor
+    defer {
+        if ctx.blocked.is_none() {
+            for i in first..ctx.workflow.cursor {
+                let record = ctx.workflow.records[i]
+                if record.owner != ctx.workflow.owner || !record.visited ||
+                    record.kind == .SignalExternal || record.kind == .CancelExternal { continue }
+                // cancel latches any SDK error on the context for the registry.
+                let _ = try ctx.cancel(Handle<bool> { index: i })
+            }
+        }
+    }
+    body(mut ctx)?
 }

@@ -18,6 +18,7 @@ pub struct WorkerOptions {
     pub sticky: Option<StickyOptions> = .None
     pub workflows: WorkerLimits = WorkerLimits { slots: 2, pollers: 2 }
     pub activities: WorkerLimits = WorkerLimits { slots: 4, pollers: 2 }
+    pub local_activity_slots: u64 = 4
     pub deployment_options: WorkerDeploymentOptions = .Disabled
     pub poll_timeout_ms: u64 = 60_000
     pub max_task_queue_activities_per_second: Option<f64> = .None
@@ -59,7 +60,8 @@ pub fn WorkerOptions.validate(w: WorkerOptions) fails { grpc.Status } {
             fail grpc.Status.invalid_argument("sticky execution requires two workflow pollers and positive cache and timeout limits")
         }
     }
-    if w.workflows.slots > std.u64.MAX - w.activities.slots {
+    if w.workflows.slots > std.u64.MAX - w.activities.slots ||
+        w.workflows.slots + w.activities.slots >= std.u64.MAX - w.local_activity_slots {
         fail grpc.Status.invalid_argument("total worker slots overflow")
     }
     if w.workflows.slots == 0 && w.activities.slots == 0 {
@@ -102,13 +104,13 @@ priv fn worker_backoff(stop: std.tasks.CancelSource, mut delay_ms: u64) needs { 
 }
 
 priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
-    M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    M: MessageHandler + std.Shareable, U: std.Json>(
     w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, index: u64,
     stop: std.tasks.CancelSource, parent: std.tasks.CancelToken, mut delay_ms: u64,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
-    local: (LocalActivity) -> LocalActivityOutcome<V>,
+    jobs: std.sync.Channel<LocalJob>,
     observe: (WorkerEvent) -> ())
     needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
@@ -152,7 +154,7 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
         ])
         try {
             match kind {
-                .Workflow => pooled_workflow<T, H, M, V>(mut c, w, instance, histories, handler, messages, task, token, local, observe)?
+                .Workflow => pooled_workflow<T, H, M>(mut c, w, instance, histories, handler, messages, task, token, jobs, observe)?
                 .Activity => {
                     let .Some(a) = activity_task(task, c.ns, w.task_queue)? else {
                         fail grpc.Status.data_loss("missing activity token")
@@ -178,13 +180,13 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
 }
 
 priv fn worker_slot<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
-    M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    M: MessageHandler + std.Shareable, U: std.Json>(
     w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, index: u64,
     stop: std.tasks.CancelSource,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
-    local: (LocalActivity) -> LocalActivityOutcome<V>,
+    jobs: std.sync.Channel<LocalJob>,
     observe: (WorkerEvent) -> ()) -> Option<grpc.Status>
     needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     scope {
@@ -192,8 +194,8 @@ priv fn worker_slot<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
         let delay_ms: u64 = 100
         while !stop.is_cancelled() && !parent.is_cancelled() {
             try {
-                worker_session<T, H, M, U, V>(w, kind, permits, instance, histories, index,
-                    stop, parent, mut delay_ms, handler, messages, activity, local, observe)?
+                worker_session<T, H, M, U>(w, kind, permits, instance, histories, index,
+                    stop, parent, mut delay_ms, handler, messages, activity, jobs, observe)?
             } catch {
                 grpc.Status { code, message, .. } => {
                     let error = grpc.Status.new(code, message)
@@ -219,7 +221,7 @@ priv fn run_pool<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
     w: WorkerOptions, tuner: ResourceTuner, stop: std.tasks.CancelSource,
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>,
-    handler: H, messages: M,
+    jobs: std.sync.Channel<LocalJob>, handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     local: (LocalActivity) -> LocalActivityOutcome<V>,
     observe: (WorkerEvent) -> ())
@@ -231,9 +233,13 @@ priv fn run_pool<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<Option<grpc.Status>, std.tasks.NoError>>()
         let total = w.workflows.slots + w.activities.slots
-        for i in 0..=total {
+        for i in 0..=total + w.local_activity_slots {
             let slot = fork {
-                if i == total {
+                if i > total {
+                    local_worker(jobs, local)
+                    let done: Option<grpc.Status> = .None
+                    done
+                } else if i == total {
                     scope {
                         let parent = std.tasks.scope_token()
                         while !parent.is_cancelled() && !stop.token().wait_timeout(tuner.interval_ms * 1_000_000) {
@@ -248,17 +254,20 @@ priv fn run_pool<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
                     let done: Option<grpc.Status> = .None
                     done
                 } else if i < w.workflows.slots {
-                    worker_slot<T, H, M, U, V>(w, .Workflow, workflows, instance, histories,
-                        i, stop, handler, messages, activity, local, observe)
+                    worker_slot<T, H, M, U>(w, .Workflow, workflows, instance, histories,
+                        i, stop, handler, messages, activity, jobs, observe)
                 } else {
-                    worker_slot<T, H, M, U, V>(w, .Activity, activities, instance, histories,
-                        i - w.workflows.slots, stop, handler, messages, activity, local, observe)
+                    worker_slot<T, H, M, U>(w, .Activity, activities, instance, histories,
+                        i - w.workflows.slots, stop, handler, messages, activity, jobs, observe)
                 }
             }
             tasks.push_linear(move slot)
         }
+        let joined: u64 = 0
         tasks.drain_with { move task =>
             let result = task.join_ok()
+            joined += 1
+            if joined == total { jobs.close() }
             if result.is_some() && error.is_none() { error = result }
         }
     }
@@ -300,7 +309,10 @@ pub fn WorkerOptions.run_tuned<T: std.Json, H: WorkflowHandler<T> + std.Shareabl
         observe(.SlotsChanged { workflows: instance.workflows.load(.Relaxed), activities: instance.activities.load(.Relaxed) })
     }
     tune_slots(instance, w, tuner, observe)
-    run_pool<T, H, M, U, V>(w, tuner, stop, instance, histories, handler, messages, activity, local, observe)?
+    let jobs = std.sync.Channel.unbounded<LocalJob>()
+    defer { close_jobs(move jobs) }
+    if w.local_activity_slots == 0 { jobs.close() }
+    run_pool<T, H, M, U, V>(w, tuner, stop, instance, histories, jobs, handler, messages, activity, local, observe)?
 }
 
 pub fn WorkerOptions.run<T: std.Json, H: WorkflowHandler<T> + std.Shareable, U: std.Json>(
@@ -318,5 +330,7 @@ pub fn WorkerOptions.run_with_messages<T: std.Json, H: WorkflowHandler<T> + std.
     observe: (WorkerEvent) -> ())
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
-    w.run_with_local_activities<T, H, M, U, bool>(stop, handler, messages, activity, { _ => .Unregistered }, observe)?
+    let options = w.clone()
+    options.local_activity_slots = 0
+    options.run_with_local_activities<T, H, M, U, bool>(stop, handler, messages, activity, { _ => .Unregistered }, observe)?
 }

@@ -2,7 +2,7 @@ namespace temporal
 
 pub fn Client.work_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
     mut c: Client, queue: str, handler: H, messages: M, local: (LocalActivity) -> LocalActivityOutcome<U>
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
     let token = bytes_field(task, 1)?
     if token.is_empty() { return false }
@@ -12,12 +12,30 @@ pub fn Client.work_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: 
 
 pub fn Client.work_with_local<T: std.Json, H: WorkflowHandler<T>, U: std.Json>(
     mut c: Client, queue: str, handler: H, local: (LocalActivity) -> LocalActivityOutcome<U>
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.work_with_local_activities<T, H, NoMessages, U>(queue, handler, NoMessages {}, local)?
 }
 
-priv fn local_timeout(message: str) -> ActivityFailure {
-    ActivityFailure { message: message.clone(), error_type: "Timeout" }
+@derive(Copy)
+priv enum LocalTimeout {
+    StartToClose
+    ScheduleToStart
+    ScheduleToClose
+}
+
+priv fn local_timeout(kind: LocalTimeout) -> Vec<u8> {
+    let (code, message) = match kind {
+        .StartToClose => (1u32, "start-to-close timeout")
+        .ScheduleToStart => (2u32, "schedule-to-start timeout")
+        .ScheduleToClose => (3u32, "schedule-to-close timeout")
+    }
+    let info = proto.Writer.new()
+    info.uint32(1, code)
+    let failure = proto.Writer.new()
+    failure.string(1, message)
+    failure.string(2, "Blood")
+    failure.message(6, info.view_of())
+    failure.finish()
 }
 
 priv fn local_interval(seconds: u64, precise: Option<std.time.Duration>) -> u64 {
@@ -28,13 +46,13 @@ priv fn local_interval(seconds: u64, precise: Option<std.time.Duration>) -> u64 
 
 priv enum LocalResult {
     Complete { value: Vec<u8> }
-    Failed { error: ActivityFailure }
-    Retry { error: ActivityFailure, delay: LocalTime }
+    Failed { failure: Vec<u8> }
+    Retry { failure: Vec<u8>, delay: LocalTime }
 }
 
-priv fn execute_local<U: std.Json>(mut task: LocalActivity, options: LocalActivityOptions, scheduled: u64, prior: u64,
+priv fn execute_local<U: std.Json>(mut task: LocalActivity, options: LocalActivityOptions, scheduled: u64, prior: u64, cancelled: std.tasks.CancelSource,
     local: (LocalActivity) -> LocalActivityOutcome<U>
-) -> LocalResult needs { std.sys.Clock } fails { grpc.Status } {
+) -> LocalResult needs { std.sys.Clock, std.tasks.Tasks } fails { grpc.Status } {
     let policy = options.retry_policy
     let interval = local_interval(policy.initial_interval_seconds, policy.initial_interval)
     let maximum = local_interval(policy.maximum_interval_seconds, policy.maximum_interval)
@@ -44,102 +62,247 @@ priv fn execute_local<U: std.Json>(mut task: LocalActivity, options: LocalActivi
         interval = std.num.min(maximum.to_f64(), interval.to_f64() * scale).to_u64()
     }
     let budget = options.schedule_to_close_ms * 1_000_000
-    if prior >= budget { return .Failed(local_timeout("schedule-to-close timeout")) }
+    if prior >= budget { return .Failed(local_timeout(.ScheduleToClose)) }
     let remaining = budget - prior
     loop {
+        if cancelled.is_cancelled() { fail grpc.Status.cancelled("local activity canceled") }
         let start = std.sys.Clock.now()
         let queued = (start - scheduled) / 1_000_000
-        if start - scheduled >= remaining { return .Failed(local_timeout("schedule-to-close timeout")) }
+        if start - scheduled >= remaining { return .Failed(local_timeout(.ScheduleToClose)) }
         if task.attempt == 1 && options.schedule_to_start_ms > 0 && queued >= options.schedule_to_start_ms {
-            return .Failed(local_timeout("schedule-to-start timeout"))
+            return .Failed(local_timeout(.ScheduleToStart))
         }
-        let response = local(task)
+        let limit = remaining - (start - scheduled)
+        if options.start_to_close_ms > 0 && options.start_to_close_ms <= options.schedule_to_close_ms {
+            limit = std.num.min(limit, options.start_to_close_ms * 1_000_000)
+        }
+        let response = scope {
+            let token = std.tasks.scope_token()
+            scope {
+                let alarm = fork {
+                    let left = limit
+                    while !cancelled.is_cancelled() && left > 0 {
+                        let step = std.num.min(left, 50_000_000)
+                        if (try std.tasks.sleep(std.time.nanos(step))).is_err() { break }
+                        left -= step
+                    }
+                    if cancelled.is_cancelled() || left == 0 { token.cancel() }
+                }
+                let answer = local(task)
+                alarm.cancel()
+                answer
+            }
+        }
         let end = std.sys.Clock.now()
         let elapsed = end - scheduled
-        if elapsed >= remaining { return .Failed(local_timeout("schedule-to-close timeout")) }
-        let error = if options.start_to_close_ms > 0 && (end - start) / 1_000_000 >= options.start_to_close_ms {
-            local_timeout("start-to-close timeout")
+        if elapsed >= remaining { return .Failed(local_timeout(.ScheduleToClose)) }
+        let delay = interval
+        let failure = if options.start_to_close_ms > 0 && (end - start) / 1_000_000 >= options.start_to_close_ms {
+            local_timeout(.StartToClose)
         } else {
             match response {
                 .Complete(value) => return .Complete(payloads(value))
-                .Failed(failure) => failure
                 .Unregistered => fail grpc.Status.not_found("unregistered local activity ${task.name}")
+                .Failed(error) => {
+                    let encoded = activity_failure(error)?
+                    if error.non_retryable || policy.non_retryable_error_types.contains(error.error_type) {
+                        return .Failed(encoded)
+                    }
+                    if error.next_retry_delay_ms is .Some(ms) {
+                        if ms >= options.schedule_to_close_ms { return .Failed(encoded) }
+                        delay = ms * 1_000_000
+                    }
+                    encoded
+                }
             }
         }
-        if error.non_retryable || policy.non_retryable_error_types.contains(error.error_type) ||
+        if delay >= remaining - elapsed || task.attempt >= 2_147_483_647 ||
             (policy.maximum_attempts != 0 && task.attempt >= policy.maximum_attempts) {
-            return .Failed(error)
+            return .Failed(failure)
         }
-        let delay = interval
-        if error.next_retry_delay_ms is .Some(ms) {
-            if ms >= options.schedule_to_close_ms { return .Failed(error) }
-            delay = ms * 1_000_000
-        }
-        if delay >= remaining - elapsed || task.attempt >= 2_147_483_647 { return .Failed(error) }
         if delay > std.num.min(options.timer_backoff_threshold_ms, options.schedule_to_close_ms) * 1_000_000 {
-            return .Retry { error, delay: local_time(delay) }
+            return .Retry { failure, delay: local_time(delay) }
         }
-        std.time.sleep(std.time.nanos(delay))
+        while delay > 0 {
+            if cancelled.is_cancelled() { fail grpc.Status.cancelled("local activity canceled") }
+            let step = std.num.min(delay, 100_000_000)
+            std.time.sleep(std.time.nanos(step))
+            delay -= step
+        }
         interval = std.num.min(maximum.to_f64(), interval.to_f64() * policy.backoff_coefficient).to_u64()
         task.attempt += 1
     }
 }
 
-priv fn run_local_activities<U: std.Json>(wf: Workflow, mut commands: Vec<Vec<u8>>,
+priv struct LocalCommands {
+    attributes: Vec<u8>
+    meta: LocalMarker
+    timer: Option<Vec<u8>> = .None
+}
+
+priv fn local_commands<U: std.Json>(job: LocalJob,
     local: (LocalActivity) -> LocalActivityOutcome<U>
-) -> bool needs { std.sys.Clock } fails { grpc.Status } {
+) -> LocalCommands needs { std.sys.Clock, std.tasks.Tasks } fails { grpc.Status } {
+    let item = job.item
+    let wall = job.wall
+    let scheduled = job.scheduled
+    let now = job.now
+    let task = item.task.clone()
+    let origin = local_time(wall)
+    if job.retry is .Ready { attempt, origin: saved } {
+        task.attempt = attempt
+        origin = saved
+    }
+    let original_ns = origin.seconds * 1_000_000_000 + origin.nanos
+    let prior = wall - std.num.min(wall, original_ns)
+    let result = execute_local(mut task, item.options, scheduled, prior, job.cancelled, local)?
+    let nanos = now.nanos + (std.sys.Clock.now() - scheduled)
+    let meta = LocalMarker {
+        seq: task.seq
+        activity_id: task.id.clone()
+        activity_type: task.name.clone()
+        attempt: task.attempt
+        complete_time: .Some(LocalTime { seconds: now.seconds + nanos / 1_000_000_000, nanos: nanos % 1_000_000_000 })
+        original_schedule_time: .Some(origin)
+    }
+    let attrs = proto.Writer.new()
+    attrs.string(1, "core_local_activity")
+    if item.options.include_arguments_in_marker { local_detail(mut attrs, "input", task.input_payloads) }
+    match result {
+        .Complete(value) => local_detail(mut attrs, "result", value)
+        .Failed(failure) => attrs.message(4, failure)
+        .Retry { failure, delay } => {
+            attrs.message(4, failure)
+            meta.backoff = .Some(delay)
+        }
+    }
+    let output = LocalCommands { attributes: attrs.finish(), meta }
+    if output.meta.backoff is .Some(delay) {
+        let timer = proto.Writer.new()
+        timer.string(1, local_timer_id(task.seq, task.attempt))
+        timer.message(2, encode_timeout(ReplayTimeout { seconds: delay.seconds, nanos: delay.nanos }))
+        output.timer = .Some(command(3, 3, timer))
+    }
+    output
+}
+
+priv struct LocalCompletion {
+    index: u64
+    outcome: Result<LocalCommands, grpc.Status>
+}
+
+priv linear struct LocalJob {
+    index: u64
+    item: PendingLocal
+    retry: LocalRetry
+    now: WorkflowTime
+    scheduled: u64
+    wall: u64
+    cancelled: std.tasks.CancelSource
+    reply: std.sync.Sink<LocalCompletion>
+}
+
+priv fn discard_local_job(move job: LocalJob) {
+    let LocalJob { cancelled, reply, .. } = move job
+    cancelled.close()
+    reply.release()
+}
+
+priv fn local_worker<U: std.Json>(jobs: std.sync.Channel<LocalJob>, local: (LocalActivity) -> LocalActivityOutcome<U>)
+    needs { std.tasks.Tasks, std.sys.Clock } {
+    while (try jobs.recv()) is .Ok(job) {
+        let outcome = try local_commands(job, local)
+        let _ = job.reply.send(LocalCompletion { index: job.index, outcome })
+        discard_local_job(move job)
+    }
+}
+
+priv fn with_local_workers<U: std.Json, R>(local: (LocalActivity) -> LocalActivityOutcome<U>,
+    body: (std.sync.Channel<LocalJob>) -> Result<R, grpc.Status> from {}
+) -> R needs { std.sys.Clock, std.tasks.Tasks } fails { grpc.Status } {
+    let jobs = std.sync.Channel.unbounded<LocalJob>()
+    defer { close_jobs(move jobs) }
+    scope {
+        let first = fork { local_worker(jobs, local) }
+        let second = fork { local_worker(jobs, local) }
+        let result = body(jobs)
+        jobs.close()
+        first.join_ok()
+        second.join_ok()
+        result?
+    }
+}
+
+priv fn run_local_batch(wf: Workflow, mut commands: Vec<Vec<u8>>, jobs: std.sync.Channel<LocalJob>,
+    started: u64, heartbeat: () -> Result<bool, grpc.Status>)
+    -> bool needs { std.sys.Clock } fails { grpc.Status } {
     let scheduled = std.sys.Clock.now()
     let wall = std.sys.Clock.wall().ns.to_u64()
-    let extra: Vec<Vec<u8>> = []
-    let wake = false
+    let now = if wf.tasks.is_empty() { wf.now() } else { wf.tasks[wf.tasks.len() - 1].time }
+    let cancelled = std.tasks.CancelSource.new()
+    defer { cancelled.cancel(); cancelled.close() }
+    let completions = std.sync.Channel.unbounded<LocalCompletion>()
+    defer { completions.release() }
+    let sink = completions.sink()
+    defer { sink.release() }
+    let outputs: Vec<Option<LocalCommands>> = []
+    let pending: u64 = 0
     for item in wf.locals {
         let record = wf.records[item.index]
+        outputs.push(.None)
         if record.canceled_by_handler { continue }
-        let task = item.task.clone()
-        let origin = local_time(wall)
-        if record.retry is .Ready { attempt, origin: saved } {
-            task.attempt = attempt
-            origin = saved
+        if jobs.is_closed() { fail grpc.Status.not_found("unregistered local activity ${item.task.name}") }
+        let job = LocalJob {
+            index: outputs.len() - 1, item: item.clone(), retry: record.retry.clone(), now, scheduled, wall
+            cancelled: cancelled.share(), reply: sink.share()
         }
-        let original_ns = origin.seconds * 1_000_000_000 + origin.nanos
-        let prior = wall - std.num.min(wall, original_ns)
-        let result = execute_local(mut task, item.options, scheduled, prior, local)?
-        let now = if wf.tasks.is_empty() { wf.now() } else { wf.tasks[wf.tasks.len() - 1].time }
-        let nanos = now.nanos + (std.sys.Clock.now() - scheduled)
-        let meta = LocalMarker {
-            seq: task.seq
-            activity_id: task.id.clone()
-            activity_type: task.name.clone()
-            attempt: task.attempt
-            complete_time: .Some(LocalTime { seconds: now.seconds + nanos / 1_000_000_000, nanos: nanos % 1_000_000_000 })
-            original_schedule_time: .Some(origin)
-        }
-        let attrs = proto.Writer.new()
-        attrs.string(1, "core_local_activity")
-        if item.options.include_arguments_in_marker { local_detail(mut attrs, "input", task.input_payloads) }
-        match result {
-            .Complete(value) => local_detail(mut attrs, "result", value)
-            .Failed(error) => attrs.message(4, activity_failure(error)?)
-            .Retry { error, delay } => {
-                attrs.message(4, activity_failure(error)?)
-                meta.backoff = .Some(delay)
+        if jobs.send(move job) is .Err(error) {
+            match error {
+                .Closed(item) | .Full(item) => discard_local_job(move item)
             }
+            fail grpc.Status.unavailable("local activity worker stopped")
         }
-        local_detail(mut attrs, "data", payloads(meta))
+        pending += 1
+    }
+    let period = local_heartbeat_interval(wf.task_timeout)
+    let epoch = started
+    let activation: u64 = 1
+    while pending > 0 {
+        let now_ns = std.sys.Clock.now()
+        let elapsed = now_ns - std.num.min(now_ns, epoch)
+        if elapsed >= period {
+            epoch = now_ns
+            // A renewed task starts with local resolutions, before workflow code runs.
+            activation = 0
+            if !heartbeat()? {
+                commands.clear()
+                return true
+            }
+            continue
+        }
+        let .Ok(done) = completions.recv_timeout(period - elapsed) else { continue }
+        outputs[done.index] = .Some(done.outcome?)
+        pending -= 1
+    }
+    let extra: Vec<Vec<u8>> = []
+    let wake = false
+    let index: u64 = 0
+    for entry in move outputs {
+        let record = wf.records[wf.locals[index].index]
+        index += 1
+        let .Some(output) = entry else { continue }
+        output.meta.activation_index = .Some(activation)
+        let attrs = proto.Writer.new()
+        attrs.raw(output.attributes)
+        local_detail(mut attrs, "data", payloads(output.meta))
         let marker = command(9, 10, attrs)
         if record.event_id == 0 {
-            commands[record.command_index] = marker
+            commands[record.command_index] = move marker
         } else {
-            extra.push(marker)
+            extra.push(move marker)
         }
-        if meta.backoff is .Some(delay) {
-            let timer = proto.Writer.new()
-            timer.string(1, local_timer_id(task.seq, task.attempt))
-            timer.message(2, encode_timeout(ReplayTimeout { seconds: delay.seconds, nanos: delay.nanos }))
-            extra.push(command(3, 3, timer))
-        } else {
-            wake = true
-        }
+        if output.timer is .Some(timer) { extra.push(timer) }
+        else { wake = true }
     }
     if !commands.is_empty() {
         match number_field(commands[commands.len() - 1], 1)? {
@@ -152,4 +315,25 @@ priv fn run_local_activities<U: std.Json>(wf: Workflow, mut commands: Vec<Vec<u8
     }
     commands.append_move(extra)
     wake
+}
+
+priv fn close_jobs(move jobs: std.sync.Channel<LocalJob>) {
+    jobs.close_drain { move job => discard_local_job(move job) }
+}
+
+priv fn local_heartbeat_interval(timeout: ReplayTimeout) -> u64 {
+    if timeout.seconds == 0 && timeout.nanos == 0 { return 8_000_000_000 }
+    let ns = std.num.min(timeout.seconds, 120) * 1_000_000_000 + std.num.min(timeout.nanos, 999_999_999)
+    heartbeat_after(std.num.max(2, ns))
+}
+
+priv fn heartbeat_after(timeout_ns: u64) -> u64
+    requires timeout_ns >= 2 && timeout_ns <= 121_000_000_000
+    ensures { delay => delay > 0 && delay < timeout_ns && timeout_ns - delay >= timeout_ns / 5 } {
+    timeout_ns * 4 / 5
+}
+
+/// An attempt timeout or workflow cancellation wakes this wait. Return promptly when it reports cancellation.
+pub fn LocalActivity.wait_cancelled(_task: LocalActivity, timeout_ms: u64) -> bool needs { std.tasks.Tasks } {
+    scope { std.tasks.scope_token().wait_timeout(std.num.min(timeout_ms, std.i64.MAX.to_u64() / 1_000_000) * 1_000_000) }
 }

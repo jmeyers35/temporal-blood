@@ -77,6 +77,7 @@ pub struct ChildWorkflowOptions {
 }
 
 pub struct ContinueAsNewOptions {
+    pub inherit_build_id: Option<bool> = .None
     pub workflow_type: str = ""
     pub task_queue: str = ""
     pub run_timeout_seconds: u64 = 0
@@ -150,6 +151,7 @@ pub fn Workflow.continue_as_new<T: std.Json>(wf: Workflow, input: T, options: Co
     write_timeout(mut attrs, 5, options.task_timeout_seconds, options.task_timeout)?
     write_timeout(mut attrs, 6, options.backoff_seconds, options.backoff)?
     if options.retry_policy is .Some(policy) { attrs.message(7, retry_policy(policy)?) }
+    attrs.bool(15, options.inherit_build_id ?? (options.task_queue.is_empty() || options.task_queue == wf.queue))
     fail Suspended { pending: command(10, 11, attrs) }
 }
 

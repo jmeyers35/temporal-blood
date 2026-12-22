@@ -61,25 +61,53 @@ priv fn slot_limit(current: u64, min: u64, max: u64, pressure: u64) -> u64 {
     current
 }
 
-priv struct CachedHistory {
+priv struct TaskHistory {
+    prefix: Option<ExecutionState> = .None
     events: Vec<Vec<u8>>
-    bytes: u64
+    bytes: u64 = 0
+    budget: u64 = 0
+}
+
+priv fn resume_task(move history: TaskHistory, move name: str, queue: str) -> ExecutionState fails { grpc.Status } {
+    let state = match move history.prefix {
+        .Some(prefix) => {
+            append_events(mut prefix, history.events)?
+            prefix
+        }
+        .None => replay_state(move name, queue, history.events)?
+    }
+    state.bytes = history.bytes
+    state
 }
 
 priv struct HistoryCache {
-    entries: Map<str, CachedHistory> = Map.new()
+    entries: Map<str, ExecutionState> = Map.new()
+    active: Map<str, u64> = Map.new()
+    ticket: u64 = 0
     bytes: u64 = 0
 }
 
-priv fn take_history(mut cache: HistoryCache, id: str) -> Vec<Vec<u8>> {
-    let .Some(entry) = cache.entries.shift_remove(id) else { return [] }
+priv fn take_history(mut cache: HistoryCache, id: str) -> Option<ExecutionState> {
+    let .Some(entry) = cache.entries.shift_remove(id) else { return .None }
     cache.bytes -= entry.bytes
-    entry.events
+    .Some(entry)
 }
 
-priv fn save_history(mut cache: HistoryCache, limits: StickyOptions, id: str, move history: CachedHistory) -> u64 {
-    if cache.entries.get_view(id) is .Some(newer) && newer.events.len() >= history.events.len() { return 0 }
-    let _ = take_history(mut cache, id)
+// A query or replacement task may arrive while an earlier RPC is in flight.
+// Its checkout invalidates the earlier writer even if it closes or resets.
+priv fn checkout(mut cache: HistoryCache, id: str) -> (u64, Option<ExecutionState>) {
+    cache.ticket += 1
+    cache.active.insert(id.clone(), cache.ticket)
+    (cache.ticket, take_history(mut cache, id))
+}
+
+priv fn release_checkout(mut cache: HistoryCache, id: str, ticket: u64) {
+    if cache.active.lookup(id) == .Some(ticket) { let _ = cache.active.remove(id) }
+}
+
+priv fn save_history(mut cache: HistoryCache, limits: StickyOptions, id: str, ticket: u64, move history: ExecutionState) -> u64 {
+    if cache.active.lookup(id) != .Some(ticket) { return 0 }
+    let _ = cache.active.remove(id)
     if history.bytes > limits.max_history_bytes { return 0 }
     let evicted: u64 = 0
     while cache.entries.len() >= limits.max_cached_workflows || cache.bytes > limits.max_history_bytes - history.bytes {
@@ -168,58 +196,73 @@ priv fn slot_enabled(i: WorkerInstance, kind: WorkerTask, index: u64) -> bool {
 
 // History fetched on a miss may include later signals. Keep only the prefix
 // preceding this task and append its own events, including speculative ones.
-priv fn sticky_history(move events: Vec<Vec<u8>>, move delta: Vec<Vec<u8>>, previous: u64, started: u64,
-    load: () -> Result<Vec<Vec<u8>>, grpc.Status>, observe: (WorkerEvent) -> ()) -> CachedHistory
+priv fn sticky_history(move cached: Option<ExecutionState>, move delta: Vec<Vec<u8>>, previous: u64, started: u64,
+    name: str, load: () -> Result<Vec<Vec<u8>>, grpc.Status>, observe: (WorkerEvent) -> ()) -> TaskHistory
     fails { grpc.Status } {
     let first = if delta.is_empty() { 0 } else { number_field(delta[0], 1)? }
-    if first == 1 {
-        events.clear()
-    } else if previous > 0 && events.len() == previous && (delta.is_empty() || first == previous + 1) {
-        observe(.HistoryHit)
-    } else {
-        observe(.HistoryMiss)
-        events = load()?
-        if !delta.is_empty() {
-            if first == 0 || first - 1 > events.len() { fail grpc.Status.data_loss("missing workflow history prefix") }
-            events.truncate(first - 1)
+    let history = TaskHistory { events: [] }
+    let offset: u64 = 0
+    if first != 1 {
+        if cached is .Some(state) && state.wf.name == name && previous != 0 && state.last == previous &&
+            (delta.is_empty() || (first > 0 && first - 1 == previous)) {
+            // Standalone queries can omit the completion and markers written by
+            // the last accepted task. Read that suffix before answering.
+            if delta.is_empty() && started == 0 {
+                let latest = load()?
+                if latest.len() < previous { fail grpc.Status.data_loss("missing query history prefix") }
+                delta = latest.slice(previous, latest.len())
+            }
+            history.bytes = state.bytes
+            history.prefix = move cached
+            offset = previous
+            observe(.HistoryHit)
+        } else {
+            observe(.HistoryMiss)
+            history.events = load()?
+            if !delta.is_empty() {
+                if first == 0 || first - 1 > history.events.len() { fail grpc.Status.data_loss("missing workflow history prefix") }
+                history.events.truncate(first - 1)
+            }
         }
     }
-    events.append_move(move delta)
-    if started != 0 && events.len() != started { fail grpc.Status.data_loss("incomplete workflow task history") }
-    let bytes: u64 = 0
-    for i in 0..events.len() {
-        if number_field(events[i], 1)? != i + 1 { fail grpc.Status.data_loss("discontinuous workflow history") }
-        bytes += events[i].len()
+    history.events.append_move(move delta)
+    if started != 0 && offset + history.events.len() != started { fail grpc.Status.data_loss("incomplete workflow task history") }
+    for i in 0..history.events.len() {
+        if number_field(history.events[i], 1)? != offset + i + 1 { fail grpc.Status.data_loss("discontinuous workflow history") }
+        history.bytes += history.events[i].len()
     }
-    CachedHistory { events, bytes }
+    history
 }
 
-priv fn pooled_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, V: std.Json>(
+priv fn pooled_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
     mut c: Client, w: WorkerOptions, instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, handler: H, messages: M, task: [u8],
-    token: Vec<u8>, local: (LocalActivity) -> LocalActivityOutcome<V>, observe: (WorkerEvent) -> ())
+    token: Vec<u8>, jobs: std.sync.Channel<LocalJob>, observe: (WorkerEvent) -> ())
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let reply = proto.Writer.new()
     reply.string(19, instance.key)
     let .Some(limits) = w.sticky else {
         let events = task_history(mut c, task)?
-        let _ = respond_workflow<T, H, M, V>(mut c, w.task_queue, handler, messages, task, token, local, events, move reply)?
+        let _ = respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs, TaskHistory { events }, move reply)?
         return
     }
     let execution = bytes_field(task, 2)?
     let run = Run { workflow_id: text_field(execution, 1)?, run_id: text_field(execution, 2)? }
     if run.run_id.is_empty() { fail grpc.Status.data_loss("sticky workflow task has no run ID") }
+    let claimed = histories.with { mut cache => checkout(mut cache, run.run_id) }
+    let ticket = claimed.0
+    defer { histories.with { mut cache => release_checkout(mut cache, run.run_id, ticket) } }
     let delta = task_history(mut c, task)?
-    let events = histories.with { mut cache => take_history(mut cache, run.run_id) }
-    let history = sticky_history(move events, move delta, number_field(task, 4)?, number_field(task, 5)?,
-        { => try c.history(run) }, observe)?
+    let history = sticky_history(move claimed.1, move delta, number_field(task, 4)?, number_field(task, 5)?,
+        text_field(bytes_field(task, 3)?, 1)?, { => try c.history(run) }, observe)?
     if history.bytes <= limits.max_history_bytes {
+        history.budget = limits.max_history_bytes
         let attrs = proto.Writer.new()
         attrs.message(1, sticky_queue(instance.sticky_name, w.task_queue))
         attrs.message(2, activity_duration(limits.schedule_to_start_ms)?)
         reply.message(4, attrs.view_of())
     }
-    if respond_workflow<T, H, M, V>(mut c, w.task_queue, handler, messages, task, token, local, history.events, move reply)? {
-        let evictions = histories.with { mut cache => save_history(mut cache, limits, run.run_id, move history) }
+    if respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs, move history, move reply)? is .Some(state) {
+        let evictions = histories.with { mut cache => save_history(mut cache, limits, run.run_id, ticket, move state) }
         if evictions != 0 { observe(.HistoryEvicted(evictions)) }
     }
 }

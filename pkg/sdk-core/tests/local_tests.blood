@@ -1,5 +1,11 @@
 namespace temporal
 
+priv fn run_local_activities<U: std.Json>(wf: Workflow, mut commands: Vec<Vec<u8>>,
+    local: (LocalActivity) -> LocalActivityOutcome<U>
+) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { grpc.Status } {
+    with_local_workers<U, bool>(local) { jobs => try run_local_batch(wf, mut commands, jobs, std.sys.Clock.now(), { => .Ok(true) }) }?
+}
+
 priv struct LocalQuote {
     name: str = "price"
     item: str = "tea"
@@ -8,6 +14,30 @@ priv struct LocalQuote {
 impl WorkflowHandler<str> for LocalQuote {
     fn run(h: LocalQuote, mut wf: Workflow) -> str fails { grpc.Status, Suspended, Failure } {
         wf.local_activity<str, str>(h.name, h.item, LocalActivityOptions { include_arguments_in_marker: true })?
+    }
+}
+
+test "external close during a renewed local task permits only uncommitted local work" {
+    verify.property(name: "local.renewal.close", seed: 708, trials: 64) { mut t =>
+        let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+        let id: u64 = 2
+        let renewals = 1 + t.draw<u64>() % 5
+        for _ in 0..renewals {
+            events.push(runtime_event(id, 5, 10, b""))
+            events.push(runtime_event(id + 1, 6, 11, b""))
+            events.push(runtime_event(id + 2, 7, 12, b""))
+            id += 3
+        }
+        if t.draw<bool>() { events.push(runtime_event(id, 27, 27, b"")) }
+        else {
+            events.push(runtime_event(id, 20, 28, b""))
+            events.push(runtime_event(id + 1, 6, 11, b""))
+            events.push(runtime_event(id + 2, 7, 12, b""))
+            events.push(runtime_event(id + 3, 21, 29, b""))
+        }
+        let local = try replay_history<str, LocalQuote>(events, LocalQuote {})
+        let timer = try replay_history<str, PendingTimer>(events, PendingTimer { seconds: 3 })
+        local is .Ok(_) && timer is .Err(error) && error.code is .FailedPrecondition
     }
 }
 
@@ -36,7 +66,7 @@ test "a canceled local activity invokes no handler and replays its cancellation"
     let h = wf.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
     wf.cancel(h)?
     let commands = std.mem.take(mut wf.commands)
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
         assert !run_local_activities<str>(wf, mut commands, { _ => .Unregistered })?
     }
     events.push(runtime_event(5, 25, 25, bytes_field(commands[0], 10)?))
@@ -61,7 +91,7 @@ test "local handlers can retry a timeout and ignore a late success" {
     }
     let _ = wf.start_local_activity<str, str>("price", "tea", options)?
     let commands = std.mem.take(mut wf.commands)
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
         assert run_local_activities<str>(wf, mut commands, { task =>
             if task.attempt == 1 {
                 std.sys.Clock.Test.advance(std.time.millis(6))
@@ -83,7 +113,7 @@ test "a local activity requires a registered handler and respects non-retryable 
     }
     let _ = wf.start_local_activity<str, str>("price", "tea", options)?
     let commands = std.mem.take(mut wf.commands)
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
         assert (try run_local_activities<str>(wf, mut commands, { _ => .Unregistered })) is .Err(e) && e.code is .NotFound
         assert run_local_activities<str>(wf, mut commands, { task =>
             if task.attempt > 1 { return .Complete("retried") }
@@ -102,7 +132,7 @@ test "a local batch keeps timer order and uses the shared activity sequence" {
     let _ = wf.timer(1)?
     let _ = wf.start_local_activity<str, str>("discount", "tea", LocalActivityOptions {})?
     let commands = std.mem.take(mut wf.commands)
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
         assert run_local_activities<str>(wf, mut commands, { task => .Complete(task.id.clone()) })?
     }
     assert commands.len() == 4
@@ -136,7 +166,7 @@ priv fn local_marker_event(id: u64, command_bytes: [u8]) -> Vec<u8> fails { grpc
 }
 
 priv fn local_retry_trace(threshold: u64, delay: u64) -> bool
-    needs { std.sys.Clock } fails { grpc.Status, Suspended, Failure } {
+    needs { std.sys.Clock, std.tasks.Tasks } fails { grpc.Status, Suspended, Failure } {
     let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
     let options = LocalActivityOptions {
         timer_backoff_threshold_ms: threshold
@@ -189,7 +219,7 @@ test "local retries cross the server timer boundary only above the configured de
     verify.property(name: "local.timer", seed: 0x1953, trials: 256) { mut t =>
         let threshold = t.uint_span(1, 60_000)
         let delay = threshold * 1_000_000 + t.uint_span(0, 2) - 1
-        provide { std.sys.Clock.Test } {
+        provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
             std.sys.Clock.Test.set_step(std.time.millis(0))
             local_retry_trace(threshold, delay) ?? false
         }
@@ -203,7 +233,7 @@ test "repeated local retry timers preserve exponential backoff and the original 
         retry_policy: RetryPolicy { maximum_attempts: 4 }
     }
     let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
         std.sys.Clock.Test.set_step(std.time.millis(0))
         for seconds in 1..=2 {
             let wf = replay("Quote", "batch", events)?
@@ -247,4 +277,90 @@ test "independent update handlers and main workflow never share local retry time
     let b = wf.locals[1].task.seq
     let main = wf.locals[2].task.seq
     assert main == 1 && a != main && b != main && a != b
+}
+
+test "attempt deadline interrupts local work and rejects late output" {
+    let wf = Workflow { name: "Quote", queue: "q", input: [] }
+    let _ = wf.start_local_activity<str, str>("slow", "tea", LocalActivityOptions { start_to_close_ms: 100 })?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let cancelled = std.sync.Atomic.new(false)
+        assert run_local_activities<str>(wf, mut commands, { task =>
+            cancelled.store(task.wait_cancelled(1500), .Release)
+            .Complete("late")
+        })?
+        assert cancelled.load(.Acquire)
+        let failure = bytes_field(bytes_field(commands[0], 10)?, 4)?
+        assert text_field(failure, 1)? == "start-to-close timeout"
+        assert number_field(bytes_field(failure, 6)?, 1)? == 1
+    }
+}
+
+test "local handlers run concurrently before emitting markers in command order" {
+    let wf = Workflow { name: "Quote", queue: "q", input: [] }
+    let _ = wf.start_local_activity<str, str>("first", "tea", LocalActivityOptions {})?
+    let _ = wf.start_local_activity<str, str>("second", "tea", LocalActivityOptions {})?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let first = std.sync.Semaphore.new(0)
+        let second = std.sync.Semaphore.new(0)
+        assert run_local_activities<str>(wf, mut commands, { task =>
+            if task.name == "first" {
+                first.release(1)
+                if !second.acquire_timeout(1, std.time.millis(1500)) { return .Unregistered }
+            } else {
+                second.release(1)
+                if !first.acquire_timeout(1, std.time.millis(1500)) { return .Unregistered }
+            }
+            .Complete(task.name.clone())
+        })?
+    }
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), local_marker_event(5, commands[0])?, local_marker_event(6, commands[1])?]
+    let next = replay("Quote", "q", events)?
+    for name in ["first", "second"] {
+        assert next.local_activity<str, str>(name, "tea", LocalActivityOptions {})? == name
+    }
+}
+
+test "workflow task heartbeats leave at least a fifth of each task for the completion RPC" {
+    verify.property(name: "local.heartbeat", seed: 0x2409, trials: 512) { mut t =>
+        let nanos = t.uint_span(2, 120_000_000_000)
+        let interval = local_heartbeat_interval(ReplayTimeout { seconds: nanos / 1_000_000_000, nanos: nanos % 1_000_000_000 })
+        interval == nanos - (nanos + 4) / 5
+    }
+}
+
+test "a local schedule deadline takes precedence over a later attempt timeout and cannot retry" {
+    let wf = Workflow { name: "Quote", queue: "q", input: [] }
+    let options = LocalActivityOptions {
+        schedule_to_close_ms: 10, start_to_close_ms: 20
+        retry_policy: RetryPolicy { maximum_attempts: 3 }
+    }
+    let _ = wf.start_local_activity<str, str>("slow", "tea", options)?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.sys.Clock.Test.set_step(std.time.millis(0))
+        assert run_local_activities<str>(wf, mut commands, { task =>
+            if task.attempt != 1 { return .Unregistered }
+            std.sys.Clock.Test.advance(std.time.millis(10))
+            .Complete("late")
+        })?
+    }
+    let failure = bytes_field(bytes_field(commands[0], 10)?, 4)?
+    assert number_field(bytes_field(failure, 6)?, 1)? == 3
+}
+
+test "a queued local activity expires without calling its handler" {
+    let wf = Workflow { name: "Quote", queue: "q", input: [] }
+    let _ = wf.start_local_activity<str, str>("queued", "tea", LocalActivityOptions {
+        schedule_to_start_ms: 5
+        retry_policy: RetryPolicy { maximum_attempts: 3 }
+    })?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        std.sys.Clock.Test.set_step(std.time.millis(5))
+        assert run_local_activities<str>(wf, mut commands, { _ => .Unregistered })?
+    }
+    let failure = bytes_field(bytes_field(commands[0], 10)?, 4)?
+    assert number_field(bytes_field(failure, 6)?, 1)? == 2
 }

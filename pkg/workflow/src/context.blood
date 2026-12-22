@@ -97,6 +97,25 @@ priv fn read_patch(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } {
     fail grpc.Status.data_loss("missing patch-data")
 }
 
+priv fn patch_ids(wf: Workflow) -> Vec<str> {
+    let ids: Vec<str> = []
+    for key in wf.patches.keys_view() { ids.push(key.clone()) }
+    ids.sort()
+    ids
+}
+
+// Older workers recorded the marker alone. A visibility upsert, when present,
+// belongs to the patch and must not consume an application upsert on replay.
+priv fn replay_mutation(mut wf: Workflow, search: bool, move values: PayloadFields) fails { grpc.Status } {
+    if search && values.values.len() == 1 && values.values.contains("TemporalChangeVersion") {
+        if values.get<Vec<str>>("TemporalChangeVersion")? != patch_ids(wf) {
+            fail grpc.Status.failed_precondition("patch index disagrees with history")
+        }
+        return
+    }
+    wf.mutations.push(Mutation { search, values })
+}
+
 priv fn patch_version(mut wf: Workflow, id: str, deprecated: bool) -> bool fails { grpc.Status } {
     if id.is_empty() { fail grpc.Status.invalid_argument("empty patch ID") }
     if wf.patches.contains(id) {
@@ -113,6 +132,12 @@ priv fn patch_version(mut wf: Workflow, id: str, deprecated: bool) -> bool fails
     wf.commands.push(command(9, 10, attrs))
     wf.patches.insert(id.clone(), deprecated)
     wf.used.insert(id.clone(), true)
+    let ids = patch_ids(wf)
+    if std.json.encode(ids).len() < 2048 {
+        let changes = PayloadFields {}
+        changes.put_search("TemporalChangeVersion", .KeywordList(move ids))
+        wf.upsert_search_attributes(changes)?
+    }
     true
 }
 

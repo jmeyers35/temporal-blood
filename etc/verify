@@ -111,6 +111,7 @@ echo 'PASS  official CLI starts, signals and decodes the Blood workflow'
 
 temporal operator search-attribute create --address "$address" --name BloodAuditTenant --type Keyword
 "$suite"/shop.sh "$port"
+"$suite"/handlers.sh "$port"
 "$suite"/slots.sh "$port"
 "$suite"/timing.sh "$port"
 "$suite"/calls.sh "$port"

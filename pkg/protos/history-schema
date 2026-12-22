@@ -62,6 +62,11 @@ def message(desc):
 
 
 message(pool.FindMessageTypeByName("temporal.api.history.v1.History"))
+# Older server histories still contain this retired workflow.proto value.
+# The current schema reserves both its name and its number.
+enums["temporal.api.enums.v1.SuggestContinueAsNewReason"][
+    "SUGGEST_CONTINUE_AS_NEW_REASON_TARGET_WORKER_DEPLOYMENT_VERSION_CHANGED"
+] = 4
 event = pool.FindMessageTypeByName("temporal.api.history.v1.HistoryEvent")
 attrs = event.oneofs_by_name["attributes"].fields
 tags = [0] * (len(attrs) + 1)

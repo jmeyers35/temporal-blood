@@ -65,3 +65,17 @@ test "versioned workers reject incomplete versions before opening a connection" 
     assert (try update_deployment_request("ns", "worker", "name", update, .Some(std.f32.NAN))) is .Err(e) &&
         e.code is .InvalidArgument
 }
+
+test "history import accepts the retired deployment change reason and preserves its wire value" {
+    let events = history_from_json("""
+        {"events":[
+          {"eventId":"1","eventType":1,"workflowExecutionStartedEventAttributes":{}},
+          {"eventId":"2","eventType":6,"workflowTaskStartedEventAttributes":{
+            "suggestContinueAsNew":true,
+            "suggestContinueAsNewReasons":["SUGGEST_CONTINUE_AS_NEW_REASON_TARGET_WORKER_DEPLOYMENT_VERSION_CHANGED"]
+          }}
+        ]}
+        """)?
+    let attrs = bytes_field(events[1], 11)?
+    assert number_field(attrs, 4)? == 1 && number_field(attrs, 8)? == 4
+}

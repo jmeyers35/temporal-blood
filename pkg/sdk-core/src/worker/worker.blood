@@ -50,38 +50,66 @@ pub fn Client.work_once<T: std.Json, H: WorkflowHandler<T>>(mut c: Client, queue
 pub fn Client.work_with_messages<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    c.work_with_local_activities<T, H, M, bool>(queue, handler, messages, { _ => .Unregistered })?
+    let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
+    let token = bytes_field(task, 1)?
+    if token.is_empty() { return false }
+    let events = task_history(mut c, task)?
+    let jobs = std.sync.Channel.unbounded<LocalJob>()
+    jobs.close()
+    defer { close_jobs(move jobs) }
+    let _ = respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token, jobs, TaskHistory { events }, proto.Writer.new())?
+    true
 }
 
 priv fn respond_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
     local: (LocalActivity) -> LocalActivityOutcome<U>
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let events = task_history(mut c, task)?
-    let _ = respond_workflow<T, H, M, U>(mut c, queue, handler, messages, task, token, local, events, proto.Writer.new())?
+    let _ = with_local_workers<U, Option<ExecutionState>>(local) { jobs =>
+        try respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token, jobs, TaskHistory { events: events.clone() }, proto.Writer.new())
+    }?
 }
 
-priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
+priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
-    local: (LocalActivity) -> LocalActivityOutcome<U>, events: Vec<Vec<u8>>, move reply: proto.Writer
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    jobs: std.sync.Channel<LocalJob>, move history: TaskHistory, move reply: proto.Writer
+) -> Option<ExecutionState> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let saved: Option<ExecutionState> = .None
     let name = text_field(bytes_field(task, 3)?, 1)?
     let closed = false
-    reply.bytes(1, token)
+    let started = std.sys.Clock.now()
+    let current = token.clone()
     try {
-        let wf = replay(name, queue, events)?
         let query = bytes_field(task, 10)?
         if !query.is_empty() {
-            legacy_query(mut c, token, messages, wf, query)?
-            return true
+            let original = history.prefix.clone()
+            let current = resume_task(move history, move name, queue)?
+            legacy_query(mut c, token, messages, current.wf, query)?
+            return original
+        }
+        let budget = history.budget
+        let state = resume_task(move history, move name, queue)?
+        let wf = if budget == 0 {
+            state.wf
+        } else {
+            checkpoint<T, H>(mut state, handler, budget)
+            let working = state.wf.clone()
+            saved = .Some(state)
+            working
         }
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
         for result in wf.completions {
             if result.send { complete_update(mut reply, wf.inbox[result.index], result.value) }
         }
-        if !wf.locals.is_empty() && run_local_activities(wf, mut next, local)? {
-            reply.bool(6, true)
+        answer_queries(mut reply, messages, wf, task)?
+        if !wf.locals.is_empty() {
+            let initial = number_field(task, 5)?
+            let wake = run_local_batch(wf, mut next, jobs, started) {
+                try renew_workflow_task(mut c, mut current, mut reply, wf, messages, initial)
+            }?
+            if wake { reply.bool(6, true) }
         }
         for item in next {
             match number_field(item, 1)? {
@@ -90,11 +118,11 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, 
             }
             reply.message(2, item)
         }
-        answer_queries(mut reply, messages, wf, task)?
+        if !closed && wf.wake_handlers { reply.bool(6, true) }
     } catch {
         grpc.Status { code, message, .. } => {
             let error = proto.Writer.new()
-            error.bytes(1, token)
+            error.bytes(1, current)
             error.uint32(2, if code is .FailedPrecondition { 24 } else { 14 })
             error.message(3, application_failure(message))
             error.string(4, c.identity)
@@ -104,6 +132,33 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, 
             fail grpc.Status.new(code, message)
         }
     }
+    let response = complete_workflow_task(mut c, current, move reply)?
+    if !closed && current == token && number_field(response, 3)? == 0 { saved } else { .None }
+}
+
+priv fn renew_workflow_task<M: MessageHandler>(mut c: Client, mut token: Vec<u8>, mut reply: proto.Writer,
+    wf: Workflow, messages: M, previous: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let heartbeat = std.mem.replace(mut reply, proto.Writer.new())
+    let sticky = bytes_field(heartbeat.view_of(), 4)?
+    if !sticky.is_empty() { reply.message(4, sticky) }
+    let instance = text_field(heartbeat.view_of(), 19)?
+    if !instance.is_empty() { reply.string(19, instance) }
+    heartbeat.bool(5, true)
+    heartbeat.bool(6, true)
+    let response = complete_workflow_task(mut c, token, move heartbeat)?
+    let task = bytes_field(response, 1)?
+    token = bytes_field(task, 1)?
+    if token.is_empty() { fail grpc.Status.aborted("server did not return a new workflow task") }
+    answer_queries(mut reply, messages, wf, task)?
+    for event in task_history(mut c, task)? {
+        if number_field(event, 1)? > previous && number_field(event, 3)? == 20 { return false }
+    }
+    true
+}
+
+priv fn complete_workflow_task(mut c: Client, token: [u8], move reply: proto.Writer) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    reply.bytes(1, token)
     reply.string(3, c.identity)
     reply.string(9, c.ns)
     if c.deployment_options is .Versioned { behavior, .. } {
@@ -113,8 +168,7 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, 
         })
     }
     write_deployment(c.deployment_options, mut reply, 17)
-    let response = call(mut c, "RespondWorkflowTaskCompleted", reply)?
-    !closed && number_field(response, 3)? == 0
+    call(mut c, "RespondWorkflowTaskCompleted", reply)?
 }
 
 pub struct Activity {

@@ -26,7 +26,7 @@ priv fn eager_token(task: [u8], run: Run, workflow_type: str) -> Vec<u8> fails {
 pub fn Registered.start_eager<R: Registry, I: std.Json>(
     worker: Registered<R>, mut c: Client, start: Start, input: I, options: StartOptions,
     local: (LocalActivity) -> LocalActivityOutcome<std.json.Value>
-) -> EagerStart needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> EagerStart needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = start_request(c.ns, c.identity, start, payloads(input), options, false)?
     request.bool(17, true)
     let reply = call(mut c, "StartWorkflowExecution", request)?

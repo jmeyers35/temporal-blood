@@ -2,8 +2,9 @@ namespace temporal
 
 /// The generated registry implements these pure operations once per package.
 pub trait Registry {
-    fn resume_update(_r: Self, mut _ctx: Context, _m: WorkflowMessage) -> Answer fails { WorkflowError } {
-        fail WorkflowError.application("unknown deferred update")
+    fn snapshot(_r: Self, _wf: Workflow) -> Option<WorkflowSnapshot> { .None }
+    fn resume_handler(_r: Self, mut _ctx: Context, _m: WorkflowMessage) -> Answer fails { WorkflowError } {
+        fail WorkflowError.application("unknown deferred handler")
     }
     fn on_cancel(_r: Self, mut _ctx: Context) fails { WorkflowError, Failure } {}
     fn execute(r: Self, mut ctx: Context) -> std.json.Value from {} fails { WorkflowError, Failure }
@@ -42,6 +43,10 @@ pub struct Registered<R> {
 pub fn register<R: Registry>(move registry: R) -> Registered<R> { Registered { registry } }
 
 impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
+    fn snapshot(h: Registered<R>, wf: Workflow) -> Option<WorkflowSnapshot> {
+        Registry.snapshot(h.registry, wf)
+    }
+
     fn on_cancel(h: Registered<R>, mut wf: Workflow) fails { grpc.Status, Suspended, Failure } {
         let _ = WorkflowHandler.run(h, mut wf)?
     }
@@ -52,14 +57,20 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
         defer { wf = move ctx.workflow }
         let outcome: Result<std.json.Value, Cause> = try {
             if ctx.workflow.canceled {
+                for i in 0..ctx.workflow.inbox.len() {
+                    if completion_time(ctx.workflow, i) == 0 { cancel_handler(mut ctx.workflow, i)? }
+                }
                 Registry.on_cancel(h.registry, mut ctx)?
                 .Ok(output(true)?)
             } else {
-                .Ok(h.registry.execute(mut ctx)?)
+                let result = h.registry.execute(mut ctx)?
+                finish_handlers(mut ctx)?
+                .Ok(result)
             }
         } catch {
             WorkflowError { cause } => .Err(cause)
             Failure { message } => .Err(.Application(Failure { message }))
+            _ => ?
         }
         let cause = match ctx.blocked {
             .Some(reason) => reason.clone()
@@ -69,6 +80,11 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
             }
         }
         match cause {
+            .Activity(error) => {
+                let attrs = proto.Writer.new()
+                attrs.message(1, error.wire)
+                fail Suspended { pending: command(5, 5, attrs) }
+            }
             .Application(error) => fail error
             .Waiting(pause) => fail pause
             .Status(status) => fail status
@@ -80,6 +96,7 @@ impl<R: Registry> MessageHandler for Registered<R> {
     fn handle(h: Registered<R>, wf: Workflow, m: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
         h.registry.dispatch(wf, m) catch {
             WorkflowError { cause } => match cause {
+                .Activity(error) => fail Failure { message: error.message }
                 .Application(error) => fail error
                 .Waiting(_) => fail grpc.Status.invalid_argument("message handler cannot block")
                 .Status(status) => fail status
