@@ -13,12 +13,31 @@ pub fn Counter.start_child(mut wf: temporal.Context, input: i64, move id: str)
     wf.start_child<i64, i64>("Counter", input, options)?
 }
 
-priv fn Counter.restore(wf: temporal.Workflow) -> Counter fails { temporal.WorkflowError, temporal.Failure } {
+priv fn Counter.restore(wf: temporal.Workflow, through: u64) -> Counter fails { temporal.WorkflowError, temporal.Failure } {
     let state = Counter.init(wf.argument<i64>()?)
     for event in wf.inbox {
+        if event.visible_at > through { continue }
         let _ = Counter.route(mut state, event, false)?
     }
     state
+}
+
+pub fn Counter.state(wf: temporal.Context) -> Counter fails { temporal.WorkflowError } {
+    let history = wf.history()
+    Counter.restore(history, history.history_length()) catch {
+        temporal.Failure { message } => fail temporal.WorkflowError.application(message)
+        _ => ?
+    }
+}
+
+pub fn Counter.wait_until(mut wf: temporal.Context, ready: Counter -> bool) -> Counter
+    fails { temporal.WorkflowError } {
+    while true {
+        let state = Counter.state(wf)?
+        if ready(state) { return state }
+        wf.next_task()?
+    }
+    Counter.state(wf)?
 }
 
 priv fn Counter.route(mut state: Counter, m: temporal.WorkflowMessage, validate: bool)
@@ -61,6 +80,47 @@ pub fn Quote.start_child(mut wf: temporal.Context, input: str, move id: str)
     wf.start_child<str, str>("Quote", input, options)?
 }
 
+priv fn Reminder.restore(wf: temporal.Workflow, through: u64) -> Reminder fails { temporal.WorkflowError, temporal.Failure } {
+    let state = Reminder {}
+    for event in wf.inbox {
+        if event.visible_at > through { continue }
+        let _ = Reminder.route(mut state, event, false)?
+    }
+    state
+}
+
+pub fn Reminder.state(wf: temporal.Context) -> Reminder fails { temporal.WorkflowError } {
+    let history = wf.history()
+    Reminder.restore(history, history.history_length()) catch {
+        temporal.Failure { message } => fail temporal.WorkflowError.application(message)
+        _ => ?
+    }
+}
+
+pub fn Reminder.wait_until(mut wf: temporal.Context, ready: Reminder -> bool) -> Reminder
+    fails { temporal.WorkflowError } {
+    while true {
+        let state = Reminder.state(wf)?
+        if ready(state) { return state }
+        wf.next_task()?
+    }
+    Reminder.state(wf)?
+}
+
+priv fn Reminder.route(mut state: Reminder, m: temporal.WorkflowMessage, _validate: bool)
+    -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
+    if m.kind is .Query && m.name == "delay" {
+        return temporal.Answer.json(Reminder.query_delay(state))
+    }
+    if m.kind is .Signal && m.name == "change" {
+        let input = m.argument<u64>()?
+        Reminder.signal_change(mut state, input)
+        return temporal.Answer.json(true)
+    }
+    if m.kind is .Signal { return temporal.Answer.json(false) }
+    fail temporal.Failure { message: "unknown message ${m.name}" }
+}
+
 pub fn Review.start_child(mut wf: temporal.Context, input: str, move id: str)
     -> temporal.Handle<str> fails { temporal.WorkflowError } {
     let options = temporal.ChildWorkflowOptions { workflow_id: id }
@@ -77,12 +137,14 @@ impl temporal.Registry for Workflows {
                 temporal.output(Checkout.run(mut ctx, input)?)?
             }
             "Counter" => {
-                let state = Counter.restore(ctx.history())?
-                temporal.output(Counter.run(state, mut ctx)?)?
+                temporal.output(Counter.run(mut ctx)?)?
             }
             "Quote" => {
                 let input = ctx.history().argument<str>()?
                 temporal.output(Quote.run(mut ctx, input)?)?
+            }
+            "Reminder" => {
+                temporal.output(Reminder.run(mut ctx)?)?
             }
             "Review" => {
                 let input = ctx.history().argument<str>()?
@@ -96,8 +158,12 @@ impl temporal.Registry for Workflows {
         -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
         match wf.name {
             "Counter" => {
-                let state = Counter.restore(wf)?
+                let state = Counter.restore(wf, std.u64.MAX)?
                 Counter.route(mut state, request, true)?
+            }
+            "Reminder" => {
+                let state = Reminder.restore(wf, std.u64.MAX)?
+                Reminder.route(mut state, request, true)?
             }
             _ => fail temporal.Failure { message: "unknown message ${request.name}" }
         }

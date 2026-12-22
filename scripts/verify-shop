@@ -66,6 +66,21 @@ begin Checkout '"manual"' Timeout
 workflow result | jq -e '.status == "COMPLETED" and .result == "expired"' >/dev/null
 workflow show | jq -e 'any(.events[]; .eventType == "EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED")' >/dev/null
 save
+begin Reminder 0
+for i in {1..50}; do
+    if workflow show | jq -e 'any(.events[]; .eventType == "EVENT_TYPE_TIMER_STARTED")' >/dev/null; then break; fi
+    sleep .05
+done
+workflow signal --name change --input 50 >/dev/null
+workflow query --type delay | jq -e '.queryResult == [50]' >/dev/null
 stop
-for kind in Counter Quote Checkout Timeout; do bin/shop replay "bin/$kind.history"; done
-echo 'PASS  both child race outcomes, cancellation and offline replay of four recorded runs'
+start 45
+workflow result | jq -e '.status == "COMPLETED" and .result == 50' >/dev/null
+workflow show | jq -e '[.events[] | select(.eventType == "EVENT_TYPE_TIMER_STARTED") |
+    .timerStartedEventAttributes.startToFireTimeout] == ["2s"] and
+    all(.events[]; .eventType != "EVENT_TYPE_WORKFLOW_TASK_FAILED")' >/dev/null
+save
+echo 'PASS  later signal leaves earlier timer unchanged across a restart'
+stop
+for kind in Counter Quote Checkout Timeout Reminder; do bin/shop replay "bin/$kind.history"; done
+echo 'PASS  both child race outcomes, cancellation and offline replay of five recorded runs'

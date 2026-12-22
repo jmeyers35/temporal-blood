@@ -11,6 +11,7 @@ pub struct WorkflowMessage {
     pub kind: MessageKind
     pub name: str
     pub id: str = ""
+    pub visible_at: u64 = 0
     priv args: Vec<u8>
 }
 
@@ -145,6 +146,7 @@ priv fn handle_updates<M: MessageHandler>(mut reply: proto.Writer, handler: M, m
                 response.message(1, answer.data)
                 response.end_message(2, outcome)
                 send_update(mut reply, instance, "$request_id/complete", "Response", move response)
+                if !wf.tasks.is_empty() { update.visible_at = wf.tasks[wf.tasks.len() - 1].id }
                 wf.inbox.push(update)
             }
         }

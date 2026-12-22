@@ -110,3 +110,12 @@ pub fn Context.continue_as_new<T: std.Json>(mut ctx: Context, input: T, options:
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
+
+/// Advance a generated wait predicate to the next recorded workflow task.
+pub fn Context.next_task(mut ctx: Context) fails { WorkflowError } {
+    active(ctx)?
+    if ctx.workflow.epoch + 1 == ctx.workflow.tasks.len() || ctx.workflow.tasks.is_empty() {
+        fail block(mut ctx, .Waiting(Suspended { pending: [] }))
+    }
+    ctx.workflow.epoch += 1
+}

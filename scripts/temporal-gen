@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Generate a Blood workflow registry from the compiler's public signature index."""
 import argparse
+import os
+import shutil
+import tempfile
 import json
 from pathlib import Path
 import re
@@ -43,9 +46,31 @@ class Method:
         return self.name + "(" + ", ".join(args) + ")" + ("?" if self.fails else "")
 
 
-def read_interfaces(files):
-    proc = subprocess.run(["blood", "map", "--sig", "--json", "--all", *files],
-                          stdout=subprocess.PIPE, text=True)
+def read_interfaces(files, output):
+    root = Path.cwd()
+    require((root / "workspace.blood").is_file(), "run temporal-gen at the Blood workspace root")
+    sources = []
+    for name in files:
+        src = Path(name).resolve()
+        require(src.is_file() and src.suffix == ".blood", f"missing Blood file: {name}")
+        require(root in src.parents and src != output.resolve(), f"invalid source path: {name}")
+        sources.append(str(src.relative_to(root)))
+    # Resolve signatures without a stale registry retaining references to deleted methods.
+    with tempfile.TemporaryDirectory() as tmp:
+        for directory, folders, entries in os.walk(root):
+            folders[:] = [d for d in folders if d not in (".git", ".blood", "bin", "target", "node_modules")]
+            for name in entries:
+                if not (name.endswith(".blood") or name == "package.lock"):
+                    continue
+                src = Path(directory, name)
+                if src == output.resolve() or src.is_symlink():
+                    continue
+                dest = Path(tmp, src.relative_to(root))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dest)
+        proc = subprocess.run(["blood", "map", "--sig", "--json", "--all", *sources],
+                              cwd=tmp, stdout=subprocess.PIPE, text=True)
+    require(proc.stdout, "blood map returned no signature index")
     data = json.loads(proc.stdout)
     require(proc.returncode == 0, "\n".join(data.get("diagnostics", [])) or "blood map failed")
     methods = {}
@@ -105,14 +130,10 @@ pub fn {owner}.call(mut wf: temporal.Context, input: {arg}, seconds: u64) -> {ou
         params = []
         setup = []
         init = group.get("init")
-        stateful = args and args[0] == (False, owner)
-        if stateful:
-            args.pop(0)
-            params.append("state")
-            setup.append(f"let state = {owner}.restore(ctx.history())?")
+        stateful = len(group) > 1
         require(args and args.pop(0) == (True, "temporal.Context") and fn.result and
                 len(args) <= 1 and not (args and stateful) and fn.fails in ([], ["temporal.WorkflowError"]),
-                f"{fn.name}: expected optional read-only state, mut context, optional input and result")
+                f"{fn.name}: expected mut context, optional input for stateless runs, and a result")
         params.append("mut ctx")
         if args:
             require(not args[0][0], f"{fn.name}: workflow input must be borrowed")
@@ -136,7 +157,6 @@ pub fn {owner}.call(mut wf: temporal.Context, input: {arg}, seconds: u64) -> {ou
             if role in ("init", "run"):
                 continue
             kind, name = role.split("_", 1)
-            require(stateful, f"{method.name}: add {owner} as the first parameter to run")
             if kind == "validate":
                 require("update_" + name in group, f"{method.name}: missing update_{name}")
                 continue
@@ -163,12 +183,31 @@ pub fn {owner}.call(mut wf: temporal.Context, input: {arg}, seconds: u64) -> {ou
             continue
         initial = init.call(f"wf.argument<{arg}>()?") if init else owner + " {}"
         validate = "validate" if any(k.startswith("validate_") for k in group) else "_validate"
-        write(f"""priv fn {owner}.restore(wf: temporal.Workflow) -> {owner} fails {{ temporal.WorkflowError, temporal.Failure }} {{
+        write(f"""priv fn {owner}.restore(wf: temporal.Workflow, through: u64) -> {owner} fails {{ temporal.WorkflowError, temporal.Failure }} {{
     let state = {initial}
     for event in wf.inbox {{
+        if event.visible_at > through {{ continue }}
         let _ = {owner}.route(mut state, event, false)?
     }}
     state
+}}
+
+pub fn {owner}.state(wf: temporal.Context) -> {owner} fails {{ temporal.WorkflowError }} {{
+    let history = wf.history()
+    {owner}.restore(history, history.history_length()) catch {{
+        temporal.Failure {{ message }} => fail temporal.WorkflowError.application(message)
+        _ => ?
+    }}
+}}
+
+pub fn {owner}.wait_until(mut wf: temporal.Context, ready: {owner} -> bool) -> {owner}
+    fails {{ temporal.WorkflowError }} {{
+    while true {{
+        let state = {owner}.state(wf)?
+        if ready(state) {{ return state }}
+        wf.next_task()?
+    }}
+    {owner}.state(wf)?
 }}
 
 priv fn {owner}.route(mut state: {owner}, m: temporal.WorkflowMessage, {validate}: bool)
@@ -176,7 +215,7 @@ priv fn {owner}.route(mut state: {owner}, m: temporal.WorkflowMessage, {validate
         lines.extend(messages)
         write('    if m.kind is .Signal { return temporal.Answer.json(false) }')
         write('    fail temporal.Failure { message: "unknown message ${m.name}" }\n}\n')
-        routes += [f'            "{owner}" => {{', f"                let state = {owner}.restore(wf)?",
+        routes += [f'            "{owner}" => {{', f"                let state = {owner}.restore(wf, std.u64.MAX)?",
                    f"                {owner}.route(mut state, request, true)?", "            }"]
     require(runs, "no workflows found")
     write(f"impl temporal.Registry for {registry} {{")
@@ -225,7 +264,7 @@ if __name__ == "__main__":
     parser.add_argument("files", nargs="+")
     args = parser.parse_args()
     require(re.fullmatch(r"[A-Z]\w*", args.registry), "expected a Blood registry type")
-    generated = emit(*read_interfaces(args.files), args.registry)
+    generated = emit(*read_interfaces(args.files, args.output), args.registry)
     if args.check:
         require(args.output.exists() and args.output.read_text() == generated,
                 f"{args.output} is stale. Rerun temporal-gen without --check.")

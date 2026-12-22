@@ -281,10 +281,14 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
             20 => wf.canceled = true
             26 => {
                 let a = bytes_field(event, 26)?
-                wf.inbox.push(WorkflowMessage { kind: .Signal, name: text_field(a, 1)?, args: bytes_field(a, 2)? })
+                wf.inbox.push(WorkflowMessage { kind: .Signal, visible_at: event_id, name: text_field(a, 1)?, args: bytes_field(a, 2)? })
                 wf.signals.push(Signal { event_id, name: text_field(a, 1)?, input: bytes_field(a, 2)? })
             }
-            41 => wf.inbox.push(incoming_update(bytes_field(bytes_field(event, 46)?, 4)?)?)
+            41 => {
+                let accepted = incoming_update(bytes_field(bytes_field(event, 46)?, 4)?)?
+                if !wf.tasks.is_empty() { accepted.visible_at = wf.tasks[wf.tasks.len() - 1].id }
+                wf.inbox.push(accepted)
+            }
             1 | 2 | 3 | 4 | 5 | 11 | 21 | 27 | 28 | 42 | 43 | 44 | 45 | 47 | 55 => ()
             48 | 49 | 50 | 51 | 52 | 53 | 54 | 56 | 57 => {
                 apply_nexus(mut wf.records, mut ids, kind, event_id, bytes_field(event, kind.to_u32() + 5)?)?

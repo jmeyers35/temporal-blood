@@ -17,8 +17,8 @@ pub struct Counter {
 
 pub fn Counter.init(initial: i64) -> Counter { Counter { value: initial } }
 
-pub fn Counter.run(counter: Counter, mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
-    wf.wait_until(counter.done || counter.value >= 100)?
+pub fn Counter.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
+    let counter = Counter.wait_until(mut wf) { c => c.done || c.value >= 100 }?
     counter.value
 }
 
@@ -55,4 +55,21 @@ pub fn Checkout.run(mut wf: temporal.Context, item: str) -> str fails { temporal
     }
     wf.cancel(review)?
     "expired"
+}
+
+@derive(Copy)
+pub struct Reminder {
+    seconds: u64 = 2
+}
+
+pub fn Reminder.signal_change(mut reminder: Reminder, seconds: u64) {
+    reminder.seconds = seconds
+}
+
+pub fn Reminder.query_delay(reminder: Reminder) -> u64 { reminder.seconds }
+
+pub fn Reminder.run(mut wf: temporal.Context) -> u64 fails { temporal.WorkflowError } {
+    let original = Reminder.state(wf)?
+    wf.sleep(original.seconds)?
+    Reminder.state(wf)?.seconds
 }
