@@ -1,0 +1,84 @@
+namespace batchdemo
+
+@derive(Copy)
+pub struct BatchWorker {}
+
+impl temporal.WorkflowHandler<str> for BatchWorker {
+    fn run(_worker: BatchWorker, mut wf: temporal.Workflow) -> str
+        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let input = wf.input<str>()?
+        match wf.name {
+            "ReviewBatch" => {
+                let approval = wf.signal<str>("approve")?
+                "$approval $input"
+            }
+            "BatchResult" => input
+            "Batch" => batch(mut wf, input)?
+            _ => fail grpc.Status.unimplemented("unknown batch workflow")
+        }
+    }
+}
+
+priv fn batch(mut wf: temporal.Workflow, queue: str) -> str
+    fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    let options = temporal.ActivityOptions {
+        start_to_close_seconds: 15
+        schedule_to_close_seconds: 45
+        schedule_to_start_seconds: 30
+        heartbeat_seconds: 10
+        retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 3 })
+        task_queue: "$queue-first"
+    }
+    let first = wf.start_activity<str, str>("Read", "first", options)?
+    options.task_queue = "$queue-second"
+    let second = wf.start_activity<str, str>("Read", "second", options)?
+    let deadline = wf.timer(45)?
+    let unused = wf.timer(60)?
+    wf.cancel(unused)?
+    if wf.race(second, deadline)? is .Second {
+        wf.cancel(first)?
+        wf.cancel(second)?
+        fail temporal.Failure { message: "deadline expired" }
+    }
+    wf.cancel(deadline)?
+    let winner = if wf.race(first, second)? is .First { wf.wait(first)? } else { wf.wait(second)? }
+    let ordered = "${wf.wait(first)?} ${wf.wait(second)?}, winner $winner"
+    let child = wf.start_child<str, str>("ReviewBatch", ordered, temporal.ChildWorkflowOptions {
+        workflow_id: "$queue-review"
+        run_timeout_seconds: 45
+    })?
+    let target = wf.child_run(child)?
+    let approval = wf.signal_external(target, "approve", "approved")?
+    let _ = wf.wait(approval)?
+    let result = wf.wait(child)?
+    wf.continue_as_new(result, temporal.ContinueAsNewOptions { workflow_type: "BatchResult" })?
+    result
+}
+
+priv fn serve_batch(port: u16, operation: str, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "blood-batch")?
+    defer { c.close() }
+    if operation == "work" {
+        while c.work_once<str, BatchWorker>(queue, BatchWorker {})? {}
+        return
+    }
+    let .Some(task) = c.poll_activity(queue)? else { fail grpc.Status.deadline_exceeded("no activity") }
+    let value = task.input<str>()?
+    c.complete_activity(move task, value)?
+}
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 3 { return 2 }
+    let port = std.num.parse_u64(args[0]) ?? 0
+    if port == 0 || port > 65535 { return 2 }
+    serve_batch(port.to_u16(), args[1], args[2]) catch {
+        grpc.Status { message, .. } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
+    0
+}

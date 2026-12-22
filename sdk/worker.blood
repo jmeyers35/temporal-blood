@@ -53,7 +53,7 @@ pub fn Client.work_with_messages<T: std.Json, H: WorkflowHandler<T>, M: MessageH
         }
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
-        if !next.is_empty() { reply.message(2, next) }
+        for item in next { reply.message(2, item) }
         answer_queries(mut reply, messages, wf, task)?
     } catch {
         grpc.Status { code, message, .. } => {

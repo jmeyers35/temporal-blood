@@ -1,0 +1,202 @@
+namespace temporal
+
+priv fn runtime_event(id: u64, kind: u64, tag: proto.FieldNumber, attrs: [u8]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint64(1, id)
+    w.uint64(3, kind)
+    w.message(tag, attrs)
+    w.finish()
+}
+
+priv fn recorded_activity(id: u64, name: str, activity_id: str) -> Vec<u8> {
+    let a = proto.Writer.new()
+    a.string(1, activity_id)
+    a.message(2, named(name))
+    a.message(4, named("batch"))
+    a.message(6, payloads("item"))
+    a.message(9, duration(8))
+    runtime_event(id, 10, 15, a.view_of())
+}
+
+priv fn recorded_result(id: u64, scheduled_id: u64, result: str) -> Vec<u8> {
+    let a = proto.Writer.new()
+    a.message(1, payloads(result))
+    a.uint64(2, scheduled_id)
+    runtime_event(id, 12, 17, a.view_of())
+}
+
+@derive(Copy)
+priv struct Parallel {
+    timeout: u64 = 8
+}
+
+impl WorkflowHandler<str> for Parallel {
+    fn run(h: Parallel, mut wf: Workflow) -> str fails { grpc.Status, Suspended, Failure } {
+        let options = ActivityOptions { start_to_close_seconds: h.timeout }
+        let a = wf.start_activity<str, str>("One", "item", options)?
+        let b = wf.start_activity<str, str>("Two", "item", options)?
+        let winner = if wf.race(a, b)? is .First { "first" } else { "second" }
+        "$winner: ${wf.wait(a)?}, ${wf.wait(b)?}"
+    }
+}
+
+test "a batch issues both schedules once and uses the earliest completion on every replay" {
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+    let initial = replay("Parallel", "batch", events)?
+    let commands = decide<str, Parallel>(mut initial, Parallel {})?
+    assert commands.len() == 2
+    assert text_field(bytes_field(commands[0], 2)?, 1)? == "activity-0"
+    assert text_field(bytes_field(commands[1], 2)?, 1)? == "activity-1"
+    events.push(recorded_activity(5, "One", "activity-0"))
+    events.push(recorded_activity(6, "Two", "activity-1"))
+    events.push(recorded_result(9, 6, "B"))
+    let partial = replay("Parallel", "batch", events)?
+    assert decide<str, Parallel>(mut partial, Parallel {})?.is_empty()
+    events.push(recorded_result(14, 5, "A"))
+    let finished = replay("Parallel", "batch", events)?
+    let close = decide<str, Parallel>(mut finished, Parallel {})?
+    assert close.len() == 1
+    assert decode_payloads<str>(bytes_field(bytes_field(close[0], 4)?, 1)?)? == "second: A, B"
+    let changed = replay("Parallel", "batch", events)?
+    assert try {
+        let _ = decide<str, Parallel>(mut changed, Parallel { timeout: 9 })?
+        false
+    } catch { grpc.Status { code, .. } => code is .FailedPrecondition }
+}
+
+test "reject orphaned, duplicate and wrong-kind completions" {
+    let started = runtime_event(1, 1, 6, b"")
+    let step = recorded_activity(5, "One", "activity-0")
+    let result = recorded_result(6, 5, "A")
+    let missing: Vec<Vec<u8>> = [started.clone(), result.clone()]
+    assert (try replay("Parallel", "batch", missing)).is_err()
+    let duplicate: Vec<Vec<u8>> = [started.clone(), step.clone(), result, recorded_result(7, 5, "B")]
+    assert (try replay("Parallel", "batch", duplicate)).is_err()
+    let invalid = runtime_event(7, 18, 21, b"\x10\x05")
+    let wrong: Vec<Vec<u8>> = [started, step, invalid]
+    assert (try replay("Parallel", "batch", wrong)).is_err()
+}
+
+test "activity cancellation targets the scheduled event and is not reissued" {
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), recorded_activity(7, "One", "activity-0")]
+    let options = ActivityOptions { start_to_close_seconds: 8 }
+    let wf = replay("Cancel", "batch", events)?
+    let task = wf.start_activity<str, str>("One", "item", options)?
+    wf.cancel(task)?
+    wf.cancel(task)?
+    assert wf.commands.len() == 1
+    assert number_field(wf.commands[0], 1)? == 2
+    assert number_field(bytes_field(wf.commands[0], 6)?, 1)? == 7
+    events.push(runtime_event(10, 15, 22, b"\x08\x07"))
+    events.push(runtime_event(11, 16, 23, b"\x10\x0a\x18\x07"))
+    let resumed = replay("Cancel", "batch", events)?
+    let again = resumed.start_activity<str, str>("One", "item", options)?
+    resumed.cancel(again)?
+    assert resumed.commands.is_empty()
+    assert try {
+        let _ = resumed.wait(again)?
+        false
+    } catch {
+        Failure { .. } => true
+        _ => ?
+    }
+}
+
+test "retry policy and timeouts encode the server contract and reject invalid configurations" {
+    let wf = replay("Batch", "batch", [runtime_event(1, 1, 6, b"")])?
+    let options = ActivityOptions {
+        schedule_to_close_seconds: 60
+        schedule_to_start_seconds: 20
+        heartbeat_seconds: 5
+        retry_policy: .Some(RetryPolicy {
+            initial_interval_seconds: 2
+            maximum_interval_seconds: 10
+            maximum_attempts: 4
+            non_retryable_error_types: ["BadInput"]
+        })
+    }
+    let _ = wf.start_activity<str, str>("Read", "item", options)?
+    let attrs = bytes_field(wf.commands[0], 2)?
+    assert number_field(bytes_field(attrs, 7)?, 1)? == 60
+    assert number_field(bytes_field(attrs, 8)?, 1)? == 20
+    assert number_field(bytes_field(attrs, 10)?, 1)? == 5
+    let policy = bytes_field(attrs, 11)?
+    assert number_field(bytes_field(policy, 1)?, 1)? == 2
+    assert number_field(bytes_field(policy, 3)?, 1)? == 10
+    assert number_field(policy, 4)? == 4
+    assert text_field(policy, 5)? == "BadInput"
+    options.retry_policy = .Some(RetryPolicy { initial_interval_seconds: 0 })
+    assert (try wf.start_activity<str, str>("Read", "item", options)).is_err()
+    assert (try wf.start_activity<str, str>("Read", "item", ActivityOptions {})).is_err()
+    assert (try wf.timer(0)).is_err()
+    assert wf.commands.len() == 1
+}
+
+test "a child start failure resumes both start and result waiters" {
+    let a = proto.Writer.new()
+    a.string(2, "child")
+    a.message(3, named("Review"))
+    a.message(4, named("batch"))
+    a.message(5, payloads("item"))
+    a.enum_i32(9, 1)
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(5, 29, 34, a.view_of())
+        runtime_event(6, 30, 35, b"\x20\x01\x30\x05")
+    ]
+    let wf = replay("Batch", "batch", events)?
+    let child = wf.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+    assert try {
+        let _ = wf.child_run(child)?
+        false
+    } catch {
+        Failure { .. } => true
+        _ => ?
+    }
+    assert try {
+        let _ = wf.wait(child)?
+        false
+    } catch {
+        Failure { .. } => true
+        _ => ?
+    }
+}
+
+test "waiting on a canceled timer does not need an extra workflow task" {
+    let a = proto.Writer.new()
+    a.string(1, "timer-0")
+    a.message(2, duration(30))
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(5, 17, 20, a.view_of())
+    ]
+    let wf = replay("Timer", "batch", events)?
+    let timer = wf.timer(30)?
+    wf.cancel(timer)?
+    assert try {
+        let _ = wf.wait(timer)?
+        false
+    } catch {
+        Failure { .. } => true
+        _ => ?
+    }
+    assert text_field(bytes_field(wf.commands[0], 7)?, 1)? == "timer-0"
+}
+
+test "an external cancellation waits for the acknowledgment and matches its target on replay" {
+    let target = Run { workflow_id: "recipient", run_id: "" }
+    let attrs = proto.Writer.new()
+    attrs.message(3, named("recipient"))
+    attrs.string(6, "shutdown")
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(5, 22, 30, attrs.view_of())
+        runtime_event(8, 24, 32, b"\x08\x05")
+    ]
+    let wf = replay("Stop", "batch", events)?
+    let request = wf.cancel_external(target, "shutdown")?
+    assert wf.wait(request)?
+    assert wf.commands.is_empty()
+    let changed = replay("Stop", "batch", events)?
+    assert (try changed.cancel_external(target, "other")).is_err()
+}

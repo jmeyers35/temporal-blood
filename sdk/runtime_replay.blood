@@ -1,0 +1,194 @@
+namespace temporal
+
+priv fn same_duration(actual: [u8], expected: [u8], field: u32) -> bool fails { grpc.Status } {
+    let wanted = bytes_field(expected, field)?
+    if wanted.is_empty() { return true }
+    let saved = bytes_field(actual, field)?
+    number_field(wanted, 1)? == number_field(saved, 1)? && number_field(saved, 2)? == 0
+}
+
+priv fn same_policy(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
+    if wanted.is_empty() { return true }
+    if !same_duration(saved, wanted, 1)? || !same_duration(saved, wanted, 3)? ||
+        number_field(saved, 4)? != number_field(wanted, 4)? || fields(saved, 5)? != fields(wanted, 5)? {
+        return false
+    }
+    try {
+        let r = proto.Reader.new(saved, proto.Options.standard())?
+        let coefficient = 0.0
+        while r.next(saved)? is .Some(f) {
+            if f.number() == 2 { coefficient = r.double(saved, f)? }
+        }
+        let w = proto.Reader.new(wanted, proto.Options.standard())?
+        while w.next(wanted)? is .Some(f) {
+            if f.number() == 2 { return coefficient == w.double(wanted, f)? }
+        }
+        false
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid retry policy") }
+}
+
+priv fn matches_command(record: Record, kind: Operation, data: [u8]) -> bool fails { grpc.Status } {
+    let a = record.attrs
+    if record.kind == .CanceledBeforeStart { return std.bytes.eq(a, data) }
+    if record.kind != kind { return false }
+    match kind {
+        .Timer => {
+            let b = bytes_field(data, 3)?
+            text_field(a, 1)? == text_field(b, 1)? && same_duration(a, b, 2)?
+        }
+        .Activity => {
+            let b = bytes_field(data, 2)?
+            text_field(a, 1)? == text_field(b, 1)? &&
+                text_field(bytes_field(a, 2)?, 1)? == text_field(bytes_field(b, 2)?, 1)? &&
+                text_field(bytes_field(a, 4)?, 1)? == text_field(bytes_field(b, 4)?, 1)? &&
+                std.bytes.eq(bytes_field(a, 6)?, bytes_field(b, 6)?) &&
+                same_duration(a, b, 7)? && same_duration(a, b, 8)? &&
+                same_duration(a, b, 9)? && same_duration(a, b, 10)? &&
+                same_policy(bytes_field(a, 12)?, bytes_field(b, 11)?)?
+        }
+        .Child => {
+            let b = bytes_field(data, 12)?
+            text_field(a, 2)? == text_field(b, 2)? &&
+                text_field(bytes_field(a, 3)?, 1)? == text_field(bytes_field(b, 3)?, 1)? &&
+                text_field(bytes_field(a, 4)?, 1)? == text_field(bytes_field(b, 4)?, 1)? &&
+                std.bytes.eq(bytes_field(a, 5)?, bytes_field(b, 5)?) &&
+                same_duration(a, b, 6)? && same_duration(a, b, 7)? && same_duration(a, b, 8)? &&
+                number_field(a, 9)? == number_field(b, 9)? &&
+                same_policy(bytes_field(a, 13)?, bytes_field(b, 12)?)? &&
+                text_field(a, 14)? == text_field(b, 13)?
+        }
+        .SignalExternal => {
+            let b = bytes_field(data, 13)?
+            std.bytes.eq(bytes_field(a, 3)?, bytes_field(b, 2)?) &&
+                text_field(a, 4)? == text_field(b, 3)? &&
+                std.bytes.eq(bytes_field(a, 5)?, bytes_field(b, 4)?)
+        }
+        .CancelExternal => {
+            let b = bytes_field(data, 9)?
+            let execution = bytes_field(a, 3)?
+            text_field(execution, 1)? == text_field(b, 2)? &&
+                text_field(execution, 2)? == text_field(b, 3)? && text_field(a, 6)? == text_field(b, 6)?
+        }
+        .CanceledBeforeStart => false
+    }
+}
+
+priv fn remember(mut records: Vec<Record>, mut ids: Map<u64, u64>, event_id: u64, kind: Operation, move attrs: Vec<u8>) {
+    ids.insert(event_id, records.len())
+    records.push(Record { event_id, kind, attrs })
+}
+
+priv fn pending_index(records: Vec<Record>, ids: Map<u64, u64>, id: u64, expected: Operation) -> u64
+    fails { grpc.Status } {
+    let .Some(i) = ids.lookup(id) else { fail grpc.Status.data_loss("unmatched history event $id") }
+    if records[i].kind != expected || records[i].completion_id != 0 {
+        fail grpc.Status.data_loss("invalid completion for history event $id")
+    }
+    i
+}
+
+priv fn resolve(mut records: Vec<Record>, ids: Map<u64, u64>, id: u64, expected: Operation,
+    event_id: u64, move outcome: Outcome) fails { grpc.Status } {
+    let i = pending_index(records, ids, id, expected)?
+    records[i].completion_id = event_id
+    records[i].outcome = outcome
+}
+
+priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, kind: u64, event_id: u64, event: [u8])
+    fails { grpc.Status } {
+    match kind {
+        10 => remember(mut records, mut ids, event_id, .Activity, bytes_field(event, 15)?)
+        12 | 13 | 14 => {
+            let attrs = bytes_field(event, kind.to_u32() + 5)?
+            let result = bytes_field(attrs, 1)?
+            let outcome: Outcome = if kind == 12 { .Returned(result) } else { .Failed(text_field(result, 1)?) }
+            resolve(mut records, ids, number_field(attrs, 2)?, .Activity, event_id, outcome)?
+        }
+        15 => {
+            let id = number_field(bytes_field(event, 22)?, 1)?
+            let i = pending_index(records, ids, id, .Activity)?
+            records[i].cancel_requested = true
+        }
+        16 => {
+            let id = number_field(bytes_field(event, 23)?, 3)?
+            resolve(mut records, ids, id, .Activity, event_id, .Failed("activity canceled"))?
+        }
+        17 => remember(mut records, mut ids, event_id, .Timer, bytes_field(event, 20)?)
+        18 | 19 => {
+            let attrs = bytes_field(event, if kind == 18 { 21 } else { 24 })?
+            let id = number_field(attrs, 2)?
+            let i = pending_index(records, ids, id, .Timer)?
+            if text_field(attrs, 1)? != text_field(records[i].attrs, 1)? { fail mismatch(i) }
+            records[i].cancel_requested = kind == 19
+            let outcome: Outcome = if kind == 18 { .Returned(payloads(true)) } else { .Failed("timer canceled") }
+            resolve(mut records, ids, id, .Timer, event_id, outcome)?
+        }
+        22 => {
+            let attrs = bytes_field(event, 30)?
+            if number_field(attrs, 5)? == 0 {
+                remember(mut records, mut ids, event_id, .CancelExternal, attrs)
+            } else {
+                let id = text_field(bytes_field(attrs, 3)?, 1)?
+                for i in 0..records.len() {
+                    if records[i].kind == .Child && records[i].completion_id == 0 && text_field(records[i].attrs, 2)? == id {
+                        records[i].cancel_requested = true
+                        ids.insert(event_id, i)
+                        return
+                    }
+                }
+                fail grpc.Status.data_loss("unknown child cancellation")
+            }
+        }
+        23 | 24 => {
+            let attrs = bytes_field(event, if kind == 23 { 31 } else { 32 })?
+            let id = number_field(attrs, if kind == 23 { 5 } else { 1 })?
+            if ids.lookup(id) is .Some(i) {
+                if records[i].kind == .Child { return }
+            }
+            let result: Outcome = if kind == 24 { .Returned(payloads(true)) } else { .Failed("external cancellation failed") }
+            resolve(mut records, ids, id, .CancelExternal, event_id, result)?
+        }
+        25 => {
+            let attrs = bytes_field(event, 25)?
+            if text_field(attrs, 1)? == "blood-canceled-before-start" {
+                let details = bytes_field(attrs, 2)?
+                let data = decode_payloads<Vec<u8>>(bytes_field(details, 2)?)?
+                remember(mut records, mut ids, event_id, .CanceledBeforeStart, data)
+                records[records.len() - 1].cancel_requested = true
+            }
+        }
+        29 => remember(mut records, mut ids, event_id, .Child, bytes_field(event, 34)?)
+        30 => {
+            let attrs = bytes_field(event, 35)?
+            let cause = number_field(attrs, 4)?
+            resolve(mut records, ids, number_field(attrs, 6)?, .Child, event_id, .Failed("child start failed ($cause)"))?
+        }
+        31 => {
+            let attrs = bytes_field(event, 36)?
+            let i = pending_index(records, ids, number_field(attrs, 2)?, .Child)?
+            let execution = bytes_field(attrs, 3)?
+            if text_field(records[i].attrs, 2)? != text_field(execution, 1)? { fail mismatch(i) }
+            records[i].child_run_id = text_field(execution, 2)?
+        }
+        32 | 33 | 34 | 35 | 36 => {
+            let attrs = bytes_field(event, kind.to_u32() + 5)?
+            let id = number_field(attrs, if kind < 35 { 5 } else { 4 })?
+            let outcome: Outcome = match kind {
+                32 => .Returned(bytes_field(attrs, 1)?)
+                33 => .Failed(text_field(bytes_field(attrs, 1)?, 1)?)
+                34 => .Failed("child canceled")
+                35 => .Failed("child timed out")
+                _ => .Failed("child terminated")
+            }
+            resolve(mut records, ids, id, .Child, event_id, outcome)?
+        }
+        37 => remember(mut records, mut ids, event_id, .SignalExternal, bytes_field(event, 42)?)
+        38 | 39 => {
+            let attrs = bytes_field(event, if kind == 38 { 43 } else { 44 })?
+            let id = number_field(attrs, if kind == 38 { 5 } else { 1 })?
+            let result: Outcome = if kind == 39 { .Returned(payloads(true)) } else { .Failed("external signal failed") }
+            resolve(mut records, ids, id, .SignalExternal, event_id, result)?
+        }
+        other => fail grpc.Status.unimplemented("unsupported workflow event $other")
+    }
+}

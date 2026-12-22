@@ -42,12 +42,117 @@ priv fn start_timer(id: str, seconds: u64) -> Vec<u8> {
     command(3, 3, attrs)
 }
 
-priv fn schedule(id: str, name: str, queue: str, input: [u8], timeout: u64) -> Vec<u8> {
+pub struct ActivityOptions {
+    pub activity_id: str = ""
+    pub task_queue: str = ""
+    pub schedule_to_close_seconds: u64 = 0
+    pub schedule_to_start_seconds: u64 = 0
+    pub start_to_close_seconds: u64 = 0
+    pub heartbeat_seconds: u64 = 0
+    pub retry_policy: Option<RetryPolicy> = .None
+}
+
+@derive(Copy)
+pub enum ParentClosePolicy {
+    Terminate
+    Abandon
+    RequestCancel
+}
+
+pub struct ChildWorkflowOptions {
+    pub workflow_id: str
+    pub task_queue: str = ""
+    pub execution_timeout_seconds: u64 = 0
+    pub run_timeout_seconds: u64 = 0
+    pub task_timeout_seconds: u64 = 0
+    pub parent_close_policy: ParentClosePolicy = .Terminate
+    pub retry_policy: Option<RetryPolicy> = .None
+    pub cron_schedule: str = ""
+}
+
+pub struct ContinueAsNewOptions {
+    pub workflow_type: str = ""
+    pub task_queue: str = ""
+    pub run_timeout_seconds: u64 = 0
+    pub task_timeout_seconds: u64 = 0
+    pub backoff_seconds: u64 = 0
+    pub retry_policy: Option<RetryPolicy> = .None
+}
+
+priv fn timeout_field(mut attrs: proto.Writer, tag: proto.FieldNumber, seconds: u64) fails { grpc.Status } {
+    if seconds > 315576000000 { fail grpc.Status.invalid_argument("duration exceeds protobuf range") }
+    if seconds != 0 { attrs.message(tag, duration(seconds)) }
+}
+
+priv fn schedule(index: u64, name: str, queue: str, input: [u8], options: ActivityOptions) -> Vec<u8>
+    fails { grpc.Status } {
+    if name.is_empty() || (options.start_to_close_seconds == 0 && options.schedule_to_close_seconds == 0) {
+        fail grpc.Status.invalid_argument("activity requires a name and a positive close timeout")
+    }
     let attrs = proto.Writer.new()
-    attrs.string(1, id)
+    attrs.string(1, if options.activity_id.is_empty() { "activity-$index" } else { options.activity_id.clone() })
     attrs.message(2, named(name))
-    attrs.message(4, named(queue))
+    attrs.message(4, named(if options.task_queue.is_empty() { queue } else { options.task_queue }))
     attrs.message(6, input)
-    attrs.message(9, duration(timeout))
+    timeout_field(mut attrs, 7, options.schedule_to_close_seconds)?
+    timeout_field(mut attrs, 8, options.schedule_to_start_seconds)?
+    timeout_field(mut attrs, 9, options.start_to_close_seconds)?
+    timeout_field(mut attrs, 10, options.heartbeat_seconds)?
+    if options.retry_policy is .Some(policy) { attrs.message(11, retry_policy(policy)?) }
     command(1, 2, attrs)
+}
+
+priv fn child_command(name: str, queue: str, input: [u8], options: ChildWorkflowOptions) -> Vec<u8>
+    fails { grpc.Status } {
+    if name.is_empty() || options.workflow_id.is_empty() {
+        fail grpc.Status.invalid_argument("expected child workflow type and ID")
+    }
+    let attrs = proto.Writer.new()
+    attrs.string(2, options.workflow_id)
+    attrs.message(3, named(name))
+    attrs.message(4, named(if options.task_queue.is_empty() { queue } else { options.task_queue }))
+    attrs.message(5, input)
+    timeout_field(mut attrs, 6, options.execution_timeout_seconds)?
+    timeout_field(mut attrs, 7, options.run_timeout_seconds)?
+    timeout_field(mut attrs, 8, options.task_timeout_seconds)?
+    attrs.enum_i32(9, match options.parent_close_policy {
+        .Terminate => 1
+        .Abandon => 2
+        .RequestCancel => 3
+    })
+    if options.retry_policy is .Some(policy) { attrs.message(12, retry_policy(policy)?) }
+    if !options.cron_schedule.is_empty() { attrs.string(13, options.cron_schedule) }
+    command(11, 12, attrs)
+}
+
+pub fn Workflow.continue_as_new<T: std.Json>(wf: Workflow, input: T, options: ContinueAsNewOptions)
+    fails { grpc.Status, Suspended } {
+    let attrs = proto.Writer.new()
+    attrs.message(1, named(if options.workflow_type.is_empty() { wf.name } else { options.workflow_type }))
+    attrs.message(2, named(if options.task_queue.is_empty() { wf.queue } else { options.task_queue }))
+    attrs.message(3, payloads(input))
+    timeout_field(mut attrs, 4, options.run_timeout_seconds)?
+    timeout_field(mut attrs, 5, options.task_timeout_seconds)?
+    timeout_field(mut attrs, 6, options.backoff_seconds)?
+    if options.retry_policy is .Some(policy) { attrs.message(7, retry_policy(policy)?) }
+    fail Suspended { pending: command(10, 11, attrs) }
+}
+
+priv fn external_cancel(target: Run, reason: str, child_only: bool) -> Vec<u8> {
+    let attrs = proto.Writer.new()
+    attrs.string(2, target.workflow_id)
+    if !target.run_id.is_empty() { attrs.string(3, target.run_id) }
+    attrs.bool(5, child_only)
+    attrs.string(6, reason)
+    command(8, 9, attrs)
+}
+
+priv fn canceled_marker(data: [u8]) -> Vec<u8> {
+    let attrs = proto.Writer.new()
+    attrs.string(1, "blood-canceled-before-start")
+    let entry = proto.Writer.new()
+    entry.string(1, "command")
+    entry.message(2, payloads(std.slice.to_vec(data)))
+    attrs.message(2, entry.view_of())
+    command(9, 10, attrs)
 }

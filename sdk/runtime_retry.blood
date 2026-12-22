@@ -1,0 +1,26 @@
+namespace temporal
+
+pub struct RetryPolicy {
+    pub initial_interval_seconds: u64 = 1
+    pub backoff_coefficient: f64 = 2.0
+    pub maximum_interval_seconds: u64 = 0
+    pub maximum_attempts: u32 = 0
+    pub non_retryable_error_types: Vec<str> = []
+}
+
+priv fn retry_policy(policy: RetryPolicy) -> Vec<u8> fails { grpc.Status } {
+    if policy.initial_interval_seconds == 0 || policy.initial_interval_seconds > 315576000000 ||
+        (policy.maximum_interval_seconds != 0 && policy.maximum_interval_seconds < policy.initial_interval_seconds) ||
+        policy.maximum_interval_seconds > 315576000000 ||
+        !std.f64.is_finite(policy.backoff_coefficient) || policy.backoff_coefficient < 1.0 ||
+        policy.maximum_attempts > 2147483647 {
+        fail grpc.Status.invalid_argument("invalid retry policy")
+    }
+    let out = proto.Writer.new()
+    out.message(1, duration(policy.initial_interval_seconds))
+    out.double(2, policy.backoff_coefficient)
+    if policy.maximum_interval_seconds != 0 { out.message(3, duration(policy.maximum_interval_seconds)) }
+    if policy.maximum_attempts != 0 { out.uint32(4, policy.maximum_attempts) }
+    for name in policy.non_retryable_error_types { out.string(5, name) }
+    out.finish()
+}
