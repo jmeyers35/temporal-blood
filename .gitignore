@@ -1,2 +1,3 @@
 .blood/
 bin/
+/tests/rust/target/

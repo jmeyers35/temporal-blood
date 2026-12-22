@@ -1,0 +1,98 @@
+use temporalio_client::{
+    Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowExecuteUpdateOptions,
+    WorkflowGetResultOptions, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+};
+use temporalio_macros::{workflow, workflow_methods};
+use temporalio_sdk::{
+    Runtime, SyncWorkflowContext, Worker, WorkerOptions, WorkflowContext, WorkflowContextView,
+    WorkflowResult,
+};
+
+#[workflow]
+#[derive(Default)]
+pub struct Counter {
+    value: i64,
+    done: bool,
+}
+
+#[workflow_methods]
+impl Counter {
+    #[run]
+    pub async fn run(ctx: &mut WorkflowContext<Self>, value: i64) -> WorkflowResult<i64> {
+        ctx.state_mut(|s| s.value += value);
+        ctx.wait_condition(|s| s.done).await?;
+        Ok(ctx.state(|s| s.value))
+    }
+
+    #[query]
+    pub fn count(&self, _ctx: &WorkflowContextView, _unused: i64) -> i64 {
+        self.value
+    }
+
+    #[signal]
+    pub fn add(&mut self, _ctx: &mut SyncWorkflowContext<Self>, delta: i64) {
+        self.value += delta;
+    }
+
+    #[signal]
+    pub fn finish(&mut self, _ctx: &mut SyncWorkflowContext<Self>, _reason: String) {
+        self.done = true;
+    }
+
+    #[update_validator(set)]
+    fn validate(
+        &self,
+        _ctx: &WorkflowContextView,
+        value: &i64,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if *value < 0 {
+            Err("the counter cannot be negative".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[update]
+    pub fn set(&mut self, _ctx: &mut SyncWorkflowContext<Self>, value: i64) -> i64 {
+        self.value = value;
+        value
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args().collect();
+    let runtime = Runtime::from_current_tokio(Default::default())?;
+    let url = Url::parse(&format!("http://127.0.0.1:{}", args[1]))?;
+    let conn = Connection::connect(ConnectionOptions::new(url).build()).await?;
+    let client = Client::new(conn, ClientOptions::new("default").build())?;
+    let queue = args[2].clone();
+    if args.get(3).is_none() {
+        let options = WorkerOptions::new(queue)
+            .register_workflow::<Counter>()?
+            .build();
+        Worker::new(&runtime, client, options)?.run().await?;
+        return Ok(());
+    }
+    let start = WorkflowStartOptions::new(queue.clone(), queue).build();
+    let run = client.start_workflow(Counter::run, 5, start).await?;
+    let query = || run.query(Counter::count, 0, WorkflowQueryOptions::default());
+    assert_eq!(query().await?, 5);
+    let set = |n| run.execute_update(Counter::set, n, WorkflowExecuteUpdateOptions::default());
+    assert_eq!(set(11).await?, 11);
+    assert!(format!("{:?}", set(-1).await.unwrap_err()).contains("the counter cannot be negative"));
+    run.signal(Counter::add, 3, WorkflowSignalOptions::default())
+        .await?;
+    assert_eq!(query().await?, 14);
+    run.signal(
+        Counter::finish,
+        "done".into(),
+        WorkflowSignalOptions::default(),
+    )
+    .await?;
+    assert_eq!(
+        run.get_result(WorkflowGetResultOptions::default()).await?,
+        14
+    );
+    Ok(())
+}
