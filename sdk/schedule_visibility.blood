@@ -1,0 +1,150 @@
+namespace temporal
+
+pub struct ScheduleRecentAction {
+    pub schedule_time: Option<ExecutionTime>
+    pub actual_time: Option<ExecutionTime>
+    pub run: Run
+}
+
+pub struct ScheduleDescription {
+    pub handle: ScheduleHandle
+    pub action: ScheduleAction
+    pub paused: bool
+    pub note: Option<str>
+    pub action_count: u64
+    pub missed_catchup_window: u64
+    pub overlap_skipped: u64
+    pub recent_actions: Vec<ScheduleRecentAction>
+    pub running_actions: Vec<Run>
+    pub future_action_times: Vec<ExecutionTime>
+    pub create_time: Option<ExecutionTime>
+    pub update_time: Option<ExecutionTime>
+    pub memo: PayloadFields
+    pub search_attributes: PayloadFields
+    pub conflict_token: Vec<u8>
+    pub raw: Vec<u8>
+}
+
+pub struct ScheduleSummary {
+    pub schedule_id: str
+    pub workflow_type: Option<str>
+    pub note: Option<str>
+    pub paused: bool
+    pub recent_actions: Vec<ScheduleRecentAction>
+    pub future_action_times: Vec<ExecutionTime>
+    pub memo: PayloadFields
+    pub search_attributes: PayloadFields
+    pub raw: Vec<u8>
+}
+
+pub struct SchedulePage {
+    pub schedules: Vec<ScheduleSummary>
+    pub next_page_token: Vec<u8>
+}
+
+priv fn schedule_text(data: [u8], tag: u32) -> Option<str> fails { grpc.Status } {
+    let value = text_field(data, tag)?
+    if value.is_empty() { return .None }
+    .Some(value)
+}
+
+priv fn recent_schedule_actions(info: [u8], tag: u32) -> Vec<ScheduleRecentAction> fails { grpc.Status } {
+    let actions: Vec<ScheduleRecentAction> = []
+    for item in fields(info, tag)? {
+        actions.push(ScheduleRecentAction {
+            schedule_time: execution_time(item, 1)?
+            actual_time: execution_time(item, 2)?
+            run: execution_run(bytes_field(item, 11)?)?
+        })
+    }
+    actions
+}
+
+priv fn future_schedule_times(info: [u8], tag: u32) -> Vec<ExecutionTime> fails { grpc.Status } {
+    let times: Vec<ExecutionTime> = []
+    for item in fields(info, tag)? {
+        let nanos = number_field(item, 2)?
+        if nanos >= 1_000_000_000 { fail grpc.Status.data_loss("invalid schedule timestamp") }
+        times.push(ExecutionTime { seconds: number_field(item, 1)?.to_i64(), nanos: nanos.to_u32() })
+    }
+    times
+}
+
+priv fn schedule_description(handle: ScheduleHandle, move raw: Vec<u8>) -> ScheduleDescription fails { grpc.Status } {
+    let schedule = bytes_field(raw, 1)?
+    let start = bytes_field(bytes_field(schedule, 2)?, 1)?
+    if start.is_empty() { fail grpc.Status.data_loss("schedule has no start workflow action") }
+    let state = bytes_field(schedule, 4)?
+    let info = bytes_field(raw, 2)?
+    let running: Vec<Run> = []
+    for run in fields(info, 9)? { running.push(execution_run(run)?) }
+    ScheduleDescription {
+        handle: handle.clone()
+        action: ScheduleAction {
+            workflow_id: text_field(start, 1)?
+            workflow_type: text_field(bytes_field(start, 2)?, 1)?
+            task_queue: text_field(bytes_field(start, 3)?, 1)?
+            raw_args: bytes_field(start, 4)?
+        }
+        paused: number_field(state, 2)? != 0
+        note: schedule_text(state, 1)?
+        action_count: number_field(info, 1)?
+        missed_catchup_window: number_field(info, 2)?
+        overlap_skipped: number_field(info, 3)?
+        recent_actions: recent_schedule_actions(info, 4)?
+        running_actions: running
+        future_action_times: future_schedule_times(info, 5)?
+        create_time: execution_time(info, 6)?
+        update_time: execution_time(info, 7)?
+        memo: PayloadFields.decode(bytes_field(raw, 3)?)?
+        search_attributes: PayloadFields.decode(bytes_field(raw, 4)?)?
+        conflict_token: bytes_field(raw, 5)?
+        raw
+    }
+}
+
+pub fn Client.describe_schedule(mut c: Client, handle: ScheduleHandle) -> ScheduleDescription
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = schedule_request(c, handle)?
+    schedule_description(handle, call(mut c, "DescribeSchedule", request)?)?
+}
+
+priv fn schedule_summary(move raw: Vec<u8>) -> ScheduleSummary fails { grpc.Status } {
+    let info = bytes_field(raw, 4)?
+    ScheduleSummary {
+        schedule_id: text_field(raw, 1)?
+        workflow_type: schedule_text(bytes_field(info, 2)?, 1)?
+        note: schedule_text(info, 3)?
+        paused: number_field(info, 4)? != 0
+        recent_actions: recent_schedule_actions(info, 5)?
+        future_action_times: future_schedule_times(info, 6)?
+        memo: PayloadFields.decode(bytes_field(raw, 2)?)?
+        search_attributes: PayloadFields.decode(bytes_field(raw, 3)?)?
+        raw
+    }
+}
+
+pub fn Client.list_schedules_page(mut c: Client, query: str, page_size: u32, token: [u8]) -> SchedulePage
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    validate_page_size(page_size)?
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.uint32(2, page_size)
+    request.bytes(3, token)
+    request.string(4, query)
+    let reply = call(mut c, "ListSchedules", request)?
+    let schedules: Vec<ScheduleSummary> = []
+    for entry in fields(reply, 1)? { schedules.push(schedule_summary(entry.clone())?) }
+    SchedulePage { schedules, next_page_token: bytes_field(reply, 2)? }
+}
+
+pub fn Client.list_schedules(mut c: Client, query: str, page_size: u32) -> Vec<ScheduleSummary>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let schedules: Vec<ScheduleSummary> = []
+    loop (token: Vec<u8> = []) {
+        let page = c.list_schedules_page(query, page_size, token)?
+        schedules.append_move(move page.schedules)
+        if page.next_page_token.is_empty() { break schedules }
+        continue(page.next_page_token)
+    }
+}

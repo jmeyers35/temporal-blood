@@ -1,0 +1,132 @@
+namespace temporal
+
+pub struct ScheduleHandle {
+    pub ns: str
+    pub schedule_id: str
+}
+
+pub struct CreateScheduleOptions {
+    pub action: ScheduleAction
+    pub spec: ScheduleSpec
+    pub overlap_policy: ScheduleOverlapPolicy = .Unspecified
+    pub paused: bool = false
+    pub note: str = ""
+    pub trigger_immediately: bool = false
+    pub memo: PayloadFields = PayloadFields {}
+    pub search_attributes: PayloadFields = PayloadFields {}
+}
+
+@derive(Copy)
+pub struct ScheduleBackfill {
+    pub start_time: ExecutionTime
+    pub end_time: ExecutionTime
+    pub overlap_policy: ScheduleOverlapPolicy = .Unspecified
+}
+
+pub fn Client.get_schedule_handle(c: Client, schedule_id: str) -> ScheduleHandle {
+    ScheduleHandle { ns: c.ns.clone(), schedule_id: schedule_id.clone() }
+}
+
+priv fn schedule_request(c: Client, handle: ScheduleHandle) -> proto.Writer fails { grpc.Status } {
+    if handle.ns != c.ns || handle.schedule_id.is_empty() {
+        fail grpc.Status.invalid_argument("expected a schedule ID in the client's namespace")
+    }
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.string(2, handle.schedule_id)
+    request
+}
+
+priv fn schedule_request_id() -> str needs { std.sys.Random } fails { grpc.Status } {
+    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail grpc.Status.internal("cannot generate schedule request ID") }
+    id.text()
+}
+
+priv fn trigger_patch(policy: ScheduleOverlapPolicy) -> proto.Writer {
+    let patch = proto.Writer.new()
+    let trigger = patch.begin_message(1)
+    patch.enum_i32(1, overlap_code(policy))
+    patch.end_message(1, trigger)
+    patch
+}
+
+pub fn Client.create_schedule(mut c: Client, schedule_id: str, options: CreateScheduleOptions) -> ScheduleHandle
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let handle = c.get_schedule_handle(schedule_id)
+    let request = schedule_request(c, handle)?
+    let schedule = request.begin_message(3)
+    request.message(1, schedule_spec(options.spec)?)
+    request.message(2, schedule_action(options.action)?)
+    if options.overlap_policy != .Unspecified {
+        let policies = request.begin_message(3)
+        request.enum_i32(1, overlap_code(options.overlap_policy))
+        request.end_message(3, policies)
+    }
+    let state = request.begin_message(4)
+    request.string(1, options.note)
+    request.bool(2, options.paused)
+    request.end_message(4, state)
+    request.end_message(3, schedule)
+    if options.trigger_immediately { request.message(4, trigger_patch(.AllowAll).view_of()) }
+    request.string(5, c.identity)
+    request.string(6, schedule_request_id()?)
+    if !options.memo.is_empty() { request.message(7, options.memo.encode()) }
+    if !options.search_attributes.is_empty() { request.message(8, options.search_attributes.encode()) }
+    let _ = call(mut c, "CreateSchedule", request)?
+    handle
+}
+
+priv fn patch_schedule(mut c: Client, handle: ScheduleHandle, patch: proto.Writer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let request = schedule_request(c, handle)?
+    request.message(3, patch.view_of())
+    request.string(4, c.identity)
+    request.string(5, schedule_request_id()?)
+    let _ = call(mut c, "PatchSchedule", request)?
+}
+
+pub fn Client.pause_schedule(mut c: Client, handle: ScheduleHandle, note: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let patch = proto.Writer.new()
+    patch.string(3, if note.is_empty() { "Paused via Blood SDK" } else { note })
+    patch_schedule(mut c, handle, patch)?
+}
+
+pub fn Client.unpause_schedule(mut c: Client, handle: ScheduleHandle, note: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let patch = proto.Writer.new()
+    patch.string(4, if note.is_empty() { "Unpaused via Blood SDK" } else { note })
+    patch_schedule(mut c, handle, patch)?
+}
+
+pub fn Client.trigger_schedule(mut c: Client, handle: ScheduleHandle, policy: ScheduleOverlapPolicy)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    patch_schedule(mut c, handle, trigger_patch(policy))?
+}
+
+/// Replay matching times after each start time, up to and including its end time.
+pub fn Client.backfill_schedule(mut c: Client, handle: ScheduleHandle, ranges: [ScheduleBackfill])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    if ranges.len() == 0 { fail grpc.Status.invalid_argument("expected at least one backfill range") }
+    let patch = proto.Writer.new()
+    for range in ranges {
+        let start = range.start_time
+        let end = range.end_time
+        if start.seconds > end.seconds || (start.seconds == end.seconds && start.nanos >= end.nanos) {
+            fail grpc.Status.invalid_argument("backfill start must precede end")
+        }
+        let backfill = patch.begin_message(2)
+        patch.message(1, schedule_time(start)?)
+        patch.message(2, schedule_time(end)?)
+        patch.enum_i32(3, overlap_code(range.overlap_policy))
+        patch.end_message(2, backfill)
+    }
+    patch_schedule(mut c, handle, patch)?
+}
+
+pub fn Client.delete_schedule(mut c: Client, handle: ScheduleHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = schedule_request(c, handle)?
+    request.string(3, c.identity)
+    let _ = call(mut c, "DeleteSchedule", request)?
+}

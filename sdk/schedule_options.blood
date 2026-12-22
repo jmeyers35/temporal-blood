@@ -1,0 +1,143 @@
+namespace temporal
+
+@derive(Copy, Eq)
+pub enum ScheduleOverlapPolicy {
+    Unspecified
+    Skip
+    BufferOne
+    BufferAll
+    CancelOther
+    TerminateOther
+    AllowAll
+}
+
+priv fn overlap_code(policy: ScheduleOverlapPolicy) -> i32 {
+    match policy {
+        .Unspecified => 0
+        .Skip => 1
+        .BufferOne => 2
+        .BufferAll => 3
+        .CancelOther => 4
+        .TerminateOther => 5
+        .AllowAll => 6
+    }
+}
+
+@derive(Copy)
+pub struct ScheduleIntervalSpec {
+    pub every_seconds: u64
+    pub offset_seconds: u64 = 0
+}
+
+/// Empty time fields default to midnight. Empty date fields match every date.
+pub struct ScheduleCalendarSpec {
+    pub second: str = ""
+    pub minute: str = ""
+    pub hour: str = ""
+    pub day_of_month: str = ""
+    pub month: str = ""
+    pub year: str = ""
+    pub day_of_week: str = ""
+    pub comment: str = ""
+}
+
+pub struct ScheduleSpec {
+    pub intervals: Vec<ScheduleIntervalSpec> = []
+    pub calendars: Vec<ScheduleCalendarSpec> = []
+    pub exclude_calendars: Vec<ScheduleCalendarSpec> = []
+    pub cron_strings: Vec<str> = []
+    pub timezone_name: str = ""
+    pub start_time: Option<ExecutionTime> = .None
+    pub end_time: Option<ExecutionTime> = .None
+    pub jitter_seconds: u64 = 0
+}
+
+pub fn ScheduleSpec.from_interval(every_seconds: u64) -> ScheduleSpec {
+    ScheduleSpec { intervals: [ScheduleIntervalSpec { every_seconds }] }
+}
+
+pub fn ScheduleSpec.from_calendar(move calendar: ScheduleCalendarSpec) -> ScheduleSpec {
+    ScheduleSpec { calendars: [calendar] }
+}
+
+priv fn schedule_calendar(calendar: ScheduleCalendarSpec) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, calendar.second)
+    w.string(2, calendar.minute)
+    w.string(3, calendar.hour)
+    w.string(4, calendar.day_of_month)
+    w.string(5, calendar.month)
+    w.string(6, calendar.year)
+    w.string(7, calendar.day_of_week)
+    w.string(8, calendar.comment)
+    w.finish()
+}
+
+priv fn schedule_time(time: ExecutionTime) -> Vec<u8> fails { grpc.Status } {
+    if time.seconds < -62_135_596_800 || time.seconds > 253_402_300_799 || time.nanos >= 1_000_000_000 {
+        fail grpc.Status.invalid_argument("invalid schedule timestamp")
+    }
+    let w = proto.Writer.new()
+    w.int64(1, time.seconds)
+    w.uint32(2, time.nanos)
+    w.finish()
+}
+
+priv fn schedule_spec(spec: ScheduleSpec) -> Vec<u8> fails { grpc.Status } {
+    let w = proto.Writer.new()
+    for calendar in spec.calendars { w.message(1, schedule_calendar(calendar)) }
+    for interval in spec.intervals {
+        if interval.every_seconds == 0 || interval.offset_seconds >= interval.every_seconds {
+            fail grpc.Status.invalid_argument("schedule interval must exceed its offset")
+        }
+        let item = w.begin_message(2)
+        start_duration(mut w, 1, interval.every_seconds)?
+        start_duration(mut w, 2, interval.offset_seconds)?
+        w.end_message(2, item)
+    }
+    for calendar in spec.exclude_calendars { w.message(3, schedule_calendar(calendar)) }
+    if spec.start_time is .Some(start) { w.message(4, schedule_time(start)?) }
+    if spec.end_time is .Some(end) { w.message(5, schedule_time(end)?) }
+    start_duration(mut w, 6, spec.jitter_seconds)?
+    for cron in spec.cron_strings { w.present_string(8, cron) }
+    w.string(10, spec.timezone_name)
+    w.finish()
+}
+
+/// Start a workflow with zero or more arguments in Temporal's Payloads format.
+pub struct ScheduleAction {
+    pub workflow_type: str
+    pub task_queue: str
+    pub workflow_id: str
+    pub raw_args: Vec<u8> = []
+}
+
+pub fn ScheduleAction.start_workflow<T: std.Json>(
+    workflow_type: str, input: T, task_queue: str, workflow_id: str
+) -> ScheduleAction {
+    ScheduleAction {
+        workflow_type: workflow_type.clone()
+        task_queue: task_queue.clone()
+        workflow_id: workflow_id.clone()
+        raw_args: payloads(input)
+    }
+}
+
+pub fn ScheduleAction.args<T: std.Json>(action: ScheduleAction) -> Option<T> fails { grpc.Status } {
+    if action.raw_args.is_empty() { return .None }
+    .Some(decode_payloads<T>(action.raw_args)?)
+}
+
+priv fn schedule_action(action: ScheduleAction) -> Vec<u8> fails { grpc.Status } {
+    if action.workflow_id.is_empty() || action.workflow_type.is_empty() || action.task_queue.is_empty() {
+        fail grpc.Status.invalid_argument("schedule action needs a workflow ID, workflow type and task queue")
+    }
+    let w = proto.Writer.new()
+    let start = w.begin_message(1)
+    w.string(1, action.workflow_id)
+    w.message(2, named(action.workflow_type))
+    w.message(3, named(action.task_queue))
+    if !action.raw_args.is_empty() { w.message(4, action.raw_args) }
+    w.end_message(1, start)
+    w.finish()
+}

@@ -1,0 +1,126 @@
+namespace schedules
+
+@derive(Copy)
+pub struct Report {}
+
+impl temporal.WorkflowHandler<str> for Report {
+    fn run(_handler: Report, mut wf: temporal.Workflow) -> str
+        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let input = wf.input<str>()?
+        "sent $input"
+    }
+}
+
+priv fn listed(mut c: temporal.Client, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    for _ in 0..50 {
+        for item in c.list_schedules("", 10)? {
+            if item.schedule_id == id && item.workflow_type == .Some("Report") && item.paused { return }
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail grpc.Status.deadline_exceeded("schedule did not appear in visibility")
+}
+
+priv fn finish_reports(mut c: temporal.Client, handle: temporal.ScheduleHandle, yesterday: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    for _ in 0..100 {
+        let desc = c.describe_schedule(handle)?
+        if desc.recent_actions.len() == 2 && desc.action_count == 2 {
+            let backfilled = false
+            for item in desc.recent_actions {
+                if item.schedule_time is .Some(time) && time.seconds == yesterday { backfilled = true }
+            }
+            if !backfilled { fail grpc.Status.internal("missing yesterday's report") }
+            for _ in 0..2 {
+                if !c.work_once<str, Report>(handle.schedule_id, Report {})? {
+                    fail grpc.Status.deadline_exceeded("missing scheduled workflow task")
+                }
+            }
+            for item in desc.recent_actions {
+                if c.result<str>(item.run)? != "sent digest" {
+                    fail grpc.Status.internal("unexpected report result")
+                }
+            }
+            return
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail grpc.Status.deadline_exceeded("expected a manual trigger and a backfill")
+}
+
+priv fn run_schedule(port: u16, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "blood-schedules")?
+    defer { c.close() }
+    let options = temporal.CreateScheduleOptions {
+        action: temporal.ScheduleAction.start_workflow("Report", "digest", id, id)
+        spec: temporal.ScheduleSpec {
+            intervals: [temporal.ScheduleIntervalSpec { every_seconds: 86400 }]
+            cron_strings: ["0 6 * * *"]
+            calendars: [temporal.ScheduleCalendarSpec { hour: "12", day_of_week: "Mon-Fri" }]
+            timezone_name: "UTC"
+        }
+        paused: true
+        note: "draft"
+    }
+    options.memo.put("owner", "reports")
+    let handle = c.create_schedule(id, options)?
+    errdefer {
+        c.delete_schedule(handle) catch {
+            grpc.Status { message, .. } => std.sys.Stdio.eprintln("could not delete $id. $message")
+        }
+    }
+    let initial = c.describe_schedule(handle)?
+    if !initial.paused || initial.note != .Some("draft") || initial.memo.get<str>("owner")? != "reports" ||
+        initial.action.args<str>()? != .Some("digest") || initial.future_action_times.is_empty() {
+        fail grpc.Status.internal("unexpected initial schedule")
+    }
+    listed(mut c, id)?
+    let now = std.time.wall_ns() / 1_000_000_000
+    let yesterday = now - 86400
+    let interval = temporal.ScheduleIntervalSpec { every_seconds: 86400, offset_seconds: (now % 86400).to_u64() }
+    c.send_schedule_update(initial, temporal.ScheduleUpdate {
+        spec: .Some(temporal.ScheduleSpec { intervals: [interval] })
+        note: .Some("daily")
+        overlap_policy: .Some(.AllowAll)
+    })?
+    c.update_schedule(handle, temporal.ScheduleUpdate { pause_on_failure: .Some(true) })?
+    if c.describe_schedule(handle)?.note != .Some("daily") {
+        fail grpc.Status.internal("schedule update lost the note")
+    }
+    c.unpause_schedule(handle, "ready")?
+    if c.describe_schedule(handle)?.paused { fail grpc.Status.internal("schedule still paused") }
+    c.pause_schedule(handle, "manual")?
+    let paused = c.describe_schedule(handle)?
+    if !paused.paused || paused.note != .Some("manual") { fail grpc.Status.internal("schedule still active") }
+    c.trigger_schedule(handle, .AllowAll)?
+    let period = temporal.ScheduleBackfill {
+        start_time: temporal.ExecutionTime { seconds: yesterday - 1, nanos: 0 }
+        end_time: temporal.ExecutionTime { seconds: yesterday, nanos: 0 }
+        overlap_policy: .AllowAll
+    }
+    c.backfill_schedule(handle, [period])?
+    finish_reports(mut c, handle, yesterday)?
+    c.delete_schedule(handle)?
+    let deleted = try {
+        let _ = c.describe_schedule(handle)?
+        false
+    } catch { grpc.Status { code, .. } => code is .NotFound }
+    if !deleted { fail grpc.Status.internal("expected a deleted schedule") }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    let port = std.num.parse_u64(args[0]) ?? 0
+    if port == 0 || port > 65535 { return 2 }
+    run_schedule(port.to_u16(), args[1]) catch {
+        grpc.Status { message, .. } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
+    0
+}

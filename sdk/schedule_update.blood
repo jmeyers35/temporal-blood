@@ -1,0 +1,90 @@
+namespace temporal
+
+@derive(Copy)
+pub enum ScheduleLimit {
+    Unchanged
+    Unlimited
+    Remaining(u64)
+}
+
+/// Omitted fields keep their values from DescribeSchedule.
+pub struct ScheduleUpdate {
+    pub spec: Option<ScheduleSpec> = .None
+    pub action: Option<ScheduleAction> = .None
+    pub paused: Option<bool> = .None
+    pub note: Option<str> = .None
+    pub overlap_policy: Option<ScheduleOverlapPolicy> = .None
+    pub catchup_window_seconds: Option<u64> = .None
+    pub pause_on_failure: Option<bool> = .None
+    pub keep_original_workflow_id: Option<bool> = .None
+    pub limit: ScheduleLimit = .Unchanged
+}
+
+// Replace whole fields. Protobuf concatenation would merge nested actions and append repeated calendars.
+priv fn replace_schedule_fields(original: [u8], edits: proto.Writer) -> Vec<u8> fails { grpc.Status } {
+    let out = proto.Writer.new()
+    try {
+        let replaced: Set<u32> = Set.new()
+        let changes = edits.view_of()
+        let changed = proto.Reader.new(changes, proto.Options.standard())?
+        while changed.next(changes)? is .Some(field) { let _ = replaced.insert(field.number()) }
+        let reader = proto.Reader.new(original, proto.Options.standard())?
+        while reader.next(original)? is .Some(field) {
+            if !replaced.contains(field.number()) { out.raw(field.raw(original)) }
+        }
+        out.raw(changes)
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid schedule protobuf") }
+    out.finish()
+}
+
+priv fn updated_schedule(original: [u8], update: ScheduleUpdate) -> Vec<u8> fails { grpc.Status } {
+    let edits = proto.Writer.new()
+    if update.spec is .Some(spec) { edits.message(1, schedule_spec(spec)?) }
+    if update.action is .Some(action) { edits.message(2, schedule_action(action)?) }
+    let policies = proto.Writer.new()
+    if update.overlap_policy is .Some(policy) { policies.present_enum_i32(1, overlap_code(policy)) }
+    if update.catchup_window_seconds is .Some(window) {
+        if window == 0 { fail grpc.Status.invalid_argument("expected a positive catchup window") }
+        start_duration(mut policies, 2, window)?
+    }
+    if update.pause_on_failure is .Some(pause) { policies.present_bool(3, pause) }
+    if update.keep_original_workflow_id is .Some(keep) { policies.present_bool(4, keep) }
+    if policies.len() > 0 {
+        edits.message(3, replace_schedule_fields(bytes_field(original, 3)?, policies)?)
+    }
+    let state = proto.Writer.new()
+    if update.note is .Some(note) { state.present_string(1, note) }
+    if update.paused is .Some(paused) { state.present_bool(2, paused) }
+    match update.limit {
+        .Unchanged => {}
+        .Unlimited => {
+            state.present_bool(3, false)
+            state.present_uint64(4, 0)
+        }
+        .Remaining(count) => {
+            if count > 9_223_372_036_854_775_807 { fail grpc.Status.invalid_argument("action limit exceeds int64") }
+            state.bool(3, true)
+            state.present_uint64(4, count)
+        }
+    }
+    if state.len() > 0 {
+        edits.message(4, replace_schedule_fields(bytes_field(original, 4)?, state)?)
+    }
+    replace_schedule_fields(original, edits)?
+}
+
+pub fn Client.send_schedule_update(mut c: Client, description: ScheduleDescription, update: ScheduleUpdate)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let request = schedule_request(c, description.handle)?
+    request.message(3, updated_schedule(bytes_field(description.raw, 1)?, update)?)
+    request.bytes(4, description.conflict_token)
+    request.string(5, c.identity)
+    request.string(6, schedule_request_id()?)
+    let _ = call(mut c, "UpdateSchedule", request)?
+}
+
+pub fn Client.update_schedule(mut c: Client, handle: ScheduleHandle, update: ScheduleUpdate)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let description = c.describe_schedule(handle)?
+    c.send_schedule_update(description, update)?
+}

@@ -1,0 +1,93 @@
+namespace temporal
+
+test "schedule combines interval offsets, cron, calendar exclusions and UTC bounds" {
+    let spec = ScheduleSpec {
+        intervals: [ScheduleIntervalSpec { every_seconds: 3600, offset_seconds: 20 }]
+        calendars: [ScheduleCalendarSpec { minute: "15", day_of_week: "Mon-Fri" }]
+        exclude_calendars: [ScheduleCalendarSpec { hour: "*", minute: "*", day_of_month: "1" }]
+        cron_strings: ["@weekly", "5 6 * * *"]
+        timezone_name: "America/New_York"
+        start_time: .Some(ExecutionTime { seconds: 0, nanos: 1 })
+        end_time: .Some(ExecutionTime { seconds: 300, nanos: 0 })
+        jitter_seconds: 15
+    }
+    let raw = schedule_spec(spec)?
+    assert text_field(bytes_field(raw, 1)?, 7)? == "Mon-Fri"
+    let interval = bytes_field(raw, 2)?
+    assert number_field(bytes_field(interval, 1)?, 1)? == 3600
+    assert number_field(bytes_field(interval, 2)?, 1)? == 20
+    assert text_field(bytes_field(raw, 3)?, 4)? == "1"
+    assert number_field(bytes_field(raw, 4)?, 2)? == 1
+    assert number_field(bytes_field(raw, 5)?, 1)? == 300
+    assert number_field(bytes_field(raw, 6)?, 1)? == 15
+    assert fields(raw, 8)?.len() == 2
+    assert text_field(raw, 8)? == "5 6 * * *"
+    assert text_field(raw, 10)? == "America/New_York"
+}
+
+test "schedule rejects invalid intervals and timestamps" {
+    assert (try schedule_spec(ScheduleSpec.from_interval(0))).is_err()
+    let spec = ScheduleSpec.from_interval(60)
+    spec.intervals[0].offset_seconds = 60
+    assert (try schedule_spec(spec)).is_err()
+    assert (try schedule_time(ExecutionTime { seconds: 1, nanos: 1_000_000_000 })).is_err()
+}
+
+test "schedule description decodes arguments on demand and distinguishes no input" {
+    let handle = ScheduleHandle { ns: "default", schedule_id: "weekly" }
+    let action = ScheduleAction.start_workflow("Send", "report", "queue", "weekly")
+    let w = proto.Writer.new()
+    let schedule = w.begin_message(1)
+    w.message(2, schedule_action(action)?)
+    w.end_message(1, schedule)
+    let desc = schedule_description(handle, w.finish())?
+    assert desc.action.workflow_type == "Send"
+    assert desc.action.args<str>()? == .Some("report")
+    assert (try desc.action.args<u64>()).is_err()
+    assert desc.note.is_none()
+    assert !desc.paused
+    assert desc.recent_actions.is_empty() && desc.future_action_times.is_empty()
+    action.raw_args.clear()
+    assert action.args<str>()?.is_none()
+    assert (try schedule_description(handle, [])).is_err()
+}
+
+test "schedule update preserves compiled calendars, opaque payloads and unknown fields" {
+    let original = proto.Writer.new()
+    original.message(1, b"\x3a\x02\x0a\x00")
+    original.message(2, b"\x0a\x04\x22\x02\x0a\x00")
+    original.message(3, b"\x08\x02\x18\x01")
+    original.message(4, b"\x0a\x01x\x10\x01\x28\x07")
+    original.uint32(5, 99)
+    let changes = ScheduleUpdate {
+        note: .Some("")
+        paused: .Some(false)
+        pause_on_failure: .Some(false)
+        limit: .Remaining(3)
+    }
+    let raw = updated_schedule(original.view_of(), changes)?
+    assert bytes_field(raw, 1)? == bytes_field(original.view_of(), 1)?
+    assert bytes_field(raw, 2)? == bytes_field(original.view_of(), 2)?
+    assert number_field(raw, 5)? == 99
+    assert number_field(bytes_field(raw, 3)?, 1)? == 2
+    assert number_field(bytes_field(raw, 3)?, 3)? == 0
+    let state = bytes_field(raw, 4)?
+    assert text_field(state, 1)?.is_empty()
+    assert number_field(state, 2)? == 0
+    assert number_field(state, 3)? == 1
+    assert number_field(state, 4)? == 3
+    assert number_field(state, 5)? == 7
+    let replace = ScheduleUpdate {
+        action: .Some(ScheduleAction.start_workflow<u64>("Mail", 42, "q", "report"))
+        spec: .Some(ScheduleSpec.from_interval(60))
+        limit: .Unlimited
+    }
+    let next = updated_schedule(raw, replace)?
+    assert fields(next, 1)?.len() == 1
+    assert fields(next, 2)?.len() == 1
+    assert fields(bytes_field(next, 1)?, 7)?.is_empty()
+    assert number_field(bytes_field(next, 4)?, 3)? == 0
+    assert number_field(bytes_field(next, 4)?, 4)? == 0
+    let start = bytes_field(bytes_field(next, 2)?, 1)?
+    assert decode_payloads<u64>(bytes_field(start, 4)?)? == 42
+}
