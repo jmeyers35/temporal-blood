@@ -1,0 +1,276 @@
+namespace temporal
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Lane { Left, Right }
+
+@derive(Copy, Eq, Hash)
+priv enum Phase { Pending, Requesting, Requested, Succeeded, Failed, Canceled, Invalid }
+
+priv fn Phase.done(p: Phase) -> bool {
+    p == .Succeeded || p == .Failed || p == .Canceled
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RaceState {
+    left: Phase = .Pending
+    right: Phase = .Pending
+    winner: Option<Lane> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum RaceOp { Replay, Cancel, Record, Succeed, Fail, Canceled }
+
+@derive(Copy, Eq, Show)
+priv struct RaceAction {
+    lane: Lane
+    op: RaceOp
+}
+
+@derive(Copy)
+priv struct RaceModel {}
+
+impl verify.Named<RaceAction> for RaceModel {
+    fn action_name(_m: Self, a: RaceAction) -> str {
+        "${a.op} ${a.lane}"
+    }
+}
+
+impl verify.Model<RaceState, RaceAction> for RaceModel {
+    fn init(_m: Self, mut out: Vec<RaceState>) {
+        out.push(RaceState {})
+    }
+
+    fn actions(_m: Self, s: RaceState, mut out: Vec<RaceAction>) {
+        out.push(RaceAction { lane: .Left, op: .Replay })
+        for lane in [Lane.Left, Lane.Right] {
+            let p = if lane == .Left { s.left } else { s.right }
+            out.push(RaceAction { lane, op: .Cancel })
+            out.push(RaceAction { lane, op: .Succeed })
+            out.push(RaceAction { lane, op: .Fail })
+            if p == .Requesting { out.push(RaceAction { lane, op: .Record }) }
+            if p == .Requested { out.push(RaceAction { lane, op: .Canceled }) }
+        }
+    }
+
+    fn step(_m: Self, s: RaceState, a: RaceAction) -> Option<RaceState> {
+        let old = if a.lane == .Left { s.left } else { s.right }
+        let phase: Phase = match a.op {
+            .Replay => return .Some(s)
+            .Cancel => if old == .Pending { .Requesting } else { old }
+            .Record if old == .Requesting => .Requested
+            .Succeed if !old.done() => .Succeeded
+            .Fail if !old.done() => .Failed
+            .Canceled if old == .Requested => .Canceled
+            _ => return .None
+        }
+        let next = s
+        if a.lane == .Left { next.left = phase } else { next.right = phase }
+        if phase.done() && s.winner.is_none() { next.winner = .Some(a.lane) }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: RaceState, mut broken: Vec<verify.FailureId>) {
+        let valid = match s.winner {
+            .None => !s.left.done() && !s.right.done()
+            .Some(.Left) => s.left.done()
+            .Some(.Right) => s.right.done()
+        }
+        if !valid { broken.push(verify.FailureId.invariant("race", .Custom("winner disagrees with terminal states"))) }
+    }
+}
+
+@derive(Copy)
+priv enum Progress { Winner, BothDone }
+
+impl verify.Temporal<RaceState, RaceAction, Progress, Lane> for RaceModel {
+    fn holds(_m: Self, p: Progress, s: RaceState) -> bool {
+        match p {
+            .Winner => s.winner.is_some()
+            .BothDone => s.left.done() && s.right.done()
+        }
+    }
+
+    fn law(_m: Self, a: RaceAction) -> Option<Lane> {
+        match a.op {
+            .Succeed | .Fail | .Canceled => .Some(a.lane)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: Self, lane: Lane) -> u8 {
+        if lane == .Left { 0 } else { 1 }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<Progress>>, mut fair: Vec<verify.Fairness<Lane>>) {
+        props.push(.Eventually(.Winner))
+        props.push(.LeadsTo { trigger: .Winner, response: .BothDone })
+        fair.push(.Weak(.Left))
+        fair.push(.Weak(.Right))
+    }
+}
+
+@derive(Eq)
+priv struct RaceHistory {
+    events: Vec<Vec<u8>> = []
+    cancel_left: bool = false
+    cancel_right: bool = false
+    observed: RaceState = RaceState {}
+}
+
+@derive(Copy, Eq)
+priv enum RaceFault { None, SwapHandles, PreferLeft, SkipCancel }
+
+priv struct RaceSdk {
+    history: RaceHistory = RaceHistory {}
+    fault: RaceFault = .None
+}
+
+priv fn observe_wait(mut wf: Workflow, handle: Handle<str>, pending: Phase, value: str) -> Phase fails { grpc.Status } {
+    try {
+        if wf.wait(handle)? == value { .Succeeded } else { .Invalid }
+    } catch {
+        Suspended { .. } => pending
+        Failure { message } => match message {
+            "error" => .Failed
+            "activity canceled" => .Canceled
+            _ => .Invalid
+        }
+        _ => ?
+    }
+}
+
+priv fn observe_race(h: RaceHistory, fault: RaceFault) -> RaceState fails { grpc.Status } {
+    let wf = replay("Race", "batch", h.events)?
+    let options = ActivityOptions { start_to_close_seconds: 8 }
+    let a = wf.start_activity<str, str>("One", "item", options)?
+    let b = wf.start_activity<str, str>("Two", "item", options)?
+    if fault != .SkipCancel {
+        for _ in 0..2 {
+            if h.cancel_left { wf.cancel(a)? }
+            if h.cancel_right { wf.cancel(b)? }
+        }
+    }
+    let left: Phase = if h.cancel_left { .Requested } else { .Pending }
+    let right: Phase = if h.cancel_right { .Requested } else { .Pending }
+    for cmd in wf.commands {
+        if number_field(cmd, 1)? != 2 { return RaceState { left: .Invalid } }
+        match number_field(bytes_field(cmd, 6)?, 1)? {
+            5 if left == .Requested => left = .Requesting
+            6 if right == .Requested => right = .Requesting
+            _ => return RaceState { left: .Invalid }
+        }
+    }
+    let winner: Option<Lane> = try {
+        let first = if fault == .SwapHandles { wf.race(b, a)? } else { wf.race(a, b)? }
+        if first is .First { .Some(.Left) } else { .Some(.Right) }
+    } catch { Suspended { .. } => .None }
+    let l = observe_wait(mut wf, a, left, "A")?
+    let r = observe_wait(mut wf, b, right, "B")?
+    if (left == .Requesting && l != left) || (right == .Requesting && r != right) {
+        return RaceState { left: .Invalid }
+    }
+    if fault == .PreferLeft && l.done() && r.done() { winner = .Some(.Left) }
+    RaceState { left: l, right: r, winner }
+}
+
+impl verify.Sut<RaceState, RaceAction> for RaceSdk {
+    fn reset(mut sut: Self) {
+        sut.history = RaceHistory { events: [
+            runtime_event(1, 1, 6, b"")
+            recorded_activity(5, "One", "activity-0")
+            recorded_activity(6, "Two", "activity-1")
+        ] }
+        sut.history.observed = observe_race(sut.history, sut.fault) ?? RaceState { left: .Invalid }
+    }
+
+    fn apply(mut sut: Self, a: RaceAction) fails { verify.Refused } {
+        let h = sut.history.clone()
+        let id = h.events.len() + 4
+        let left = a.lane == .Left
+        let target: u64 = if left { 5 } else { 6 }
+        let phase = if left { h.observed.left } else { h.observed.right }
+        let attrs = proto.Writer.new()
+        match a.op {
+            .Replay => ()
+            .Cancel => if left { h.cancel_left = true } else { h.cancel_right = true }
+            .Record => {
+                if phase != .Requesting { fail verify.Refused {} }
+                attrs.uint64(1, target)
+                h.events.push(runtime_event(id, 15, 22, attrs.view_of()))
+            }
+            .Succeed => h.events.push(recorded_result(id, target, if left { "A" } else { "B" }))
+            .Fail => {
+                attrs.message(1, named("error"))
+                attrs.uint64(2, target)
+                h.events.push(runtime_event(id, 13, 18, attrs.view_of()))
+            }
+            .Canceled => {
+                if phase != .Requested { fail verify.Refused {} }
+                attrs.uint64(3, target)
+                h.events.push(runtime_event(id, 16, 23, attrs.view_of()))
+            }
+        }
+        h.observed = observe_race(h, sut.fault) catch {
+            grpc.Status { code, .. } => {
+                if code is .DataLoss { fail verify.Refused {} }
+                RaceState { left: .Invalid }
+            }
+        }
+        sut.history = h
+    }
+
+    fn observe(sut: Self) -> RaceState { sut.history.observed }
+}
+
+impl verify.Snapshot<RaceHistory> for RaceSdk {
+    fn save(sut: Self) -> RaceHistory { sut.history.clone() }
+    fn restore(mut sut: Self, move snap: RaceHistory) { sut.history = snap }
+}
+
+test "activity race safety and progress under fair terminal delivery" {
+    let spec = verify.spec<RaceModel, RaceState, RaceAction>(RaceModel {})
+    let found = spec.try_explore(.{ deadlock: true })
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 45 && found.space.generated_edges() == 231
+    let canceled_first: u64 = 0
+    let canceled_second: u64 = 0
+    for i in 0..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else { fail std.NotFound {} }
+        if s.left == .Canceled && s.right == .Canceled {
+            if s.winner == .Some(.Left) { canceled_first += 1 }
+            if s.winner == .Some(.Right) { canceled_second += 1 }
+        }
+    }
+    assert canceled_first == 1 && canceled_second == 1
+    let live = spec.try_liveness(found.space, .{})
+    live.assert_proved()
+    assert live is .Proved { stats: .Graph { states: 45, edges: 231, .. } }
+    let props: Vec<verify.Property<Progress>> = [.Eventually(.Winner)]
+    let fair: Vec<verify.Fairness<Lane>> = []
+    let unfair = spec.try_liveness_of(found.space, props, fair, .{})
+    verify.breaks("starvation", unfair, kind: .Some(.Liveness)).assert_caught()
+}
+
+test "activity races and cancellation command histories conform to the model" {
+    let spec = verify.spec<RaceModel, RaceState, RaceAction>(RaceModel {})
+    let space = spec.explore(.{ deadlock: true })
+    let sut = RaceSdk {}
+    let proof = spec.try_conform(space, mut sut, .{})
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states: 45, edges: 231, depth: 6, .. } }
+    let refined = spec.try_refine(space, mut sut, .{}) { s: RaceState => s }
+    refined.assert_proved()
+    assert refined is .Proved { stats: .Graph { states: 230, edges: 916, depth: 6, .. } }
+}
+
+test "conformance detects reversed handles, scheduling bias and dropped cancellation" {
+    let spec = verify.spec<RaceModel, RaceState, RaceAction>(RaceModel {})
+    let space = spec.explore(.{})
+    for fault in [RaceFault.SwapHandles, RaceFault.PreferLeft, RaceFault.SkipCancel] {
+        let sut = RaceSdk { fault }
+        let bad = spec.try_conform(space, mut sut, .{})
+        let length: u64 = if fault == .PreferLeft { 2 } else { 1 }
+        verify.breaks("mutated workflow", bad, kind: .Some(.ConformDrift)).assert_caught()
+        assert bad is .Violated { witness: .Edge { steps, .. }, .. } && steps.len() == length
+    }
+}

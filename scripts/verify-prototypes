@@ -25,6 +25,7 @@ cp experiments/compiler/mismatch_tests.blood "$dir/typed/sdk/probe_mismatch_test
 (
     cd "$dir/typed"
     if blood test sdk/probe_{effect,mismatch,impl}_tests.blood --engine native >report 2>&1; then exit 1; fi
+    grep "rejected" report | cut -c1-150 || true
     grep -q 'rejected service_wiring' report
     grep -q 'rejected second_class_closure' report
     grep -q 'unsupported closure' report

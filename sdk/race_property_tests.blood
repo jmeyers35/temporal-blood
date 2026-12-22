@@ -1,0 +1,17 @@
+namespace temporal
+
+test "race compares the first nonzero event ID even across the signed boundary" {
+    verify.property(name: "race.order", seed: 7321, trials: 1024) { mut t =>
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        let ab = first_ready(a, if b == 0 { 1 } else { b })
+        let ba = first_ready(if b == 0 { 1 } else { b }, a)
+        let distinct = a != (if b == 0 { 1 } else { b })
+        if distinct { ab != ba } else { ab && ba }
+    }
+    for n in [1u64, std.u64.MAX / 2, std.u64.MAX / 2 + 1, std.u64.MAX] {
+        assert first_ready(n, 0)
+        assert !first_ready(0, n)
+        assert first_ready(n, n)
+    }
+}

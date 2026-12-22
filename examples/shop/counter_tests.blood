@@ -1,0 +1,95 @@
+namespace shop
+
+// Odd instructions are validated sets. Even instructions are small positive signals.
+priv fn run_counter(program: Vec<u64>) -> Vec<i64> {
+    let c = Counter.init(0)
+    let reads: Vec<i64> = []
+    for op in program {
+        if op % 2 == 0 { c.signal_add((op % 6).to_i64()) }
+        else {
+            let value = (op % 19).to_i64() - 9
+            if (try c.validate_set(value)) is .Ok(_) { let _ = c.update_set(value) }
+        }
+        reads.push(c.query_count())
+    }
+    reads
+}
+
+priv fn expected_counts(program: Vec<u64>) -> Vec<i64> {
+    let value: i64 = 0
+    let reads: Vec<i64> = []
+    for op in program {
+        if op % 2 == 0 { value += (op % 6).to_i64() }
+        else if op % 19 >= 9 { value = (op % 19).to_i64() - 9 }
+        reads.push(value)
+    }
+    reads
+}
+
+test "queries match the reference counter after every accepted or rejected operation" {
+    let proof = verify.check_compare<Vec<u64>, Vec<i64>>(
+        verify.TrialOptions { seed: 2026, trials: 512, name: "counter" },
+        { mut t => t.vec<u64>(24) { mut next => next.draw<u64>() } },
+        run_counter, expected_counts)
+    proof.assert_ok()
+    assert proof is .Sampled { accepted: 512, rejected: 0, masked: 0 }
+}
+
+@derive(Copy)
+priv enum Call {
+    Set(i64)
+    Read(i64)
+    Rejected(i64)
+}
+
+@derive(Copy)
+priv struct CounterSpec {}
+
+impl verify.Model<i64, Call> for CounterSpec {
+    fn init(_m: CounterSpec, mut out: Vec<i64>) { out.push(0) }
+    fn actions(_m: CounterSpec, s: i64, mut out: Vec<Call>) {
+        out.push(.Read(s))
+        out.push(.Set(11))
+        out.push(.Rejected(-1))
+    }
+    fn step(_m: CounterSpec, s: i64, op: Call) -> Option<i64> {
+        match op {
+            .Set(n) => if n >= 0 { .Some(n) } else { .None }
+            .Read(n) => if n == s { .Some(s) } else { .None }
+            .Rejected(n) => if n < 0 { .Some(s) } else { .None }
+        }
+    }
+}
+
+impl verify.Named<Call> for CounterSpec {
+    fn action_name(_m: CounterSpec, op: Call) -> str {
+        match op {
+            .Set(n) => "set $n"
+            .Read(n) => "read $n"
+            .Rejected(n) => "reject $n"
+        }
+    }
+}
+
+priv fn check_history(read: i64, after: i64) -> verify.Proof<verify.Call<Call>> {
+    let spec = verify.spec<CounterSpec, i64, Call>(CounterSpec {})
+    let calls: Vec<verify.Call<Call>> = [
+        verify.Call.completed<Call>(0, 1, 5, 1, .Set(11))
+        verify.Call.completed<Call>(1, 2, 4, 1, .Read(read))
+        verify.Call.completed<Call>(2, 3, 6, 1, .Rejected(-1))
+        verify.Call.completed<Call>(1, 7, 8, 1, .Read(after))
+    ]
+    spec.try_linearizable(move calls, verify.LinearOptions { name: "overlapping counter calls" })
+}
+
+test "overlapping read may see either value but a later read cannot lose the update" {
+    let c = Counter.init(0)
+    let before = c.query_count()
+    c.validate_set(11)?
+    let after = c.update_set(11)
+    assert (try c.validate_set(-1)) is .Err(_)
+    check_history(before, c.query_count()).assert_proved()
+    check_history(after, c.query_count()).assert_proved()
+    let stale = check_history(after, before)
+    verify.breaks("lost write", stale, verify.BreakOptions { kind: .Some(.Linearizability) }).assert_caught()
+}

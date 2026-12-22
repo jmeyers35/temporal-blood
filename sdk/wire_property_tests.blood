@@ -1,0 +1,134 @@
+namespace temporal
+
+@derive(Eq, std.Json, std.Draw)
+priv struct WireRecord {
+    priv id: u64
+    priv enabled: bool
+    priv label: str
+    priv samples: Vec<i64>
+}
+
+test "JSON records survive both payload envelopes and memo replacement" {
+    verify.property(name: "wire.records", seed: 0xcafe, trials: 128) { mut t =>
+        let value = t.draw<WireRecord>()
+        let key = t.utf8(24)
+        let memo = PayloadFields {}
+        memo.put(key, value.id)
+        memo.put("$key!", value.label)
+        memo.put(key, value)
+        try {
+            let decoded = PayloadFields.decode(memo.encode())?
+            decode_payload<WireRecord>(payload(value))? == value &&
+                decode_payloads<WireRecord>(payloads(value))? == value &&
+                decoded.get<WireRecord>(key)? == value &&
+                decoded.get<str>("$key!")? == value.label
+        } catch { grpc.Status { .. } => false }
+    }
+}
+
+@derive(Copy, Show, std.Draw)
+priv enum WireFault {
+    Valid
+    MissingEncoding
+    DuplicateKey
+    DuplicateValue
+    DuplicateEncoding
+    DuplicateData
+    DuplicatePayload
+    WrongWireType
+    WrongJsonType
+    TrailingJson
+    InvalidUtf8
+    MalformedTag
+    OversizedLength
+    ReservedWireType
+    ZeroTag
+    External
+    UnsupportedCodec
+}
+
+priv fn peer_payloads(n: u64, binary: [u8], fault: WireFault) -> Vec<u8> {
+    let body = proto.Writer.new()
+    match fault {
+        .WrongWireType => body.present_uint64(2, n)
+        .WrongJsonType => body.bytes(2, "\"$n\"")
+        .TrailingJson => body.bytes(2, "$n null")
+        .InvalidUtf8 => body.bytes(2, b"\xff")
+        _ => body.bytes(2, "$n")
+    }
+    let extra = body.begin_message(1)
+    body.present_bytes(2, binary)
+    body.string(1, "opaque")
+    body.end_message(1, extra)
+    body.present_uint64(63, n)
+    if !(fault is .MissingEncoding) {
+        let entry = body.begin_message(1)
+        body.bytes(2, if fault is .UnsupportedCodec { "binary/raw" } else { "json/plain" })
+        if fault is .DuplicateValue { body.bytes(2, "json/plain") }
+        body.string(1, "encoding")
+        if fault is .DuplicateKey { body.string(1, "encoding") }
+        body.end_message(1, entry)
+    }
+    match fault {
+        .DuplicateEncoding => body.raw(b"\x0a\x16\x0a\x08encoding\x12\x0ajson/plain")
+        .DuplicateData => body.bytes(2, "$n")
+        .External => body.message(3, b"")
+        .MalformedTag => body.raw(b"\x80")
+        .OversizedLength => body.raw(b"\x22\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01")
+        .ReservedWireType => body.raw(b"\x26")
+        .ZeroTag => body.raw(b"\x00\x00")
+        _ => {}
+    }
+    let out = proto.Writer.new()
+    out.present_bytes(42, binary)
+    out.message(1, body.view_of())
+    if fault is .DuplicatePayload { out.message(1, body.view_of()) }
+    out.finish()
+}
+
+test "wire decoder distinguishes ambiguous metadata, invalid data and unsupported encodings" {
+    verify.property(name: "wire.faults", seed: 0xb10d, trials: 512) { mut t =>
+        let fault = t.draw<WireFault>()
+        let n = t.draw<u64>()
+        let binary = t.bytes(160)
+        t.show("fault", fault)
+        match (try decode_payloads<u64>(peer_payloads(n, binary, fault))) {
+            .Ok(value) => fault is .Valid && value == n
+            .Err(e) => match fault {
+                .Valid => false
+                .External | .UnsupportedCodec => e.code is .Unimplemented
+                _ => e.code is .InvalidArgument
+            }
+        }
+    }
+}
+
+test "wire truncation never yields a value" (seed: u64, mut t: std.Tape) {
+    let n = t.draw<u64>()
+    let wire = peer_payloads(n, t.bytes(192), .Valid)
+    assert decode_payloads<u64>(wire)? == n
+    let cut = t.pick(wire.len())
+    assert (try decode_payloads<u64>(wire.slice(0, cut))) is .Err(e) && e.code is .InvalidArgument
+}
+
+test "every one-byte suffix of a JSON integer obeys whitespace, digit and overflow rules" {
+    let numbers: Vec<u64> = [0, 9, std.u64.MAX / 10, std.u64.MAX]
+    for n in numbers {
+        for b in 0..256 {
+            let data = std.bytes.Bytes.new()
+            data.push_u64(n)
+            data.push_byte(b.to_u8())
+            let wire = proto.Writer.new()
+            wire.raw(b"\x0a\x16\x0a\x08encoding\x12\x0ajson/plain")
+            wire.bytes(2, data)
+            let result = try decode_payload<u64>(wire.view_of())
+            if b == 9 || b == 10 || b == 13 || b == 32 {
+                assert result is .Ok(value) && value == n
+            } else if b >= 48 && b <= 57 && n != 0 && n <= (std.u64.MAX - (b - 48)) / 10 {
+                assert result is .Ok(value) && value == n * 10 + (b - 48)
+            } else {
+                assert result is .Err(e) && e.code is .InvalidArgument
+            }
+        }
+    }
+}

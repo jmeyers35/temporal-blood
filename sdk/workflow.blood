@@ -164,12 +164,20 @@ pub fn Workflow.child_run<T>(mut wf: Workflow, handle: Handle<T>) -> Run fails {
     Run { workflow_id: text_field(record.attrs, 2)?, run_id: record.child_run_id.clone() }
 }
 
+// Zero means pending. Equal completion IDs select the first handle.
+priv fn first_ready(a: u64, b: u64) -> bool
+    requires a != 0 || b != 0
+    ensures { first => if first { a != 0 && (b == 0 || a <= b) } else { b != 0 && (a == 0 || b < a) } } {
+    b == 0 || (a != 0 && a <= b)
+}
+
 /// Select the first completion in history, including a failed or canceled operation.
 pub fn Workflow.race<A, B>(mut wf: Workflow, first: Handle<A>, second: Handle<B>) -> Winner fails { Suspended } {
     let a = wf.records[first.index].completion_id
     let b = wf.records[second.index].completion_id
     if a == 0 && b == 0 { fail Suspended { pending: [] } }
-    if b == 0 || (a != 0 && a <= b) { advance(mut wf, a)
+    if first_ready(a, b) {
+        advance(mut wf, a)
         .First
     } else {
         advance(mut wf, b)

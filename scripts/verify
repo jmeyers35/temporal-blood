@@ -5,6 +5,8 @@ mkdir -p bin
 blood check
 blood lint sdk/*.blood example/*.blood examples/*/*.blood packages/*/*.blood
 blood test
+scripts/verify-properties
+scripts/verify-generation
 blood build example.main -o bin/demo
 scripts/compiler-checks "$PWD/bin/changed-worker"
 
