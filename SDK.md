@@ -2,6 +2,8 @@
 
 The [temporal package](sdk) implements a subset of the [Temporal WorkflowService protocol](https://github.com/temporalio/api/tree/master/temporal/api). The [example package](example/package.blood) shows how to depend on it in a Blood workspace. Keep the [workspace grants](workspace.blood) and [dependency lock](package.lock) with the workspace.
 
+For new workflows, start with the [authoring guide](AUTHORING.md). This page describes the lower-level interfaces. [Runtime](runtime.md), [activities](activity.md), [local activities](local.md), [worker pools](worker.md), [schedules](schedule.md), [Nexus](nexus.md) and the [client reference](client.md) document their respective options.
+
 ## Client
 
 `temporal.Client.connect_local(port, namespace, identity)` opens a plaintext connection to 127.0.0.1. Use `defer { c.close() }` after connecting. Each RPC has a 75-second deadline. A result wait can span multiple RPCs. Each client processes one call at a time.
@@ -17,11 +19,13 @@ Reuse a request ID only when retrying the same logical operation. The demo sends
 
 A value must implement `std.Json`. Use `@derive(std.Json)` for a record. Each argument or result occupies one inline `json/plain` payload. Multiple arguments, external payloads, custom codecs and binary data are unsupported.
 
-The client propagates `grpc.Status`. Failed, canceled, timed-out and terminated workflows return `FailedPrecondition`, `Cancelled`, `DeadlineExceeded` and `Aborted`, respectively. A continued run returns `OutOfRange` with its successor ID in the message. The client stays on the requested run.
+The client propagates `grpc.Status`. Failed, canceled, timed-out and terminated workflows return `FailedPrecondition`, `Cancelled`, `DeadlineExceeded` and `Aborted`, respectively. `result` follows successors. `result_once` stays on the requested run and reports `OutOfRange` with the successor ID after continue-as-new.
+
+`Client.connect(ConnectionOptions)` supports DNS, metadata, timeouts, system TLS roots and custom PEM roots. Authorization requires TLS. Set `allow_private_ips` for a private endpoint. The Blood 0.0.19 [toolchain](https://github.com/anomalyco/blood/tree/v0.0.19) is pre-alpha. Its TLS implementation is unaudited. Use local development services for testing.
 
 ## Workflow tasks
 
-Implement [`temporal.WorkflowHandler<T>`](example/main.blood). Its `run` method receives a mutable `Workflow` and returns a JSON-encodable value. Dispatch on `wf.name`. Each `c.work_once<T, Handler>(queue, handler)?` polls one task and sends the resulting command. It returns false on an empty poll.
+Implement [`temporal.WorkflowHandler<T>`](example/main.blood). Its `run` method receives a mutable `Workflow` and returns a JSON-encodable value. Dispatch on `wf.name`. Each `c.work_once<T, Handler>(queue, handler)?` polls one task and sends the resulting command batch. It returns false on an empty poll.
 
 | Workflow call | On replay |
 | --- | --- |
@@ -36,9 +40,10 @@ Propagate `temporal.Suspended` with `?`. It tells the worker to schedule a comma
 
 `c.poll_activity(queue)?` returns `Option<temporal.Activity>`. Read `name`, `id`, `run`, `attempt` and `input<T>()`. Finish with `c.complete_activity(move task, value)?` or `c.fail_activity(move task, message)?`. Explicit activity failures are non-retryable. Temporal can retry timed-out attempts. Use the run ID and activity ID to deduplicate external effects.
 
-## Current limits
+## Replay and versioning
 
-- Each workflow task loads its full history into memory. Use short histories and one outstanding activity or timer at a time.
-- Replay checks sequential commands produced by this SDK. It does not validate arbitrary workflow histories or guarantee determinism.
-- There is no TLS, authentication, connection recovery, background worker pool, heartbeating, query handling, update handling, child workflow support or worker versioning.
-- Use dedicated queues for supported workflows. Unknown task types and unsupported protocol messages can leave a run waiting for another worker.
+`c.history(run)?` fetches all event pages. `temporal.replay_history<T, Handler>(events, handler)?` runs without a server. It checks supported commands, outstanding cancellation requests and the final decision. `temporal.register(Workflows {}).replay(events)?` does the same for generated handlers.
+
+Each task rebuilds a full execution in memory. Keep histories manageable with continue-as-new. The workflow context exposes history-backed time, a deterministic random stream, metadata and `patched` / `deprecate_patch`. Keep the old branch while replaying runs without the marker. See the [audit example](examples/audit/main.blood) and [coverage limits](PARITY.md).
+
+Use dedicated queues for supported workflows. A worker cannot dispatch an arbitrary workflow implementation or recover an incompatible history automatically.

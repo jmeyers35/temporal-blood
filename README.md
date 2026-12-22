@@ -1,24 +1,53 @@
 # Temporal for Blood
 
-Blood can catch a replay bug before a worker ever connects to Temporal. Imagine a worker quotes tea at 10, then restarts with `ITEM_PRICE=99`. Reading the environment again could change the quote. Blood rejects that read in the workflow below.
+Write workflows in Blood, run them on Temporal and check access to host services at compile time. This experimental SDK connects to Temporal directly over gRPC.
 
 ```blood
-pub fn quote(mut wf: temporal.Workflow) -> str
-    fails { grpc.Status, temporal.Suspended, temporal.Failure } {
-    let item = wf.input<str>()?
-    let offer = wf.activity<str, Quote>("LookupPrice", item, 15)?
+pub fn Quote.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+    let price = LookupPrice.call(mut wf, item, 15)?
     wf.sleep(1)?
-    "${offer.item} costs ${offer.price}"
+    "$item costs $price"
 }
 ```
 
-The [`LookupPrice` activity](example/quote.blood) reads the environment and returns a `Quote`. Temporal records that result in history. When the timer fires, a fresh worker replays the workflow and returns `tea costs 10`. [Try it locally](#replay-a-quote-by-hand).
+In the [shop](examples/shop/workflows.blood), a worker reads tea's price from a [catalog](examples/shop/activities.blood). The workflow cannot read that catalog directly. A second worker with a different price finishes the original quote using the recorded activity result.
 
-This experimental SDK speaks gRPC directly to a local Temporal server. See [supported behavior and limits](SDK.md).
+[Authoring guide](AUTHORING.md) · [SDK reference](SDK.md) · [Rust comparison](PARITY.md) · [Verification](VERIFICATION.md)
+
+## Try the typed worker
+
+Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), a native Clang toolchain and the [Temporal CLI](https://github.com/temporalio/cli/releases). Start a local server in one terminal.
+
+```sh
+temporal server start-dev --headless --ip 127.0.0.1 --port 7233
+```
+
+Build and run the worker in another terminal.
+
+```sh
+blood pkg fetch
+mkdir -p bin
+blood build --dev shop.main -o bin/shop
+ITEM_PRICE=10 bin/shop 7233 quotes
+```
+
+Start a quote in a third terminal. Expect `tea costs 10`. Stop the worker and server with Control-C.
+
+```sh
+temporal workflow execute --type Quote --task-queue quotes --workflow-id "quote-$(uuidgen)" --input '"tea"'
+```
+
+The [generated code](examples/shop/registry.blood) is checked in. After changing a public signature, regenerate it with Python 3.9 or newer.
+
+```sh
+scripts/temporal-gen -o examples/shop/registry.blood examples/shop/workflows.blood examples/shop/activities.blood
+```
+
+Read the [comparison of three compiled designs](DESIGN.md) and the [compiler proposal](COMPILER.md) for the tradeoffs behind this interface.
 
 ## What the compiler catches
 
-Blood tracks access to host services in function signatures. The [workflow handler](example/main.blood) has no host capabilities. The activity helper `lookup_price` declares `needs { std.sys.Env }`. That difference matters even when a refactor moves the read into a helper.
+Blood tracks access to host services in function signatures. In the [low-level example](example/quote.blood), the [workflow handler](example/main.blood) has no host capabilities. The activity helper `lookup_price` declares `needs { std.sys.Env }`. That difference matters even when a refactor moves the read into a helper.
 
 | Change to the quote example | What Blood checks |
 | --- | --- |
@@ -34,14 +63,14 @@ Run [`scripts/compiler-checks`](scripts/compiler-checks) to reproduce the direct
 
 ## Run the examples
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), a native Clang toolchain, the [Temporal CLI](https://github.com/temporalio/cli/releases), Bash and jq. The tested environment was Apple Silicon with Temporal CLI 1.6.0 and Server 1.30.0.
+For the full suite, also install Bash, jq, uuidgen and Python 3.9 or newer. The tested environment was Apple Silicon with Temporal CLI 1.6.0 and Server 1.30.0.
 
 ```sh
 blood pkg fetch
 scripts/verify
 ```
 
-The script builds both workers, runs the tests and starts a temporary in-memory server on loopback port 18233. Use `TEMPORAL_TEST_PORT` to choose another port. The last check prints `PASS  official CLI starts, signals and decodes the Blood workflow`. The script stops its server on exit.
+The script checks generation, compilation, properties and model proofs. It runs the examples against a temporary in-memory Temporal server on loopback port 18233 and stops it on exit. Set `TEMPORAL_TEST_PORT` to use a different port. Set `RUST_INTEROP=1` for the optional [Rust interoperability test](tests/rust). See [verification](VERIFICATION.md) for prerequisites and scope.
 
 If an older Apple linker refuses the `arm64e.x1` target in the macOS 27.3 SDK, select a compatible installed SDK. This worked on the test machine.
 
