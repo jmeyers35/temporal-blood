@@ -1,0 +1,109 @@
+namespace temporal
+
+test "memo stores one Payload per key and replaces an earlier value" {
+    let memo = PayloadFields {}
+    assert memo.is_empty()
+    memo.put("order", "old")
+    memo.put("order", "new")
+    let wire = memo.encode()
+    let entry = bytes_field(wire, 1)?
+    assert text_field(entry, 1)? == "order"
+    assert text_field(bytes_field(entry, 2)?, 2)? == "\"new\""
+    let decoded = PayloadFields.decode(wire)?
+    assert decoded.get<str>("order")? == "new"
+    assert try {
+        let _ = decoded.get<str>("unknown")?
+        false
+    } catch { grpc.Status { code, .. } => code is .NotFound }
+}
+
+test "search attributes carry the indexed type in Payload metadata" {
+    let attrs = PayloadFields {}
+    attrs.put_search("regions", .KeywordList(["west", "south"]))
+    let wire = attrs.encode()
+    let data = bytes_field(bytes_field(wire, 1)?, 2)?
+    let types = fields(data, 1)?
+    assert types.len() == 2
+    assert text_field(types[1], 1)? == "type"
+    assert text_field(types[1], 2)? == "KeywordList"
+    assert PayloadFields.decode(wire)?.get<Vec<str>>("regions")?[1] == "south"
+}
+
+test "signal with start shifts retry, memo and priority fields but retains timeout and policy tags" {
+    let start = Start { workflow_id: "id", workflow_type: "order", task_queue: "q", request_id: "r" }
+    let opts = StartOptions {
+        execution_timeout_seconds: 30
+        retry_policy: .Some(RetryPolicy { maximum_attempts: 3 })
+        id_conflict_policy: .UseExisting
+        priority: .Some(WorkflowPriority { key: 4 })
+    }
+    opts.memo.put("id", "key")
+    let normal = start_request("ns", "me", start, payloads("x"), opts, false)?.finish()
+    let signal = start_request("ns", "me", start, payloads("x"), opts, true)?.finish()
+    assert number_field(bytes_field(normal, 12)?, 4)? == 3
+    assert number_field(bytes_field(signal, 15)?, 4)? == 3
+    assert number_field(bytes_field(signal, 6)?, 1)? == 30
+    assert number_field(signal, 22)? == 2
+    assert number_field(bytes_field(normal, 27)?, 1)? == 4
+    assert number_field(bytes_field(signal, 26)?, 1)? == 4
+    assert PayloadFields.decode(bytes_field(normal, 14)?)?.get<str>("id")? == "key"
+    assert PayloadFields.decode(bytes_field(signal, 17)?)?.get<str>("id")? == "key"
+}
+
+test "rejected updates retain the failure type and JSON details" {
+    let out = proto.Writer.new()
+    let failure = out.begin_message(2)
+    out.string(1, "insufficient balance")
+    let info = out.begin_message(5)
+    out.string(1, "InsufficientFunds")
+    out.bool(2, true)
+    out.message(3, payloads("account-1"))
+    out.end_message(5, info)
+    out.end_message(2, failure)
+    let .Err(error) = decode_update<u64>(out.view_of())? else { assert false; return }
+    assert error.error_type == "InsufficientFunds"
+    assert error.non_retryable
+    assert error.message == "insufficient balance"
+    assert decode_payloads<str>(error.details)? == "account-1"
+    out.message(1, payloads("ambiguous"))
+    assert (try decode_update<str>(out.view_of())).is_err()
+}
+
+test "a retry, cron or continued run can follow a closed execution" {
+    let completed = CloseEvent.decode(b"\x18\x02\x3a\x06\x1a\x04next")?
+    assert completed.next_run_id == "next"
+    let failed = CloseEvent.decode(b"\x18\x03\x42\x06\x22\x04next")?
+    assert failed.next_run_id == "next"
+    let timeout = CloseEvent.decode(b"\x18\x04\x4a\x06\x12\x04next")?
+    assert timeout.next_run_id == "next"
+    let continued = CloseEvent.decode(b"\x18\x1c\x8a\x02\x06\x0a\x04next")?
+    assert continued.next_run_id == "next"
+    assert try {
+        let _ = continued.result<str>()?
+        false
+    } catch { grpc.Status { code, .. } => code is .OutOfRange }
+    assert (try CloseEvent.decode(b"\x18\x1c")).is_err()
+}
+
+test "visibility preserves unknown statuses and parent identifiers" {
+    let info = proto.Writer.new()
+    info.message(1, execution_data(Run { workflow_id: "child", run_id: "c" })?)
+    info.message(8, execution_data(Run { workflow_id: "parent", run_id: "p" })?)
+    info.uint32(5, 77)
+    info.uint32(6, 36)
+    let parsed = execution_info(info.view_of())?
+    assert parsed.run.workflow_id == "child"
+    assert parsed.status is .Unknown(77)
+    assert parsed.history_length == 36
+    assert parsed.parent is .Some(parent) && parent.run_id == "p"
+    assert parsed.close_time.is_none()
+}
+
+test "update acceptance preserves the requested run when the server omits the reference" {
+    let run = Run { workflow_id: "order", run_id: "first" }
+    assert accepted_update(run, "set", b"\x18\x01")?.is_none()
+    let accepted = accepted_update(run, "set", b"\x18\x02")?
+    assert accepted is .Some(handle) && handle.run.run_id == "first"
+    assert (try accepted_update(run, "set", b"\x18\x03")).is_err()
+    assert (try accepted_update(run, "set", b"\x18\x02\x0a\x05\x12\x03bad")).is_err()
+}

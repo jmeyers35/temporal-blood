@@ -1,0 +1,170 @@
+namespace temporal
+
+pub struct UpdateHandle {
+    pub run: Run
+    pub update_id: str
+    priv outcome: Vec<u8> = []
+}
+
+pub struct UpdateFailure {
+    pub message: str
+    pub error_type: str
+    pub non_retryable: bool
+    pub details: Vec<u8>
+    pub raw: Vec<u8>
+}
+
+pub struct UpdateOptions {
+    pub update_id: str
+    pub header: PayloadFields = PayloadFields {}
+}
+
+pub fn Run.update_handle(run: Run, update_id: str) -> UpdateHandle {
+    UpdateHandle { run: run.clone(), update_id: update_id.clone() }
+}
+
+priv fn update_request(ns: str, identity: str, run: Run, name: str, input: [u8], options: UpdateOptions)
+    -> proto.Writer fails { grpc.Status } {
+    if name.is_empty() || options.update_id.is_empty() {
+        fail grpc.Status.invalid_argument("update requires a name and update ID")
+    }
+    let request = run_request(ns, run)?
+    let wait = request.begin_message(4)
+    request.enum_i32(1, 2)
+    request.end_message(4, wait)
+    let update = request.begin_message(5)
+    let meta = request.begin_message(1)
+    request.string(1, options.update_id)
+    request.string(2, identity)
+    request.end_message(1, meta)
+    let args = request.begin_message(2)
+    if !options.header.is_empty() { request.message(1, options.header.encode()) }
+    request.string(2, name)
+    request.message(3, input)
+    request.end_message(2, args)
+    request.end_message(5, update)
+    request
+}
+
+priv fn accepted_update(run: Run, id: str, reply: [u8]) -> Option<UpdateHandle> fails { grpc.Status } {
+    let stage = number_field(reply, 3)?
+    let outcome = bytes_field(reply, 2)?
+    if stage < 2 && outcome.is_empty() { return .None }
+    if stage == 3 && outcome.is_empty() {
+        fail grpc.Status.data_loss("completed update has no outcome")
+    }
+    let ref_data = bytes_field(reply, 1)?
+    let execution = bytes_field(ref_data, 1)?
+    let workflow_id = text_field(execution, 1)?
+    let run_id = text_field(execution, 2)?
+    let update_id = text_field(ref_data, 2)?
+    if (!workflow_id.is_empty() && workflow_id != run.workflow_id) ||
+        (!update_id.is_empty() && update_id != id) ||
+        (!run_id.is_empty() && !run.run_id.is_empty() && run_id != run.run_id) {
+        fail grpc.Status.data_loss("unexpected workflow update reference")
+    }
+    let handle = run.update_handle(id)
+    if !run_id.is_empty() { handle.run.run_id = run_id }
+    handle.outcome = outcome
+    .Some(handle)
+}
+
+/// Wait for acceptance. A rejection can arrive as an immediate completed outcome.
+pub fn Client.start_update<I: std.Json>(
+    mut c: Client, run: Run, name: str, input: I, options: UpdateOptions
+) -> UpdateHandle needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = update_request(c.ns, c.identity, run, name, payloads(input), options)?
+    loop {
+        let reply = call(mut c, "UpdateWorkflowExecution", request)?
+        if accepted_update(run, options.update_id, reply)? is .Some(handle) { break handle }
+    }
+}
+
+pub fn Client.start_update_with_start<I: std.Json, U: std.Json>(
+    mut c: Client, start: Start, input: I, options: StartOptions, name: str, update_input: U, update: UpdateOptions
+) -> UpdateHandle needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if options.id_conflict_policy is .Default || !options.cron_schedule.is_empty() || options.delay_seconds != 0 {
+        fail grpc.Status.invalid_argument("update with start requires a conflict policy and forbids cron and delay")
+    }
+    let run = Run.current(start.workflow_id)
+    let first = start_request(c.ns, c.identity, start, payloads(input), options, false)?
+    let second = update_request(c.ns, c.identity, run, name, payloads(update_input), update)?
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    let start_op = request.begin_message(2)
+    request.message(1, first.view_of())
+    request.end_message(2, start_op)
+    let update_op = request.begin_message(2)
+    request.message(2, second.view_of())
+    request.end_message(2, update_op)
+    request.string(3, start.workflow_id)
+    loop {
+        let reply = call(mut c, "ExecuteMultiOperation", request)?
+        let operations = fields(reply, 1)?
+        if operations.len() != 2 { fail grpc.Status.data_loss("expected start and update responses") }
+        let started = started_run(start, bytes_field(operations[0], 1)?)?
+        let updated = bytes_field(operations[1], 2)?
+        if updated.is_empty() { fail grpc.Status.data_loss("missing update response") }
+        if accepted_update(started, update.update_id, updated)? is .Some(handle) { break handle }
+    }
+}
+
+priv fn decode_update<T: std.Json>(outcome: [u8]) -> Result<T, UpdateFailure> fails { grpc.Status } {
+    let successes = fields(outcome, 1)?
+    let failures = fields(outcome, 2)?
+    if successes.len() + failures.len() != 1 {
+        fail grpc.Status.data_loss("expected one update success or failure")
+    }
+    if !successes.is_empty() { return .Ok(decode_payloads<T>(successes[0])?) }
+    let raw = failures.pop() ?? []
+    let info = bytes_field(raw, 5)?
+    let message = text_field(raw, 1)?
+    let error_type = text_field(info, 1)?
+    let non_retryable = number_field(info, 2)? != 0
+    let details = bytes_field(info, 3)?
+    .Err(UpdateFailure { message, error_type, non_retryable, details, raw })
+}
+
+/// Keep an application failure distinct from a failed RPC.
+pub fn Client.update_outcome<T: std.Json>(mut c: Client, handle: UpdateHandle) -> Result<T, UpdateFailure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if !handle.outcome.is_empty() { return decode_update<T>(handle.outcome)? }
+    if handle.update_id.is_empty() { fail grpc.Status.invalid_argument("expected update ID") }
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    let ref_data = request.begin_message(2)
+    request.message(1, execution_data(handle.run)?)
+    request.string(2, handle.update_id)
+    request.end_message(2, ref_data)
+    request.string(3, c.identity)
+    let wait = request.begin_message(4)
+    request.enum_i32(1, 3)
+    request.end_message(4, wait)
+    loop {
+        let reply = call(mut c, "PollWorkflowExecutionUpdate", request)?
+        let outcome = bytes_field(reply, 1)?
+        if !outcome.is_empty() { break decode_update<T>(outcome)? }
+        if number_field(reply, 2)? == 3 { fail grpc.Status.data_loss("completed update has no outcome") }
+    }
+}
+
+pub fn Client.update_result<T: std.Json>(mut c: Client, handle: UpdateHandle) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    match move c.update_outcome<T>(handle)? {
+        .Ok(value) => value
+        .Err(failure) => fail grpc.Status.failed_precondition("workflow update failed: ${failure.message}")
+    }
+}
+
+pub fn Client.update<I: std.Json, O: std.Json>(mut c: Client, run: Run, name: str, input: I, update_id: str) -> O
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let handle = c.start_update(run, name, input, UpdateOptions { update_id: update_id.clone() })?
+    c.update_result<O>(handle)?
+}
+
+pub fn Client.update_with_start<I: std.Json, U: std.Json, O: std.Json>(
+    mut c: Client, start: Start, input: I, options: StartOptions, name: str, update_input: U, update: UpdateOptions
+) -> O needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let handle = c.start_update_with_start(start, input, options, name, update_input, update)?
+    c.update_result<O>(handle)?
+}

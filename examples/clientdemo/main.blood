@@ -1,0 +1,111 @@
+namespace clientdemo
+
+priv fn interact(mut c: temporal.Client, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let start = temporal.Start {
+        workflow_id: queue.clone()
+        task_queue: queue.clone()
+        workflow_type: "Counter"
+        request_id: "signal-$queue"
+    }
+    let options = temporal.StartOptions {
+        execution_timeout_seconds: 120
+        run_timeout_seconds: 60
+        task_timeout_seconds: 10
+        static_summary: "Example counter"
+        static_details: "Starts at five."
+    }
+    options.memo.put("origin", "clientdemo")
+    let run = c.signal_with_start<i64, i64>(start, 5, "add", 3, options)?
+    if c.query<i64, i64>(run, "count", 0)? != 8 { fail grpc.Status.internal("missing initial signal") }
+    let info = c.describe(temporal.Run.current(queue))?
+    if info.info.run.run_id != run.run_id || info.info.status != .Running ||
+        info.info.memo.get<str>("origin")? != "clientdemo" || info.static_summary != .Some("Example counter") ||
+        info.static_details != .Some("Starts at five.") {
+        fail grpc.Status.internal("unexpected description")
+    }
+    if c.update<i64, i64>(run, "set", 11, "set")? != 11 ||
+        c.update_result<i64>(run.update_handle("set"))? != 11 {
+        fail grpc.Status.internal("unexpected update result")
+    }
+    let invalid = c.start_update<i64>(run, "set", -1, temporal.UpdateOptions { update_id: "invalid" })?
+    let .Err(error) = c.update_outcome<i64>(invalid)? else { fail grpc.Status.internal("expected rejection") }
+    if error.message != "the counter cannot be negative" { fail grpc.Status.internal("unexpected rejection") }
+    c.signal(run, "finish", "done", "finish")?
+    if c.result<i64>(run)? != 11 { fail grpc.Status.internal("unexpected workflow result") }
+    let first = c.history_page(run, temporal.HistoryOptions { page_size: 1 }, b"")?
+    let events = c.history(run)?
+    if first.next_page_token.is_empty() || events.len() <= first.events.len() ||
+        events.len() != c.describe(run)?.info.history_length {
+        fail grpc.Status.internal("unexpected history length")
+    }
+    let second = temporal.Start { workflow_id: "$queue-two", request_id: "start-$queue", ..start }
+    let update = temporal.UpdateOptions { update_id: "initial" }
+    let policy = temporal.StartOptions { id_conflict_policy: .UseExisting }
+    let handle = c.start_update_with_start<i64, i64>(second, 0, policy, "set", 42, update)?
+    if c.update_result<i64>(handle)? != 42 { fail grpc.Status.internal("unexpected initial update") }
+    let again = temporal.Start { request_id: "existing-$queue", ..second }
+    let existing = c.start_with_options<i64>(again, 100, policy)?
+    if existing.run_id != handle.run.run_id { fail grpc.Status.internal("expected existing run") }
+    let set = temporal.UpdateOptions { update_id: "again" }
+    let set_start = temporal.Start { request_id: "repeat-$queue", ..again }
+    if c.update_with_start<i64, i64, i64>(set_start, 100, policy, "set", 7, set)? != 7 {
+        fail grpc.Status.internal("expected update on existing workflow")
+    }
+    c.terminate_with_details(existing, "done", "cleanup")?
+    let close = c.close_event(existing)?
+    let .Terminated { reason, details } = close.outcome else { fail grpc.Status.internal("expected termination") }
+    if reason != "done" || temporal.decode_payloads<str>(details)? != "cleanup" {
+        fail grpc.Status.internal("unexpected termination details")
+    }
+    let rejected = try {
+        let condition = temporal.QueryOptions { reject_condition: .NotOpen }
+        let _ = c.query_with_options<i64, i64>(existing, "count", 0, condition)?
+        false
+    } catch { grpc.Status { code, .. } => code is .FailedPrecondition }
+    if !rejected { fail grpc.Status.internal("expected rejection of query on closed workflow") }
+}
+
+priv fn visible(mut c: temporal.Client, queue: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let query = "WorkflowId IN ('$queue', '$queue-two') AND ExecutionStatus != 'Running'"
+    if c.count(query)?.count != 2 { return false }
+    let first = c.list_page(query, 1, b"")?
+    let all = c.list(query, 1)?
+    if first.executions.len() != 1 || first.next_page_token.is_empty() || all.len() != 2 ||
+        all[0].run.workflow_id == all[1].run.workflow_id {
+        fail grpc.Status.internal("unexpected workflow page")
+    }
+    true
+}
+
+priv fn execute(port: u16, queue: str, mode: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "blood-client")?
+    defer { c.close() }
+    match mode {
+        "interact" => {
+            interact(mut c, queue)?
+            true
+        }
+        "visible" => visible(mut c, queue)?
+        _ => fail grpc.Status.invalid_argument("unknown client operation")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: clientdemo PORT QUEUE interact|visible")
+        return 2
+    }
+    let port = std.num.parse_u64(args[0]) ?? 0
+    if port == 0 || port > 65_535 || args[1].contains("'") { return 2 }
+    let ready = execute(port.to_u16(), args[1], args[2]) catch {
+        grpc.Status { code, message, .. } => {
+            std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
+            return 1
+        }
+    }
+    if ready { 0 } else { 3 }
+}

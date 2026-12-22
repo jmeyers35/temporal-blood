@@ -1,0 +1,142 @@
+namespace temporal
+
+@derive(Copy)
+pub enum HistoryFilter {
+    All
+    Close
+}
+
+@derive(Copy)
+pub struct HistoryOptions {
+    pub page_size: u32 = 0
+    pub filter: HistoryFilter = .All
+    pub wait_new_event: bool = false
+    pub skip_archival: bool = false
+}
+
+/// Each entry is one serialized temporal.api.history.v1.HistoryEvent.
+pub struct HistoryPage {
+    pub events: Vec<Vec<u8>>
+    pub next_page_token: Vec<u8>
+    pub archived: bool
+}
+
+priv fn validate_page_size(size: u32) fails { grpc.Status } {
+    if size > 2_147_483_647 { fail grpc.Status.invalid_argument("page size exceeds int32") }
+}
+
+pub fn Client.history_page(mut c: Client, run: Run, options: HistoryOptions, token: [u8]) -> HistoryPage
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    validate_page_size(options.page_size)?
+    let request = run_request(c.ns, run)?
+    request.uint32(3, options.page_size)
+    request.bytes(4, token)
+    request.bool(5, options.wait_new_event)
+    request.enum_i32(6, match options.filter { .All => 1, .Close => 2 })
+    request.bool(7, options.skip_archival)
+    let reply = call(mut c, "GetWorkflowExecutionHistory", request)?
+    let events = fields(bytes_field(reply, 1)?, 1)?
+    for blob in fields(reply, 2)? {
+        if number_field(blob, 1)? != 1 { fail grpc.Status.unimplemented("unknown raw history encoding") }
+        events.append_move(fields(bytes_field(blob, 2)?, 1)?)
+    }
+    HistoryPage { events, next_page_token: bytes_field(reply, 3)?, archived: number_field(reply, 4)? != 0 }
+}
+
+pub fn Client.history(mut c: Client, run: Run) -> Vec<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let events: Vec<Vec<u8>> = []
+    loop (token: Vec<u8> = []) {
+        let page = c.history_page(run, HistoryOptions {}, token)?
+        events.append_move(move page.events)
+        if page.next_page_token.is_empty() { break events }
+        continue(page.next_page_token)
+    }
+}
+
+/// The result and details fields are Payloads. A failure is a serialized Temporal Failure.
+pub enum WorkflowClose {
+    Completed { result: Vec<u8> }
+    Failed { failure: Vec<u8> }
+    TimedOut
+    Canceled { details: Vec<u8> }
+    Terminated { reason: str, details: Vec<u8> }
+    ContinuedAsNew
+}
+
+pub struct CloseEvent {
+    pub outcome: WorkflowClose
+    pub next_run_id: str = ""
+}
+
+pub fn CloseEvent.decode(event: [u8]) -> CloseEvent fails { grpc.Status } {
+    let kind = number_field(event, 3)?
+    match kind {
+        2 => {
+            let attrs = bytes_field(event, 7)?
+            let result = bytes_field(attrs, 1)?
+            CloseEvent { outcome: .Completed(result), next_run_id: text_field(attrs, 3)? }
+        }
+        3 => {
+            let attrs = bytes_field(event, 8)?
+            let failure = bytes_field(attrs, 1)?
+            CloseEvent { outcome: .Failed(failure), next_run_id: text_field(attrs, 4)? }
+        }
+        4 => CloseEvent { outcome: .TimedOut, next_run_id: text_field(bytes_field(event, 9)?, 2)? }
+        21 => CloseEvent { outcome: .Canceled(bytes_field(bytes_field(event, 29)?, 2)?) }
+        27 => {
+            let attrs = bytes_field(event, 27)?
+            let reason = text_field(attrs, 1)?
+            let details = bytes_field(attrs, 2)?
+            CloseEvent { outcome: .Terminated { reason, details } }
+        }
+        28 => {
+            let next_run_id = text_field(bytes_field(event, 33)?, 1)?
+            if next_run_id.is_empty() { fail grpc.Status.data_loss("missing continued run ID") }
+            CloseEvent { outcome: .ContinuedAsNew, next_run_id }
+        }
+        _ => fail grpc.Status.data_loss("unexpected workflow close event $kind")
+    }
+}
+
+pub fn CloseEvent.result<T: std.Json>(event: CloseEvent) -> T fails { grpc.Status } {
+    match event.outcome {
+        .Completed(result) => decode_payloads<T>(result)?
+        .Failed(failure) => {
+            let message = text_field(failure, 1)?
+            fail grpc.Status.failed_precondition("workflow failed: $message")
+        }
+        .TimedOut => fail grpc.Status.deadline_exceeded("workflow timed out")
+        .Canceled(_) => fail grpc.Status.cancelled("workflow canceled")
+        .Terminated { reason, .. } => fail grpc.Status.aborted("workflow terminated: $reason")
+        .ContinuedAsNew => fail grpc.Status.out_of_range("workflow continued as new run ${event.next_run_id}")
+    }
+}
+
+/// Wait for a single execution to close, preserving cancellation and termination details.
+pub fn Client.close_event(mut c: Client, run: Run) -> CloseEvent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let options = HistoryOptions { filter: .Close, wait_new_event: true, skip_archival: true }
+    loop (token: Vec<u8> = []) {
+        let page = c.history_page(run, options, token)?
+        if page.events.len() == 1 { break CloseEvent.decode(page.events[0])? }
+        if !page.events.is_empty() { fail grpc.Status.data_loss("multiple workflow close events") }
+        continue(page.next_page_token)
+    }
+}
+
+pub fn Client.result_once<T: std.Json>(mut c: Client, run: Run) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.close_event(run)?.result<T>()?
+}
+
+/// Follow Continue-As-New, retries and cron successors within the same execution chain.
+pub fn Client.result<T: std.Json>(mut c: Client, run: Run) -> T
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    loop (current = run.clone()) {
+        let event = c.close_event(current)?
+        if event.next_run_id.is_empty() { break event.result<T>()? }
+        if event.next_run_id == current.run_id { fail grpc.Status.data_loss("workflow references its own run") }
+        continue(Run { workflow_id: run.workflow_id.clone(), run_id: event.next_run_id })
+    }
+}

@@ -1,0 +1,136 @@
+namespace temporal
+
+@derive(Copy)
+pub enum IdReusePolicy {
+    Default
+    AllowDuplicate
+    AllowDuplicateFailedOnly
+    RejectDuplicate
+}
+
+@derive(Copy)
+pub enum IdConflictPolicy {
+    Default
+    Fail
+    UseExisting
+    TerminateExisting
+}
+
+pub struct WorkflowPriority {
+    pub key: i32 = 0
+    pub fairness_key: str = ""
+    pub fairness_weight: f32 = 0.0
+}
+
+/// Zero timeouts defer to Temporal's defaults. Omit a retry policy for one attempt.
+pub struct StartOptions {
+    pub id_reuse_policy: IdReusePolicy = .Default
+    pub id_conflict_policy: IdConflictPolicy = .Default
+    pub execution_timeout_seconds: u64 = 0
+    pub run_timeout_seconds: u64 = 0
+    pub task_timeout_seconds: u64 = 0
+    pub delay_seconds: u64 = 0
+    pub retry_policy: Option<RetryPolicy> = .None
+    pub cron_schedule: str = ""
+    pub memo: PayloadFields = PayloadFields {}
+    pub search_attributes: PayloadFields = PayloadFields {}
+    pub header: PayloadFields = PayloadFields {}
+    pub static_summary: str = ""
+    pub static_details: str = ""
+    pub priority: Option<WorkflowPriority> = .None
+}
+
+priv fn start_duration(mut request: proto.Writer, tag: proto.FieldNumber, seconds: u64) fails { grpc.Status } {
+    if seconds > 315_576_000_000 { fail grpc.Status.invalid_argument("workflow duration is too large") }
+    if seconds > 0 { request.message(tag, duration(seconds)) }
+}
+
+priv fn start_request(ns: str, identity: str, start: Start, input: [u8], options: StartOptions,
+                      with_signal: bool) -> proto.Writer fails { grpc.Status } {
+    if start.workflow_id.is_empty() || start.workflow_type.is_empty() ||
+        start.task_queue.is_empty() || start.request_id.is_empty() {
+        fail grpc.Status.invalid_argument("start requires a workflow ID, workflow type, task queue and request ID")
+    }
+    if options.delay_seconds != 0 && !options.cron_schedule.is_empty() {
+        fail grpc.Status.invalid_argument("cannot combine start delay and cron schedule")
+    }
+    let request = proto.Writer.new()
+    request.string(1, ns)
+    request.string(2, start.workflow_id)
+    request.message(3, named(start.workflow_type))
+    request.message(4, named(start.task_queue))
+    request.message(5, input)
+    start_duration(mut request, 6, options.execution_timeout_seconds)?
+    start_duration(mut request, 7, options.run_timeout_seconds)?
+    start_duration(mut request, 8, options.task_timeout_seconds)?
+    request.string(9, identity)
+    request.string(10, start.request_id)
+    request.enum_i32(11, match options.id_reuse_policy {
+        .Default => 0
+        .AllowDuplicate => 1
+        .AllowDuplicateFailedOnly => 2
+        .RejectDuplicate => 3
+    })
+    // SignalWithStart reserves fields 12 through 14 for the signal and control.
+    if options.retry_policy is .Some(policy) {
+        request.message(if with_signal { 15 } else { 12 }, retry_policy(policy)?)
+    }
+    request.string(if with_signal { 16 } else { 13 }, options.cron_schedule)
+    if !options.memo.is_empty() {
+        request.message(if with_signal { 17 } else { 14 }, options.memo.encode())
+    }
+    if !options.search_attributes.is_empty() {
+        request.message(if with_signal { 18 } else { 15 }, options.search_attributes.encode())
+    }
+    if !options.header.is_empty() {
+        request.message(if with_signal { 19 } else { 16 }, options.header.encode())
+    }
+    start_duration(mut request, 20, options.delay_seconds)?
+    request.enum_i32(22, match options.id_conflict_policy {
+        .Default => 0
+        .Fail => 1
+        .UseExisting => 2
+        .TerminateExisting => 3
+    })
+    if !options.static_summary.is_empty() || !options.static_details.is_empty() {
+        let metadata = request.begin_message(23)
+        if !options.static_summary.is_empty() { request.message(1, payload(options.static_summary)) }
+        if !options.static_details.is_empty() { request.message(2, payload(options.static_details)) }
+        request.end_message(23, metadata)
+    }
+    if options.priority is .Some(priority) {
+        let p = proto.Writer.new()
+        p.int32(1, priority.key)
+        p.string(2, priority.fairness_key)
+        p.float(3, priority.fairness_weight)
+        request.message(if with_signal { 26 } else { 27 }, p.view_of())
+    }
+    request
+}
+
+priv fn started_run(start: Start, reply: [u8]) -> Run fails { grpc.Status } {
+    let run_id = text_field(reply, 1)?
+    if run_id.is_empty() { fail grpc.Status.data_loss("workflow start returned no run ID") }
+    Run { workflow_id: start.workflow_id.clone(), run_id }
+}
+
+pub fn Client.start<T: std.Json>(mut c: Client, options: Start, input: T) -> Run
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.start_with_options(options, input, StartOptions {})?
+}
+
+pub fn Client.start_with_options<T: std.Json>(mut c: Client, start: Start, input: T, options: StartOptions) -> Run
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = start_request(c.ns, c.identity, start, payloads(input), options, false)?
+    started_run(start, call(mut c, "StartWorkflowExecution", request)?)?
+}
+
+pub fn Client.signal_with_start<I: std.Json, S: std.Json>(
+    mut c: Client, start: Start, input: I, name: str, signal_input: S, options: StartOptions
+) -> Run needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if name.is_empty() { fail grpc.Status.invalid_argument("signal requires a name") }
+    let request = start_request(c.ns, c.identity, start, payloads(input), options, true)?
+    request.string(12, name)
+    request.message(13, payloads(signal_input))
+    started_run(start, call(mut c, "SignalWithStartWorkflowExecution", request)?)?
+}

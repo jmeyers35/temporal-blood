@@ -12,43 +12,34 @@ pub struct Run {
     pub run_id: str
 }
 
-pub fn Client.start<T: std.Json>(mut c: Client, options: Start, input: T) -> Run
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    if options.workflow_id.is_empty() || options.workflow_type.is_empty() ||
-        options.task_queue.is_empty() || options.request_id.is_empty() {
-        fail grpc.Status.invalid_argument("start requires a workflow ID, workflow type, task queue and request ID")
-    }
-    let request = proto.Writer.new()
-    request.string(1, c.ns)
-    request.string(2, options.workflow_id)
-    request.message(3, named(options.workflow_type))
-    request.message(4, named(options.task_queue))
-    request.message(5, payloads(input))
-    request.string(9, c.identity)
-    request.string(10, options.request_id)
-    let reply = call(mut c, "StartWorkflowExecution", request)?
-    let run_id = text_field(reply, 1)?
-    if run_id.is_empty() {
-        fail grpc.Status.data_loss("StartWorkflowExecution returned no run ID")
-    }
-    Run { workflow_id: options.workflow_id.clone(), run_id }
+/// Target the current execution of a workflow ID, even after Continue-As-New.
+pub fn Run.current(workflow_id: str) -> Run {
+    Run { workflow_id: workflow_id.clone(), run_id: "" }
 }
 
-priv fn run_request(ns: str, run: Run) -> proto.Writer fails { grpc.Status } {
-    if run.workflow_id.is_empty() || run.run_id.is_empty() {
-        fail grpc.Status.invalid_argument("expected both workflow ID and run ID")
-    }
+priv fn execution_data(run: Run) -> Vec<u8> fails { grpc.Status } {
+    if run.workflow_id.is_empty() { fail grpc.Status.invalid_argument("expected workflow ID") }
     let execution = proto.Writer.new()
     execution.string(1, run.workflow_id)
     execution.string(2, run.run_id)
+    execution.finish()
+}
+
+priv fn run_request(ns: str, run: Run) -> proto.Writer fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, ns)
-    request.message(2, execution.view_of())
+    request.message(2, execution_data(run)?)
     request
 }
 
 pub fn Client.signal<T: std.Json>(mut c: Client, run: Run, name: str, input: T, request_id: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.signal_with_header(run, name, input, request_id, PayloadFields {})?
+}
+
+pub fn Client.signal_with_header<T: std.Json>(
+    mut c: Client, run: Run, name: str, input: T, request_id: str, header: PayloadFields
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if name.is_empty() || request_id.is_empty() {
         fail grpc.Status.invalid_argument("signal requires a name and request ID")
     }
@@ -57,10 +48,16 @@ pub fn Client.signal<T: std.Json>(mut c: Client, run: Run, name: str, input: T, 
     request.message(4, payloads(input))
     request.string(5, c.identity)
     request.string(6, request_id)
+    if !header.is_empty() { request.message(8, header.encode()) }
     let _ = call(mut c, "SignalWorkflowExecution", request)?
 }
 
 pub fn Client.cancel(mut c: Client, run: Run, request_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.cancel_with_reason(run, request_id, "")?
+}
+
+pub fn Client.cancel_with_reason(mut c: Client, run: Run, request_id: str, reason: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if request_id.is_empty() {
         fail grpc.Status.invalid_argument("cancel requires a request ID")
@@ -68,54 +65,68 @@ pub fn Client.cancel(mut c: Client, run: Run, request_id: str)
     let request = run_request(c.ns, run)?
     request.string(3, c.identity)
     request.string(4, request_id)
+    request.string(6, reason)
     let _ = call(mut c, "RequestCancelWorkflowExecution", request)?
 }
 
-priv fn close_result<T: std.Json>(event: [u8]) -> T fails { grpc.Status } {
-    let kind = number_field(event, 3)?
-    match kind {
-        2 => {
-            let completed = bytes_field(event, 7)?
-            decode_payloads<T>(bytes_field(completed, 1)?)?
-        },
-        3 => {
-            let failed = bytes_field(event, 8)?
-            let failure = bytes_field(failed, 1)?
-            let message = text_field(failure, 1)?
-            fail grpc.Status.failed_precondition("workflow failed: $message")
-        },
-        4 => fail grpc.Status.deadline_exceeded("workflow timed out"),
-        21 => fail grpc.Status.cancelled("workflow canceled"),
-        27 => {
-            let terminated = bytes_field(event, 27)?
-            let reason = text_field(terminated, 1)?
-            fail grpc.Status.aborted("workflow terminated: $reason")
-        },
-        28 => {
-            let continued = bytes_field(event, 33)?
-            let next_id = text_field(continued, 1)?
-            if next_id.is_empty() { fail grpc.Status.data_loss("missing continued run ID") }
-            fail grpc.Status.out_of_range("workflow continued as new run $next_id")
-        },
-        _ => fail grpc.Status.data_loss("unexpected workflow close event $kind"),
-    }
+priv fn terminate_request(mut c: Client, run: Run, reason: str, details: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = run_request(c.ns, run)?
+    request.string(3, reason)
+    if !details.is_empty() { request.message(4, details) }
+    request.string(5, c.identity)
+    let _ = call(mut c, "TerminateWorkflowExecution", request)?
 }
 
-pub fn Client.result<T: std.Json>(mut c: Client, run: Run) -> T
+pub fn Client.terminate(mut c: Client, run: Run, reason: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    loop (token: Vec<u8> = []) {
-        let request = run_request(c.ns, run)?
-        request.bytes(4, token)
-        request.bool(5, true)
-        request.enum_i32(6, 2)
-        request.bool(7, true)
-        let reply = call(mut c, "GetWorkflowExecutionHistory", request)?
-        let history = bytes_field(reply, 1)?
-        let events = fields(history, 1)?
-        if events.len() == 1 { break close_result<T>(events[0])? }
-        if !events.is_empty() { fail grpc.Status.data_loss("multiple workflow close events") }
-        let next = bytes_field(reply, 3)?
-        if next.is_empty() { fail grpc.Status.data_loss("history ended without a workflow close event") }
-        continue(next)
+    terminate_request(mut c, run, reason, b"")?
+}
+
+pub fn Client.terminate_with_details<T: std.Json>(mut c: Client, run: Run, reason: str, details: T)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    terminate_request(mut c, run, reason, payloads(details))?
+}
+
+@derive(Copy)
+pub enum QueryRejectCondition {
+    Default
+    Never
+    NotOpen
+    NotCompletedCleanly
+}
+
+pub struct QueryOptions {
+    pub reject_condition: QueryRejectCondition = .Default
+    pub header: PayloadFields = PayloadFields {}
+}
+
+pub fn Client.query<I: std.Json, O: std.Json>(mut c: Client, run: Run, name: str, input: I) -> O
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.query_with_options<I, O>(run, name, input, QueryOptions {})?
+}
+
+pub fn Client.query_with_options<I: std.Json, O: std.Json>(
+    mut c: Client, run: Run, name: str, input: I, options: QueryOptions
+) -> O needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if name.is_empty() { fail grpc.Status.invalid_argument("query requires a name") }
+    let request = run_request(c.ns, run)?
+    let query = request.begin_message(3)
+    request.string(1, name)
+    request.message(2, payloads(input))
+    if !options.header.is_empty() { request.message(3, options.header.encode()) }
+    request.end_message(3, query)
+    request.enum_i32(4, match options.reject_condition {
+        .Default => 0
+        .Never => 1
+        .NotOpen => 2
+        .NotCompletedCleanly => 3
+    })
+    let reply = call(mut c, "QueryWorkflow", request)?
+    let rejected = fields(reply, 2)?
+    if !rejected.is_empty() {
+        let status = execution_status(number_field(rejected[0], 1)?)
+        fail grpc.Status.failed_precondition("query rejected for workflow status $status")
     }
+    decode_payloads<O>(bytes_field(reply, 1)?)?
 }
