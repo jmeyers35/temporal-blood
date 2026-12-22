@@ -54,6 +54,7 @@ pub fn Client.with_heartbeat<T: std.Portable>(mut c: Client, task: Activity,
     let done = std.tasks.CancelSource.new()
     defer { done.close() }
     let interval = heartbeat_interval_ms(task.heartbeat_timeout_ms) * 1_000_000
+    let expired = false
     let result = scope {
         let work = fork {
             defer { done.cancel() }
@@ -69,13 +70,17 @@ pub fn Client.with_heartbeat<T: std.Portable>(mut c: Client, task: Activity,
             let reply = try send_heartbeat(mut c, task.async_handle(), heartbeat_snapshot(checkpoint))
             match reply {
                 .Ok(beat) if beat.should_stop() => cancelled.cancel()
-                .Err(error) if error.code is .NotFound => cancelled.cancel()
+                .Err(error) if error.code is .NotFound => {
+                    expired = true
+                    cancelled.cancel()
+                }
                 _ => continue
             }
             break
         }
         work.join_ok()
     }
+    if expired { return .Async }
     if cancelled.is_cancelled() { return .Canceled([]) }
     match result {
         .Ok(value) => .Complete(value)

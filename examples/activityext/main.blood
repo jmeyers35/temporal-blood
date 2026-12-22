@@ -9,6 +9,9 @@ pub struct Transfer {}
 pub fn Transfer.activity(ctx: temporal.ActivityContext, item: str) -> str
     needs { std.tasks.Tasks, std.sys.Stdio } fails { temporal.Failure } {
     let saved = ctx.heartbeat_details<str>()?
+    if ctx.info().attempt > 1 && saved != .Some("uploading $item") {
+        fail temporal.Failure { message: "retry lost the checkpoint" }
+    }
     if saved.is_none() { ctx.record_heartbeat("uploading $item") }
     if ctx.wait_cancelled(3500) && ctx.is_cancelled() {
         std.sys.Stdio.eprintln("stopped $item")
@@ -24,7 +27,7 @@ pub fn Upload.run(mut wf: temporal.Context, item: str) -> str fails { temporal.W
     let handle = Transfer.start(mut wf, item, temporal.ActivityOptions {
         start_to_close_seconds: 10
         heartbeat_seconds: 1
-        retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 1 })
+        retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: if item == "retry" { 2 } else { 1 } })
     })?
     if item == "cancel" {
         wf.sleep(2)?
