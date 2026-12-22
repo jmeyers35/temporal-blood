@@ -1,0 +1,132 @@
+namespace temporal
+
+priv fn nexus_events() -> Vec<Vec<u8>> {
+    let attrs = proto.Writer.new()
+    attrs.string(1, "shop")
+    attrs.string(2, "stock")
+    attrs.string(3, "reserve")
+    attrs.message(4, payload<u64>(7))
+    attrs.message(5, duration(20))
+    [runtime_event(1, 1, 6, b""), runtime_event(5, 48, 53, attrs.view_of())]
+}
+
+priv fn stock() -> NexusOptions {
+    NexusOptions { endpoint: "shop", service: "stock", schedule_to_close_seconds: 20 }
+}
+
+test "Nexus schedules one payload and rejects changed replay input and endpoint" {
+    let wf = replay("Order", "q", [runtime_event(1, 1, 6, b"")])?
+    let handle = wf.start_nexus<u64, str>("reserve", 7, stock())?
+    assert wf.commands.len() == 1
+    assert number_field(wf.commands[0], 1)? == 17
+    let attrs = bytes_field(wf.commands[0], 18)?
+    assert decode_payload<u64>(bytes_field(attrs, 4)?)? == 7
+    assert text_field(attrs, 3)? == "reserve"
+    assert try { let _ = wf.nexus_token(handle)?; false } catch { Suspended { .. } => true, _ => ? }
+    let resumed = replay("Order", "q", nexus_events())?
+    assert (try resumed.start_nexus<u64, str>("reserve", 8, stock())).is_err()
+    let other = stock()
+    other.endpoint = "other"
+    assert (try resumed.start_nexus<u64, str>("reserve", 7, other)).is_err()
+    let _ = resumed.start_nexus<u64, str>("reserve", 7, stock())?
+    assert resumed.commands.is_empty()
+}
+
+test "Nexus synchronous completion and asynchronous tokens survive replay" {
+    let events = nexus_events()
+    let result = proto.Writer.new()
+    result.uint64(1, 5)
+    result.message(2, payload("done"))
+    events.push(runtime_event(8, 50, 55, result.view_of()))
+    let sync = replay("Order", "q", events)?
+    let first = sync.start_nexus<u64, str>("reserve", 7, stock())?
+    assert sync.nexus_token(first)?.is_none()
+    assert sync.wait(first)? == "done"
+    events = nexus_events()
+    events.push(runtime_event(7, 49, 54, b"\x08\x05\x2a\x03abc"))
+    events.push(runtime_event(8, 50, 55, result.view_of()))
+    let resumed = replay("Order", "q", events)?
+    let second = resumed.start_nexus<u64, str>("reserve", 7, stock())?
+    assert resumed.nexus_token(second)? == .Some("abc")
+    assert resumed.wait(second)? == "done"
+    events.push(runtime_event(9, 50, 55, result.view_of()))
+    assert (try replay("Order", "q", events)).is_err()
+}
+
+test "Nexus cancel sends once and distinguishes acknowledgement from completion" {
+    let events = nexus_events()
+    let wf = replay("Order", "q", events)?
+    let task = wf.start_nexus<u64, str>("reserve", 7, stock())?
+    wf.cancel(task)?
+    wf.cancel(task)?
+    assert wf.commands.len() == 1
+    assert number_field(wf.commands[0], 1)? == 18
+    assert number_field(bytes_field(wf.commands[0], 19)?, 1)? == 5
+    events.push(runtime_event(7, 54, 59, b"\x08\x05"))
+    events.push(runtime_event(8, 56, 61, b"\x08\x07\x18\x05"))
+    let waiting = replay("Order", "q", events)?
+    let pending = waiting.start_nexus<u64, str>("reserve", 7, stock())?
+    waiting.cancel(pending)?
+    assert waiting.commands.is_empty()
+    assert try {
+        let _ = waiting.wait(pending)?
+        false
+    } catch { Suspended { .. } => true, _ => ? }
+    let options = stock()
+    options.cancellation = .WaitCancellationRequested
+    let ack = replay("Order", "q", events)?
+    let acknowledged = ack.start_nexus<u64, str>("reserve", 7, options)?
+    ack.cancel(acknowledged)?
+    assert try {
+        let _ = ack.wait(acknowledged)?
+        false
+    } catch { Failure { .. } => true, _ => ? }
+    events.push(runtime_event(9, 52, 57, b"\x08\x05"))
+    let done = replay("Order", "q", events)?
+    let canceled = done.start_nexus<u64, str>("reserve", 7, stock())?
+    done.cancel(canceled)?
+    assert try {
+        let _ = done.wait(canceled)?
+        false
+    } catch { Failure { .. } => true, _ => ? }
+}
+
+test "workflow tokens decode Rust and Python SDK identifiers and reject wrong namespaces and versions" {
+    assert nexus_operation_token("ns", "wid") == "eyJucyI6Im5zIiwid2lkIjoid2lkIiwidCI6MX0"
+    let token = "eyJ0IjoxLCJucyI6ImRlZmF1bHQiLCJ3aWQiOiJteS13ZiJ9"
+    assert nexus_workflow_id("default", token)? == "my-wf"
+    assert (try nexus_workflow_id("other", token)).is_err()
+    let padded = std.enc.base64_str(r#"{"ns":"ns","wid":"wid","v":null}"#, .Standard)
+    assert nexus_workflow_id("ns", padded)? == "wid"
+    let newer = std.enc.base64_str(r#"{"t":1,"ns":"ns","wid":"wid","v":1}"#, .UrlNoPad)
+    assert (try nexus_workflow_id("ns", newer)).is_err()
+}
+
+test "Nexus immediate cancellation modes differ in whether they notify the handler" {
+    let options = stock()
+    for mode in [NexusCancellation.TryCancel, NexusCancellation.Abandon] {
+        options.cancellation = mode
+        let wf = replay("Order", "q", nexus_events())?
+        let task = wf.start_nexus<u64, str>("reserve", 7, options)?
+        wf.cancel(task)?
+        assert wf.nexus_result(task)? is .Canceled(_)
+        assert wf.commands.is_empty() == (mode == .Abandon)
+    }
+}
+
+test "Nexus timeout and rejection expose distinct results" {
+    let events = nexus_events()
+    events.push(runtime_event(9, 53, 58, b"\x08\x05"))
+    let wf = replay("Order", "q", events)?
+    let task = wf.start_nexus<u64, str>("reserve", 7, stock())?
+    assert wf.nexus_result(task)? is .TimedOut(_)
+    events = nexus_events()
+    let failed = proto.Writer.new()
+    failed.uint64(1, 5)
+    failed.message(2, application_failure("unavailable"))
+    events.push(runtime_event(7, 51, 56, failed.view_of()))
+    let resumed = replay("Order", "q", events)?
+    let second = resumed.start_nexus<u64, str>("reserve", 7, stock())?
+    let .Failed(reason) = resumed.nexus_result(second)? else { assert false; return }
+    assert reason == "unavailable"
+}

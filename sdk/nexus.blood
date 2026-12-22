@@ -1,0 +1,226 @@
+namespace temporal
+
+@derive(Copy, Eq)
+pub enum NexusCancellation {
+    WaitCancellationCompleted
+    Abandon
+    TryCancel
+    WaitCancellationRequested
+}
+
+pub struct NexusOptions {
+    pub endpoint: str
+    pub service: str
+    pub headers: Map<str, str> = Map.new()
+    pub schedule_to_close_seconds: u64 = 0
+    pub schedule_to_start_seconds: u64 = 0
+    pub start_to_close_seconds: u64 = 0
+    pub cancellation: NexusCancellation = .WaitCancellationCompleted
+}
+
+pub enum NexusResult<T> {
+    Completed(T)
+    Failed(str)
+    Canceled(str)
+    TimedOut(str)
+}
+
+@derive(Copy)
+priv enum NexusError {
+    Failed
+    Canceled
+    TimedOut
+}
+
+priv struct NexusState {
+    error: NexusError = .Failed
+    started: u64 = 0
+    token: str = ""
+    cancellation: NexusCancellation = .WaitCancellationCompleted
+    request_id: u64 = 0
+    ack_id: u64 = 0
+    ack_failure: str = ""
+}
+
+priv fn nexus_headers(data: [u8], field: u32) -> Map<str, str> fails { grpc.Status } {
+    let headers: Map<str, str> = Map.new()
+    for entry in fields(data, field)? {
+        headers.insert(text_field(entry, 1)?, text_field(entry, 2)?)
+    }
+    headers
+}
+
+priv fn write_nexus_headers(mut out: proto.Writer, tag: proto.FieldNumber, headers: Map<str, str>) {
+    headers.for_each { key, value =>
+        let mark = out.begin_message(tag)
+        out.string(1, key)
+        out.string(2, value)
+        out.end_message(tag, mark)
+    }
+}
+
+pub fn Workflow.start_nexus<I: std.Json, O: std.Json>(mut wf: Workflow, operation: str, input: I, options: NexusOptions)
+    -> Handle<O> fails { grpc.Status } {
+    if options.endpoint.is_empty() || options.service.is_empty() || operation.is_empty() {
+        fail grpc.Status.invalid_argument("expected Nexus endpoint, service and operation")
+    }
+    let attrs = proto.Writer.new()
+    attrs.string(1, options.endpoint)
+    attrs.string(2, options.service)
+    attrs.string(3, operation)
+    attrs.message(4, payload(input))
+    timeout_field(mut attrs, 5, options.schedule_to_close_seconds)?
+    write_nexus_headers(mut attrs, 6, options.headers)
+    timeout_field(mut attrs, 7, options.schedule_to_start_seconds)?
+    timeout_field(mut attrs, 8, options.start_to_close_seconds)?
+    let handle = start_operation<O>(mut wf, .Nexus, command(17, 18, attrs))?
+    wf.records[handle.index].nexus.cancellation = options.cancellation
+    handle
+}
+
+/// Suspend until the operation starts. Synchronous operations have no token.
+pub fn Workflow.nexus_token<T>(mut wf: Workflow, handle: Handle<T>) -> Option<str>
+    fails { grpc.Status, Suspended, Failure } {
+    let started = wf.records[handle.index].nexus.started
+    let completion = wf.records[handle.index].completion_id
+    advance(mut wf, if started == 0 { completion } else { started })
+    let record = wf.records[handle.index]
+    if record.kind == .CanceledBeforeStart { fail Failure { message: "canceled before start" } }
+    if record.kind != .Nexus { fail grpc.Status.invalid_argument("expected Nexus handle") }
+    if !record.nexus.token.is_empty() { return .Some(record.nexus.token.clone()) }
+    match record.outcome {
+        .Pending => fail Suspended { pending: [] }
+        .Failed(message) => fail Failure { message: message.clone() }
+        .Returned(_) => .None
+    }
+}
+
+pub fn Workflow.nexus_result<T: std.Json>(mut wf: Workflow, handle: Handle<T>) -> NexusResult<T>
+    fails { grpc.Status, Suspended } {
+    let kind = wf.records[handle.index].kind
+    if kind != .Nexus && kind != .CanceledBeforeStart {
+        fail grpc.Status.invalid_argument("expected Nexus handle")
+    }
+    try {
+        .Completed(wf.wait(handle)?)
+    } catch {
+        Failure { message } => {
+            if kind == .CanceledBeforeStart || wf.records[handle.index].event_id == 0 { return .Canceled(message) }
+            match wf.records[handle.index].nexus.error {
+                .Failed => .Failed(message)
+                .Canceled => .Canceled(message)
+                .TimedOut => .TimedOut(message)
+            }
+        }
+        _ => ?
+    }
+}
+
+priv fn matches_nexus(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
+    let headers = nexus_headers(saved, 6)?
+    let expected = nexus_headers(wanted, 6)?
+    if headers.len() != expected.len() { return false }
+    for key in expected.keys_view() {
+        if headers.lookup(key) != expected.lookup(key) { return false }
+    }
+    text_field(saved, 1)? == text_field(wanted, 1)? &&
+        text_field(saved, 2)? == text_field(wanted, 2)? &&
+        text_field(saved, 3)? == text_field(wanted, 3)? &&
+        std.bytes.eq(bytes_field(saved, 4)?, bytes_field(wanted, 4)?) &&
+        same_duration(saved, wanted, 5)? &&
+        bytes_field(saved, 10)? == bytes_field(wanted, 7)? &&
+        bytes_field(saved, 11)? == bytes_field(wanted, 8)?
+}
+
+priv fn cancel_nexus(mut record: Record, mut commands: Vec<Vec<u8>>) {
+    let mode = record.nexus.cancellation
+    if !record.cancel_requested {
+        if record.completion_id != 0 { return }
+        if mode != .Abandon {
+            let attrs = proto.Writer.new()
+            attrs.uint64(1, record.event_id)
+            commands.push(command(18, 19, attrs))
+        }
+    }
+    let done = match mode {
+        .WaitCancellationCompleted => return
+        .WaitCancellationRequested => record.nexus.ack_id
+        .TryCancel | .Abandon => if record.cancel_requested { record.nexus.request_id } else { std.u64.MAX }
+    }
+    if done == 0 || (record.completion_id != 0 && record.completion_id < done) { return }
+    record.completion_id = done
+    record.outcome = if record.nexus.ack_failure.is_empty() || mode != .WaitCancellationRequested {
+        record.nexus.error = .Canceled
+        .Failed("Nexus operation canceled")
+    } else {
+        record.nexus.error = .Failed
+        .Failed(record.nexus.ack_failure.clone())
+    }
+}
+
+priv fn nexus_failure(data: [u8], fallback: str) -> str fails { grpc.Status } {
+    let cause = text_field(bytes_field(data, 4)?, 1)?
+    if !cause.is_empty() { return cause }
+    let message = text_field(data, 1)?
+    if message.is_empty() { fallback.clone() } else { message }
+}
+
+priv fn apply_nexus(mut records: Vec<Record>, mut ids: Map<u64, u64>, kind: u64, event_id: u64, attrs: Vec<u8>)
+    fails { grpc.Status } {
+    if kind == 48 {
+        remember(mut records, mut ids, event_id, .Nexus, attrs.clone())
+        return
+    }
+    let id = number_field(attrs, 1)?
+    if kind == 56 || kind == 57 {
+        let .Some(i) = ids.lookup(id) else { fail grpc.Status.data_loss("unknown Nexus cancellation") }
+        let scheduled = number_field(attrs, if kind == 56 { 3 } else { 4 })?
+        if records[i].nexus.request_id != id || records[i].nexus.ack_id != 0 ||
+            (scheduled != 0 && scheduled != records[i].event_id) {
+            fail grpc.Status.data_loss("invalid Nexus cancellation acknowledgement")
+        }
+        records[i].nexus.ack_id = event_id
+        if kind == 57 {
+            records[i].nexus.ack_failure = nexus_failure(bytes_field(attrs, 3)?, "Nexus cancellation failed")?
+        }
+        return
+    }
+    let i = pending_index(records, ids, id, .Nexus)?
+    match kind {
+        49 => {
+            let token = text_field(attrs, 5)?
+            if token.is_empty() { token = text_field(attrs, 3)? }
+            if token.is_empty() || !records[i].nexus.token.is_empty() {
+                fail grpc.Status.data_loss("invalid Nexus start event")
+            }
+            records[i].nexus.started = event_id
+            records[i].nexus.token = token
+        }
+        54 => {
+            if records[i].cancel_requested { fail grpc.Status.data_loss("duplicate Nexus cancellation") }
+            records[i].cancel_requested = true
+            records[i].nexus.request_id = event_id
+            ids.insert(event_id, i)
+        }
+        _ => {
+            let result = bytes_field(attrs, 2)?
+            let outcome: Outcome = match kind {
+                50 => {
+                    let values = proto.Writer.new()
+                    values.message(1, result)
+                    .Returned(values.finish())
+                }
+                51 => .Failed(nexus_failure(result, "Nexus operation failed")?)
+                52 => {
+                    records[i].nexus.error = .Canceled
+                    .Failed(nexus_failure(result, "Nexus operation canceled")?)
+                }
+                _ => {
+                    records[i].nexus.error = .TimedOut
+                    .Failed(nexus_failure(result, "Nexus operation timed out")?)
+                }
+            }
+            resolve(mut records, ids, id, .Nexus, event_id, outcome)?
+        }
+    }
+}

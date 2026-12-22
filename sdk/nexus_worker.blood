@@ -1,0 +1,162 @@
+namespace temporal
+
+pub struct NexusStart {
+    pub request_id: str
+    pub callback: str
+    pub callback_headers: Map<str, str>
+    pub input: Vec<u8>
+}
+
+pub enum NexusRequest {
+    Start(NexusStart)
+    Cancel { operation_token: str }
+}
+
+pub struct NexusTask {
+    pub endpoint: str
+    pub service: str
+    pub operation: str
+    pub headers: Map<str, str>
+    pub request: NexusRequest
+    priv token: Vec<u8>
+    priv temporal_failures: bool
+}
+
+pub fn NexusTask.input<T: std.Json>(task: NexusTask) -> T fails { grpc.Status } {
+    let .Start(start) = task.request else { fail grpc.Status.invalid_argument("expected Nexus start") }
+    decode_payload<T>(start.input)?
+}
+
+priv fn nexus_task(reply: [u8]) -> Option<NexusTask> fails { grpc.Status } {
+    let token = bytes_field(reply, 1)?
+    if token.is_empty() { return .None }
+    let request = bytes_field(reply, 2)?
+    let start = bytes_field(request, 3)?
+    let cancel = bytes_field(request, 4)?
+    if start.is_empty() == cancel.is_empty() { fail grpc.Status.data_loss("invalid Nexus task variant") }
+    let data = if start.is_empty() { cancel } else { start }
+    let variant: NexusRequest = if !start.is_empty() {
+        .Start(NexusStart {
+            request_id: text_field(start, 3)?
+            callback: text_field(start, 4)?
+            callback_headers: nexus_headers(start, 6)?
+            input: bytes_field(start, 5)?
+        })
+    } else {
+        let operation = text_field(cancel, 4)?
+        .Cancel(if operation.is_empty() { text_field(cancel, 3)? } else { operation })
+    }
+    .Some(NexusTask {
+        endpoint: text_field(request, 10)?
+        service: text_field(data, 1)?
+        operation: text_field(data, 2)?
+        headers: nexus_headers(request, 1)?
+        request: variant
+        token
+        temporal_failures: number_field(bytes_field(request, 100)?, 1)? != 0
+    })
+}
+
+pub fn Client.poll_nexus(mut c: Client, queue: str) -> Option<NexusTask>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if queue.is_empty() { fail grpc.Status.invalid_argument("expected Nexus task queue") }
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.string(2, c.identity)
+    let target = request.begin_message(3)
+    request.string(1, queue)
+    request.uint32(2, 1)
+    request.end_message(3, target)
+    nexus_task(call(mut c, "PollNexusTaskQueue", request)?)?
+}
+
+priv fn nexus_reply(c: Client, task: NexusTask) -> proto.Writer {
+    let reply = proto.Writer.new()
+    reply.string(1, c.ns)
+    reply.string(2, c.identity)
+    reply.bytes(3, task.token)
+    reply
+}
+
+priv fn nexus_response(mut c: Client, task: NexusTask, data: proto.Writer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let response = proto.Writer.new()
+    let cancel = task.request is .Cancel(_)
+    if cancel != data.view_of().is_empty() { fail grpc.Status.invalid_argument("wrong Nexus response variant") }
+    response.message(if cancel { 2 } else { 1 }, data.view_of())
+    let reply = nexus_reply(c, task)
+    reply.message(4, response.view_of())
+    let _ = call(mut c, "RespondNexusTaskCompleted", reply)?
+}
+
+pub fn Client.complete_nexus<T: std.Json>(mut c: Client, move task: NexusTask, value: T)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let result = proto.Writer.new()
+    result.message(1, payload(value))
+    let start = proto.Writer.new()
+    start.message(1, result.view_of())
+    nexus_response(mut c, task, start)?
+}
+
+pub fn Client.accept_nexus(mut c: Client, move task: NexusTask, operation_token: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if operation_token.is_empty() { fail grpc.Status.invalid_argument("expected Nexus operation token") }
+    let result = proto.Writer.new()
+    result.string(1, operation_token)
+    result.string(3, operation_token)
+    let start = proto.Writer.new()
+    start.message(2, result.view_of())
+    nexus_response(mut c, task, start)?
+}
+
+pub fn Client.acknowledge_nexus_cancel(mut c: Client, move task: NexusTask)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    nexus_response(mut c, task, proto.Writer.new())?
+}
+
+@derive(Copy)
+pub enum NexusFailure {
+    Failed
+    Canceled
+}
+
+pub fn Client.fail_nexus(mut c: Client, move task: NexusTask, kind: NexusFailure, message: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let start = proto.Writer.new()
+    if task.temporal_failures {
+        if kind is .Canceled {
+            let failure = proto.Writer.new()
+            failure.string(1, message)
+            failure.message(7, b"")
+            start.message(4, failure.view_of())
+        } else {
+            start.message(4, application_failure(message))
+        }
+    } else {
+        let error = proto.Writer.new()
+        error.string(1, if kind is .Canceled { "canceled" } else { "failed" })
+        error.message(2, named(message))
+        start.message(3, error.view_of())
+    }
+    nexus_response(mut c, task, start)?
+}
+
+pub fn Client.reject_nexus(mut c: Client, move task: NexusTask, error_type: str, message: str, retryable: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if error_type.is_empty() { fail grpc.Status.invalid_argument("expected Nexus handler error type") }
+    let reply = nexus_reply(c, task)
+    let info = proto.Writer.new()
+    info.string(1, error_type)
+    if task.temporal_failures {
+        info.uint32(2, if retryable { 1 } else { 2 })
+        let failure = proto.Writer.new()
+        failure.string(1, message)
+        failure.message(14, info.view_of())
+        reply.message(5, failure.view_of())
+    } else {
+        info.message(2, named(message))
+        info.uint32(3, if retryable { 1 } else { 2 })
+        reply.message(4, info.view_of())
+    }
+    let _ = call(mut c, "RespondNexusTaskFailed", reply)?
+}

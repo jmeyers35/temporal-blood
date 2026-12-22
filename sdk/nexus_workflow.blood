@@ -1,0 +1,71 @@
+namespace temporal
+
+@derive(std.Json)
+priv struct NexusWorkflowToken {
+    ns: str
+    wid: str
+    t: u64
+}
+
+priv fn nexus_operation_token(ns: str, workflow_id: str) -> str {
+    let value = NexusWorkflowToken { ns: ns.clone(), wid: workflow_id.clone(), t: 1 }
+    std.enc.base64_str(std.json.encode(value), .UrlNoPad)
+}
+
+priv fn nexus_workflow_id(ns: str, token: str) -> str fails { grpc.Status } {
+    try {
+        let clean = token.replace(" ", "").replace("\n", "").replace("\r", "").replace("\t", "")
+        let encoded = clean.replace("+", "-").replace("/", "_")
+        let bytes = std.enc.base64_decode_vec(encoded, if encoded.ends_with("=") { .Url } else { .UrlNoPad })?
+        let check = std.json.Cursor.new(bytes)
+        check.skip_value()?
+        if !check.at_end() { fail grpc.Status.invalid_argument("invalid Nexus token") }
+        let value = std.json.Cursor.new(bytes)
+        let wid = value.field("wid")?.as_str()?
+        let t = if value.get_field("t")? is .Some(kind) { kind.as_u64()? } else { 1 }
+        if wid.is_empty() || value.field("ns")?.as_str()? != ns || t != 1 || value.u64_or("v", 0)? != 0 {
+            fail grpc.Status.invalid_argument("invalid Nexus token for this namespace")
+        }
+        wid
+    } catch {
+        std.Malformed { .. } | std.json.Bad { .. } => fail grpc.Status.invalid_argument("invalid Nexus token")
+        _ => ?
+    }
+}
+
+/// Use a distinct workflow ID per operation. A delayed cancellation targets that ID across runs.
+pub fn Client.start_nexus_workflow<T: std.Json>(mut c: Client, move task: NexusTask, workflow_id: str,
+    workflow_type: str, queue: str, input: T, options: StartOptions) -> Run
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let .Start(start) = task.request else { fail grpc.Status.invalid_argument("expected Nexus start") }
+    let target = Start {
+        workflow_id: workflow_id.clone()
+        workflow_type: workflow_type.clone()
+        task_queue: queue.clone()
+        request_id: start.request_id.clone()
+    }
+    let request = start_request(c.ns, c.identity, target, payloads(input), options, false)?
+    let token = nexus_operation_token(c.ns, workflow_id)
+    if !start.callback.is_empty() {
+        let headers = start.callback_headers.clone()
+        headers.insert("nexus-operation-token", token.clone())
+        let callback = request.begin_message(21)
+        let nexus = request.begin_message(2)
+        request.string(1, start.callback)
+        write_nexus_headers(mut request, 2, headers)
+        request.end_message(2, nexus)
+        request.end_message(21, callback)
+    }
+    let run = started_run(target, call(mut c, "StartWorkflowExecution", request)?)?
+    c.accept_nexus(move task, token)?
+    run
+}
+
+pub fn Client.cancel_nexus_workflow(mut c: Client, move task: NexusTask)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let .Cancel(token) = task.request else { fail grpc.Status.invalid_argument("expected Nexus cancellation") }
+    let id = nexus_workflow_id(c.ns, token)?
+    let request_id = "nexus-cancel-${std.hash.fnv1a(token)}"
+    c.cancel(Run { workflow_id: id, run_id: "" }, request_id)?
+    c.acknowledge_nexus_cancel(move task)?
+}

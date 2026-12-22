@@ -69,6 +69,7 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8]) -> bool fai
             text_field(execution, 1)? == text_field(b, 2)? &&
                 text_field(execution, 2)? == text_field(b, 3)? && text_field(a, 6)? == text_field(b, 6)?
         }
+        .Nexus => matches_nexus(a, bytes_field(data, 18)?)?
         .CanceledBeforeStart => false
     }
 }

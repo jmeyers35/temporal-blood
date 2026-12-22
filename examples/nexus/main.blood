@@ -1,0 +1,94 @@
+namespace nexusdemo
+
+@derive(Copy)
+pub struct Orders {}
+
+impl temporal.WorkflowHandler<str> for Orders {
+    fn run(_worker: Orders, mut wf: temporal.Workflow) -> str
+        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let input = wf.input<str>()?
+        match wf.name {
+            "Order" => order(mut wf, input)?
+            "Prepare" => "packed $input"
+            "Hold" => wf.signal<str>("release")?
+            _ => fail grpc.Status.unimplemented("unknown workflow")
+        }
+    }
+}
+
+priv fn order(mut wf: temporal.Workflow, endpoint: str) -> str
+    fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    let options = temporal.NexusOptions {
+        endpoint: endpoint.clone()
+        service: "Shop"
+        schedule_to_close_seconds: 30
+    }
+    options.headers.insert("shop-zone", "east")
+    let item = wf.start_nexus<str, str>("Select", "tea", options)?
+    let selected = wf.wait(item)?
+    let discount = wf.start_nexus<str, str>("Discount", selected, options)?
+    let .Failed(_) = wf.nexus_result(discount)? else { fail temporal.Failure { message: "expected expired discount" } }
+    let package = wf.start_nexus<str, str>("Prepare", selected, options)?
+    let receipt = wf.wait(package)?
+    let hold = wf.start_nexus<str, str>("Hold", receipt, options)?
+    let .Some(_) = wf.nexus_token(hold)? else { fail temporal.Failure { message: "expected async hold" } }
+    wf.cancel(hold)?
+    let .Canceled(_) = wf.nexus_result(hold)? else { fail temporal.Failure { message: "hold was not canceled" } }
+    "$receipt, hold canceled"
+}
+
+priv fn serve(mut c: temporal.Client, move task: temporal.NexusTask, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if task.service != "Shop" {
+        c.reject_nexus(move task, "NOT_FOUND", "unknown service", false)?
+        return
+    }
+    if task.request is .Cancel(_) {
+        c.cancel_nexus_workflow(move task)?
+        return
+    }
+    let item = task.input<str>()?
+    match task.operation {
+        "Select" => {
+            let zone = task.headers.lookup("shop-zone") ?? "unknown"
+            c.complete_nexus(move task, "$item in $zone")?
+        }
+        "Discount" => c.fail_nexus(move task, .Failed, "discount expired")?
+        "Prepare" | "Hold" => {
+            let .Start(start) = task.request else { fail grpc.Status.invalid_argument("expected start") }
+            let id = "shop-${start.request_id}"
+            let name = task.operation.clone()
+            let options = temporal.StartOptions { execution_timeout_seconds: 40 }
+            let _ = c.start_nexus_workflow(move task, id, name, queue, item, options)?
+        }
+        _ => c.reject_nexus(move task, "NOT_FOUND", "unknown operation", false)?
+    }
+}
+
+priv fn worker(port: u16, mode: str, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "blood-shop")?
+    defer { c.close() }
+    if mode == "workflow" {
+        while c.work_once<str, Orders>(queue, Orders {})? {}
+    } else {
+        while c.poll_nexus(queue)? is .Some(task) {
+            serve(mut c, move task, queue)?
+        }
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 3 { return 2 }
+    let port = std.num.parse_u64(args[0]) ?? 0
+    if port == 0 || port > 65535 { return 2 }
+    worker(port.to_u16(), args[1], args[2]) catch {
+        grpc.Status { message, .. } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
+    0
+}

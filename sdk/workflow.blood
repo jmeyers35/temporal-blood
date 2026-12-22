@@ -30,6 +30,7 @@ priv enum Operation {
     Timer
     Activity
     Child
+    Nexus
     SignalExternal
     CancelExternal
     CanceledBeforeStart
@@ -45,6 +46,7 @@ priv struct Record {
     canceled_by_handler: bool = false
     child_started: u64 = 0
     child_run_id: str = ""
+    nexus: NexusState = NexusState {}
     command_index: u64 = 0
 }
 
@@ -185,6 +187,10 @@ pub fn Workflow.cancel<T>(mut wf: Workflow, handle: Handle<T>) fails { grpc.Stat
         wf.records[i].completion_id = if id == 0 { std.u64.MAX } else { id }
         return
     }
+    if wf.records[i].kind == .Nexus {
+        cancel_nexus(mut wf.records[i], mut wf.commands)
+        return
+    }
     if wf.records[i].cancel_requested || wf.records[i].completion_id != 0 { return }
     let attrs = proto.Writer.new()
     let request = match wf.records[i].kind {
@@ -276,8 +282,10 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
                 wf.signals.push(Signal { event_id, name: text_field(a, 1)?, input: bytes_field(a, 2)? })
             }
             41 => wf.inbox.push(incoming_update(bytes_field(bytes_field(event, 46)?, 4)?)?)
-            1 | 2 | 3 | 4 | 5 | 11 | 21 | 27 | 28 | 42 | 43 | 44 | 45 | 47 => ()
-            48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 => ()
+            1 | 2 | 3 | 4 | 5 | 11 | 21 | 27 | 28 | 42 | 43 | 44 | 45 | 47 | 55 => ()
+            48 | 49 | 50 | 51 | 52 | 53 | 54 | 56 | 57 => {
+                apply_nexus(mut wf.records, mut ids, kind, event_id, bytes_field(event, kind.to_u32() + 5)?)?
+            }
             _ => apply_event(mut wf.records, mut ids, kind, event_id, event)?
         }
     }
