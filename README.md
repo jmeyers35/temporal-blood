@@ -1,6 +1,6 @@
 # Temporal for Blood
 
-Write a Temporal workflow in Blood, kill the worker between tasks, and resume in a new process. The SDK speaks gRPC directly to Temporal. The workflow handler has no host effects. An activity can declare exactly what it needs.
+Blood can catch a replay bug before a worker ever connects to Temporal. Imagine a worker quotes tea at 10, then restarts with `ITEM_PRICE=99`. Reading the environment again could change the quote. Blood rejects that read in the workflow below.
 
 ```blood
 pub fn quote(mut wf: temporal.Workflow) -> str
@@ -12,7 +12,25 @@ pub fn quote(mut wf: temporal.Workflow) -> str
 }
 ```
 
-This is an experimental, local-only SDK. See [supported behavior and limits](SDK.md).
+The [`LookupPrice` activity](example/quote.blood) reads the environment and returns a `Quote`. Temporal records that result in history. When the timer fires, a fresh worker replays the workflow and returns `tea costs 10`. [Try it locally](#replay-a-quote-by-hand).
+
+This experimental SDK speaks gRPC directly to a local Temporal server. See [supported behavior and limits](SDK.md).
+
+## What the compiler catches
+
+Blood tracks access to host services in function signatures. The [workflow handler](example/main.blood) has no host capabilities. The activity helper `lookup_price` declares `needs { std.sys.Env }`. That difference matters even when a refactor moves the read into a helper.
+
+| Change to the quote example | What Blood checks |
+| --- | --- |
+| Call `std.sys.Env.var("ITEM_PRICE")` inside `quote` | The compiler rejects the read because `quote` lacks `std.sys.Env`. |
+| Call `lookup_price(item)?` directly instead of scheduling the activity | The helper requires the same capability at its call site. Wrapping the read in a function preserves that requirement. |
+| Add `needs { std.sys.Env }` to `WorkflowHandler.run` | Blood rejects the extra requirement on the trait implementation. |
+
+In ordinary Go and Rust builds, [`os.Getenv`](https://pkg.go.dev/os#Getenv) and [`std::env::var`](https://doc.rust-lang.org/std/env/fn.var.html) are legal calls inside workflow code. Neither compiler requires the caller to declare environment access. Go offers [`workflowcheck`](https://github.com/temporalio/sdk-go/tree/main/contrib/tools/workflowcheck) as a separate static analyzer. The [Rust SDK](https://docs.rs/temporalio-sdk/1.4.0/temporalio_sdk/struct.WorkerOptions.html#structfield.detect_nondeterministic_futures) detects unexpected async wake-ups at runtime. A synchronous environment read produces no such wake-up.
+
+Blood also checks ownership on the activity side. After `complete_activity(move task, offer)`, trying to fail the same task is a use-after-move error. Rust can enforce this too. Temporal can still redeliver an activity, so its external effects must be idempotent.
+
+Run [`scripts/compiler-checks`](scripts/compiler-checks) to reproduce the direct read, handler signature and ownership errors. [The activity test](example/quote_tests.blood) supplies a private environment with `std.sys.Env.Test`. Replay tests still matter. Changing the activity timeout compiles, but [the live test](scripts/verify) shows how it conflicts with recorded history.
 
 ## Run the examples
 
@@ -30,16 +48,6 @@ If an older Apple linker refuses the `arm64e.x1` target in the macOS 27.3 SDK, s
 ```sh
 export SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
 ```
-
-## What Blood checks
-
-| Try this | What happens |
-| --- | --- |
-| Read `ITEM_PRICE` in [the workflow](example/quote.blood) | Blood rejects the missing environment capability. The handler trait also rejects adding `needs { std.sys.Env }` to its implementation. |
-| Read the same variable in [the activity](example/quote.blood) | `lookup_price` declares the capability. [Its test](example/quote_tests.blood) supplies `std.sys.Env.Test` without mutating the process environment. |
-| Complete an activity and then fail the same task | Both calls consume the task. Blood rejects the second use after `move`. This checks local ownership. Temporal can still redeliver work. |
-
-Run `scripts/compiler-checks` to see the compiler reject the edits in a temporary checkout. The type system restricts access to host services. You still need deterministic workflow code and idempotent activities.
 
 ## Replay a quote by hand
 
