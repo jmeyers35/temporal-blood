@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-cp -R sdk example workspace.blood package.lock "$scratch/"
+cp -R sdk example examples packages workspace.blood package.lock "$scratch/"
 source_dir="$PWD/example"
 original="$source_dir/quote.blood"
 cd "$scratch"

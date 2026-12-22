@@ -5,13 +5,17 @@ priv const JSON_ENCODING: str = "json/plain"
 /// Encode one JSON value as temporal.api.common.v1.Payloads.
 pub fn payloads<T: std.Json>(value: T) -> Vec<u8> {
     let out = proto.Writer.new()
-    let payload = out.begin_message(1)
+    out.message(1, payload(value))
+    out.finish()
+}
+
+pub fn payload<T: std.Json>(value: T) -> Vec<u8> {
+    let out = proto.Writer.new()
     let metadata = out.begin_message(1)
     out.string(1, "encoding")
     out.bytes(2, JSON_ENCODING)
     out.end_message(1, metadata)
     out.bytes(2, std.json.encode(value))
-    out.end_message(1, payload)
     out.finish()
 }
 
@@ -78,7 +82,16 @@ pub fn decode_payloads<T: std.Json>(data: [u8]) -> T fails { grpc.Status } {
             }
         }
         let .Some(p) = payload else { fail grpc.Status.invalid_argument("Missing payload") }
-        let body = payload_data(reader.bytes_view(data, p)?)?
+        decode_payload<T>(reader.bytes_view(data, p)?)?
+    } catch {
+        proto.Error { at, .. } => fail grpc.Status.invalid_argument("Invalid payloads protobuf at byte $at")
+        _ => ?
+    }
+}
+
+pub fn decode_payload<T: std.Json>(data: [u8]) -> T fails { grpc.Status } {
+    try {
+        let body = payload_data(data)?
         std.json.decode_bytes<T>(body)?
     } catch {
         proto.Error { at, .. } => fail grpc.Status.invalid_argument("Invalid payload protobuf at byte $at"),

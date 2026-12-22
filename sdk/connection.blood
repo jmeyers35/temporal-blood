@@ -1,0 +1,59 @@
+namespace temporal
+
+pub enum Security {
+    Cleartext
+    SystemRoots
+    Pem { roots: Vec<u8> }
+}
+
+pub struct ConnectionOptions {
+    pub host: str
+    pub port: u16 = 7233
+    pub namespace_name: str = "default"
+    pub identity: str = "temporal-blood"
+    pub security: Security = .SystemRoots
+    pub allow_private_ips: bool = false
+    pub api_key: Option<str> = .None
+    pub headers: grpc.Metadata = grpc.Metadata.new()
+    pub connect_timeout_ms: u64 = 10_000
+    pub rpc_timeout_ms: u64 = 75_000
+}
+
+priv fn connection_headers(o: ConnectionOptions) -> grpc.Metadata fails { grpc.Status } {
+    if o.namespace_name.is_empty() || o.identity.is_empty() || o.port == 0 ||
+        o.connect_timeout_ms == 0 || o.rpc_timeout_ms == 0 {
+        fail grpc.Status.invalid_argument("expected a namespace, identity, positive port and timeouts")
+    }
+    let headers = o.headers.clone()
+    if o.security is .Cleartext && (o.api_key.is_some() || headers.get("authorization").is_some()) {
+        fail grpc.Status.invalid_argument("authorization requires TLS")
+    }
+    if o.api_key is .Some(key) {
+        if key.is_empty() || headers.get("authorization").is_some() {
+            fail grpc.Status.invalid_argument("expected a nonempty API key and no separate authorization header")
+        }
+        headers.append("authorization", "Bearer $key")?
+    }
+    headers.append("temporal-namespace", o.namespace_name)?
+    headers
+}
+
+pub fn Client.connect(options: ConnectionOptions) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let headers = connection_headers(options)?
+    let config = try {
+        match options.security {
+            .Cleartext => grpc.ChannelConfig.cleartext(options.host, options.port)?
+            .SystemRoots => grpc.ChannelConfig.tls(options.host, options.port, tls.TrustStore.system()?)?
+            .Pem(roots) => grpc.ChannelConfig.tls(options.host, options.port, tls.TrustStore.from_pem(roots)?)?
+        }
+    } catch {
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail grpc.Status.invalid_argument("could not load TLS root certificates")
+        _ => ?
+    }
+    if options.allow_private_ips { config = config.with_private_ips() }
+    config = config.with_connect_timeout_ms(options.connect_timeout_ms).with_default_timeout_ms(options.rpc_timeout_ms)
+    let channel = provide { http.DnsLookup } { grpc.Channel.open(move config)? }
+    Client { ns: options.namespace_name.clone(), identity: options.identity.clone(), headers, channel }
+}

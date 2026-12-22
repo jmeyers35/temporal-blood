@@ -1,0 +1,12 @@
+namespace temporal
+
+test "transport requires secure authorization and forwards metadata" {
+    let options = ConnectionOptions { host: "localhost", api_key: .Some("test"), namespace_name: "dev" }
+    options.headers.append("x-tag", "value")?
+    let headers = connection_headers(options)?
+    assert headers.get("authorization") == .Some("Bearer test")
+    assert headers.get("temporal-namespace") == .Some("dev")
+    assert headers.get("x-tag") == .Some("value")
+    options.security = .Cleartext
+    assert (try connection_headers(options)) is .Err(e) && e.code is .InvalidArgument
+}

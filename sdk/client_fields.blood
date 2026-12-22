@@ -1,0 +1,71 @@
+namespace temporal
+
+/// Each value is a single temporal.api.common.v1.Payload, including its metadata.
+pub struct PayloadFields {
+    pub values: Map<str, Vec<u8>> = Map.new()
+}
+
+pub enum SearchValue {
+    Text(str)
+    Keyword(str)
+    Int(i64)
+    Double(f64)
+    Bool(bool)
+    Datetime(str)
+    KeywordList(Vec<str>)
+}
+
+pub fn PayloadFields.put<T: std.Json>(mut p: PayloadFields, key: str, value: T) {
+    p.values.insert(key.clone(), payload(value))
+}
+
+priv fn indexed_payload<T: std.Json>(kind: str, value: T) -> Vec<u8> {
+    let out = proto.Writer.new()
+    out.raw(payload(value))
+    let metadata = out.begin_message(1)
+    out.string(1, "type")
+    out.bytes(2, kind)
+    out.end_message(1, metadata)
+    out.finish()
+}
+
+pub fn PayloadFields.put_search(mut p: PayloadFields, key: str, value: SearchValue) {
+    let data = match value {
+        .Text(v) => indexed_payload("Text", v)
+        .Keyword(v) => indexed_payload("Keyword", v)
+        .Int(v) => indexed_payload("Int", v)
+        .Double(v) => indexed_payload("Double", v)
+        .Bool(v) => indexed_payload("Bool", v)
+        .Datetime(v) => indexed_payload("Datetime", v)
+        .KeywordList(v) => indexed_payload("KeywordList", v)
+    }
+    p.values.insert(key.clone(), data)
+}
+
+pub fn PayloadFields.is_empty(p: PayloadFields) -> bool {
+    p.values.len() == 0
+}
+
+pub fn PayloadFields.get<T: std.Json>(p: PayloadFields, key: str) -> T fails { grpc.Status } {
+    let .Some(data) = p.values.get_view(key) else { fail grpc.Status.not_found("missing field $key") }
+    decode_payload<T>(data.view_of())?
+}
+
+pub fn PayloadFields.encode(p: PayloadFields) -> Vec<u8> {
+    let out = proto.Writer.new()
+    p.values.for_each { key, value =>
+        let entry = out.begin_message(1)
+        out.string(1, key)
+        out.message(2, value)
+        out.end_message(1, entry)
+    }
+    out.finish()
+}
+
+pub fn PayloadFields.decode(data: [u8]) -> PayloadFields fails { grpc.Status } {
+    let result = PayloadFields {}
+    for entry in fields(data, 1)? {
+        result.values.insert(text_field(entry, 1)?, bytes_field(entry, 2)?)
+    }
+    result
+}

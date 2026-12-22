@@ -1,0 +1,5 @@
+Package {
+    name: "wellknown"
+    caps: []
+    deps: [Dep { name: "proto", source: .Blood }]
+}

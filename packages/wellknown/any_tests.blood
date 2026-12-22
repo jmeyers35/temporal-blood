@@ -1,0 +1,11 @@
+namespace wellknown
+
+test "Any handles custom prefixes and binary contents in field order independent wire data" {
+    let a = Any.decode(b"\x12\x02\x00\xff\x0a\x07x/a.Msg")?
+    assert a.matches("a.Msg")
+    assert !a.matches("Msg")
+    assert !a.matches("x/a.Msg")
+    assert std.bytes.eq(a.value, b"\x00\xff")
+    assert std.bytes.eq(a.encode(), b"\x0a\x07x/a.Msg\x12\x02\x00\xff")
+    assert (try Any.decode(b"\x0a\x02x")).is_err()
+}
