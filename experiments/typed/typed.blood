@@ -81,4 +81,3 @@ pub fn Workflow.answer<S>(wf: Workflow, request: WorkflowMessage, move seed: S, 
 pub fn wait_condition(predicate: () -> bool) fails { Suspended } {
     if !predicate() { fail Suspended { pending: [] } }
 }
-
