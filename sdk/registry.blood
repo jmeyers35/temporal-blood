@@ -2,6 +2,9 @@ namespace temporal
 
 /// The generated registry implements this pair of pure operations once per package.
 pub trait Registry {
+    fn resume_update(_r: Self, mut _ctx: Context, _m: WorkflowMessage) -> Answer fails { WorkflowError } {
+        fail WorkflowError.application("unknown deferred update")
+    }
     fn on_cancel(_r: Self, mut _ctx: Context) fails { WorkflowError, Failure } {}
     fn execute(r: Self, mut ctx: Context) -> std.json.Value from {} fails { WorkflowError, Failure }
     fn dispatch(r: Self, wf: Workflow, request: WorkflowMessage) -> Answer from {} fails { WorkflowError, Failure }

@@ -91,3 +91,16 @@ pub struct Order {}
 pub fn Order.run(mut wf: temporal.Context, item: str, quantity: i64) -> str fails { temporal.WorkflowError } {
     FormatOrder.call(mut wf, item, quantity, 15)?
 }
+
+pub fn Counter.validate_deposit(_counter: Counter, amount: i64) fails { temporal.Failure } {
+    if amount <= 0 { fail temporal.Failure { message: "deposit must be positive" } }
+}
+
+pub fn Counter.update_deposit(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
+    wf.sleep(2)?
+    amount
+}
+
+pub fn Counter.apply_deposit(mut counter: Counter, amount: i64) {
+    counter.value += amount
+}

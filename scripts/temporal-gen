@@ -79,10 +79,10 @@ def read_interfaces(files, output):
         if entry["kind"] != "fn" or entry["visibility"] != "pub":
             continue
         sig = entry["sig"]
-        m = re.fullmatch(r"pub fn (\w+)\.(run|on_cancel|init|activity|(?:signal|query|update|validate)_\w+)"
+        m = re.fullmatch(r"pub fn (\w+)\.(run|on_cancel|init|activity|(?:signal|query|update|validate|apply)_\w+)"
                          r"\(([^()]*)\)(?: -> (.*?))?(?: needs \{ (.*?) \})?(?: fails \{ (.*?) \})?", sig)
         if not m:
-            if re.match(r"pub fn \w+\.(?:run|on_cancel|activity|(?:signal|update|query|validate)_\w+)\b", sig):
+            if re.match(r"pub fn \w+\.(?:run|on_cancel|activity|(?:signal|update|query|validate|apply)_\w+)\b", sig):
                 sys.exit(f"unsupported workflow signature: {sig}")
             continue
         owner, role, params, result, needs, fails = m.groups()
@@ -118,6 +118,7 @@ def emit(namespace, methods, registry):
              "namespace " + namespace, ""]
     write = lines.append
     cancellations = []
+    resumes = []
     runs, routes, tasks, effects = [], [], [], set()
     for owner, group in sorted(methods.items()):
         if "activity" in group:
@@ -168,6 +169,7 @@ pub fn {owner}.call(mut wf: temporal.Context, {signature}seconds: u64) -> {out} 
             setup.append(f"let input{i} = {value}")
             params.append(f"input{i}")
         runs += [f'            "{owner}" => {{'] + ["                " + s for s in setup]
+        position = len(runs)
         runs += [f'                temporal.output({fn.call(*params)})?', "            }"]
         if init:
             require(stateful and init.result == owner and all(not a[0] for a in init.args)
@@ -181,17 +183,28 @@ pub fn {owner}.call(mut wf: temporal.Context, {signature}seconds: u64) -> {out} 
 }}
 """)
         messages = []
+        completed = []
+        handlers = []
         for role, method in sorted(group.items()):
             if role in ("init", "run", "on_cancel"):
                 continue
             kind, name = role.split("_", 1)
-            if kind == "validate":
+            if kind in ("validate", "apply"):
                 require("update_" + name in group, f"{method.name}: missing update_{name}")
                 continue
             mut = kind != "query"
-            require(method.args and method.args[0] == (mut, owner) and
+            deferred = kind == "update" and method.args[:1] == [(True, "temporal.Context")]
+            receiver = (True, "temporal.Context") if deferred else (mut, owner)
+            require(method.args and method.args[0] == receiver and
                     all(not a[0] for a in method.args[1:]) and bool(method.result) == (kind != "signal")
-                    and not method.fails, f"{method.name}: invalid {kind} signature")
+                    and method.fails == (["temporal.WorkflowError"] if deferred else []),
+                    f"{method.name}: invalid {kind} signature")
+            reducer = group.get("apply_" + name) if kind == "update" else None
+            if reducer:
+                require(deferred and reducer.args == [(True, owner), (False, method.result)]
+                        and not reducer.result and not reducer.fails,
+                        f"{reducer.name}: expected mutable state and the completed update result")
+                completed.append(f'        if m.name == "{name}" {{ {reducer.call("mut state", f"m.argument<{method.result}>()?")} }}')
             messages.append(f'    if m.kind is .{kind.title()} && m.name == "{name}" {{')
             call_args = ["mut state" if mut else "state"]
             for i, value in enumerate(inputs(method.args[1:], "m")):
@@ -202,18 +215,31 @@ pub fn {owner}.call(mut wf: temporal.Context, {signature}seconds: u64) -> {out} 
                 require(v.args == [(False, owner)] + method.args[1:] and not v.result and
                         v.fails == ["temporal.Failure"], f"{v.name}: expected read-only state and matching update arguments")
                 messages.append(f"        if validate {{ {v.call('state', *call_args[1:])} }}")
+            if deferred:
+                messages += ["        return temporal.Answer.deferred()", "    }"]
+                invoke = method.call("mut context", *inputs(method.args[1:], "request"))
+                resumes.append(f'        if workflow == "{owner}" && request.name == "{name}" {{ return temporal.Answer.json({invoke}) }}')
+                handlers.append(f'                    if message.name == "{name}" {{ ctx.run_update(i, _r)? }}')
+                continue
             call = method.call(*call_args)
             if kind == "signal":
                 messages.append("        " + call)
                 call = "true"
             messages += [f"        return temporal.Answer.json({call})", "    }"]
+        if handlers:
+            runs[position:position] = [
+                "                for i in 0..ctx.history().inbox.len() {",
+                "                    let message = ctx.history().inbox[i].clone()",
+                "                    if !(message.kind is .Update) { continue }",
+                *handlers, "                }"]
         if not stateful:
             continue
         initial = init.call(*inputs(init.args, "wf")) if init else owner + " {}"
         validate = "validate" if any(k.startswith("validate_") for k in group) else "_validate"
+        stream = "wf.timeline()" if handlers else "wf.inbox"
         write(f"""priv fn {owner}.restore(wf: temporal.Workflow, through: u64) -> {owner} fails {{ temporal.WorkflowError, temporal.Failure }} {{
     let state = {initial}
-    for event in wf.inbox {{
+    for event in {stream} {{
         if event.visible_at > through {{ continue }}
         let _ = {owner}.route(mut state, event, false)?
     }}
@@ -240,6 +266,10 @@ pub fn {owner}.wait_until(mut wf: temporal.Context, ready: {owner} -> bool) -> {
 
 priv fn {owner}.route(mut state: {owner}, m: temporal.WorkflowMessage, {validate}: bool)
     -> temporal.Answer fails {{ temporal.WorkflowError, temporal.Failure }} {{""")
+        if handlers:
+            write("    if m.completed {")
+            lines.extend(completed)
+            write("        return temporal.Answer.json(true)\n    }")
         lines.extend(messages)
         write('    if m.kind is .Signal { return temporal.Answer.json(false) }')
         write('    fail temporal.Failure { message: "unknown message ${m.name}" }\n}\n')
@@ -247,6 +277,12 @@ priv fn {owner}.route(mut state: {owner}, m: temporal.WorkflowMessage, {validate
                    f"                {owner}.route(mut state, request, true)?", "            }"]
     require(runs, "no workflows found")
     write(f"impl temporal.Registry for {registry} {{")
+    if resumes:
+        write(f"""    fn resume_update(_r: {registry}, mut context: temporal.Context, request: temporal.WorkflowMessage)
+        -> temporal.Answer fails {{ temporal.WorkflowError }} {{
+        let workflow = context.history().name.clone()""")
+        lines.extend(resumes)
+        write('        fail temporal.WorkflowError.application("unknown deferred update")\n    }\n')
     if cancellations:
         write(f"""    fn on_cancel(_r: {registry}, mut ctx: temporal.Context) fails {{ temporal.WorkflowError, temporal.Failure }} {{
         let name = ctx.history().name.clone()

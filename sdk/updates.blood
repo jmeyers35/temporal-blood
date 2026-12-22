@@ -1,0 +1,129 @@
+namespace temporal
+
+// Each accepted update has an independent replay cursor. Record ownership only
+// for commands issued by updates so existing synchronous histories stay valid.
+priv fn seek_operation(mut wf: Workflow) {
+    while wf.cursor < wf.records.len() && wf.records[wf.cursor].owner != wf.owner {
+        wf.cursor += 1
+    }
+}
+
+priv struct Completion {
+    index: u64
+    after: u64
+    visible_at: u64
+    value: Result<Vec<u8>, str>
+    send: bool = false
+}
+
+pub fn Answer.deferred() -> Answer { Answer { data: [], deferred: true } }
+
+priv fn complete_update(mut reply: proto.Writer, m: WorkflowMessage, value: Result<Vec<u8>, str>) {
+    let response = proto.Writer.new()
+    response.message(1, m.meta)
+    let outcome = response.begin_message(2)
+    match value {
+        .Ok(data) => response.message(1, data)
+        .Err(message) => response.message(2, application_failure(message))
+    }
+    response.end_message(2, outcome)
+    send_update(mut reply, m.instance, "${m.instance}/complete", "Response", move response)
+}
+
+priv fn restore_completion(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } {
+    let accepted = number_field(attrs, 3)?
+    let id = text_field(bytes_field(attrs, 1)?, 1)?
+    let outcome = bytes_field(attrs, 2)?
+    let failure = bytes_field(outcome, 2)?
+    for i in 0..wf.inbox.len() {
+        if accepted == 0 || wf.tasks.is_empty() || wf.inbox[i].accepted != accepted || wf.inbox[i].id != id { continue }
+        let value: Result<Vec<u8>, str> = if failure.is_empty() {
+            .Ok(bytes_field(outcome, 1)?)
+        } else {
+            .Err(text_field(failure, 1)?)
+        }
+        wf.completions.push(Completion {
+            index: i, after: wf.inbox.len(), visible_at: wf.tasks[wf.tasks.len() - 1].id, value
+        })
+        return
+    }
+    fail grpc.Status.data_loss("update completion without acceptance")
+}
+
+/// Merge accepted messages and completed results in history order for generated reducers.
+pub fn Workflow.timeline(wf: Workflow) -> Vec<WorkflowMessage> {
+    let out: Vec<WorkflowMessage> = []
+    let n: u64 = 0
+    for i in 0..wf.inbox.len() {
+        out.push(wf.inbox[i].clone())
+        while n < wf.completions.len() && wf.completions[n].after == i + 1 {
+            let c = wf.completions[n]
+            if c.value is .Ok(data) {
+                let m = wf.inbox[c.index].clone()
+                m.visible_at = c.visible_at
+                m.completed = true
+                m.args = data.clone()
+                out.push(m)
+            }
+            n += 1
+        }
+    }
+    out
+}
+
+pub fn Context.run_update<R: Registry>(mut ctx: Context, index: u64, registry: R) fails { WorkflowError } {
+    active(ctx)?
+    if index >= ctx.workflow.inbox.len() || ctx.workflow.tasks.is_empty() || ctx.workflow.inbox[index].visible_at == 0 ||
+        ctx.workflow.inbox[index].id.is_empty() || !ctx.workflow.owner.is_empty() {
+        fail block(mut ctx, .Status(grpc.Status.invalid_argument("invalid update context")))
+    }
+    let m = ctx.workflow.inbox[index].clone()
+    let epoch = ctx.workflow.epoch
+    let rng = ctx.workflow.rng.clone()
+    let sequence = ctx.workflow.activity_sequence
+    ctx.workflow.owner = m.id.clone()
+    ctx.workflow.cursor = 0
+    ctx.workflow.epoch = 0
+    ctx.workflow.activity_sequence = 0
+    ctx.workflow.rng = std.rand.seeded(std.hash.fnv1a("${ctx.workflow.info.original_run_id}/${m.id}"))
+    advance(mut ctx.workflow, m.visible_at - 1)
+    seek_operation(mut ctx.workflow)
+    let resumed = try registry.resume_update(mut ctx, m)
+    let result: Result<Answer, Cause> = match resumed {
+        .Ok(answer) => .Ok(answer)
+        .Err(error) => .Err(error.cause)
+    }
+    let cursor = ctx.workflow.cursor
+    ctx.workflow.owner = ""
+    ctx.workflow.cursor = 0
+    ctx.workflow.epoch = epoch
+    ctx.workflow.activity_sequence = sequence
+    ctx.workflow.rng = rng
+    seek_operation(mut ctx.workflow)
+    if cursor != ctx.workflow.records.len() { fail block(mut ctx, .Status(mismatch(cursor))) }
+    let blocked = std.mem.take(mut ctx.blocked)
+    let checked: Result<Answer, Cause> = match blocked {
+        .None => result
+        .Some(reason) => .Err(reason)
+    }
+    let value: Result<Vec<u8>, str> = match checked {
+        .Ok(answer) => .Ok(answer.data)
+        .Err(.Status(error)) => fail block(mut ctx, .Status(error))
+        .Err(.Application(error)) => .Err(error.message)
+        .Err(.Waiting(_)) => {
+            for previous in ctx.workflow.completions {
+                if previous.index == index { fail block(mut ctx, .Status(mismatch(index))) }
+            }
+            return
+        }
+    }
+    for previous in ctx.workflow.completions {
+        if previous.index != index { continue }
+        if previous.value != value { fail block(mut ctx, .Status(mismatch(index))) }
+        return
+    }
+    let tasks = ctx.workflow.tasks.len()
+    ctx.workflow.completions.push(Completion {
+        index, after: ctx.workflow.inbox.len(), visible_at: ctx.workflow.tasks[tasks - 1].id, value, send: true
+    })
+}

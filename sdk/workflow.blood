@@ -38,6 +38,8 @@ priv enum Operation {
 }
 
 priv struct Record {
+    owner: str = ""
+    visited: bool = false
     event_id: u64
     kind: Operation
     attrs: Vec<u8>
@@ -74,6 +76,8 @@ pub struct Workflow {
     priv input: Vec<u8>
     priv records: Vec<Record> = []
     priv cursor: u64 = 0
+    priv owner: str = ""
+    priv completions: Vec<Completion> = []
     priv activity_sequence: u64 = 0
     priv locals: Vec<PendingLocal> = []
     priv signals: Vec<Signal> = []
@@ -93,14 +97,22 @@ priv fn mismatch(index: u64) -> grpc.Status {
 priv fn start_operation<T>(mut wf: Workflow, kind: Operation, move data: Vec<u8>) -> Handle<T> fails { grpc.Status } {
     let index = wf.cursor
     if index == wf.records.len() {
+        if !wf.owner.is_empty() {
+            let marker = proto.Writer.new()
+            marker.string(1, "blood-update")
+            local_detail(mut marker, "id", payloads(wf.owner))
+            wf.commands.push(command(9, 10, marker))
+        }
         let command_index = wf.commands.len()
         wf.commands.push(data)
-        wf.records.push(Record { event_id: 0, kind, attrs: [], command_index })
+        wf.records.push(Record { event_id: 0, kind, attrs: [], command_index, owner: wf.owner.clone() })
     } else if !matches_command(wf.records[index], kind, data, wf.run_timeout)? {
         fail mismatch(index)
     }
     if kind == .Activity || kind == .LocalActivity { wf.activity_sequence += 1 }
+    wf.records[index].visited = true
     wf.cursor += 1
+    seek_operation(mut wf)
     Handle { index }
 }
 
@@ -269,11 +281,13 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
     let task = Activation {}
     let ids: Map<u64, u64> = Map.new()
     let previous: u64 = 0
+    let owner = ""
     for event in events {
         let event_id = number_field(event, 1)?
         if event_id <= previous { fail grpc.Status.data_loss("history event IDs must increase") }
         previous = event_id
         let kind = number_field(event, 3)?
+        let before = wf.records.len()
         match kind {
             6 => task = activation(event, event_id)?
             7 => {
@@ -284,7 +298,11 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
             8 | 9 => task = Activation {}
             25 => {
                 let attrs = bytes_field(event, 25)?
-                if text_field(attrs, 1)? == "core_patch" { read_patch(mut wf, attrs)? }
+                if text_field(attrs, 1)? == "blood-update" {
+                    if !owner.is_empty() { fail mismatch(before) }
+                    owner = decode_payloads<str>(bytes_field(bytes_field(attrs, 2)?, 2)?)?
+                    if owner.is_empty() { fail mismatch(before) }
+                } else if text_field(attrs, 1)? == "core_patch" { read_patch(mut wf, attrs)? }
                 else { apply_event(mut wf.records, mut ids, kind, event_id, event)? }
             }
             40 | 46 => {
@@ -298,17 +316,25 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
                 wf.signals.push(Signal { event_id, name: text_field(a, 1)?, input: bytes_field(a, 2)? })
             }
             41 => {
-                let accepted = incoming_update(bytes_field(bytes_field(event, 46)?, 4)?)?
+                let attrs = bytes_field(event, 46)?
+                let accepted = incoming_update(bytes_field(attrs, 4)?)?
+                accepted.instance = text_field(attrs, 1)?
+                accepted.accepted = event_id
                 if !wf.tasks.is_empty() { accepted.visible_at = wf.tasks[wf.tasks.len() - 1].id }
                 wf.inbox.push(accepted)
             }
-            1 | 2 | 3 | 4 | 5 | 11 | 21 | 27 | 28 | 42 | 43 | 44 | 45 | 47 | 55 => ()
+            43 => restore_completion(mut wf, bytes_field(event, 48)?)?
+            1 | 2 | 3 | 4 | 5 | 11 | 21 | 27 | 28 | 42 | 44 | 45 | 47 | 55 => ()
             48 | 49 | 50 | 51 | 52 | 53 | 54 | 56 | 57 => {
                 apply_nexus(mut wf.records, mut ids, kind, event_id, bytes_field(event, kind.to_u32() + 5)?)?
             }
             _ => apply_event(mut wf.records, mut ids, kind, event_id, event)?
         }
+        if wf.records.len() > before && !owner.is_empty() {
+            wf.records[before].owner = std.mem.take(mut owner)
+        }
     }
+    if !owner.is_empty() { fail mismatch(wf.records.len()) }
     if task.id != 0 { wf.tasks.push(task) }
     wf
 }
@@ -341,6 +367,7 @@ priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H)
         if !close.is_empty() { wf.commands.push(close) }
         return std.mem.take(mut wf.commands)
     }
+    seek_operation(mut wf)
     let next = try {
         complete(WorkflowHandler.run(handler, mut wf)?)
     } catch {
@@ -356,6 +383,7 @@ priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H)
     }
     if wf.cursor != wf.records.len() { fail mismatch(wf.cursor) }
     for i in 0..wf.records.len() {
+        if !wf.records[i].visited { fail mismatch(i) }
         if wf.records[i].cancel_requested && !wf.records[i].canceled_by_handler { fail mismatch(i) }
     }
     if !next.is_empty() { wf.commands.push(next) }

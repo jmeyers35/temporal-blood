@@ -12,6 +12,10 @@ pub struct WorkflowMessage {
     pub name: str
     pub id: str = ""
     pub visible_at: u64 = 0
+    pub completed: bool = false
+    priv instance: str = ""
+    priv accepted: u64 = 0
+    priv meta: Vec<u8> = []
     priv args: Vec<u8>
 }
 
@@ -23,6 +27,7 @@ pub fn WorkflowMessage.has_input(m: WorkflowMessage) -> bool { !m.args.is_empty(
 
 pub struct Answer {
     priv data: Vec<u8>
+    priv deferred: bool = false
 }
 
 pub fn Answer.json<T: std.Json>(value: T) -> Answer {
@@ -48,7 +53,7 @@ priv fn incoming_update(request: [u8]) -> WorkflowMessage fails { grpc.Status } 
     let input = bytes_field(request, 2)?
     let name = text_field(input, 2)?
     if id.is_empty() || name.is_empty() { fail grpc.Status.data_loss("missing update ID or name") }
-    WorkflowMessage { kind: .Update, name, id, args: bytes_field(input, 3)? }
+    WorkflowMessage { kind: .Update, name, id, meta: bytes_field(request, 1)?, args: bytes_field(input, 3)? }
 }
 
 priv fn handle_message<M: MessageHandler>(handler: M, wf: Workflow, m: WorkflowMessage) -> Result<Answer, str> {
@@ -140,12 +145,10 @@ priv fn handle_updates<M: MessageHandler>(mut reply: proto.Writer, handler: M, m
             }
             .Ok(answer) => {
                 send_update(mut reply, instance, "$request_id/accept", "Acceptance", move ack)
-                let response = proto.Writer.new()
-                response.message(1, bytes_field(any.value, 1)?)
-                let outcome = response.begin_message(2)
-                response.message(1, answer.data)
-                response.end_message(2, outcome)
-                send_update(mut reply, instance, "$request_id/complete", "Response", move response)
+                update.instance = instance.clone()
+                if !answer.deferred {
+                    complete_update(mut reply, update, .Ok(answer.data))
+                }
                 if !wf.tasks.is_empty() { update.visible_at = wf.tasks[wf.tasks.len() - 1].id }
                 wf.inbox.push(update)
             }

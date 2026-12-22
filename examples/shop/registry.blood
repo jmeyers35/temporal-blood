@@ -15,7 +15,7 @@ pub fn Counter.start_child(mut wf: temporal.Context, input: i64, move id: str)
 
 priv fn Counter.restore(wf: temporal.Workflow, through: u64) -> Counter fails { temporal.WorkflowError, temporal.Failure } {
     let state = Counter.init(wf.argument<i64>()?)
-    for event in wf.inbox {
+    for event in wf.timeline() {
         if event.visible_at > through { continue }
         let _ = Counter.route(mut state, event, false)?
     }
@@ -42,6 +42,10 @@ pub fn Counter.wait_until(mut wf: temporal.Context, ready: Counter -> bool) -> C
 
 priv fn Counter.route(mut state: Counter, m: temporal.WorkflowMessage, validate: bool)
     -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
+    if m.completed {
+        if m.name == "deposit" { Counter.apply_deposit(mut state, m.argument<i64>()?) }
+        return temporal.Answer.json(true)
+    }
     if m.kind is .Query && m.name == "count" {
         return temporal.Answer.json(Counter.query_count(state))
     }
@@ -54,6 +58,11 @@ priv fn Counter.route(mut state: Counter, m: temporal.WorkflowMessage, validate:
         let input0 = m.argument<str>()?
         Counter.signal_finish(mut state, input0)
         return temporal.Answer.json(true)
+    }
+    if m.kind is .Update && m.name == "deposit" {
+        let input0 = m.argument<i64>()?
+        if validate { Counter.validate_deposit(state, input0)? }
+        return temporal.Answer.deferred()
     }
     if m.kind is .Update && m.name == "set" {
         let input0 = m.argument<i64>()?
@@ -171,6 +180,13 @@ pub fn Review.start_child(mut wf: temporal.Context, input: str, move id: str)
 }
 
 impl temporal.Registry for Workflows {
+    fn resume_update(_r: Workflows, mut context: temporal.Context, request: temporal.WorkflowMessage)
+        -> temporal.Answer fails { temporal.WorkflowError } {
+        let workflow = context.history().name.clone()
+        if workflow == "Counter" && request.name == "deposit" { return temporal.Answer.json(Counter.update_deposit(mut context, request.argument<i64>()?)?) }
+        fail temporal.WorkflowError.application("unknown deferred update")
+    }
+
     fn on_cancel(_r: Workflows, mut ctx: temporal.Context) fails { temporal.WorkflowError, temporal.Failure } {
         let name = ctx.history().name.clone()
         match name {
@@ -188,6 +204,11 @@ impl temporal.Registry for Workflows {
                 temporal.output(Checkout.run(mut ctx, input0)?)?
             }
             "Counter" => {
+                for i in 0..ctx.history().inbox.len() {
+                    let message = ctx.history().inbox[i].clone()
+                    if !(message.kind is .Update) { continue }
+                    if message.name == "deposit" { ctx.run_update(i, _r)? }
+                }
                 temporal.output(Counter.run(mut ctx)?)?
             }
             "LocalPrice" => {

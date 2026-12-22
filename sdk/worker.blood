@@ -65,6 +65,9 @@ priv fn respond_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: Mes
         }
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
+        for result in wf.completions {
+            if result.send { complete_update(mut reply, wf.inbox[result.index], result.value) }
+        }
         if !wf.locals.is_empty() && run_local_activities(wf, mut next, local)? {
             reply.bool(6, true)
         }
