@@ -3,6 +3,8 @@ namespace temporal
 pub struct LocalActivityOptions {
     pub activity_id: str = ""
     pub include_arguments_in_marker: bool = false
+    /// Delays strictly above this threshold release the workflow task and use a server timer.
+    pub timer_backoff_threshold_ms: u64 = 60_000
     pub schedule_to_close_ms: u64 = 100_000
     pub schedule_to_start_ms: u64 = 0
     pub start_to_close_ms: u64 = 0
@@ -34,6 +36,19 @@ priv struct PendingLocal {
     options: LocalActivityOptions
 }
 
+priv enum LocalRetry {
+    None
+    Waiting { timer: str, delay: LocalTime, attempt: u32, origin: LocalTime }
+    Ready { attempt: u32, origin: LocalTime }
+}
+
+priv struct LocalHistory {
+    activities: Map<u64, u64> = Map.new()
+    timers: Map<str, u64> = Map.new()
+}
+
+priv fn local_timer_id(seq: u64, attempt: u32) -> str { "local-retry-$seq-$attempt" }
+
 // This key occupies the command slot until the worker replaces it with a marker.
 priv fn local_key(seq: u64, id: str, name: str, input: [u8]) -> Vec<u8> {
     let w = proto.Writer.new()
@@ -51,12 +66,15 @@ pub fn Workflow.start_local_activity<I: std.Json, O: std.Json>(
         fail grpc.Status.invalid_argument("expected local activity name and positive schedule-to-close timeout")
     }
     let _ = retry_policy(options.retry_policy)?
-    let seq = wf.activity_sequence + 1
+    // Update handlers have their own cursors. Reserve the upper half of
+    // the sequence range for their history positions so retry timers stay unique.
+    let seq = if wf.owner.is_empty() { wf.activity_sequence + 1 } else { 2_147_483_648u64 + wf.cursor }
     let id = if options.activity_id.is_empty() { "$seq" } else { options.activity_id.clone() }
     let args = payloads(input)
     let key = local_key(seq, id, name, if options.include_arguments_in_marker { args.view_of() } else { args[0..0] })
     let handle = start_operation<O>(mut wf, .LocalActivity, key)?
-    if wf.records[handle.index].event_id == 0 {
+    let record = wf.records[handle.index]
+    if record.event_id == 0 || record.retry is .Ready { .. } {
         let task = LocalActivity {
             name: name.clone(), id, seq, input_payloads: args, workflow: wf.info.clone()
         }
@@ -72,10 +90,14 @@ pub fn Workflow.local_activity<I: std.Json, O: std.Json>(
     wf.wait(task)?
 }
 
-@derive(Copy, std.Json)
+@derive(Copy, Eq, std.Json)
 priv struct LocalTime {
     seconds: u64
     nanos: u64
+}
+
+priv fn local_time(ns: u64) -> LocalTime {
+    LocalTime { seconds: ns / 1_000_000_000, nanos: ns % 1_000_000_000 }
 }
 
 @derive(std.Json)
@@ -97,7 +119,8 @@ priv fn local_detail(mut w: proto.Writer, key: str, data: [u8]) {
     w.end_message(2, entry)
 }
 
-priv fn read_local_marker(event_id: u64, attrs: [u8]) -> Record fails { grpc.Status } {
+priv fn read_local_marker(mut history: LocalHistory, mut records: Vec<Record>, event_id: u64, attrs: [u8])
+    fails { grpc.Status } {
     let data: Vec<u8> = []
     let result: Vec<u8> = []
     let input: Vec<u8> = []
@@ -110,14 +133,58 @@ priv fn read_local_marker(event_id: u64, attrs: [u8]) -> Record fails { grpc.Sta
         }
     }
     let meta = decode_payloads<LocalMarker>(data)?
-    if meta.backoff.is_some() { fail grpc.Status.unimplemented("timer-based local activity retries") }
     let error = bytes_field(attrs, 5)?
     if result.is_empty() == error.is_empty() {
         fail grpc.Status.data_loss("expected one local activity result or failure")
     }
-    let outcome: Outcome = if error.is_empty() { .Returned(result) } else { .Failed(text_field(error, 1)?) }
-    Record {
-        event_id, kind: .LocalActivity, completion_id: event_id, outcome
-        attrs: local_key(meta.seq, meta.activity_id, meta.activity_type, input)
+    let key = local_key(meta.seq, meta.activity_id, meta.activity_type, input)
+    let index = records.len()
+    if history.activities.lookup(meta.seq) is .Some(i) {
+        let .Ready { attempt, origin } = records[i].retry else { fail mismatch(i) }
+        if meta.attempt < attempt || records[i].attrs != key || meta.original_schedule_time != .Some(origin) {
+            fail mismatch(i)
+        }
+        index = i
+    } else {
+        history.activities.insert(meta.seq, index)
+        records.push(Record { event_id, kind: .LocalActivity, attrs: key })
+    }
+    if meta.backoff is .Some(delay) {
+        let .Some(origin) = meta.original_schedule_time else { fail grpc.Status.data_loss("missing local schedule time") }
+        if error.is_empty() || meta.attempt == 0 || meta.attempt >= 2_147_483_647 ||
+            origin.nanos >= 1_000_000_000 || origin.seconds > std.i64.MAX.to_u64() / 1_000_000_000 ||
+            delay.nanos >= 1_000_000_000 || (delay.seconds == 0 && delay.nanos == 0) {
+            fail grpc.Status.data_loss("invalid local retry marker")
+        }
+        let timer = local_timer_id(meta.seq, meta.attempt)
+        history.timers.insert(timer.clone(), index)
+        records[index].retry = .Waiting { timer, delay, attempt: meta.attempt + 1, origin }
+    } else {
+        records[index].retry = .None
+        records[index].completion_id = event_id
+        records[index].outcome = if error.is_empty() { .Returned(result) } else { .Failed(text_field(error, 1)?) }
+    }
+}
+
+priv fn start_local_timer(mut history: LocalHistory, records: Vec<Record>, mut ids: Map<u64, u64>,
+    event_id: u64, attrs: [u8]) -> bool fails { grpc.Status } {
+    let .Some(i) = history.timers.remove(text_field(attrs, 1)?) else { return false }
+    let .Waiting { delay, .. } = records[i].retry else { fail mismatch(i) }
+    let expected = ReplayTimeout { seconds: delay.seconds, nanos: delay.nanos }
+    if replay_timeout(attrs, 2)? != expected { fail mismatch(i) }
+    ids.insert(event_id, i)
+    true
+}
+
+priv fn finish_local_timer(mut record: Record, event_id: u64, timer_id: str, canceled: bool) fails { grpc.Status } {
+    let .Waiting { timer, attempt, origin, .. } = record.retry else { fail grpc.Status.data_loss("unexpected local timer completion") }
+    if timer_id != timer { fail grpc.Status.data_loss("wrong local timer ID") }
+    if canceled {
+        record.cancel_requested = true
+        record.completion_id = event_id
+        record.outcome = .Failed("local activity canceled")
+        record.retry = .None
+    } else {
+        record.retry = .Ready { attempt, origin }
     }
 }

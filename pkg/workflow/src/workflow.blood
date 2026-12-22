@@ -49,6 +49,7 @@ priv struct Record {
     canceled_by_handler: bool = false
     child_started: u64 = 0
     child_run_id: str = ""
+    retry: LocalRetry = .None
     nexus: NexusState = NexusState {}
     command_index: u64 = 0
 }
@@ -225,6 +226,13 @@ pub fn Workflow.cancel<T>(mut wf: Workflow, handle: Handle<T>) fails { grpc.Stat
             attrs.string(1, "timer-$i")
             command(6, 7, attrs)
         }
+        .LocalActivity => {
+            wf.records[i].outcome = .Failed("local activity canceled")
+            wf.records[i].completion_id = std.u64.MAX
+            let .Waiting { timer, .. } = wf.records[i].retry else { return }
+            attrs.string(1, timer)
+            command(6, 7, attrs)
+        }
         .Activity => {
             attrs.uint64(1, id)
             command(2, 6, attrs)
@@ -284,6 +292,7 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
     wf.rng = std.rand.seeded(std.hash.fnv1a(wf.info.original_run_id))
     let task = Activation {}
     let ids: Map<u64, u64> = Map.new()
+    let local = LocalHistory {}
     let previous: u64 = 0
     let owner = ""
     for event in events {
@@ -307,7 +316,7 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
                     owner = decode_payloads<str>(bytes_field(bytes_field(attrs, 2)?, 2)?)?
                     if owner.is_empty() { fail mismatch(before) }
                 } else if text_field(attrs, 1)? == "core_patch" { read_patch(mut wf, attrs)? }
-                else { apply_event(mut wf.records, mut ids, kind, event_id, event)? }
+                else { apply_event(mut wf.records, mut ids, mut local, kind, event_id, event)? }
             }
             40 | 46 => {
                 let attrs = bytes_field(event, if kind == 40 { 45 } else { 51 })?
@@ -332,12 +341,13 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
             48 | 49 | 50 | 51 | 52 | 53 | 54 | 56 | 57 => {
                 apply_nexus(mut wf.records, mut ids, kind, event_id, bytes_field(event, kind.to_u32() + 5)?)?
             }
-            _ => apply_event(mut wf.records, mut ids, kind, event_id, event)?
+            _ => apply_event(mut wf.records, mut ids, mut local, kind, event_id, event)?
         }
         if wf.records.len() > before && !owner.is_empty() {
             wf.records[before].owner = std.mem.take(mut owner)
         }
     }
+    if !local.timers.is_empty() { fail grpc.Status.data_loss("missing local retry timer") }
     if !owner.is_empty() { fail mismatch(wf.records.len()) }
     if task.id != 0 { wf.tasks.push(task) }
     wf

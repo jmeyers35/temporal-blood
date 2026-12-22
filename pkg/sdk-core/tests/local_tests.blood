@@ -124,3 +124,127 @@ test "a local batch keeps timer order and uses the shared activity sequence" {
     assert next.wait(a)? == "2"
     assert next.wait(b)? == "3"
 }
+
+priv fn local_marker_event(id: u64, command_bytes: [u8]) -> Vec<u8> fails { grpc.Status } {
+    let command_attrs = bytes_field(command_bytes, 10)?
+    let attrs = proto.Writer.new()
+    attrs.string(1, text_field(command_attrs, 1)?)
+    for entry in fields(command_attrs, 2)? { attrs.message(2, entry) }
+    let failure = bytes_field(command_attrs, 4)?
+    if !failure.is_empty() { attrs.message(5, failure) }
+    runtime_event(id, 25, 25, attrs.view_of())
+}
+
+priv fn local_retry_trace(threshold: u64, delay: u64) -> bool
+    needs { std.sys.Clock } fails { grpc.Status, Suspended, Failure } {
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+    let options = LocalActivityOptions {
+        timer_backoff_threshold_ms: threshold
+        retry_policy: RetryPolicy { maximum_attempts: 2, initial_interval: .Some(std.time.nanos(delay)) }
+    }
+    let wf = replay("Quote", "batch", events)?
+    let _ = wf.start_local_activity<str, u32>("price", "tea", options)?
+    let commands = std.mem.take(mut wf.commands)
+    let start = std.sys.Clock.now()
+    let wake = run_local_activities<u32>(wf, mut commands, { task =>
+        if task.attempt == 1 { return .Failed(ActivityFailure { message: "busy" }) }
+        .Complete(task.attempt)
+    })?
+    let elapsed = std.sys.Clock.now() - start
+    events.push(local_marker_event(5, commands[0])?)
+    if delay <= threshold * 1_000_000 {
+        if !wake || commands.len() != 1 || elapsed != delay { return false }
+    } else {
+        if wake || commands.len() != 2 || elapsed != 0 { return false }
+        let attrs = bytes_field(commands[1], 3)?
+        let duration_wire = bytes_field(attrs, 2)?
+        if number_field(duration_wire, 1)? * 1_000_000_000 + number_field(duration_wire, 2)? != delay { return false }
+        events.push(runtime_event(6, 17, 20, attrs))
+        let waiting = replay("Quote", "batch", events)?
+        let handle = waiting.start_local_activity<str, u32>("price", "tea", options)?
+        let pending = std.mem.take(mut waiting.commands)
+        if !pending.is_empty() || run_local_activities<u32>(waiting, mut pending, { _ => .Unregistered })? {
+            return false
+        }
+        waiting.cancel(handle)?
+        let id = text_field(attrs, 1)?
+        if waiting.commands.len() != 1 || text_field(bytes_field(waiting.commands[0], 7)?, 1)? != id { return false }
+        let fired = proto.Writer.new()
+        fired.string(1, id)
+        fired.uint64(2, 6)
+        events.push(runtime_event(7, 18, 21, fired.view_of()))
+        let resumed = replay("Quote", "batch", events)?
+        let _ = resumed.start_local_activity<str, u32>("price", "tea", options)?
+        let next = std.mem.take(mut resumed.commands)
+        if !run_local_activities<u32>(resumed, mut next, { task => .Complete(task.attempt) })? || next.len() != 1 {
+            return false
+        }
+        events.push(local_marker_event(8, next[0])?)
+    }
+    let done = replay("Quote", "batch", events)?
+    done.local_activity<str, u32>("price", "tea", options)? == 2 && done.commands.is_empty()
+}
+
+test "local retries cross the server timer boundary only above the configured delay" {
+    verify.property(name: "local.timer", seed: 0x1953, trials: 256) { mut t =>
+        let threshold = t.uint_span(1, 60_000)
+        let delay = threshold * 1_000_000 + t.uint_span(0, 2) - 1
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.set_step(std.time.millis(0))
+            local_retry_trace(threshold, delay) ?? false
+        }
+    }
+}
+
+test "repeated local retry timers preserve exponential backoff and the original schedule deadline" {
+    let options = LocalActivityOptions {
+        timer_backoff_threshold_ms: 0
+        schedule_to_close_ms: 5000
+        retry_policy: RetryPolicy { maximum_attempts: 4 }
+    }
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(0))
+        for seconds in 1..=2 {
+            let wf = replay("Quote", "batch", events)?
+            let _ = wf.start_local_activity<str, str>("price", "tea", options)?
+            let commands = std.mem.take(mut wf.commands)
+            assert !run_local_activities<str>(wf, mut commands, { task =>
+                if task.attempt.to_u64() != seconds { return .Unregistered }
+                .Failed(ActivityFailure { message: "busy" })
+            })?
+            assert commands.len() == 2
+            let timer = bytes_field(commands[1], 3)?
+            assert number_field(bytes_field(timer, 2)?, 1)? == seconds
+            let started = seconds * 3
+            events.push(local_marker_event(started - 1, commands[0])?)
+            events.push(runtime_event(started, 17, 20, timer))
+            let fired = proto.Writer.new()
+            fired.string(1, text_field(timer, 1)?)
+            fired.uint64(2, started)
+            events.push(runtime_event(started + 1, 18, 21, fired.view_of()))
+            std.sys.Clock.Test.advance(std.time.millis(if seconds == 1 { 1000 } else { 4000 }))
+        }
+        let expired = replay("Quote", "batch", events)?
+        let _ = expired.start_local_activity<str, str>("price", "tea", options)?
+        let next = std.mem.take(mut expired.commands)
+        assert run_local_activities<str>(expired, mut next, { _ => .Unregistered })?
+        assert next.len() == 1
+        assert text_field(bytes_field(bytes_field(next[0], 10)?, 4)?, 1)? == "schedule-to-close timeout"
+    }
+}
+
+test "independent update handlers and main workflow never share local retry timer IDs" {
+    let wf = Workflow { name: "counter", queue: "q", input: [] }
+    for id in ["a", "b", ""] {
+        wf.owner = id.clone()
+        wf.activity_sequence = 0
+        wf.cursor = 0
+        seek_operation(mut wf)
+        let _ = wf.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+    }
+    let a = wf.locals[0].task.seq
+    let b = wf.locals[1].task.seq
+    let main = wf.locals[2].task.seq
+    assert main == 1 && a != main && b != main && a != b
+}
