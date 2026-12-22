@@ -1,0 +1,23 @@
+namespace shop
+
+priv fn capture(port: u16, id: str) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Ok(c) = try temporal.Client.connect_local(port, "default", "capture") else { return 1 }
+    defer { c.close() }
+    let .Ok(history) = try c.history(temporal.Run.current(id)) else { return 1 }
+    std.sys.Stdio.write_out(std.json.encode(history)) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn replay_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 1 }
+    let .Ok(history) = try std.json.decode<Vec<Vec<u8>>>(text) else { return 1 }
+    let worker = temporal.register(Workflows {})
+    worker.replay(history) catch {
+        temporal.Failure { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
+    0
+}

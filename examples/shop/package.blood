@@ -1,0 +1,8 @@
+Package {
+    name: "shop"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    entry: "shop.main"
+    deps: [
+        Dep { name: "temporal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

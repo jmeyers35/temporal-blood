@@ -1,0 +1,54 @@
+namespace shop
+
+pub struct Quote {}
+
+pub fn Quote.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+    let price = LookupPrice.call(mut wf, item, 15)?
+    wf.sleep(1)?
+    "$item costs $price"
+}
+
+pub struct Counter {
+    value: i64 = 0
+    done: bool = false
+}
+
+pub fn Counter.init(initial: i64) -> Counter { Counter { value: initial } }
+
+pub fn Counter.run(counter: Counter, mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
+    wf.wait_until(counter.done || counter.value >= 100)?
+    counter.value
+}
+
+pub fn Counter.signal_add(mut counter: Counter, amount: i64) { counter.value += amount }
+pub fn Counter.signal_finish(mut counter: Counter, _reason: str) { counter.done = true }
+pub fn Counter.query_count(counter: Counter) -> i64 { counter.value }
+
+pub fn Counter.validate_set(_counter: Counter, amount: i64) fails { temporal.Failure } {
+    if amount < 0 { fail temporal.Failure { message: "the counter cannot be negative" } }
+}
+
+pub fn Counter.update_set(mut counter: Counter, amount: i64) -> i64 {
+    counter.value = amount
+    counter.value
+}
+
+pub struct Review {}
+
+pub fn Review.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+    wf.sleep(1)?
+    "approved $item"
+}
+
+pub struct Checkout {}
+
+pub fn Checkout.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+    let review = Review.start_child(mut wf, item, "${wf.id()}-review")?
+    let deadline = wf.timer(30)?
+    if wf.race(review, deadline)? is .First {
+        wf.cancel(deadline)?
+        return wf.wait(review)?
+    }
+    wf.cancel(review)?
+    "expired"
+}

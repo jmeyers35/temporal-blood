@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+port=${1:?expected Temporal test server port}
+mkdir -p bin
+scripts/temporal-gen --check -o examples/shop/registry.blood examples/shop/workflows.blood examples/shop/activities.blood
+blood build --dev shop.main -o bin/shop
+queue=shop-$(uuidgen)
+worker=
+stop() {
+    if [[ -n "$worker" ]]; then
+        kill "$worker" 2>/dev/null || true
+        wait "$worker" 2>/dev/null || true
+        worker=
+    fi
+}
+trap stop EXIT
+start() {
+    ITEM_PRICE=$1 bin/shop "$port" "$queue" &
+    worker=$!
+}
+workflow() {
+    temporal workflow "$@" --address "127.0.0.1:$port" --workflow-id "$queue-$kind" --command-timeout 12s -o json
+}
+begin() {
+    kind=$1
+    workflow start --type "$kind" --task-queue "$queue" --input "$2" --execution-timeout 60s >/dev/null
+}
+save() {
+    bin/shop capture "$port" "$queue-$kind" >"bin/$kind.history"
+}
+start 10
+begin Counter 5
+workflow query --type count | jq -e '.queryResult == [5]' >/dev/null
+workflow update execute --name set --input 11 | jq -e '.result == 11' >/dev/null
+if rejection=$(workflow update execute --name set --input=-1 2>&1); then exit 1; fi
+grep -Fq 'the counter cannot be negative' <<<"$rejection"
+stop
+start 10
+workflow query --type count | jq -e '.queryResult == [11]' >/dev/null
+workflow signal --name add --input 89 >/dev/null
+workflow result | jq -e '.status == "COMPLETED" and .result == 100' >/dev/null
+workflow query --type count | jq -e '.queryResult == [100]' >/dev/null
+save
+echo 'PASS  typed signal, query, validated update, restart and condition'
+begin Quote '"tea"'
+for i in {1..50}; do
+    if workflow show | jq -e 'any(.events[]; .eventType == "EVENT_TYPE_TIMER_STARTED")' >/dev/null; then break; fi
+    sleep .05
+done
+stop
+start 99
+workflow result | jq -e '.status == "COMPLETED" and .result == "tea costs 10"' >/dev/null
+workflow show | jq -e '[.events[].eventType | select(test("ACTIVITY_TASK_SCHEDULED|TIMER_FIRED"))] ==
+    ["EVENT_TYPE_ACTIVITY_TASK_SCHEDULED","EVENT_TYPE_TIMER_FIRED"]' >/dev/null
+save
+echo 'PASS  typed activity, restart with changed catalog, recorded price and timer'
+begin Checkout '"tea"'
+workflow result | jq -e '.status == "COMPLETED" and .result == "approved tea"' >/dev/null
+workflow show | jq -e '[.events[].eventType | select(test("CHILD_WORKFLOW_EXECUTION_COMPLETED|TIMER_CANCELED"))] ==
+    ["EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED","EVENT_TYPE_TIMER_CANCELED"]' >/dev/null
+save
+stop
+for kind in Counter Quote Checkout; do bin/shop replay "bin/$kind.history"; done
+echo 'PASS  child race, cancellation and offline replay of all three recorded runs'

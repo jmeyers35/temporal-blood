@@ -1,0 +1,102 @@
+namespace temporal
+
+/// The generated registry implements this pair of pure operations once per package.
+pub trait Registry {
+    fn execute(r: Self, mut ctx: Context) -> std.json.Value from {} fails { WorkflowError, Failure }
+    fn dispatch(r: Self, wf: Workflow, request: WorkflowMessage) -> Answer from {} fails { WorkflowError, Failure }
+}
+
+pub fn Context.history(ctx: Context) -> view Workflow { ctx.workflow }
+
+pub fn Workflow.argument<T: std.Json>(wf: Workflow) -> T fails { WorkflowError } {
+    wf.input<T>() catch {
+        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+    }
+}
+
+pub fn WorkflowMessage.argument<T: std.Json>(m: WorkflowMessage) -> T fails { WorkflowError } {
+    m.input<T>() catch {
+        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+    }
+}
+
+pub fn Activity.argument<T: std.Json>(task: Activity) -> T fails { Failure } {
+    task.input<T>() catch { grpc.Status { message, .. } => fail Failure { message } }
+}
+
+pub fn output<T: std.Json>(value: T) -> std.json.Value fails { Failure } {
+    std.json.Value.parse(std.json.encode(value)) catch {
+        std.json.Bad { .. } => fail Failure { message: "invalid workflow output" }
+    }
+}
+
+pub struct Registered<R> {
+    pub registry: R
+}
+
+pub fn register<R: Registry>(move registry: R) -> Registered<R> { Registered { registry } }
+
+impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
+    fn run(h: Registered<R>, mut wf: Workflow) -> std.json.Value fails { grpc.Status, Suspended, Failure } {
+        let empty = Workflow { name: "", queue: "", input: [] }
+        let ctx = Context { workflow: std.mem.replace(mut wf, empty) }
+        defer { wf = move ctx.workflow }
+        h.registry.execute(mut ctx) catch {
+            WorkflowError { cause } => match cause {
+                .Application(error) => fail error
+                .Waiting(pause) => fail pause
+                .Status(status) => fail status
+            }
+            _ => ?
+        }
+    }
+}
+
+impl<R: Registry> MessageHandler for Registered<R> {
+    fn handle(h: Registered<R>, wf: Workflow, m: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
+        h.registry.dispatch(wf, m) catch {
+            WorkflowError { cause } => match cause {
+                .Application(error) => fail error
+                .Waiting(_) => fail grpc.Status.invalid_argument("message handler cannot block")
+                .Status(status) => fail status
+            }
+            _ => ?
+        }
+    }
+}
+
+pub fn Registered.replay<R: Registry>(h: Registered<R>, history: Vec<Vec<u8>>) fails { Failure } {
+    replay_history<std.json.Value, Registered<R>>(history, h) catch {
+        grpc.Status { message, .. } => fail Failure { message }
+    }
+}
+
+pub fn Registered.work_once<R: Registry>(h: Registered<R>, mut client: Client, queue: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    client.work_with_messages<std.json.Value, Registered<R>, Registered<R>>(queue, h, h) catch {
+        grpc.Status { message, .. } => fail Failure { message }
+    }
+}
+
+pub fn Registered.run<R: Registry + std.Shareable>(h: Registered<R>, options: WorkerOptions,
+    stop: std.tasks.CancelSource, activity: (mut Client, Activity) -> ActivityOutcome<std.json.Value>,
+    observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { Failure } {
+    options.run_with_messages<std.json.Value, Registered<R>, Registered<R>, std.json.Value>(
+        stop, h, h, activity, observe) catch {
+        grpc.Status { message, .. } => fail Failure { message }
+    }
+}
+
+pub fn WorkerOptions.local(port: u16, queue: str) -> WorkerOptions {
+    WorkerOptions {
+        connection: ConnectionOptions {
+            host: "127.0.0.1"
+            port
+            security: .Cleartext
+            allow_private_ips: true
+        }
+        task_queue: queue.clone()
+    }
+}
