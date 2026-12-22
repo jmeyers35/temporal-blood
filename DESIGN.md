@@ -24,9 +24,9 @@ Blood requires explicit service and failure rows. The chosen API retains `?` and
 
 ## Compiled alternatives
 
-Run `scripts/verify-prototypes`. It builds both experimental designs in disposable copies of the same SDK and runs native tests. Run `scripts/verify-shop PORT` for the generated design against a development server. The experiments cover the same behaviors with different fixture values. The first two use synthetic histories. The third also runs against real server histories.
+The [historical comparison](https://github.com/jmeyers35/temporal-blood/tree/17531af54857fd368d3db1b179b9b0e515ec85b6) ran both prototypes in disposable copies of the SDK. Run `scripts/verify-shop PORT` for the generated design against a development server. The experiments cover the same behaviors with different fixture values. The first two use synthetic histories. The third also runs against real server histories.
 
-| Scenario | [Library functions and traits](experiments/typed/typed_tests.blood) | [Native derives](experiments/derive/author_tests.blood) | [Generated methods](examples/shop/workflows.blood) |
+| Scenario | [Library functions and traits](https://github.com/jmeyers35/temporal-blood/blob/17531af54857fd368d3db1b179b9b0e515ec85b6/experiments/typed/typed_tests.blood) | [Native derives](https://github.com/jmeyers35/temporal-blood/blob/17531af54857fd368d3db1b179b9b0e515ec85b6/experiments/derive/author_tests.blood) | [Generated methods](examples/shop/workflows.blood) |
 | --- | --- | --- | --- |
 | Activity and sleep | A constant `Action<str, i64>` infers the call result. The run method still lists three failure types. | `@derive(RunWorkflow)` decodes input, but the body still uses low-level activity types and errors. | `LookupPrice.call(mut wf, item, 15)?` and `wf.sleep(1)?`. The activity declaration supplies the input and output types. |
 | Signals, query, update and wait | A generic builder registers closures with strings. Each handler can infer state. Some callbacks need explicit `move` binders. | Handler annotations work. The method list still has to name generated functions explicitly and update validation is inline. | Methods declare the role, mutability and validation separately. `Counter.wait_until` supplies a typed snapshot and predicates need no type arguments. |
