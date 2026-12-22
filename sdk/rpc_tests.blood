@@ -21,3 +21,105 @@ test "per-call metadata replaces every matching value and retains unrelated entr
     assert (try rpc_headers(base, headers, false)) is .Err(e) && e.code is .InvalidArgument
     assert rpc_headers(base, headers, true)?.get("authorization") == .Some("token")
 }
+
+test "wire metadata obeys per-key override precedence for binary and ASCII values" {
+    verify.property(name: "rpc.metadata", seed: 0xa0b1, trials: 256) { mut t =>
+        let inherited = t.bytes(80)
+        let override = t.bytes(80)
+        let replace_text = t.draw<bool>()
+        let replace_bytes = t.draw<bool>()
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        try {
+            let base = grpc.Metadata.new()
+            base.append("x-client", "$a")?
+            base.append_bytes("x-extra-bin", inherited)?
+            let scoped = grpc.Metadata.new()
+            scoped.append("x-tag", "scoped")?
+            if replace_text { scoped.append("x-client", "$b")? }
+            if replace_bytes { scoped.append_bytes("x-extra-bin", override)? }
+            let metadata = rpc_headers(base, scoped, false)?
+            let call = grpc.CallOptions.default().with_metadata(move metadata)
+            let wire = grpc.request_headers("/test.Service/Call", "http", "localhost", move call, 0)?
+            let sent = grpc.Metadata.from_wire(wire)?
+            let want_text = if replace_text { "$b" } else { "$a" }
+            let want_bytes = if replace_bytes { override.clone() } else { inherited.clone() }
+            sent.get_all("x-client") == [want_text] &&
+                sent.get_all_bin("x-extra-bin") == [want_bytes] &&
+                sent.get("x-tag") == .Some("scoped") && base.get("x-tag").is_none()
+        } catch { grpc.Status { .. } => false }
+    }
+}
+
+test "inline task must target the returned execution and carry a token" {
+    let run = Run { workflow_id: "receipt", run_id: "first" }
+    let task = proto.Writer.new()
+    task.message(2, execution_data(run)?)
+    task.message(3, named("Receipt"))
+    assert (try eager_token(task.view_of(), run, "Receipt")) is .Err(e) && e.code is .DataLoss
+    task.bytes(1, b"accepted")
+    assert eager_token(task.view_of(), run, "Receipt")? == std.bytes.of_str("accepted")
+    assert (try eager_token(task.view_of(), run, "Other")) is .Err(e) && e.code is .DataLoss
+    run.run_id = "second"
+    assert (try eager_token(task.view_of(), run, "Receipt")) is .Err(e) && e.code is .DataLoss
+}
+
+test "start links and callback links stay in distinct fields and signal-start rejects callbacks" {
+    let start = Start { workflow_id: "target", workflow_type: "Receipt", task_queue: "q", request_id: "r" }
+    let options = StartOptions {}
+    let run = Run { workflow_id: "source", run_id: "run" }
+    options.links.push(.WorkflowEvent {
+        ns: "default"
+        run
+        reference: .Some(.Request { request_id: "source-request", event_type: 1 })
+    })
+    let signal = start_request("ns", "id", start, payloads("tea"), options, true)?.finish()
+    let event = bytes_field(bytes_field(signal, 24)?, 1)?
+    assert text_field(bytes_field(event, 101)?, 1)? == "source-request"
+    let cb = CompletionCallback { url: "https://example.invalid/complete", links: [.BatchJob("batch")] }
+    cb.headers.insert("nexus-operation-token", "opaque")
+    options.completion_callbacks.push(move cb)
+    let normal = start_request("ns", "id", start, payloads("tea"), options, false)?.finish()
+    assert fields(normal, 24)? == fields(signal, 24)?
+    let callback = bytes_field(normal, 21)?
+    let nexus = bytes_field(callback, 2)?
+    assert text_field(nexus, 1)? == "https://example.invalid/complete"
+    assert nexus_headers(nexus, 2)?.lookup("nexus-operation-token") == .Some("opaque")
+    assert text_field(bytes_field(bytes_field(callback, 100)?, 2)?, 1)? == "batch"
+    assert (try start_request("ns", "id", start, payloads("tea"), options, true)) is .Err(e) &&
+        e.code is .InvalidArgument
+}
+
+test "retrying an RPC stops at the first success, permanent error, count or elapsed limit" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(0))
+        let policy = RpcRetryOptions { initial_interval_ms: 10, multiplier: 2.0, max_interval_ms: 25, max_retries: 3 }
+        let times: Vec<u64> = []
+        let success = retry_rpc<bool>(policy) {
+            times.push(std.sys.Clock.Test.reading() / 1_000_000)
+            if times.len() < 4 { return .Err(grpc.Status.unavailable("busy")) }
+            .Ok(true)
+        }?
+        assert success
+        assert times == [0u64, 10, 30, 55]
+        let attempts: u64 = 0
+        let invalid = try retry_rpc<bool>(policy) {
+            attempts += 1
+            .Err(grpc.Status.invalid_argument("permanent"))
+        }
+        assert invalid is .Err(e) && e.code is .InvalidArgument && attempts == 1
+        attempts = 0
+        let exhausted = try retry_rpc<bool>(policy) {
+            attempts += 1
+            .Err(grpc.Status.unavailable("busy"))
+        }
+        assert exhausted is .Err(e) && e.code is .Unavailable && attempts == 4
+        attempts = 0
+        policy.max_elapsed_ms = 30
+        let elapsed = try retry_rpc<bool>(policy) {
+            attempts += 1
+            .Err(grpc.Status.unavailable("busy"))
+        }
+        assert elapsed is .Err(e) && e.code is .Unavailable && attempts == 2
+    }
+}

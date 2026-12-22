@@ -138,3 +138,19 @@ test "CPU quotas, memory pressure and idle samples move both limits without losi
     assert slot_enabled(instance, .Workflow, 7) && !slot_enabled(instance, .Workflow, 8)
     assert slot_enabled(instance, .Activity, 5) && !slot_enabled(instance, .Activity, 6)
 }
+
+test "worker counters isolate task kinds and count evictions by size" {
+    verify.property(name: "worker.metrics", seed: 874, trials: 128) { mut t =>
+        let metrics = WorkerMetrics.new()
+        let n = t.draw<u8>().to_u64()
+        metrics.observe(.Received(.Workflow))
+        metrics.observe(.Finished(.Activity))
+        metrics.observe(.HistoryEvicted(n))
+        metrics.observe(.HistoryEvicted(1))
+        let text = metrics.prometheus()
+        text.contains("temporal_history_evictions_total ${n + 1}\n") &&
+            text.contains("temporal_workflow_task_received_total 1\n") &&
+            text.contains("temporal_activity_task_received_total 0\n") &&
+            text.contains("temporal_activity_task_finished_total 1\n")
+    }
+}

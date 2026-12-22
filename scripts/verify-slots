@@ -51,5 +51,9 @@ wait "$worker"
 trap - EXIT
 cat "$log"
 grep -qx shutdown "$log"
+grep -Eq '^traces [1-9][0-9]* [1-9][0-9]*$' "$log"
+grep -Eq '^temporal_history_hits_total [1-9][0-9]*$' "$log"
+grep -Eq '^temporal_history_misses_total [1-9][0-9]*$' "$log"
+grep -qx 'temporal_workflow_task_errors_total 0' "$log"
 if grep -q 'shutdown RPC failed' "$log"; then exit 1; fi
 echo 'PASS  generated workflows, sticky hits, eviction, history recovery, slot limits and shutdown'

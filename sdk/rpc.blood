@@ -1,6 +1,7 @@
 namespace temporal
 
 /// Enable retries only for operations safe to repeat. Each attempt reuses the request bytes.
+@derive(Copy)
 pub struct RpcRetryOptions {
     pub initial_interval_ms: u64 = 100
     pub multiplier: f64 = 1.7
@@ -39,12 +40,13 @@ priv fn rpc_headers(base: grpc.Metadata, overrides: grpc.Metadata, secure: bool)
 
 /// Apply options to the RPCs made inside body. Restore the previous scope on all exits.
 pub fn Client.with_rpc<T>(mut c: Client, options: RpcOptions, body: (mut Client) -> T from {} fails E)
-    -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, E } {
+    -> T fails { grpc.Status, E } {
     if options.timeout_ms is .Some(ms) && (ms == 0 || ms > std.u64.MAX / 1_000_000) {
         fail grpc.Status.invalid_argument("expected a positive RPC timeout in milliseconds")
     }
     if options.retry_options is .Some(r) && (r.initial_interval_ms == 0 || r.max_interval_ms < r.initial_interval_ms ||
-        r.max_elapsed_ms == 0 || r.max_interval_ms > std.i64.MAX.to_u64() / 1_000_000 || !(r.multiplier >= 1.0)) {
+        r.max_elapsed_ms == 0 || r.max_interval_ms > std.i64.MAX.to_u64() / 1_000_000 ||
+        !r.multiplier.is_finite() || r.multiplier < 1.0) {
         fail grpc.Status.invalid_argument("invalid RPC retry intervals")
     }
     let scoped = options.clone()
@@ -68,12 +70,19 @@ priv fn rpc_call(mut c: Client, path: str, request: [u8]) -> Vec<u8>
     let .Some(policy) = c.rpc.retry_options else {
         return transport_unary(mut c, path, request, move options)?.payload
     }
+    retry_rpc<grpc.UnaryReply>(policy) {
+        try transport_unary(mut c, path, request, options.clone())
+    }?.payload
+}
+
+priv fn retry_rpc<T>(policy: RpcRetryOptions, send: () -> Result<T, grpc.Status> from {})
+    -> T needs { std.sys.Clock } fails { grpc.Status } {
     let started = std.sys.Clock.now()
     let delay = policy.initial_interval_ms
     let retries: u32 = 0
     loop {
-        let error = match (try transport_unary(mut c, path, request, options.clone())) {
-            .Ok(reply) => return reply.payload
+        let error = match send() {
+            .Ok(reply) => return reply
             .Err(status) => status
         }
         let elapsed = (std.sys.Clock.now() - started) / 1_000_000

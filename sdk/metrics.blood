@@ -1,0 +1,58 @@
+namespace temporal
+
+/// A shareable observer. Keep a single instance per worker, outside workflow replay.
+pub struct WorkerMetrics {
+    priv workflow: TaskCounters = TaskCounters {}
+    priv activity: TaskCounters = TaskCounters {}
+    priv hits: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    priv misses: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    priv evicted: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+priv struct TaskCounters {
+    received: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    finished: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    errors: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    retries: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+pub fn WorkerMetrics.new() -> WorkerMetrics { WorkerMetrics {} }
+
+pub fn WorkerMetrics.observe(m: WorkerMetrics, event: WorkerEvent) {
+    let _ = match event {
+        .Received(.Workflow) => m.workflow.received.fetch_add(1, .Relaxed)
+        .Received(.Activity) => m.activity.received.fetch_add(1, .Relaxed)
+        .Finished(.Workflow) => m.workflow.finished.fetch_add(1, .Relaxed)
+        .Finished(.Activity) => m.activity.finished.fetch_add(1, .Relaxed)
+        .TaskError { kind: .Workflow, .. } => m.workflow.errors.fetch_add(1, .Relaxed)
+        .TaskError { kind: .Activity, .. } => m.activity.errors.fetch_add(1, .Relaxed)
+        .Retrying { kind: .Workflow, .. } => m.workflow.retries.fetch_add(1, .Relaxed)
+        .Retrying { kind: .Activity, .. } => m.activity.retries.fetch_add(1, .Relaxed)
+        .HistoryHit => m.hits.fetch_add(1, .Relaxed)
+        .HistoryMiss => m.misses.fetch_add(1, .Relaxed)
+        .HistoryEvicted(n) => m.evicted.fetch_add(n, .Relaxed)
+        _ => 0u64
+    }
+}
+
+priv fn write_counter(mut text: str, name: str, n: u64) {
+    text.push("# TYPE temporal_$name counter\ntemporal_$name $n\n")
+}
+
+priv fn write_tasks(mut text: str, name: str, c: TaskCounters) {
+    write_counter(mut text, "${name}_received_total", c.received.load(.Relaxed))
+    write_counter(mut text, "${name}_finished_total", c.finished.load(.Relaxed))
+    write_counter(mut text, "${name}_errors_total", c.errors.load(.Relaxed))
+    write_counter(mut text, "${name}_retries_total", c.retries.load(.Relaxed))
+}
+
+/// Prometheus text exposition for an application-owned endpoint.
+pub fn WorkerMetrics.prometheus(m: WorkerMetrics) -> str {
+    let text = ""
+    write_tasks(mut text, "workflow_task", m.workflow)
+    write_tasks(mut text, "activity_task", m.activity)
+    write_counter(mut text, "history_hits_total", m.hits.load(.Relaxed))
+    write_counter(mut text, "history_misses_total", m.misses.load(.Relaxed))
+    write_counter(mut text, "history_evictions_total", m.evicted.load(.Relaxed))
+    text
+}

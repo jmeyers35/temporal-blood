@@ -110,7 +110,7 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     local: (LocalActivity) -> LocalActivityOutcome<V>,
     observe: (WorkerEvent) -> ())
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     let c = Client.connect(w.connection)?
     c.deployment_options = w.deployment_options.clone()
@@ -143,6 +143,13 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
             continue
         }
         observe(.Received(kind))
+        let operation = match kind {
+            .Activity => "temporal.activity_task"
+            .Workflow => "temporal.workflow_task"
+        }
+        let span = std.Log.span_at(.Info, "temporal", .None, operation, [
+            .Str("temporal.namespace", c.ns), .Str("temporal.task_queue", w.task_queue), .Bool("temporal.sticky", sticky)
+        ])
         try {
             match kind {
                 .Workflow => pooled_workflow<T, H, M, V>(mut c, w, instance, histories, handler, messages, task, token, local, observe)?
@@ -155,9 +162,11 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
                 }
             }
             delay_ms = 100
+            span.end_with(.Ok, [])
             observe(.Finished(kind))
         } catch {
             grpc.Status { code, message, .. } => {
+                span.end_with(.Error, [])
                 observe(.TaskError { kind, error: grpc.Status.new(code, message) })
                 if code is .Unauthenticated || code is .PermissionDenied || code is .Unavailable {
                     fail grpc.Status.new(code, message)
@@ -177,7 +186,7 @@ priv fn worker_slot<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     local: (LocalActivity) -> LocalActivityOutcome<V>,
     observe: (WorkerEvent) -> ()) -> Option<grpc.Status>
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     scope {
         let parent = std.tasks.scope_token()
         let delay_ms: u64 = 100
@@ -214,7 +223,7 @@ priv fn run_pool<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     local: (LocalActivity) -> LocalActivityOutcome<V>,
     observe: (WorkerEvent) -> ())
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     let workflows = std.sync.Semaphore.new(if w.sticky.is_some() { w.workflows.pollers - 1 } else { w.workflows.pollers })
     let activities = std.sync.Semaphore.new(w.activities.pollers)
@@ -265,7 +274,9 @@ pub fn WorkerOptions.run_with_local_activities<T: std.Json, H: WorkflowHandler<T
     observe: (WorkerEvent) -> ())
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
-    w.run_tuned<T, H, M, U, V>(ResourceTuner {}, stop, handler, messages, activity, local, observe)?
+    provide { std.Log.Null } {
+        w.run_tuned<T, H, M, U, V>(ResourceTuner {}, stop, handler, messages, activity, local, observe)?
+    }
 }
 
 pub fn WorkerOptions.run_tuned<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
@@ -275,7 +286,7 @@ pub fn WorkerOptions.run_tuned<T: std.Json, H: WorkflowHandler<T> + std.Shareabl
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     local: (LocalActivity) -> LocalActivityOutcome<V>,
     observe: (WorkerEvent) -> ())
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     tuner.validate()?
     w.validate()?
