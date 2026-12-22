@@ -123,7 +123,14 @@ pub fn Client.terminate_activity(mut c: Client, handle: ActivityHandle, reason: 
 
 pub enum ActivityResult<T> {
     Completed(T)
-    Failed { message: str, failure: Vec<u8>, retry_state: u64 }
+    Failed {
+        message: str
+        error_type: str
+        non_retryable: bool
+        details: Vec<u8>
+        failure: Vec<u8>
+        retry_state: u64
+    }
     Canceled(Vec<u8>)
     Terminated
     TimedOut(Vec<u8>)
@@ -139,8 +146,12 @@ priv fn activity_result_value<T: std.Json>(data: [u8]) -> Option<ActivityResult<
     if !fields(failure, 7)?.is_empty() { return .Some(.Canceled(bytes_field(bytes_field(failure, 7)?, 1)?)) }
     if !fields(failure, 8)?.is_empty() { return .Some(.Terminated) }
     if !fields(failure, 6)?.is_empty() { return .Some(.TimedOut(bytes_field(bytes_field(failure, 6)?, 2)?)) }
+    let app = bytes_field(failure, 5)?
     .Some(.Failed {
         message: text_field(failure, 1)?
+        error_type: text_field(app, 1)?
+        non_retryable: number_field(app, 2)? != 0
+        details: bytes_field(app, 3)?
         failure: failure.clone()
         retry_state: number_field(data, 3)?
     })
@@ -218,9 +229,19 @@ pub struct ActivityDescribeOptions {
     pub include_last_failure: bool = false
 }
 
+@derive(Copy)
+pub enum ActivityRunState {
+    Scheduled
+    Started
+    CancelRequested
+    Paused
+    PauseRequested
+    Unknown(u64)
+}
+
 pub struct ActivityDescription {
     pub info: ActivityExecutionInfo
-    pub run_state: u64
+    pub run_state: ActivityRunState
     pub schedule_to_close_ms: u64
     pub schedule_to_start_ms: u64
     pub start_to_close_ms: u64
@@ -245,6 +266,30 @@ pub struct ActivityDescription {
     pub raw_info: Vec<u8>
 }
 
+pub fn ActivityDescription.input<T: std.Json>(desc: ActivityDescription) -> Option<T> fails { grpc.Status } {
+    if desc.input_payloads.is_empty() { return .None }
+    .Some(decode_payloads<T>(desc.input_payloads)?)
+}
+
+pub fn ActivityDescription.heartbeat_details<T: std.Json>(desc: ActivityDescription) -> Option<T> fails { grpc.Status } {
+    if desc.heartbeat_payloads.is_empty() { return .None }
+    .Some(decode_payloads<T>(desc.heartbeat_payloads)?)
+}
+
+priv fn activity_metadata_text(desc: ActivityDescription, field: u32) -> Option<str> fails { grpc.Status } {
+    let data = bytes_field(bytes_field(desc.raw_info, 31)?, field)?
+    if data.is_empty() { return .None }
+    .Some(decode_payload<str>(data)?)
+}
+
+pub fn ActivityDescription.static_summary(desc: ActivityDescription) -> Option<str> fails { grpc.Status } {
+    activity_metadata_text(desc, 1)?
+}
+
+pub fn ActivityDescription.static_details(desc: ActivityDescription) -> Option<str> fails { grpc.Status } {
+    activity_metadata_text(desc, 2)?
+}
+
 pub fn ActivityDescription.outcome<T: std.Json>(desc: ActivityDescription) -> Option<ActivityResult<T>>
     fails { grpc.Status } {
     activity_result_value<T>(desc.raw_outcome)?
@@ -262,7 +307,14 @@ pub fn Client.describe_activity(mut c: Client, handle: ActivityHandle, options: 
     if data.is_empty() { fail grpc.Status.data_loss("missing activity info") }
     ActivityDescription {
         info: activity_info(data, false)?
-        run_state: number_field(data, 5)?
+        run_state: match number_field(data, 5)? {
+            1 => .Scheduled
+            2 => .Started
+            3 => .CancelRequested
+            4 => .Paused
+            5 => .PauseRequested
+            n => .Unknown(n)
+        }
         schedule_to_close_ms: activity_ms(data, 7)?
         schedule_to_start_ms: activity_ms(data, 8)?
         start_to_close_ms: activity_ms(data, 9)?

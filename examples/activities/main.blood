@@ -117,8 +117,8 @@ priv fn standalone_demo(port: u16, queue: str)
         include_input: true
         include_heartbeat_details: true
     })?
-    if !(view.info.status is .Running) || temporal.decode_payloads<str>(view.input_payloads)? != "apple" ||
-        temporal.decode_payloads<str>(view.heartbeat_payloads)? != "loading" {
+    if !(view.info.status is .Running) || view.input<str>()? != .Some("apple") ||
+        view.heartbeat_details<str>()? != .Some("loading") || view.static_summary()? != .Some("Fetch a catalog entry") {
         fail grpc.Status.data_loss("unexpected standalone activity description")
     }
     c.execute_intercepted_activity<str, Catalog>(move work, Catalog {}) { mut _conn, task =>
@@ -145,8 +145,13 @@ priv fn standalone_demo(port: u16, queue: str)
         non_retryable: true
         details: temporal.payloads("sku-1")
     })?
-    let .Failed { message, .. } = c.activity_result<str>(failed)? else { fail grpc.Status.data_loss("no failure") }
-    if message != "missing SKU" { fail grpc.Status.data_loss("wrong failure message") }
+    let .Failed { message, error_type, non_retryable, details: failure_details, .. } = c.activity_result<str>(failed)? else {
+        fail grpc.Status.data_loss("no failure")
+    }
+    if message != "missing SKU" || error_type != "InvalidItem" || !non_retryable ||
+        temporal.decode_payloads<str>(failure_details)? != "sku-1" {
+        fail grpc.Status.data_loss("wrong failure details")
+    }
 
     let terminated = start(mut c, "terminated-$queue", queue)?
     c.terminate_activity(terminated, "discontinued", "request-end-$queue")?
