@@ -1,0 +1,9 @@
+Package {
+    name: "pooldemo"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    entry: "pooldemo.main"
+    deps: [
+        Dep { name: "temporal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,61 @@
+namespace temporal
+
+test "worker validates independent poll and execution limits" {
+    let w = WorkerOptions { connection: ConnectionOptions { host: "localhost" }, task_queue: "orders" }
+    w.validate()?
+    w.workflows = WorkerLimits { slots: 0, pollers: 0 }
+    w.validate()?
+    w.activities = WorkerLimits { slots: 2, pollers: 3 }
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    w.activities = WorkerLimits { slots: 2, pollers: 0 }
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    w.activities = WorkerLimits { slots: 0, pollers: 0 }
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    w.workflows = WorkerLimits { slots: 2, pollers: 1 }
+    w.validate()?
+}
+
+test "worker rejects invalid dispatch and connection options before starting" {
+    let w = WorkerOptions {
+        connection: ConnectionOptions { host: "localhost" }
+        task_queue: "orders"
+        max_task_queue_activities_per_second: .Some(0.5)
+    }
+    w.validate()?
+    w.max_task_queue_activities_per_second = .Some(0.0)
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    w.max_task_queue_activities_per_second = .None
+    w.connection.security = .Cleartext
+    w.connection.api_key = .Some("secret")
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    w.connection.api_key = .None
+    w.poll_timeout_ms = 0
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+}
+
+@derive(Copy)
+priv struct PoolWorkflow {}
+
+impl WorkflowHandler<str> for PoolWorkflow {
+    fn run(_h: PoolWorkflow, mut wf: Workflow) -> str fails { grpc.Status, Suspended, Failure } {
+        wf.input<str>()?
+    }
+}
+
+test "shutdown before run is idempotent and performs no polls" {
+    let w = WorkerOptions { connection: ConnectionOptions { host: "localhost" }, task_queue: "orders" }
+    let stop = std.tasks.CancelSource.new()
+    defer { stop.close() }
+    stop.cancel()
+    stop.cancel()
+    let events = std.sync.Channel.new<WorkerEvent>(3)
+    defer { events.release() }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        w.run<str, PoolWorkflow, str>(stop, PoolWorkflow {}, { mut _c, _task => .Async }) { event =>
+            let _ = events.try_send(event.clone())
+        }?
+    }
+    assert events.try_recv() is .Ok(.Started)
+    assert events.try_recv() is .Ok(.Stopped)
+    assert events.try_recv() is .Err(.Empty)
+}

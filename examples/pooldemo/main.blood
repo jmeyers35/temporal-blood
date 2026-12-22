@@ -1,0 +1,81 @@
+namespace pooldemo
+
+@derive(Copy)
+pub struct Greeter {}
+
+impl temporal.WorkflowHandler<str> for Greeter {
+    fn run(_h: Greeter, mut wf: temporal.Workflow) -> str
+        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let input = wf.input<str>()?
+        wf.activity<str, str>("Greet", input, 20)?
+    }
+}
+
+priv fn greet(mut _c: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<str>
+    needs { std.sys.Clock } {
+    let .Ok(name) = try task.input<str>() else {
+        return .Failed(temporal.ActivityFailure { message: "expected a name", non_retryable: true })
+    }
+    std.sys.Clock.sleep(std.time.seconds(2))
+    .Complete("Hello, $name")
+}
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    let port = std.num.parse_u64(args[0]) ?? 0
+    if port == 0 || port > 65535 { return 2 }
+    let options = temporal.WorkerOptions {
+        connection: temporal.ConnectionOptions {
+            host: "127.0.0.1"
+            port: port.to_u16()
+            security: .Cleartext
+            allow_private_ips: true
+        }
+        task_queue: args[1].clone()
+        workflows: temporal.WorkerLimits { slots: 2, pollers: 1 }
+        activities: temporal.WorkerLimits { slots: 2, pollers: 1 }
+        poll_timeout_ms: 3000
+    }
+    let watcher = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { .. } => return 1
+    }
+    defer {
+        watcher.close() catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("failed to restore signal handlers")
+        }
+    }
+    let stop = std.tasks.CancelSource.new()
+    defer { stop.close() }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork {
+                defer { stop.cancel() }
+                try options.run<str, Greeter, str>(stop, Greeter {}, greet) { event =>
+                    match event {
+                        .Received(.Activity) => std.sys.Stdio.eprintln("activity received")
+                        .Finished(.Activity) => std.sys.Stdio.eprintln("activity finished")
+                        .Stopped => std.sys.Stdio.eprintln("drained")
+                        .Retrying { error, .. } | .TaskError { error, .. } => std.sys.Stdio.eprintln(error.message)
+                        _ => {}
+                    }
+                }
+            }
+            while !stop.is_cancelled() {
+                let signal = std.sys.Signals.wait(watcher, .Some(100_000_000)) catch {
+                    std.sys.IoError { .. } => .Some(.Term)
+                }
+                if signal.is_some() {
+                    std.sys.Stdio.eprintln("shutdown requested")
+                    stop.cancel()
+                }
+            }
+            if worker.join_ok() is .Err(error) {
+                std.sys.Stdio.eprintln(error.message)
+                return 1
+            }
+        }
+    }
+    0
+}

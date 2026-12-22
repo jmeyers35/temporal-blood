@@ -3,11 +3,19 @@ namespace temporal
 priv fn poll(mut c: Client, method: str, queue: str) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if queue.is_empty() { fail grpc.Status.invalid_argument("expected a task queue") }
+    let request = poll_request(c, queue)
+    call(mut c, method, request)?
+}
+
+priv fn poll_request(c: Client, queue: str) -> proto.Writer {
     let request = proto.Writer.new()
     request.string(1, c.ns)
-    request.message(2, named(queue))
+    let task_queue = proto.Writer.new()
+    task_queue.string(1, queue)
+    task_queue.uint32(2, 1)
+    request.message(2, task_queue.view_of())
     request.string(3, c.identity)
-    call(mut c, method, request)?
+    request
 }
 
 priv fn task_history(mut c: Client, task: [u8]) -> Vec<Vec<u8>>
@@ -40,6 +48,13 @@ pub fn Client.work_with_messages<T: std.Json, H: WorkflowHandler<T>, M: MessageH
     let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
     let token = bytes_field(task, 1)?
     if token.is_empty() { return false }
+    respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token)?
+    true
+}
+
+priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
+    mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let name = text_field(bytes_field(task, 3)?, 1)?
     let events = task_history(mut c, task)?
     let reply = proto.Writer.new()
@@ -49,7 +64,7 @@ pub fn Client.work_with_messages<T: std.Json, H: WorkflowHandler<T>, M: MessageH
         let query = bytes_field(task, 10)?
         if !query.is_empty() {
             legacy_query(mut c, token, messages, wf, query)?
-            return true
+            return
         }
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
@@ -70,7 +85,6 @@ pub fn Client.work_with_messages<T: std.Json, H: WorkflowHandler<T>, M: MessageH
     reply.string(3, c.identity)
     reply.string(9, c.ns)
     let _ = call(mut c, "RespondWorkflowTaskCompleted", reply)?
-    true
 }
 
 pub struct Activity {

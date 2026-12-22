@@ -1,0 +1,218 @@
+namespace temporal
+
+@derive(Copy, Eq)
+pub enum WorkerTask {
+    Workflow
+    Activity
+}
+
+@derive(Copy)
+pub struct WorkerLimits {
+    pub slots: u64
+    pub pollers: u64
+}
+
+pub struct WorkerOptions {
+    pub connection: ConnectionOptions
+    pub task_queue: str
+    pub workflows: WorkerLimits = WorkerLimits { slots: 2, pollers: 2 }
+    pub activities: WorkerLimits = WorkerLimits { slots: 4, pollers: 2 }
+    pub poll_timeout_ms: u64 = 60_000
+    pub max_task_queue_activities_per_second: Option<f64> = .None
+}
+
+pub enum WorkerEvent {
+    Started
+    Polling { kind: WorkerTask }
+    Empty { kind: WorkerTask }
+    Received { kind: WorkerTask }
+    Finished { kind: WorkerTask }
+    TaskError { kind: WorkerTask, error: grpc.Status }
+    Retrying { kind: WorkerTask, error: grpc.Status, delay_ms: u64 }
+    Stopped
+}
+
+priv fn WorkerLimits.validate(l: WorkerLimits) fails { grpc.Status } {
+    if l.pollers > l.slots || (l.slots > 0 && l.pollers == 0) {
+        fail grpc.Status.invalid_argument("each enabled task type needs 1 to slots pollers")
+    }
+}
+
+pub fn WorkerOptions.validate(w: WorkerOptions) fails { grpc.Status } {
+    if w.task_queue.is_empty() || w.poll_timeout_ms == 0 {
+        fail grpc.Status.invalid_argument("expected a task queue and a positive poll timeout")
+    }
+    w.workflows.validate()?
+    w.activities.validate()?
+    if w.workflows.slots > std.u64.MAX - w.activities.slots {
+        fail grpc.Status.invalid_argument("total worker slots overflow")
+    }
+    if w.workflows.slots == 0 && w.activities.slots == 0 {
+        fail grpc.Status.invalid_argument("enable at least one task type")
+    }
+    if w.max_task_queue_activities_per_second is .Some(rate) && (!rate.is_finite() || rate <= 0.0) {
+        fail grpc.Status.invalid_argument("expected a positive activity dispatch rate")
+    }
+    let _ = connection_headers(w.connection)?
+}
+
+priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = poll_request(c, w.task_queue)
+    if kind is .Activity && w.max_task_queue_activities_per_second is .Some(rate) {
+        let value = proto.Writer.new()
+        value.double(1, rate)
+        let metadata = proto.Writer.new()
+        metadata.message(1, value.view_of())
+        request.message(4, metadata.view_of())
+    }
+    let method = match kind {
+        .Workflow => "PollWorkflowTaskQueue"
+        .Activity => "PollActivityTaskQueue"
+    }
+    let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
+    let options = grpc.CallOptions.default().with_metadata(c.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
+    let response = c.channel.unary(path, request.view_of(), move options)?
+    response.payload
+}
+
+priv fn worker_backoff(stop: std.tasks.CancelSource, mut delay_ms: u64) needs { std.tasks.Tasks } {
+    let _ = stop.token().wait_timeout(delay_ms * 1_000_000)
+    delay_ms = std.num.min(delay_ms * 2, 10_000)
+}
+
+priv fn worker_session<U: std.Json>(w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
+    stop: std.tasks.CancelSource, parent: std.tasks.CancelToken, mut delay_ms: u64,
+    workflow: (mut Client, [u8], Vec<u8>) -> Result<(), grpc.Status>,
+    activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let c = Client.connect(w.connection)?
+    defer { c.close() }
+    while !stop.is_cancelled() && !parent.is_cancelled() {
+        if !permits.acquire_timeout(1, std.time.millis(100)) { continue }
+        if stop.is_cancelled() || parent.is_cancelled() {
+            permits.release(1)
+            return
+        }
+        observe(.Polling(kind))
+        let result = try poll_worker(mut c, w, kind)
+        permits.release(1)
+        let task = result?
+        let token = bytes_field(task, 1)?
+        if token.is_empty() {
+            delay_ms = 100
+            observe(.Empty(kind))
+            continue
+        }
+        observe(.Received(kind))
+        try {
+            match kind {
+                .Workflow => workflow(mut c, task, token)?
+                .Activity => {
+                    let .Some(a) = activity_task(task, c.ns, w.task_queue)? else {
+                        fail grpc.Status.data_loss("missing activity token")
+                    }
+                    let outcome = activity(mut c, a)
+                    c.finish_activity(move a, move outcome)?
+                }
+            }
+            delay_ms = 100
+            observe(.Finished(kind))
+        } catch {
+            grpc.Status { code, message, .. } => {
+                observe(.TaskError { kind, error: grpc.Status.new(code, message) })
+                if code is .Unauthenticated || code is .PermissionDenied || code is .Unavailable {
+                    fail grpc.Status.new(code, message)
+                }
+                worker_backoff(stop, mut delay_ms)
+            }
+        }
+    }
+}
+
+priv fn worker_slot<U: std.Json>(w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
+    stop: std.tasks.CancelSource,
+    workflow: (mut Client, [u8], Vec<u8>) -> Result<(), grpc.Status>,
+    activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    observe: (WorkerEvent) -> ()) -> Option<grpc.Status>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    scope {
+        let parent = std.tasks.scope_token()
+        let delay_ms: u64 = 100
+        while !stop.is_cancelled() && !parent.is_cancelled() {
+            try {
+                worker_session(w, kind, permits, stop, parent, mut delay_ms, workflow, activity, observe)?
+            } catch {
+                grpc.Status { code, message, .. } => {
+                    let error = grpc.Status.new(code, message)
+                    match code {
+                        .Unavailable | .DeadlineExceeded | .ResourceExhausted | .Aborted | .Internal | .Cancelled => {
+                            if stop.is_cancelled() { break }
+                            observe(.Retrying { kind, error, delay_ms })
+                            worker_backoff(stop, mut delay_ms)
+                        }
+                        _ => {
+                            stop.cancel()
+                            return .Some(error)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn run_pool<U: std.Json>(w: WorkerOptions, stop: std.tasks.CancelSource,
+    workflow: (mut Client, [u8], Vec<u8>) -> Result<(), grpc.Status>,
+    activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let workflows = std.sync.Semaphore.new(w.workflows.pollers)
+    let activities = std.sync.Semaphore.new(w.activities.pollers)
+    let error: Option<grpc.Status> = .None
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Option<grpc.Status>, std.tasks.NoError>>()
+        for i in 0..(w.workflows.slots + w.activities.slots) {
+            let slot = fork {
+                if i < w.workflows.slots {
+                    worker_slot(w, .Workflow, workflows, stop, workflow, activity, observe)
+                } else {
+                    worker_slot(w, .Activity, activities, stop, workflow, activity, observe)
+                }
+            }
+            tasks.push_linear(move slot)
+        }
+        tasks.drain_with { move task =>
+            let result = task.join_ok()
+            if result.is_some() && error.is_none() { error = result }
+        }
+    }
+    if error is .Some(status) { fail status }
+}
+
+pub fn WorkerOptions.run<T: std.Json, H: WorkflowHandler<T> + std.Shareable, U: std.Json>(
+    w: WorkerOptions, stop: std.tasks.CancelSource, handler: H,
+    activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    w.run_with_messages<T, H, NoMessages, U>(stop, handler, NoMessages {}, activity, observe)?
+}
+
+pub fn WorkerOptions.run_with_messages<T: std.Json, H: WorkflowHandler<T> + std.Shareable, M: MessageHandler + std.Shareable, U: std.Json>(
+    w: WorkerOptions, stop: std.tasks.CancelSource, handler: H, messages: M,
+    activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    w.validate()?
+    observe(.Started)
+    defer { observe(.Stopped) }
+    run_pool<U>(w, stop, { mut c, task, token =>
+        try respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token)
+    }, activity, observe)?
+}
