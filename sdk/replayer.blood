@@ -1,0 +1,38 @@
+namespace temporal
+
+/// Check an execution's recorded commands and terminal decision without opening a connection.
+pub fn replay_history<T: std.Json, H: WorkflowHandler<T>>(events: Vec<Vec<u8>>, handler: H)
+    fails { grpc.Status } {
+    if events.is_empty() { fail grpc.Status.invalid_argument("missing workflow history") }
+    let start = bytes_field(events[0], 6)?
+    let name = text_field(bytes_field(start, 1)?, 1)?
+    let queue = text_field(bytes_field(start, 5)?, 1)?
+    let wf = replay(name, queue, events)?
+    let last = events[events.len() - 1]
+    let kind = number_field(last, 3)?
+    if kind == 4 || kind == 27 {
+        fail grpc.Status.unimplemented("history closed outside workflow code")
+    }
+    let next = decide<T, H>(mut wf, handler)?
+    if kind != 2 && kind != 3 && kind != 21 && kind != 28 {
+        if !next.is_empty() { fail grpc.Status.failed_precondition("history ends before workflow decision") }
+        return
+    }
+    if next.len() != 1 { fail grpc.Status.failed_precondition("workflow command count changed") }
+    let decision = number_field(next[0], 1)?
+    let matches = match kind {
+        2 => decision == 4 && bytes_field(bytes_field(last, 7)?, 1)? == bytes_field(bytes_field(next[0], 4)?, 1)?
+        3 => decision == 5 && text_field(bytes_field(bytes_field(last, 8)?, 1)?, 1)? ==
+            text_field(bytes_field(bytes_field(next[0], 5)?, 1)?, 1)?
+        21 => decision == 7
+        28 => {
+            let a = bytes_field(last, 33)?
+            let b = bytes_field(next[0], 11)?
+            decision == 10 && bytes_field(a, 4)? == bytes_field(b, 3)? &&
+                text_field(bytes_field(a, 2)?, 1)? == text_field(bytes_field(b, 1)?, 1)? &&
+                text_field(bytes_field(a, 3)?, 1)? == text_field(bytes_field(b, 2)?, 1)?
+        }
+        _ => false
+    }
+    if !matches { fail grpc.Status.failed_precondition("workflow close decision changed") }
+}

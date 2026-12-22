@@ -1,0 +1,72 @@
+namespace audit
+
+@derive(Copy)
+pub struct Audit {
+    pub changed: bool = false
+}
+
+impl temporal.WorkflowHandler<str> for Audit {
+    fn run(h: Audit, mut wf: temporal.Workflow) -> str
+        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let before = wf.now()
+        let sample = wf.random_u64()
+        let tag = wf.info.header.get<str>("tenant")?
+        let revision = if wf.patched("audit-v2")? { "v2" } else { "v1" }
+        let changes = temporal.PayloadFields {}
+        changes.put("audit", "$tag-$revision-$sample")
+        wf.upsert_memo(changes)?
+        let search = temporal.PayloadFields {}
+        search.put_search("BloodAuditTenant", .Keyword(tag.clone()))
+        wf.upsert_search_attributes(search)?
+        wf.sleep(1)?
+        let now = wf.now()
+        if before.seconds >= now.seconds { fail temporal.Failure { message: "clock did not advance" } }
+        if h.changed { return "unexpected revision" }
+        wf.info.memo.get<str>("audit")?
+    }
+}
+
+priv fn audit_run(port: u16, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "blood-audit")?
+    defer { c.close() }
+    let options = temporal.StartOptions { execution_timeout_seconds: 45 }
+    options.header.put("tenant", "acme")
+    let run = c.start_with_options(temporal.Start {
+        workflow_id: queue.clone()
+        workflow_type: "Audit"
+        task_queue: queue.clone()
+        request_id: queue.clone()
+    }, true, options)?
+    for _ in 0..2 {
+        if !c.work_once<str, Audit>(queue, Audit {})? { fail grpc.Status.deadline_exceeded("missing task") }
+    }
+    let result = c.result<str>(run)?
+    let events = c.history(run)?
+    temporal.replay_history<str, Audit>(events, Audit {})?
+    temporal.replay_history<str, Audit>(events, Audit { changed: true }) catch {
+        grpc.Status { code, message, .. } => {
+            if code is .FailedPrecondition && message == "workflow close decision changed" {
+                std.sys.Stdio.write_out(result) catch { std.sys.IoError { .. } => fail grpc.Status.internal("write failed") }
+                return
+            }
+            fail grpc.Status.new(code, message)
+        }
+    }
+    fail grpc.Status.internal("replay accepted a changed result")
+}
+
+pub fn main() -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    let port = std.num.parse_u64(args[0]) ?? 0
+    if port == 0 || port > 65535 { return 2 }
+    audit_run(port.to_u16(), args[1]) catch {
+        grpc.Status { message, .. } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
+    0
+}
