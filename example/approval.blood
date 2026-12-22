@@ -1,0 +1,11 @@
+namespace example
+
+pub fn approval(mut wf: temporal.Workflow) -> str
+    fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    let change = wf.input<str>()?
+    let decision = wf.signal<str>("review")?
+    if decision != "yes" {
+        fail temporal.Failure { message: "reviewer rejected $change" }
+    }
+    "approved $change"
+}

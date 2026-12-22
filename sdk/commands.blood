@@ -1,0 +1,53 @@
+namespace temporal
+
+priv fn duration(seconds: u64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint64(1, seconds)
+    w.finish()
+}
+
+priv fn command(kind: u32, tag: proto.FieldNumber, attributes: proto.Writer) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.uint32(1, kind)
+    w.message(tag, attributes.view_of())
+    w.finish()
+}
+
+priv fn application_failure(message: str) -> Vec<u8> {
+    let info = proto.Writer.new()
+    info.string(1, "BloodError")
+    info.bool(2, true)
+    let failure = proto.Writer.new()
+    failure.string(1, message)
+    failure.message(5, info.view_of())
+    failure.finish()
+}
+
+priv fn complete<T: std.Json>(value: T) -> Vec<u8> {
+    let attrs = proto.Writer.new()
+    attrs.message(1, payloads(value))
+    command(4, 4, attrs)
+}
+
+priv fn failed(message: str) -> Vec<u8> {
+    let attrs = proto.Writer.new()
+    attrs.message(1, application_failure(message))
+    command(5, 5, attrs)
+}
+
+priv fn start_timer(id: str, seconds: u64) -> Vec<u8> {
+    let attrs = proto.Writer.new()
+    attrs.string(1, id)
+    attrs.message(2, duration(seconds))
+    command(3, 3, attrs)
+}
+
+priv fn schedule(id: str, name: str, queue: str, input: [u8], timeout: u64) -> Vec<u8> {
+    let attrs = proto.Writer.new()
+    attrs.string(1, id)
+    attrs.message(2, named(name))
+    attrs.message(4, named(queue))
+    attrs.message(6, input)
+    attrs.message(9, duration(timeout))
+    command(1, 2, attrs)
+}

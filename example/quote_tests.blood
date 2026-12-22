@@ -1,0 +1,11 @@
+namespace example
+
+test "an activity can use a private price without changing the process environment" {
+    provide { std.sys.Env.Test } {
+        assert (try lookup_price("tea")) is .Err(failure) && failure.message == "missing ITEM_PRICE"
+        std.sys.Env.Test.set("ITEM_PRICE", "10")
+        let offer = lookup_price("tea")?
+        assert offer.item == "tea"
+        assert offer.price == "10"
+    }
+}

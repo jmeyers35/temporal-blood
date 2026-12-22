@@ -1,0 +1,88 @@
+namespace temporal
+
+priv const JSON_ENCODING: str = "json/plain"
+
+/// Encode one JSON value as temporal.api.common.v1.Payloads.
+pub fn payloads<T: std.Json>(value: T) -> Vec<u8> {
+    let out = proto.Writer.new()
+    let payload = out.begin_message(1)
+    let metadata = out.begin_message(1)
+    out.string(1, "encoding")
+    out.bytes(2, JSON_ENCODING)
+    out.end_message(1, metadata)
+    out.bytes(2, std.json.encode(value))
+    out.end_message(1, payload)
+    out.finish()
+}
+
+priv fn is_json_encoding(entry: [u8]) -> bool fails { proto.Error, grpc.Status } {
+    let reader = proto.Reader.new(entry, proto.Options.standard())?
+    let key: Option<str> = .None
+    let value: Option<proto.Field> = .None
+    while reader.next(entry)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if key.is_some() { fail grpc.Status.invalid_argument("Duplicate metadata key field") }
+                key = .Some(reader.string(entry, field)?)
+            },
+            2 => {
+                if value.is_some() { fail grpc.Status.invalid_argument("Duplicate metadata value field") }
+                reader.expect_wire(field, .LengthDelimited)?
+                value = .Some(field)
+            },
+            _ => {},
+        }
+    }
+    if key != .Some("encoding") { return false }
+    let .Some(v) = value else { fail grpc.Status.invalid_argument("Missing encoding value") }
+    if !std.bytes.eq(v.payload(entry), JSON_ENCODING) {
+        fail grpc.Status.unimplemented("Expected json/plain payload encoding")
+    }
+    true
+}
+
+priv fn payload_data(payload: [u8]) -> [u8] fails { proto.Error, grpc.Status } {
+    let reader = proto.Reader.new(payload, proto.Options.standard())?
+    let encoded = false
+    let data: Option<proto.Field> = .None
+    while reader.next(payload)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if is_json_encoding(reader.bytes_view(payload, field)?)? {
+                    if encoded { fail grpc.Status.invalid_argument("Duplicate payload encoding") }
+                    encoded = true
+                }
+            },
+            2 => {
+                if data.is_some() { fail grpc.Status.invalid_argument("Duplicate payload data") }
+                data = .Some(field)
+            },
+            3 => fail grpc.Status.unimplemented("External payloads are unsupported"),
+            _ => {},
+        }
+    }
+    if !encoded { fail grpc.Status.invalid_argument("Missing payload encoding") }
+    let .Some(body) = data else { fail grpc.Status.invalid_argument("Missing payload data") }
+    reader.bytes_view(payload, body)?
+}
+
+/// Decode exactly one inline json/plain payload.
+pub fn decode_payloads<T: std.Json>(data: [u8]) -> T fails { grpc.Status } {
+    try {
+        let reader = proto.Reader.new(data, proto.Options.standard())?
+        let payload: Option<proto.Field> = .None
+        while reader.next(data)? is .Some(field) {
+            if field.number() == 1 {
+                if payload.is_some() { fail grpc.Status.invalid_argument("Expected one payload") }
+                payload = .Some(field)
+            }
+        }
+        let .Some(p) = payload else { fail grpc.Status.invalid_argument("Missing payload") }
+        let body = payload_data(reader.bytes_view(data, p)?)?
+        std.json.decode_bytes<T>(body)?
+    } catch {
+        proto.Error { at, .. } => fail grpc.Status.invalid_argument("Invalid payload protobuf at byte $at"),
+        std.json.Bad { .. } => fail grpc.Status.invalid_argument("Invalid JSON for requested payload type"),
+        _ => ?,
+    }
+}

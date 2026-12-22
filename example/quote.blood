@@ -1,0 +1,40 @@
+namespace example
+
+@derive(std.Json)
+pub struct Quote {
+    pub item: str
+    pub price: str
+}
+
+pub fn quote(mut wf: temporal.Workflow) -> str
+    fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    let item = wf.input<str>()?
+    let offer = wf.activity<str, Quote>("LookupPrice", item, 15)?
+    wf.sleep(1)?
+    "${offer.item} costs ${offer.price}"
+}
+
+pub fn lookup_price(item: str) -> Quote needs { std.sys.Env } fails { temporal.Failure } {
+    let .Some(price) = std.sys.Env.var("ITEM_PRICE") else {
+        fail temporal.Failure { message: "missing ITEM_PRICE" }
+    }
+    Quote { item: item.clone(), price }
+}
+
+pub fn lookup(mut c: temporal.Client, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { grpc.Status } {
+    let .Some(task) = c.poll_activity(queue)? else { return }
+    if task.name != "LookupPrice" {
+        c.fail_activity(move task, "unknown activity")?
+        return
+    }
+    let offer = try {
+        lookup_price(task.input<str>()?)?
+    } catch {
+        temporal.Failure { message } | grpc.Status { message, .. } => {
+            c.fail_activity(move task, message)?
+            return
+        }
+    }
+    c.complete_activity(move task, offer)?
+}

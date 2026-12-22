@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+cp -R sdk example workspace.blood package.lock "$scratch/"
+source_dir="$PWD/example"
+original="$source_dir/quote.blood"
+cd "$scratch"
+blood check
+
+reject() {
+    if blood check > diagnostics 2>&1 || ! grep -Fq "$1" diagnostics; then
+        cat diagnostics >&2
+        echo "expected compiler error $1" >&2
+        exit 1
+    fi
+    echo "PASS  $2 ($1)"
+}
+
+sed '/fn run(_worker/s/-> str/-> str needs { std.sys.Env }/' "$source_dir/main.blood" > example/main.blood
+reject 'cannot declare `needs`' 'worker implementation cannot add host effects'
+cp "$source_dir/main.blood" example/
+
+sed '/let item = wf/i\
+    let _ = std.sys.Env.var("ITEM_PRICE")
+' "$original" > example/quote.blood
+reject service_wiring 'workflow cannot read the environment directly'
+
+sed '/c.complete_activity/a\
+    c.fail_activity(move task, "duplicate")?
+' "$original" > example/quote.blood
+reject use_after_move 'activity completion consumes the task'
+
+if [[ -n ${1:-} ]]; then
+    sed 's/LookupPrice", item, 15/LookupPrice", item, 30/' "$original" > example/quote.blood
+    blood build --dev example.main -o "$1"
+fi

@@ -1,0 +1,69 @@
+namespace temporal
+
+pub struct Client {
+    priv ns: str
+    priv identity: str
+    priv channel: grpc.Channel
+}
+
+pub fn Client.connect_local(port: u16, ns: str, identity: str) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    if ns.is_empty() || identity.is_empty() || port == 0 {
+        fail grpc.Status.invalid_argument("expected a port, namespace and worker identity")
+    }
+    let cfg = grpc.ChannelConfig.cleartext("127.0.0.1", port)?
+    let channel = provide { http.LiteralLookup } {
+        grpc.Channel.open(cfg.with_private_ips().with_default_timeout_ms(75_000))?
+    }
+    Client { ns: ns.clone(), identity: identity.clone(), channel }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.channel.close()
+}
+
+priv fn call(mut c: Client, method: str, request: proto.Writer) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
+    let reply = c.channel.unary(path, request.view_of(), grpc.CallOptions.default())?
+    reply.payload
+}
+
+priv fn named(name: str) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.string(1, name)
+    w.finish()
+}
+
+priv fn fields(data: [u8], tag: u32) -> Vec<Vec<u8>> fails { grpc.Status } {
+    let values: Vec<Vec<u8>> = []
+    try {
+        let r = proto.Reader.new(data, proto.Options.standard())?
+        while r.next(data)? is .Some(f) {
+            if f.number() == tag { values.push(r.bytes(data, f)?) }
+        }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid protobuf field $tag") }
+    values
+}
+
+priv fn bytes_field(data: [u8], tag: u32) -> Vec<u8> fails { grpc.Status } {
+    let values = fields(data, tag)?
+    values.pop() ?? []
+}
+
+priv fn text_field(data: [u8], tag: u32) -> str fails { grpc.Status } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(bytes_field(data, tag)?)
+    bytes.into_str() catch { std.Malformed { .. } => fail grpc.Status.data_loss("invalid UTF-8 in field $tag") }
+}
+
+priv fn number_field(data: [u8], tag: u32) -> u64 fails { grpc.Status } {
+    let n: u64 = 0
+    try {
+        let r = proto.Reader.new(data, proto.Options.standard())?
+        while r.next(data)? is .Some(f) {
+            if f.number() == tag { n = r.uint64(data, f)? }
+        }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid integer field $tag") }
+    n
+}

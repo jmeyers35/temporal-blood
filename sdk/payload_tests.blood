@@ -1,0 +1,40 @@
+namespace temporal
+
+test "one JSON number matches the Temporal Payloads wire format" {
+    let wire = b"\x0a\x1b\x0a\x16\x0a\x08encoding\x12\x0ajson/plain\x12\x017"
+    let n: u64 = 7
+    assert std.bytes.eq(payloads(n), wire)
+    assert decode_payloads<u64>(wire)? == n
+}
+
+test "payload data can precede encoding and other metadata can be binary" {
+    let wire = b"\x0a\x23\x12\x017\x0a\x06\x0a\x01x\x12\x01\xff\x0a\x16\x12\x0ajson/plain\x0a\x08encoding"
+    assert decode_payloads<u64>(wire)? == 7
+    let name = "Zoë\n\"hello\""
+    assert decode_payloads<str>(payloads(name))? == name
+}
+
+test "reject missing, truncated, wrongly typed and malformed payloads" {
+    assert (try decode_payloads<u64>(b"")).is_err()
+    assert (try decode_payloads<u64>(b"\x0a\x02\x12")).is_err()
+    assert (try decode_payloads<u64>(b"\x08\x01")).is_err()
+    assert (try decode_payloads<u64>(b"\x0a\x03\x12\x017")).is_err()
+    assert (try decode_payloads<u64>(b"\x0a\x1b\x0a\x16\x0a\x08encoding\x12\x0ajson/plain\x12\x01!")).is_err()
+    assert (try decode_payloads<u64>(payloads("7"))).is_err()
+}
+
+test "reject multiple values, duplicate data and external payloads" {
+    assert (try decode_payloads<u64>(b"\x0a\x1b\x0a\x16\x0a\x08encoding\x12\x0ajson/plain\x12\x017\x0a\x00")).is_err()
+    assert (try decode_payloads<u64>(b"\x0a\x1e\x0a\x16\x0a\x08encoding\x12\x0ajson/plain\x12\x017\x12\x018")).is_err()
+    assert (try decode_payloads<u64>(b"\x0a\x1d\x0a\x16\x0a\x08encoding\x12\x0ajson/plain\x12\x017\x1a\x00")).is_err()
+}
+
+test "reject duplicate encodings and unsupported codecs" {
+    let duplicate = b"\x0a\x34\x0a\x16\x0a\x08encoding\x12\x0ajson/plain\x0a\x16\x0a\x08encoding\x12\x0ajson/plain\x12\x0242"
+    assert (try decode_payloads<u64>(duplicate)).is_err()
+    let other = b"\x0a\x1c\x0a\x16\x0a\x08encoding\x12\x0abinary/raw\x12\x0242"
+    assert try {
+        let _ = decode_payloads<u64>(other)?
+        false
+    } catch { grpc.Status { code, .. } => code is .Unimplemented }
+}

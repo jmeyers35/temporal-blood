@@ -1,0 +1,113 @@
+namespace temporal
+
+priv fn poll(mut c: Client, method: str, queue: str) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if queue.is_empty() { fail grpc.Status.invalid_argument("expected a task queue") }
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.message(2, named(queue))
+    request.string(3, c.identity)
+    call(mut c, method, request)?
+}
+
+priv fn task_history(mut c: Client, task: [u8]) -> Vec<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let events = fields(bytes_field(task, 8)?, 1)?
+    let token = bytes_field(task, 9)?
+    while !token.is_empty() {
+        let request = proto.Writer.new()
+        request.string(1, c.ns)
+        request.message(2, bytes_field(task, 2)?)
+        request.bytes(4, token)
+        let page = call(mut c, "GetWorkflowExecutionHistory", request)?
+        for event in fields(bytes_field(page, 1)?, 1)? {
+            events.push(event.clone())
+        }
+        token = bytes_field(page, 3)?
+    }
+    events
+}
+
+/// Poll and answer one workflow task. A long poll with no task returns false.
+pub fn Client.work_once<T: std.Json, H: WorkflowHandler<T>>(mut c: Client, queue: str, handler: H) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
+    let token = bytes_field(task, 1)?
+    if token.is_empty() { return false }
+    if !fields(task, 10)?.is_empty() || !fields(task, 14)?.is_empty() || !fields(task, 15)?.is_empty() {
+        fail grpc.Status.unimplemented("workflow queries and updates are unsupported")
+    }
+    let name = text_field(bytes_field(task, 3)?, 1)?
+    let events = task_history(mut c, task)?
+    let next = try {
+        let wf = replay(name, queue, events)?
+        decide<T, H>(mut wf, handler)?
+    } catch {
+        grpc.Status { code, message, .. } => {
+            let error = proto.Writer.new()
+            error.bytes(1, token)
+            error.uint32(2, if code is .FailedPrecondition { 24 } else { 14 })
+            error.message(3, application_failure(message))
+            error.string(4, c.identity)
+            error.string(6, c.ns)
+            let _ = call(mut c, "RespondWorkflowTaskFailed", error)?
+            fail grpc.Status.new(code, message)
+        }
+    }
+    let reply = proto.Writer.new()
+    reply.bytes(1, token)
+    if !next.is_empty() { reply.message(2, next) }
+    reply.string(3, c.identity)
+    reply.string(9, c.ns)
+    let _ = call(mut c, "RespondWorkflowTaskCompleted", reply)?
+    true
+}
+
+pub struct Activity {
+    pub name: str
+    pub id: str
+    pub attempt: u64
+    pub run: Run
+    priv token: Vec<u8>
+    priv input: Vec<u8>
+}
+
+pub fn Activity.input<T: std.Json>(task: Activity) -> T fails { grpc.Status } {
+    decode_payloads<T>(task.input)?
+}
+
+pub fn Client.poll_activity(mut c: Client, queue: str) -> Option<Activity>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let task = poll(mut c, "PollActivityTaskQueue", queue)?
+    let token = bytes_field(task, 1)?
+    if token.is_empty() { return .None }
+    let execution = bytes_field(task, 4)?
+    .Some(Activity {
+        name: text_field(bytes_field(task, 5)?, 1)?
+        id: text_field(task, 6)?
+        attempt: number_field(task, 13)?
+        run: Run { workflow_id: text_field(execution, 1)?, run_id: text_field(execution, 2)? }
+        token
+        input: bytes_field(task, 8)?
+    })
+}
+
+priv fn respond_activity(mut c: Client, task: Activity, method: str, data: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let reply = proto.Writer.new()
+    reply.bytes(1, task.token)
+    reply.message(2, data)
+    reply.string(3, c.identity)
+    reply.string(4, c.ns)
+    let _ = call(mut c, method, reply)?
+}
+
+pub fn Client.complete_activity<T: std.Json>(mut c: Client, move task: Activity, value: T)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    respond_activity(mut c, task, "RespondActivityTaskCompleted", payloads(value))?
+}
+
+pub fn Client.fail_activity(mut c: Client, move task: Activity, message: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    respond_activity(mut c, task, "RespondActivityTaskFailed", application_failure(message))?
+}

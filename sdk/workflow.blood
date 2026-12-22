@@ -1,0 +1,170 @@
+namespace temporal
+
+pub struct Suspended {
+    priv pending: Vec<u8>
+}
+
+pub struct Failure {
+    pub message: str
+}
+
+priv enum Outcome {
+    Pending
+    Returned { data: Vec<u8> }
+    Failed { message: str }
+}
+
+priv enum Step {
+    Timer { seconds: u64 }
+    Activity { name: str, input: Vec<u8>, timeout: u64 }
+}
+
+priv struct Record {
+    event_id: u64
+    step: Step
+    outcome: Outcome = .Pending
+}
+
+priv struct Signal {
+    name: str
+    input: Vec<u8>
+    consumed: bool = false
+}
+
+pub struct Workflow {
+    pub name: str
+    priv queue: str
+    priv input: Vec<u8>
+    priv records: Vec<Record> = []
+    priv cursor: u64 = 0
+    priv signals: Vec<Signal> = []
+    priv canceled: bool = false
+}
+
+pub fn Workflow.input<T: std.Json>(wf: Workflow) -> T fails { grpc.Status } {
+    decode_payloads<T>(wf.input)?
+}
+
+priv fn mismatch(index: u64) -> grpc.Status {
+    grpc.Status.failed_precondition("workflow no longer matches history at step $index")
+}
+
+pub fn Workflow.sleep(mut wf: Workflow, seconds: u64) fails { grpc.Status, Suspended } {
+    if seconds == 0 { fail grpc.Status.invalid_argument("timer duration must be positive") }
+    let index = wf.cursor
+    if index == wf.records.len() {
+        fail Suspended { pending: start_timer("timer-$index", seconds) }
+    }
+    let .Timer(saved) = wf.records[index].step else { fail mismatch(index) }
+    if saved != seconds { fail mismatch(index) }
+    wf.cursor += 1
+    if wf.records[index].outcome is .Pending { fail Suspended { pending: [] } }
+}
+
+pub fn Workflow.activity<I: std.Json, O: std.Json>(mut wf: Workflow, name: str, input: I, timeout_seconds: u64) -> O
+    fails { grpc.Status, Suspended, Failure } {
+    if name.is_empty() || timeout_seconds == 0 {
+        fail grpc.Status.invalid_argument("activity requires a name and a positive timeout")
+    }
+    let index = wf.cursor
+    let data = payloads(input)
+    if index == wf.records.len() {
+        fail Suspended { pending: schedule("activity-$index", name, wf.queue, data, timeout_seconds) }
+    }
+    let .Activity { name: saved, input: args, timeout } = wf.records[index].step else { fail mismatch(index) }
+    if saved != name || timeout != timeout_seconds || !std.bytes.eq(args, data) { fail mismatch(index) }
+    wf.cursor += 1
+    match wf.records[index].outcome {
+        .Pending => fail Suspended { pending: [] }
+        .Returned(result) => decode_payloads<O>(result)?
+        .Failed(message) => fail Failure { message: message.clone() }
+    }
+}
+
+pub fn Workflow.signal<T: std.Json>(mut wf: Workflow, name: str) -> T fails { grpc.Status, Suspended } {
+    for signal in mut wf.signals {
+        if !signal.consumed && signal.name == name {
+            signal.consumed = true
+            return decode_payloads<T>(signal.input)?
+        }
+    }
+    fail Suspended { pending: [] }
+}
+
+priv fn resolve(mut wf: Workflow, attrs: [u8], timer: bool, move outcome: Outcome) fails { grpc.Status } {
+    let id = number_field(attrs, 2)?
+    let n = wf.records.len()
+    if n == 0 || wf.records[n - 1].event_id != id || !(wf.records[n - 1].outcome is .Pending) {
+        fail grpc.Status.data_loss("unmatched completion for history event $id")
+    }
+    if (wf.records[n - 1].step is .Timer(_)) != timer { fail mismatch(n - 1) }
+    wf.records[n - 1].outcome = outcome
+}
+
+priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fails { grpc.Status } {
+    if events.is_empty() || number_field(events[0], 3)? != 1 {
+        fail grpc.Status.data_loss("expected full workflow history")
+    }
+    let input = bytes_field(bytes_field(events[0], 6)?, 6)?
+    let wf = Workflow { name, queue: queue.clone(), input }
+    for event in events {
+        let event_id = number_field(event, 1)?
+        let index = wf.records.len()
+        let kind = number_field(event, 3)?
+        match kind {
+            10 => {
+                let a = bytes_field(event, 15)?
+                if text_field(a, 1)? != "activity-$index" || text_field(bytes_field(a, 4)?, 1)? != queue {
+                    fail mismatch(index)
+                }
+                let step = Step.Activity {
+                    name: text_field(bytes_field(a, 2)?, 1)?
+                    input: bytes_field(a, 6)?
+                    timeout: number_field(bytes_field(a, 9)?, 1)?
+                }
+                wf.records.push(Record { event_id, step })
+            }
+            12 => {
+                let a = bytes_field(event, 17)?
+                resolve(mut wf, a, false, .Returned(bytes_field(a, 1)?))?
+            }
+            13 | 14 => {
+                let a = bytes_field(event, if kind == 13 { 18 } else { 19 })?
+                resolve(mut wf, a, false, .Failed(text_field(bytes_field(a, 1)?, 1)?))?
+            }
+            17 => {
+                let a = bytes_field(event, 20)?
+                if text_field(a, 1)? != "timer-$index" { fail mismatch(index) }
+                let seconds = number_field(bytes_field(a, 2)?, 1)?
+                wf.records.push(Record { event_id, step: .Timer(seconds) })
+            }
+            18 => resolve(mut wf, bytes_field(event, 21)?, true, .Returned([]))?
+            20 => wf.canceled = true
+            26 => {
+                let a = bytes_field(event, 26)?
+                wf.signals.push(Signal { name: text_field(a, 1)?, input: bytes_field(a, 2)? })
+            }
+            1 | 5 | 6 | 7 | 8 | 9 | 11 => ()
+            other => fail grpc.Status.unimplemented("unsupported workflow event $other")
+        }
+    }
+    wf
+}
+
+pub trait WorkflowHandler<T> {
+    fn run(h: Self, mut wf: Workflow) -> T from {} fails { grpc.Status, Suspended, Failure }
+}
+
+priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<u8>
+    fails { grpc.Status } {
+    if wf.canceled { return command(7, 8, proto.Writer.new()) }
+    let next = try {
+        complete(handler.run(mut wf)?)
+    } catch {
+        Suspended { pending } => pending
+        Failure { message } => failed(message)
+        _ => ?
+    }
+    if wf.cursor != wf.records.len() { fail mismatch(wf.cursor) }
+    next
+}

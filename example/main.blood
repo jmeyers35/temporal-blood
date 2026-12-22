@@ -1,0 +1,70 @@
+namespace example
+
+@derive(Copy)
+pub struct Worker {}
+
+impl temporal.WorkflowHandler<str> for Worker {
+    fn run(_worker: Worker, mut wf: temporal.Workflow) -> str
+        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        match wf.name {
+            "Quote" => quote(mut wf)?
+            "Approval" => approval(mut wf)?
+            _ => fail grpc.Status.unimplemented("unknown workflow type")
+        }
+    }
+}
+
+priv fn execute(args: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env } fails { grpc.Status } {
+    let port = std.num.parse_u64(args[0]) ?? 0
+    if port == 0 || port > 65535 { fail grpc.Status.invalid_argument("invalid port") }
+    let c = temporal.Client.connect_local(port.to_u16(), "default", "blood-example")?
+    defer { c.close() }
+    let queue = args[2]
+    let run = temporal.Run { workflow_id: queue.clone(), run_id: args.get_cloned(3) ?? "" }
+    match args[1] {
+        "start" if args.len() == 5 => {
+            let options = temporal.Start {
+                workflow_id: queue.clone()
+                workflow_type: args[3].clone()
+                task_queue: queue.clone()
+                request_id: "start-$queue"
+            }
+            c.start(options, args[4])?.run_id
+        }
+        "workflow" => {
+            if c.work_once<str, Worker>(queue, Worker {})? { "worked" } else { "idle" }
+        }
+        "activity" => {
+            lookup(mut c, queue)?
+            "polled"
+        }
+        "signal" if args.len() == 5 => {
+            c.signal(run, "review", args[4], "review-${run.run_id}")?
+            "signaled"
+        }
+        "cancel" => {
+            c.cancel(run, "cancel-${run.run_id}")?
+            "requested"
+        }
+        "result" => c.result<str>(run)?
+        _ => fail grpc.Status.invalid_argument("invalid operation or arguments")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: demo PORT OPERATION QUEUE [TYPE INPUT | RUN_ID [DECISION]]")
+        return 2
+    }
+    let output = execute(args) catch {
+        grpc.Status { code, message, .. } => {
+            std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("$output\n")?
+    0
+}
