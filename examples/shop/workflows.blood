@@ -43,6 +43,10 @@ pub fn Review.run(mut wf: temporal.Context, item: str) -> str fails { temporal.W
     "approved $item"
 }
 
+pub fn Review.on_cancel(mut wf: temporal.Context) fails { temporal.WorkflowError } {
+    wf.sleep(1)?
+}
+
 @derive(Copy)
 pub struct Checkout {}
 
@@ -79,4 +83,11 @@ pub struct LocalPrice {}
 
 pub fn LocalPrice.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     LookupPrice.local(mut wf, item, temporal.LocalActivityOptions {})?
+}
+
+@derive(Copy)
+pub struct Order {}
+
+pub fn Order.run(mut wf: temporal.Context, item: str, quantity: i64) -> str fails { temporal.WorkflowError } {
+    FormatOrder.call(mut wf, item, quantity, 15)?
 }

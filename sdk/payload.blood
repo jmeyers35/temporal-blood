@@ -1,25 +1,77 @@
 namespace temporal
 
 priv const JSON_ENCODING: str = "json/plain"
+priv const BYTES_ENCODING: str = "binary/plain"
+priv const NULL_ENCODING: str = "binary/null"
 
-/// Encode one JSON value as temporal.api.common.v1.Payloads.
+priv fn metadata(mut out: proto.Writer, key: str, value: [u8]) {
+    let entry = out.begin_message(1)
+    out.string(1, key)
+    out.bytes(2, value)
+    out.end_message(1, entry)
+}
+
+priv fn envelope(encoding: str, data: [u8]) -> Vec<u8> {
+    let out = proto.Writer.new()
+    metadata(mut out, "encoding", encoding)
+    out.bytes(2, data)
+    out.finish()
+}
+
+/// Positional arguments. Each entry holds one serialized Payload, including its metadata.
+@derive(std.Json)
+pub struct Arguments {
+    priv entries: Vec<Vec<u8>> = []
+}
+
+pub fn Arguments.new() -> Arguments { Arguments {} }
+pub fn Arguments.len(a: Arguments) -> u64 { a.entries.len() }
+pub fn Arguments.is_empty(a: Arguments) -> bool { a.entries.is_empty() }
+pub fn Arguments.push<T: std.Json>(mut a: Arguments, value: T) { a.entries.push(payload(value)) }
+pub fn Arguments.json<T: std.Json>(mut a: Arguments, value: T) {
+    a.entries.push(envelope(JSON_ENCODING, std.json.encode(value)))
+}
+pub fn Arguments.binary(mut a: Arguments, value: [u8]) { a.entries.push(envelope(BYTES_ENCODING, value)) }
+pub fn Arguments.null(mut a: Arguments) { a.entries.push(envelope(NULL_ENCODING, b"")) }
+
+pub fn Arguments.get<T: std.Json>(a: Arguments, index: u64) -> T fails { grpc.Status } {
+    let .Some(p) = a.entries.get_view(index) else {
+        fail grpc.Status.invalid_argument("missing argument $index")
+    }
+    decode_payload<T>(p.view_of())?
+}
+
+pub fn Arguments.encode(a: Arguments) -> Vec<u8> {
+    let out = proto.Writer.new()
+    for entry in a.entries { out.message(1, entry) }
+    out.finish()
+}
+
+pub fn Arguments.decode(data: [u8]) -> Arguments fails { grpc.Status } {
+    Arguments { entries: fields(data, 1)? }
+}
+
+/// Blood has no generic downcast. Only convert values of the exact built-in types.
 pub fn payloads<T: std.Json>(value: T) -> Vec<u8> {
+    if std.mem.same_type<T, Arguments>() {
+        let args = std.json.decode<Arguments>(std.json.encode(value)) ?? Arguments {}
+        return args.encode()
+    }
     let out = proto.Writer.new()
     out.message(1, payload(value))
     out.finish()
 }
 
 pub fn payload<T: std.Json>(value: T) -> Vec<u8> {
-    let out = proto.Writer.new()
-    let metadata = out.begin_message(1)
-    out.string(1, "encoding")
-    out.bytes(2, JSON_ENCODING)
-    out.end_message(1, metadata)
-    out.bytes(2, std.json.encode(value))
-    out.finish()
+    let json = std.json.encode(value)
+    if std.mem.same_type<T, Vec<u8>>() || std.mem.same_type<T, Option<Vec<u8>>>() {
+        if json == "null" { return envelope(NULL_ENCODING, b"") }
+        if (try std.json.decode<Vec<u8>>(json)) is .Ok(data) { return envelope(BYTES_ENCODING, data) }
+    }
+    envelope(JSON_ENCODING, json)
 }
 
-priv fn is_json_encoding(entry: [u8]) -> bool fails { proto.Error, grpc.Status } {
+priv fn encoding_entry(entry: [u8]) -> Option<str> fails { proto.Error, grpc.Status } {
     let reader = proto.Reader.new(entry, proto.Options.standard())?
     let key: Option<str> = .None
     let value: Option<proto.Field> = .None
@@ -28,50 +80,63 @@ priv fn is_json_encoding(entry: [u8]) -> bool fails { proto.Error, grpc.Status }
             1 => {
                 if key.is_some() { fail grpc.Status.invalid_argument("Duplicate metadata key field") }
                 key = .Some(reader.string(entry, field)?)
-            },
+            }
             2 => {
                 if value.is_some() { fail grpc.Status.invalid_argument("Duplicate metadata value field") }
                 reader.expect_wire(field, .LengthDelimited)?
                 value = .Some(field)
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
-    if key != .Some("encoding") { return false }
+    if key != .Some("encoding") { return .None }
     let .Some(v) = value else { fail grpc.Status.invalid_argument("Missing encoding value") }
-    if !std.bytes.eq(v.payload(entry), JSON_ENCODING) {
-        fail grpc.Status.unimplemented("Expected json/plain payload encoding")
-    }
-    true
+    .Some(reader.string(entry, v)?)
 }
 
-priv fn payload_data(payload: [u8]) -> [u8] fails { proto.Error, grpc.Status } {
-    let reader = proto.Reader.new(payload, proto.Options.standard())?
-    let encoded = false
-    let data: Option<proto.Field> = .None
-    while reader.next(payload)? is .Some(field) {
-        match field.number() {
-            1 => {
-                if is_json_encoding(reader.bytes_view(payload, field)?)? {
-                    if encoded { fail grpc.Status.invalid_argument("Duplicate payload encoding") }
-                    encoded = true
+priv struct Envelope {
+    priv encoding: str
+    priv data: Vec<u8>
+}
+
+priv fn read_envelope(payload: [u8], allow_external: bool) -> Envelope fails { grpc.Status } {
+    try {
+        let reader = proto.Reader.new(payload, proto.Options.standard())?
+        let encoding: Option<str> = .None
+        let data: Option<Vec<u8>> = .None
+        while reader.next(payload)? is .Some(field) {
+            match field.number() {
+                1 => {
+                    if encoding_entry(reader.bytes_view(payload, field)?)? is .Some(name) {
+                        if encoding.is_some() { fail grpc.Status.invalid_argument("Duplicate payload encoding") }
+                        encoding = .Some(name)
+                    }
                 }
-            },
-            2 => {
-                if data.is_some() { fail grpc.Status.invalid_argument("Duplicate payload data") }
-                data = .Some(field)
-            },
-            3 => fail grpc.Status.unimplemented("External payloads are unsupported"),
-            _ => {},
+                2 => {
+                    if data.is_some() { fail grpc.Status.invalid_argument("Duplicate payload data") }
+                    data = .Some(reader.bytes(payload, field)?)
+                }
+                3 => {
+                    if !allow_external { fail grpc.Status.unimplemented("External payload requires storage") }
+                }
+                _ => {}
+            }
+        }
+        let .Some(name) = encoding else { fail grpc.Status.invalid_argument("Missing payload encoding") }
+        Envelope { encoding: name, data: data ?? [] }
+    } catch {
+        proto.Error { at, .. } => fail grpc.Status.invalid_argument("Invalid payload protobuf at byte $at")
+        _ => ?
+    }
+}
+
+pub fn decode_payloads<T: std.Json>(data: [u8]) -> T fails { grpc.Status } {
+    if std.mem.same_type<T, Arguments>() {
+        let args = Arguments.decode(data)?
+        return std.json.decode<T>(std.json.encode(args)) catch {
+            std.json.Bad { .. } => fail grpc.Status.invalid_argument("Invalid arguments")
         }
     }
-    if !encoded { fail grpc.Status.invalid_argument("Missing payload encoding") }
-    let .Some(body) = data else { fail grpc.Status.invalid_argument("Missing payload data") }
-    reader.bytes_view(payload, body)?
-}
-
-/// Decode exactly one inline json/plain payload.
-pub fn decode_payloads<T: std.Json>(data: [u8]) -> T fails { grpc.Status } {
     try {
         let reader = proto.Reader.new(data, proto.Options.standard())?
         let payload: Option<proto.Field> = .None
@@ -90,12 +155,44 @@ pub fn decode_payloads<T: std.Json>(data: [u8]) -> T fails { grpc.Status } {
 }
 
 pub fn decode_payload<T: std.Json>(data: [u8]) -> T fails { grpc.Status } {
+    let p = read_envelope(data, false)?
     try {
-        let body = payload_data(data)?
-        std.json.decode_bytes<T>(body)?
+        if p.encoding == JSON_ENCODING { return std.json.decode_bytes<T>(p.data)? }
+        let optional = std.mem.same_type<T, Option<Vec<u8>>>()
+        if p.encoding == BYTES_ENCODING && (optional || std.mem.same_type<T, Vec<u8>>()) {
+            return std.json.decode<T>(std.json.encode(p.data))?
+        }
+        if p.encoding == NULL_ENCODING && optional && p.data.is_empty() {
+            return std.json.decode<T>("null")?
+        }
+        fail grpc.Status.unimplemented("Unsupported encoding for requested payload type")
     } catch {
-        proto.Error { at, .. } => fail grpc.Status.invalid_argument("Invalid payload protobuf at byte $at"),
-        std.json.Bad { .. } => fail grpc.Status.invalid_argument("Invalid JSON for requested payload type"),
-        _ => ?,
+        std.json.Bad { .. } => fail grpc.Status.invalid_argument("Invalid JSON for requested payload type")
+        _ => ?
     }
+}
+
+pub fn Workflow.arguments(wf: Workflow) -> Arguments fails { grpc.Status } { Arguments.decode(wf.input)? }
+pub fn WorkflowMessage.arguments(m: WorkflowMessage) -> Arguments fails { grpc.Status } { Arguments.decode(m.args)? }
+pub fn Activity.arguments(task: Activity) -> Arguments fails { grpc.Status } { Arguments.decode(task.input_payloads)? }
+pub fn LocalActivity.arguments(task: LocalActivity) -> Arguments fails { grpc.Status } { Arguments.decode(task.input_payloads)? }
+
+pub fn Workflow.argument_at<T: std.Json>(wf: Workflow, index: u64) -> T fails { WorkflowError } {
+    try { wf.arguments()?.get<T>(index)? } catch {
+        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+    }
+}
+
+pub fn WorkflowMessage.argument_at<T: std.Json>(m: WorkflowMessage, index: u64) -> T fails { WorkflowError } {
+    try { m.arguments()?.get<T>(index)? } catch {
+        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+    }
+}
+
+pub fn Activity.argument_at<T: std.Json>(task: Activity, index: u64) -> T fails { Failure } {
+    try { task.arguments()?.get<T>(index)? } catch { grpc.Status { message, .. } => fail Failure { message } }
+}
+
+pub fn LocalActivity.argument_at<T: std.Json>(task: LocalActivity, index: u64) -> T fails { Failure } {
+    try { task.arguments()?.get<T>(index)? } catch { grpc.Status { message, .. } => fail Failure { message } }
 }

@@ -1,0 +1,24 @@
+namespace temporal
+
+test "binary and null match Temporal payload wire format including empty bytes" {
+    let binary = b"\x0a\x18\x0a\x08encoding\x12\x0cbinary/plain\x12\x02\x00\xff"
+    let absent = b"\x0a\x17\x0a\x08encoding\x12\x0bbinary/null"
+    let bytes: Vec<u8> = [0, 255]
+    let nothing: Option<Vec<u8>> = .None
+    assert std.bytes.eq(payload(bytes), binary)
+    assert std.bytes.eq(payload(nothing), absent)
+    assert decode_payload<Option<Vec<u8>>>(binary)? == .Some(bytes.clone())
+    assert decode_payload<Option<Vec<u8>>>(absent)?.is_none()
+    assert (try decode_payload<Vec<u8>>(absent)).is_err()
+    let args = Arguments {}
+    args.binary(b"")
+    args.null()
+    args.push<i64>(7)
+    args.json(bytes)
+    let decoded = decode_payloads<Arguments>(payloads(args))?
+    assert decoded.len() == 4
+    assert decoded.get<Vec<u8>>(0)?.is_empty()
+    assert decoded.get<Option<Vec<u8>>>(1)?.is_none()
+    assert decoded.get<i64>(2)? == 7
+    assert decoded.get<Vec<u8>>(3)? == bytes
+}

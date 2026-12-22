@@ -78,6 +78,7 @@ pub struct Workflow {
     priv locals: Vec<PendingLocal> = []
     priv signals: Vec<Signal> = []
     priv canceled: bool = false
+    priv canceled_at: u64 = 0
     priv commands: Vec<Vec<u8>> = []
 }
 
@@ -290,7 +291,7 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
                 let attrs = bytes_field(event, if kind == 40 { 45 } else { 51 })?
                 wf.mutations.push(Mutation { search: kind == 40, values: PayloadFields.decode(bytes_field(attrs, 2)?)? })
             }
-            20 => wf.canceled = true
+            20 => { wf.canceled = true; wf.canceled_at = event_id }
             26 => {
                 let a = bytes_field(event, 26)?
                 wf.inbox.push(WorkflowMessage { kind: .Signal, visible_at: event_id, name: text_field(a, 1)?, args: bytes_field(a, 2)? })
@@ -313,12 +314,33 @@ priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fai
 }
 
 pub trait WorkflowHandler<T> {
+    fn on_cancel(_h: Self, mut _wf: Workflow) fails { grpc.Status, Suspended, Failure } {}
     fn run(h: Self, mut wf: Workflow) -> T from {} fails { grpc.Status, Suspended, Failure }
 }
 
 priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<Vec<u8>>
     fails { grpc.Status } {
-    if wf.canceled { return [command(7, 8, proto.Writer.new())] }
+    if wf.canceled {
+        // The original run may have suspended with open operations. Cleanup owns
+        // only commands scheduled after the cancellation was delivered.
+        advance(mut wf, wf.canceled_at)
+        while wf.cursor < wf.records.len() && wf.records[wf.cursor].event_id < wf.canceled_at {
+            let kind = wf.records[wf.cursor].kind
+            if kind == .Activity || kind == .LocalActivity { wf.activity_sequence += 1 }
+            wf.cursor += 1
+        }
+        let close = try {
+            WorkflowHandler.on_cancel(handler, mut wf)?
+            command(7, 8, proto.Writer.new())
+        } catch {
+            Suspended { pending } => pending
+            Failure { message } => failed(message)
+            _ => ?
+        }
+        if wf.cursor != wf.records.len() { fail mismatch(wf.cursor) }
+        if !close.is_empty() { wf.commands.push(close) }
+        return std.mem.take(mut wf.commands)
+    }
     let next = try {
         complete(WorkflowHandler.run(handler, mut wf)?)
     } catch {

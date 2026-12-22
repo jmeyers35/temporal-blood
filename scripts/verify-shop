@@ -45,6 +45,13 @@ workflow result | jq -e '.status == "COMPLETED" and .result == 100' >/dev/null
 workflow query --type count | jq -e '.queryResult == [100]' >/dev/null
 save
 echo 'PASS  typed signal, query, validated update, restart and condition'
+kind=Order
+workflow start --type Order --task-queue "$queue" --input '"tea"' --input 3 --execution-timeout 60s >/dev/null
+workflow result | jq -e '.result == "3 x tea at 10"' >/dev/null
+save
+bin/shop replay bin/Order.history
+echo "PASS  positional workflow and activity arguments"
+
 begin Quote '"tea"'
 for i in {1..50}; do
     if workflow show | jq -e 'any(.events[]; .eventType == "EVENT_TYPE_TIMER_STARTED")' >/dev/null; then break; fi
@@ -57,6 +64,29 @@ workflow show | jq -e '[.events[].eventType | select(test("ACTIVITY_TASK_SCHEDUL
     ["EVENT_TYPE_ACTIVITY_TASK_SCHEDULED","EVENT_TYPE_TIMER_FIRED"]' >/dev/null
 save
 echo 'PASS  typed activity, restart with changed catalog, recorded price and timer'
+begin Review '"manual"' Cleanup
+await_timer() {
+    for i in {1..60}; do
+        if workflow show | jq -e --argjson n "$1" '[.events[] | select(.eventType=="EVENT_TYPE_TIMER_STARTED")] | length == $n' >/dev/null; then return; fi
+        sleep .05
+    done
+    return 1
+}
+await_timer 1
+workflow cancel >/dev/null
+await_timer 2
+stop
+start 99
+for i in {1..60}; do
+    if workflow show | jq -e '.events[-1].eventType == "EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED"' >/dev/null; then break; fi
+    sleep .05
+done
+workflow show | jq -e '.events[-1].eventType == "EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED" and
+    ([.events[] | select(.eventType == "EVENT_TYPE_TIMER_FIRED")] | length == 1) and
+    all(.events[]; .eventType != "EVENT_TYPE_WORKFLOW_TASK_FAILED")' >/dev/null
+save
+bin/shop replay bin/Cleanup.history
+echo 'PASS  cancellation cleanup survives restart and offline replay'
 begin Checkout '"tea"'
 workflow result | jq -e '.status == "COMPLETED" and .result == "approved tea"' >/dev/null
 workflow show | jq -e '[.events[].eventType | select(test("CHILD_WORKFLOW_EXECUTION_COMPLETED|TIMER_CANCELED"))] ==

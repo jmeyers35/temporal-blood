@@ -17,3 +17,11 @@ pub fn LookupPrice.activity(item: str) -> str needs { Catalog } fails { temporal
     let .Some(price) = Catalog.price(item) else { fail temporal.Failure { message: "unknown product" } }
     price
 }
+
+@derive(Copy)
+pub struct FormatOrder {}
+
+pub fn FormatOrder.activity(item: str, quantity: i64) -> str needs { Catalog } fails { temporal.Failure } {
+    let price = LookupPrice.activity(item)?
+    "$quantity x $item at $price"
+}

@@ -2,6 +2,7 @@ namespace temporal
 
 /// The generated registry implements this pair of pure operations once per package.
 pub trait Registry {
+    fn on_cancel(_r: Self, mut _ctx: Context) fails { WorkflowError, Failure } {}
     fn execute(r: Self, mut ctx: Context) -> std.json.Value from {} fails { WorkflowError, Failure }
     fn dispatch(r: Self, wf: Workflow, request: WorkflowMessage) -> Answer from {} fails { WorkflowError, Failure }
 }
@@ -38,12 +39,21 @@ pub struct Registered<R> {
 pub fn register<R: Registry>(move registry: R) -> Registered<R> { Registered { registry } }
 
 impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
+    fn on_cancel(h: Registered<R>, mut wf: Workflow) fails { grpc.Status, Suspended, Failure } {
+        let _ = WorkflowHandler.run(h, mut wf)?
+    }
+
     fn run(h: Registered<R>, mut wf: Workflow) -> std.json.Value fails { grpc.Status, Suspended, Failure } {
         let empty = Workflow { name: "", queue: "", input: [] }
         let ctx = Context { workflow: std.mem.replace(mut wf, empty) }
         defer { wf = move ctx.workflow }
         let outcome: Result<std.json.Value, Cause> = try {
-            .Ok(h.registry.execute(mut ctx)?)
+            if ctx.workflow.canceled {
+                Registry.on_cancel(h.registry, mut ctx)?
+                .Ok(output(true)?)
+            } else {
+                .Ok(h.registry.execute(mut ctx)?)
+            }
         } catch {
             WorkflowError { cause } => .Err(cause)
             Failure { message } => .Err(.Application(Failure { message }))
