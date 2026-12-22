@@ -1,5 +1,5 @@
 Workspace {
-    members: ["sdk", "example", "packages/*", "examples/*"]
+    members: ["sdk", "packages/*", "examples/*"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }

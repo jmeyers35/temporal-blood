@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-cp -R sdk example examples packages workspace.blood package.lock "$scratch/"
-source_dir="$PWD/example"
+cp -R sdk examples packages workspace.blood package.lock "$scratch/"
+source_dir="$PWD/examples/basic"
 original="$source_dir/quote.blood"
 cd "$scratch"
 blood check
@@ -18,22 +18,22 @@ reject() {
     echo "PASS  $2 ($1)"
 }
 
-sed '/fn run(_worker/s/-> str/-> str needs { std.sys.Env }/' "$source_dir/main.blood" > example/main.blood
+sed '/fn run(_worker/s/-> str/-> str needs { std.sys.Env }/' "$source_dir/main.blood" > examples/basic/main.blood
 reject 'cannot declare `needs`' 'worker implementation cannot add host effects'
-cp "$source_dir/main.blood" example/
+cp "$source_dir/main.blood" examples/basic/
 
 sed '/let item = wf/i\
     let _ = std.sys.Env.var("ITEM_PRICE")
-' "$original" > example/quote.blood
+' "$original" > examples/basic/quote.blood
 reject service_wiring 'workflow cannot read the environment directly'
 
 sed '/c.complete_activity/a\
     c.fail_activity(move task, "duplicate")?
-' "$original" > example/quote.blood
+' "$original" > examples/basic/quote.blood
 reject use_after_move 'activity completion consumes the task'
 
-cp "$original" example/quote.blood
-shop="$source_dir/../examples/shop/workflows.blood"
+cp "$original" examples/basic/quote.blood
+shop="$source_dir/../shop/workflows.blood"
 for effect in 'std.sys.Env.var("ITEM_PRICE")' 'std.sys.Clock.sleep(std.time.millis(1))' 'Catalog.price("tea")'; do
     awk -v expr="$effect" '/let price = LookupPrice.call/ {print "    let _ = " expr} {print}' "$shop" >examples/shop/workflows.blood
     reject service_wiring "typed workflow refuses $effect"
@@ -45,6 +45,6 @@ reject cannot_mutate_immutable_borrow 'query cannot modify workflow state'
 cp "$shop" examples/shop/workflows.blood
 
 if [[ -n ${1:-} ]]; then
-    sed 's/LookupPrice", item, 15/LookupPrice", item, 30/' "$original" > example/quote.blood
+    sed 's/LookupPrice", item, 15/LookupPrice", item, 30/' "$original" > examples/basic/quote.blood
     blood build --dev example.main -o "$1"
 fi

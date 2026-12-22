@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-cp -R sdk example examples packages workspace.blood package.lock "$scratch/"
+cp -R sdk examples packages workspace.blood package.lock "$scratch/"
 generator=$PWD/scripts/temporal-gen
 cd "$scratch"
 file=examples/shop/registry.blood
