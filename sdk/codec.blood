@@ -1,0 +1,129 @@
+namespace temporal
+
+/// Each stage wraps a serialized Temporal Payload, preserving the original metadata.
+@derive(Copy)
+pub enum PayloadCodec {
+    Zlib
+    Gzip
+    Zstd
+}
+
+priv fn PayloadCodec.encoding(stage: PayloadCodec) -> str {
+    match stage {
+        .Zlib => "binary/zlib"
+        .Gzip => "binary/gzip"
+        .Zstd => "binary/zstd"
+    }
+}
+
+pub struct DataConverter {
+    pub codecs: Vec<PayloadCodec> = []
+    pub max_payload_bytes: u64 = 16_777_216
+    pub storage: Option<ExternalStorage> = .None
+}
+
+pub fn DataConverter.then(move converter: DataConverter, codec: PayloadCodec) -> DataConverter {
+    converter.codecs.push(codec)
+    converter
+}
+
+priv fn DataConverter.check_size(c: DataConverter, size: u64) fails { grpc.Status } {
+    if size > c.max_payload_bytes {
+        fail grpc.Status.resource_exhausted("payload exceeds configured byte limit")
+    }
+}
+
+pub fn DataConverter.encode(c: DataConverter, payload: [u8]) -> Vec<u8> fails { grpc.Status } {
+    c.check_size(payload.len())?
+    let current = std.slice.to_vec(payload)
+    for stage in c.codecs {
+        let compressed = match stage {
+            .Zlib => std.compress.deflate.deflate_zlib(current)
+            .Gzip => std.compress.gzip.compress(current)
+            .Zstd => std.compress.zstd.compress(current)
+        }
+        current = envelope(stage.encoding(), compressed)
+        c.check_size(current.len())?
+    }
+    current
+}
+
+/// Mixed histories can contain plain payloads written before a codec was enabled.
+pub fn DataConverter.decode(c: DataConverter, payload: [u8]) -> Vec<u8> fails { grpc.Status } {
+    c.check_size(payload.len())?
+    let current = std.slice.to_vec(payload)
+    for i in 0..c.codecs.len() {
+        let stage = c.codecs[c.codecs.len() - 1 - i]
+        let p = read_envelope(current, true)?
+        if p.encoding != stage.encoding() { continue }
+        current = match stage {
+            .Zlib => std.compress.deflate.inflate_zlib(p.data, std.compress.deflate.Options { max_out: c.max_payload_bytes })
+                ?? []
+            .Gzip => std.compress.gzip.decompress(p.data, c.max_payload_bytes) ?? []
+            .Zstd => std.compress.zstd.decompress(p.data, c.max_payload_bytes) ?? []
+        }
+        if current.is_empty() { fail grpc.Status.data_loss("invalid or oversized ${stage.encoding()} payload") }
+    }
+    current
+}
+
+priv fn converter_active(c: DataConverter) -> bool {
+    !c.codecs.is_empty() || c.storage.is_some()
+}
+
+pub fn Client.set_converter(mut c: Client, converter: DataConverter) fails { grpc.Status } {
+    if converter.max_payload_bytes == 0 || converter.max_payload_bytes > std.u32.MAX.to_u64() {
+        fail grpc.Status.invalid_argument("expected a positive 32-bit payload byte limit")
+    }
+    if converter.storage is .Some(storage) && storage.port == 0 {
+        fail grpc.Status.invalid_argument("expected a storage port")
+    }
+    c.converter = converter.clone()
+}
+
+priv fn convert_reply(mut c: Client, method: str, move data: Vec<u8>) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if !converter_active(c.converter) { return data }
+    convert_fields(c.converter, "${method}Response", data, false, 0)?
+}
+
+priv fn update_kind(any: [u8]) -> str fails { grpc.Status } {
+    let url = text_field(any, 1)?
+    for kind in ["Request", "Response", "Acceptance", "Rejection"] {
+        if url.ends_with("/temporal.api.update.v1.$kind") { return "update.$kind" }
+    }
+    ""
+}
+
+// Rewrite only fields reached through the descriptor table. Opaque bytes and unknown
+// fields pass through unchanged, including future server extensions.
+priv fn convert_fields(c: DataConverter, message: str, data: [u8], encode: bool, depth: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if depth > 64 { fail grpc.Status.data_loss("payload nesting limit exceeded") }
+    if message == "common.Payload" { return convert_payload(c, data, encode)? }
+    if message == "HistoryBlob" && number_field(data, 1)? != 1 {
+        fail grpc.Status.unimplemented("unknown raw history encoding")
+    }
+    let out = proto.Writer.new()
+    try {
+        let reader = proto.Reader.new(data, proto.Options.standard())?
+        while reader.next(data)? is .Some(field) {
+            let tag = field.number()
+            let child = if message == "UpdateBody" && tag == 2 {
+                update_kind(data)?
+            } else {
+                codec_child(message, tag)
+            }
+            if child.is_empty() {
+                out.raw(field.raw(data))
+            } else if tag >= 1 && tag <= 536_870_911 {
+                let nested = reader.bytes_view(data, field)?
+                out.message(tag, convert_fields(c, child, nested, encode, depth + 1)?)
+            }
+        }
+    } catch {
+        proto.Error { .. } => fail grpc.Status.data_loss("malformed $message payload field")
+        _ => ?
+    }
+    out.finish()
+}

@@ -1,0 +1,99 @@
+namespace codec
+
+// A single reactor shares this map across client and worker connections.
+priv struct Store {
+    priv objects: Map<str, Vec<u8>> = Map.new()
+}
+
+impl http.Handler for Store {
+    fn check_head(mut _store: Store, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes)
+        -> bool { true }
+
+    fn handle(mut store: Store, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let path = http.path(rx, req.head)
+        if req.head.method is .Put {
+            let off = req.body.off.to_u64()
+            let data = rx[off..off + req.body.len.to_u64()]
+            if path == "/${temporal.storage_key(data)}" {
+                store.objects.insert(path, std.slice.to_vec(data))
+                http.write_bytes_response(mut tx, 200, "application/octet-stream", b"", date, close)
+                return
+            }
+        } else if req.head.method is .Get && store.objects.get_view(path) is .Some(blob) {
+            http.write_bytes_response(mut tx, 200, "application/octet-stream", blob.view_of(), date, close)
+            return
+        }
+        http.write_bytes_response(mut tx, 404, "application/octet-stream", b"", date, close)
+    }
+}
+
+@derive(Copy)
+priv struct Echo {}
+
+impl temporal.WorkflowHandler<Vec<u8>> for Echo {
+    fn run(_echo: Echo, mut wf: temporal.Workflow) -> Vec<u8>
+        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let args = wf.arguments()?
+        if args.len() != 3 || args.get<str>(0)? != "echo" || args.get<Option<Vec<u8>>>(1)?.is_some() {
+            fail temporal.Failure { message: "invalid arguments" }
+        }
+        wf.activity<Vec<u8>, Vec<u8>>("Append", args.get<Vec<u8>>(2)?, 10)?
+    }
+}
+
+priv fn run(port: u16, storage_port: u16, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let storage = temporal.ExternalStorage { port: storage_port, threshold: 0, encode_references: true }
+    let converter = temporal.DataConverter { storage: .Some(storage) }.then(.Zlib).then(.Gzip)
+    let client = temporal.Client.connect_local(port, "default", "starter")?
+    defer { client.close() }
+    client.set_converter(converter)?
+    let args = temporal.Arguments.new()
+    args.push("echo")
+    args.null()
+    args.binary(b"\x00\xff")
+    let start = temporal.Start { workflow_id: id.clone(), workflow_type: "Echo", request_id: id.clone(), task_queue: id.clone() }
+    let execution = client.start(start, args)?
+    let worker = temporal.Client.connect_local(port, "default", "worker")?
+    defer { worker.close() }
+    worker.set_converter(converter)?
+    if !worker.work_once<Vec<u8>, Echo>(id, Echo {})? { fail grpc.Status.not_found("missing start task") }
+    let .Some(task) = worker.poll_activity(id)? else { fail grpc.Status.not_found("missing activity") }
+    let bytes = task.input<Vec<u8>>()?
+    bytes.push(42)
+    worker.complete_activity(move task, bytes)?
+    if !worker.work_once<Vec<u8>, Echo>(id, Echo {})? { fail grpc.Status.not_found("missing completion task") }
+    if !std.bytes.eq(client.result<Vec<u8>>(execution)?, b"\x00\xff*") {
+        fail grpc.Status.data_loss("unexpected workflow result")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { return 2 }
+        let storage = std.num.parse_u64(args[1]) ?? 0
+        if storage == 0 || storage > 65535 { return 2 }
+        if args[0] == "store" {
+            let listener = http.listen_on(0x7f00_0001, storage.to_u16()) catch {
+                std.sys.IoError { .. } => return 1
+            }
+            defer { std.sys.Net.close_quiet(move listener) }
+            let store = Store {}
+            http.serve_handler(listener, mut store, http.Config { max_body: 16_777_216 }, 128) catch {
+                std.sys.IoError { .. } => return 1
+            }
+            return 0
+        }
+        if args.len() != 3 { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        run(port.to_u16(), storage.to_u16(), args[2]) catch {
+            grpc.Status { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+        }
+        0
+    }
+}

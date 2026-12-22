@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+port=${1:?expected Temporal server port}
+mkdir -p bin
+scripts/temporal-gen --check -o examples/slots/registry.blood examples/slots/workflows.blood
+blood build --dev slots.main -o bin/slots
+queue=blood-slots-$(uuidgen)
+log=bin/slots.log
+bin/slots "$port" "$queue" >"$log" 2>&1 &
+worker=$!
+trap 'kill -KILL "$worker" 2>/dev/null || true; wait "$worker" 2>/dev/null || true; cat "$log"' EXIT
+workflow() {
+    local id=$1
+    shift
+    temporal workflow "$@" --address "127.0.0.1:$port" --workflow-id "$queue-$id" --command-timeout 12s -o json
+}
+await_log() {
+    for i in {1..100}; do
+        if [[ $(grep -cx "$1" "$log" || true) -ge ${2:-1} ]]; then return; fi
+        kill -0 "$worker"
+        sleep .05
+    done
+    echo "missing $1" >&2
+    exit 1
+}
+workflow A start --type Sum --input 4 --task-queue "$queue" --execution-timeout 45s >/dev/null
+await_log finished
+workflow A signal --name add --input 6 >/dev/null
+await_log finished 2
+await_log hit
+workflow B start --type Sum --input 91 --task-queue "$queue" --execution-timeout 45s >/dev/null
+await_log 'evicted 1'
+workflow A signal --name add --input 5 >/dev/null
+await_log finished 4
+await_log miss
+workflow A query --type value | jq -e '.queryResult == [15]' >/dev/null
+workflow A signal --name finish >/dev/null
+workflow A result | jq -e '.status == "COMPLETED" and .result == 15' >/dev/null
+workflow B signal --name finish >/dev/null
+workflow B result | jq -e '.status == "COMPLETED" and .result == 91' >/dev/null
+for id in A B; do
+    workflow "$id" show | jq -e 'all(.events[]; .eventType != "EVENT_TYPE_WORKFLOW_TASK_FAILED" and
+        .eventType != "EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT")' >/dev/null
+done
+await_log 'slots 2'
+await_log 'slots 3'
+kill -TERM "$worker"
+await_log drained
+wait "$worker"
+trap - EXIT
+cat "$log"
+grep -qx shutdown "$log"
+if grep -q 'shutdown RPC failed' "$log"; then exit 1; fi
+echo 'PASS  generated workflows, sticky hits, eviction, history recovery, slot limits and shutdown'

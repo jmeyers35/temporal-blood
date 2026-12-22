@@ -1,0 +1,187 @@
+namespace grpcmtls
+
+priv const SSL_CTRL_SET_TLSEXT_HOSTNAME: i32 = 55
+priv const SSL_CTRL_CHAIN_CERT: i32 = 89
+priv const SSL_CTRL_SET_MIN_PROTO_VERSION: i32 = 123
+priv const TLS1_2_VERSION: i64 = 0x0303
+priv const SSL_VERIFY_PEER: i32 = 1
+
+pub shareable extern service Native {
+    fn method() -> u64 = "TLS_client_method"
+    fn context(method: u64) -> u64 = "SSL_CTX_new"
+    fn free_context(ctx: u64) = "SSL_CTX_free"
+    fn configure(ctx: u64, cmd: i32, arg: i64, data: u64) -> i64 = "SSL_CTX_ctrl"
+    fn verify(ctx: u64, mode: i32, callback: u64) = "SSL_CTX_set_verify"
+    fn defaults(ctx: u64) -> i32 = "SSL_CTX_set_default_verify_paths"
+    fn store(ctx: u64) -> u64 = "SSL_CTX_get_cert_store"
+    fn add(store: u64, cert: u64) -> i32 = "X509_STORE_add_cert"
+    fn bio(@ptr data: [u8], len: i32) -> u64 = "BIO_new_mem_buf"
+    fn free_bio(bio: u64) -> i32 = "BIO_free"
+    fn certificate(bio: u64, ptr: u64, callback: u64, pass: std.ffi.CStr) -> u64 = "PEM_read_bio_X509"
+    fn free_certificate(cert: u64) = "X509_free"
+    fn key(bio: u64, ptr: u64, callback: u64, pass: std.ffi.CStr) -> u64 = "PEM_read_bio_PrivateKey"
+    fn free_key(key: u64) = "EVP_PKEY_free"
+    fn use_certificate(ctx: u64, cert: u64) -> i32 = "SSL_CTX_use_certificate"
+    fn use_key(ctx: u64, key: u64) -> i32 = "SSL_CTX_use_PrivateKey"
+    fn check_key(ctx: u64) -> i32 = "SSL_CTX_check_private_key"
+    fn session(ctx: u64) -> u64 = "SSL_new"
+    fn free_session(ssl: u64) = "SSL_free"
+    fn bind(ssl: u64, fd: i32) -> i32 = "SSL_set_fd"
+    fn server_name(ssl: u64, cmd: i32, arg: i64, host: std.ffi.CStr) -> i64 = "SSL_ctrl"
+    fn host(ssl: u64, name: std.ffi.CStr) -> i32 = "SSL_set1_host"
+    fn params(ssl: u64) -> u64 = "SSL_get0_param"
+    fn ip(params: u64, address: std.ffi.CStr) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc"
+    fn protocols(ssl: u64, @ptr protocols: [u8], len: u32) -> i32 = "SSL_set_alpn_protos"
+    fn selected(ssl: u64, mut data: u64, mut len: u32) = "SSL_get0_alpn_selected"
+    fn compare(a: u64, @ptr b: [u8], n: u64) -> i32 = "memcmp"
+    fn clear_errors() = "ERR_clear_error"
+    fn error(ssl: u64, code: i32) -> i32 = "SSL_get_error"
+    fn connect(ssl: u64) -> i32 = "SSL_connect"
+    fn read(ssl: u64, @ptr mut data: [u8], len: i32) -> i32 = "SSL_read"
+    fn write(ssl: u64, @ptr data: [u8], len: i32) -> i32 = "SSL_write"
+    fn shutdown(ssl: u64) -> i32 = "SSL_shutdown"
+}
+
+pub struct Identity {
+    pub certificate: Vec<u8>
+    pub private_key: Vec<u8>
+    pub domain: Option<str> = .None
+}
+
+priv fn pem(data: [u8]) -> u64 needs { Native } fails { grpc.Status } {
+    if data.len == 0 || data.len > std.i32.MAX.to_u64() {
+        fail grpc.Status.invalid_argument("invalid PEM length")
+    }
+    let bio = Native.bio(data, data.len.to_i32())
+    if bio == 0 { fail grpc.Status.internal("could not open PEM buffer") }
+    bio
+}
+
+priv fn certificates(ctx: u64, data: [u8], roots: bool) needs { Native } fails { grpc.Status } {
+    let bio = pem(data)?
+    defer { let _ = Native.free_bio(bio) }
+    let first = true
+    loop {
+        let cert = Native.certificate(bio, 0, 0, c"")
+        if cert == 0 {
+            Native.clear_errors()
+            if first { fail grpc.Status.invalid_argument("expected a PEM certificate") }
+            return
+        }
+        defer Native.free_certificate(cert)
+        let ok = if roots {
+            Native.add(Native.store(ctx), cert) == 1
+        } else if first {
+            Native.use_certificate(ctx, cert) == 1
+        } else {
+            Native.configure(ctx, SSL_CTRL_CHAIN_CERT, 1, cert) == 1
+        }
+        if !ok { fail grpc.Status.invalid_argument("invalid certificate chain") }
+        first = false
+    }
+}
+
+priv fn create_session(name: str, identity: Identity, roots: Option<Vec<u8>>) -> u64
+    needs { Native } fails { grpc.Status } {
+    let ctx = Native.context(Native.method())
+    if ctx == 0 { fail grpc.Status.internal("cannot allocate TLS context") }
+    defer Native.free_context(ctx)
+    Native.verify(ctx, SSL_VERIFY_PEER, 0)
+    if Native.configure(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, 0) != 1 {
+        fail grpc.Status.internal("cannot require TLS 1.2")
+    }
+    if roots is .Some(data) {
+        certificates(ctx, data, true)?
+    } else if Native.defaults(ctx) != 1 {
+        fail grpc.Status.invalid_argument("cannot load default trust store")
+    }
+    certificates(ctx, identity.certificate, false)?
+    let bio = pem(identity.private_key)?
+    defer { let _ = Native.free_bio(bio) }
+    let key = Native.key(bio, 0, 0, c"")
+    if key == 0 { fail grpc.Status.invalid_argument("expected an unencrypted PEM private key") }
+    defer Native.free_key(key)
+    if Native.use_key(ctx, key) != 1 || Native.check_key(ctx) != 1 {
+        fail grpc.Status.invalid_argument("private key does not match client certificate")
+    }
+    let ssl = Native.session(ctx)
+    if ssl == 0 { fail grpc.Status.internal("cannot allocate TLS session") }
+    errdefer Native.free_session(ssl)
+    provide { std.mem.Arena } {
+        let host = std.ffi.CStr.from_str(name) ?? fail grpc.Status.invalid_argument("invalid TLS name")
+        let ok = if http.parse_ip(name).is_some() {
+            Native.ip(Native.params(ssl), host) == 1
+        } else {
+            Native.server_name(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, host) == 1 && Native.host(ssl, host) == 1
+        }
+        if !ok { fail grpc.Status.invalid_argument("cannot configure peer verification") }
+    }
+    if Native.protocols(ssl, b"\x02h2", 3) != 0 { fail grpc.Status.internal("cannot configure h2") }
+    ssl
+}
+
+priv fn dial(host: str, port: u16, allow_private: bool, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Clock, std.sys.Dns } fails { grpc.Status } {
+    let addresses: Vec<str> = if http.parse_ip(host).is_some() {
+        [host.clone()]
+    } else {
+        std.sys.Dns.resolve(host) ?? fail grpc.Status.unavailable("DNS lookup failed")
+    }
+    for address in addresses {
+        let ip = std.sys.IpAddr.parse(address) ?? continue
+        if !allow_private && (http.parse_ip(ip.text()).is_none() || http.is_private(ip.text())) { continue }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail grpc.Status.deadline_exceeded("connect deadline") }
+        let left = deadline - now
+        let timeout = std.os.Timespec {
+            sec: (left / 1_000_000_000).to_i64()
+            nsec: (left % 1_000_000_000).to_i64()
+        }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(timeout)) ?? continue
+        errdefer std.sys.Net.close_quiet(move fd)
+        if std.sys.Net.native_fd(fd).is_none() { fail grpc.Status.failed_precondition("native socket required") }
+        std.sys.Net.set_nonblocking(fd, true) ?? fail grpc.Status.unavailable("cannot configure TCP socket")
+        return move fd
+    }
+    fail grpc.Status.unavailable("no permitted address connected")
+}
+
+priv fn wait_ready(fd: std.os.Fd, ssl: u64, result: i32, deadline: u64)
+    needs { Native, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let interest = match Native.error(ssl, result) {
+        2 => std.sys.Interest.of(.Readable)
+        3 => std.sys.Interest.of(.Writable)
+        _ => fail grpc.Status.unavailable("TLS handshake or I/O failed")
+    }
+    try {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+        let events: Vec<std.sys.PollEvent> = []
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail grpc.Status.deadline_exceeded("TLS deadline exceeded") }
+            if std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? > 0 { return }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail grpc.Status.unavailable("socket poll failed")
+        _ => ?
+    }
+}
+
+priv fn handshake(fd: std.os.Fd, ssl: u64, deadline: u64)
+    needs { Native, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if Native.bind(ssl, fd.borrow().raw_fd()) != 1 { fail grpc.Status.unavailable("cannot bind TLS socket") }
+    loop {
+        Native.clear_errors()
+        let n = Native.connect(ssl)
+        if n == 1 { break }
+        wait_ready(fd, ssl, n, deadline)?
+    }
+    let data: u64 = 0
+    let len: u32 = 0
+    Native.selected(ssl, mut data, mut len)
+    if len != 2 || data == 0 || Native.compare(data, b"h2", 2) != 0 {
+        fail grpc.Status.unavailable("peer did not negotiate HTTP/2")
+    }
+}

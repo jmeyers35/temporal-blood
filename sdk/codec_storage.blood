@@ -1,0 +1,122 @@
+namespace temporal
+
+/// Connect to a loopback object store. A threshold of zero stores every payload.
+@derive(Copy)
+pub struct ExternalStorage {
+    pub port: u16
+    pub threshold: u64 = 262_144
+    pub encode_references: bool = false
+}
+
+priv const REFERENCE_TYPE: str = "temporal.api.sdk.v1.ExternalStorageReference"
+priv const REFERENCE_MARKER: str = "__temporal_external_storage_reference"
+
+pub fn storage_key(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn external_size(mut out: proto.Writer, size: u64) {
+    let details = out.begin_message(3)
+    out.uint64(1, size)
+    out.end_message(3, details)
+}
+
+priv fn storage_reference(c: DataConverter, key: str, size: u64, encoded: bool)
+    -> Vec<u8> fails { grpc.Status } {
+    let out = proto.Writer.new()
+    metadata(mut out, "encoding", "json/protobuf")
+    metadata(mut out, "messageType", REFERENCE_TYPE)
+    out.bytes(2, "{\"driverName\":\"blood.http\",\"claimData\":{\"key\":\"$key\"}}")
+    external_size(mut out, size)
+    if !encoded || c.codecs.is_empty() { return out.finish() }
+    let wrapped = proto.Writer.new()
+    wrapped.raw(c.encode(out.view_of())?)
+    metadata(mut wrapped, REFERENCE_MARKER, "true")
+    external_size(mut wrapped, size)
+    wrapped.finish()
+}
+
+priv fn has_metadata(data: [u8], key: str, value: [u8]) -> bool fails { grpc.Status } {
+    for entry in fields(data, 1)? {
+        if text_field(entry, 1)? == key && std.bytes.eq(bytes_field(entry, 2)?, value) { return true }
+    }
+    false
+}
+
+priv fn storage_claim(data: [u8]) -> str fails { grpc.Status } {
+    let body = read_envelope(data, true)?
+    if body.encoding != "json/protobuf" || !has_metadata(data, "messageType", REFERENCE_TYPE)? {
+        fail grpc.Status.data_loss("invalid external storage reference")
+    }
+    try {
+        let json = std.json.Cursor.new(body.data)
+        if json.field("driverName")?.as_str()? != "blood.http" {
+            fail grpc.Status.unimplemented("unknown storage driver")
+        }
+        let key = json.field("claimData")?.field("key")?.as_str()?
+        if key.len() != 64 || !std.enc.is_lower_hex(key) {
+            fail grpc.Status.data_loss("invalid storage key")
+        }
+        key
+    } catch {
+        std.json.Bad { .. } => fail grpc.Status.data_loss("invalid storage reference JSON")
+        _ => ?
+    }
+}
+
+// Keys come from the configured driver, never a peer-supplied URL. Connect to a
+// literal loopback socket and reject redirects and oversized replies.
+priv fn storage_call(c: DataConverter, method: str, key: str, data: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let .Some(store) = c.storage else {
+        fail grpc.Status.failed_precondition("external storage is not configured")
+    }
+    try {
+        let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(store.port), .Some(timeout))?
+        let socket = http.Socket.from_fd(move fd)?
+        defer { socket.close() }
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let head = "$method /$key HTTP/1.1\r\nHost: 127.0.0.1:${store.port}\r\nConnection: close\r\nContent-Length: ${data.len()}\r\n\r\n"
+        socket.write_all(head, deadline)?
+        socket.write_all(data, deadline)?
+        let rx = std.bytes.Bytes.new()
+        let limit = c.max_payload_bytes + 65536
+        while socket.read(mut rx, 65536, deadline)? != 0 {
+            if rx.len() > limit { fail grpc.Status.resource_exhausted("oversize storage response") }
+        }
+        let reply = http.parse_reply_bounded(rx, false, c.max_payload_bytes) catch {
+            http.BadReply { .. } => fail grpc.Status.data_loss("invalid storage response")
+            http.BodyTooLarge { .. } => fail grpc.Status.resource_exhausted("oversize storage object")
+        }
+        if reply.status == 404 { fail grpc.Status.not_found("missing storage object") }
+        if reply.status < 200 || reply.status >= 300 {
+            fail grpc.Status.unavailable("storage returned HTTP ${reply.status}")
+        }
+        reply.body
+    } catch {
+        std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } |
+        tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail grpc.Status.unavailable("storage transport error")
+        _ => ?
+    }
+}
+
+priv fn convert_payload(c: DataConverter, data: [u8], encode: bool) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if encode {
+        let body = c.encode(data)?
+        if c.storage is .Some(storage) && body.len() >= storage.threshold {
+            let key = storage_key(body)
+            let _ = storage_call(c, "PUT", key, body)?
+            return storage_reference(c, key, body.len(), storage.encode_references)?
+        }
+        return body
+    }
+    let marked = has_metadata(data, REFERENCE_MARKER, "true")?
+    if marked || (has_metadata(data, "encoding", "json/protobuf")? && has_metadata(data, "messageType", REFERENCE_TYPE)?) {
+        let reference = if marked { c.decode(data)? } else { std.slice.to_vec(data) }
+        let key = storage_claim(reference)?
+        let body = storage_call(c, "GET", key, b"")?
+        if storage_key(body) != key { fail grpc.Status.data_loss("wrong payload returned by storage") }
+        return c.decode(body)?
+    }
+    c.decode(data)?
+}

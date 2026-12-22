@@ -1,0 +1,46 @@
+namespace grpcmtls
+
+@derive(Copy, std.Draw)
+priv enum Peer {
+    Success
+    Truncated
+    Duplicate
+    Missing
+    MissingStatus
+    Denied
+    LateError
+}
+
+test "mutual TLS unary responses require one complete message and a successful final status" {
+    verify.property(name: "mtls.unary", seed: 1717, trials: 512) { mut tape =>
+        let peer = tape.draw<Peer>()
+        let bytes = tape.bytes(1024)
+        let encoding: grpc.Compression = if tape.draw<bool>() { .Gzip } else { .Identity }
+        let frame = grpc.frame_message(bytes, encoding, grpc.EnvelopeLimits.default()) ?? return false
+        let reply = http.H2Message {
+            headers: grpc.response_headers(encoding, grpc.Metadata.new())
+            body: frame.clone()
+            trailers: grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new())
+        }
+        match peer {
+            .Success => {}
+            .Truncated => reply.body.truncate(tape.pick(frame.len()))
+            .Duplicate => reply.body.append_cloned(frame)
+            .Missing => reply.body.clear()
+            .MissingStatus => reply.trailers.clear()
+            .Denied => reply = http.H2Message {
+                headers: grpc.trailers_only_headers(grpc.Status.unauthenticated("token"), grpc.Metadata.new())
+            }
+            .LateError => reply.trailers = grpc.response_trailers(grpc.Status.permission_denied("scope"), grpc.Metadata.new())
+        }
+        match (try decode_reply(reply)) {
+            .Ok(value) => peer is .Success && value.payload == bytes
+            .Err(status) => match peer {
+                .Success => false
+                .Denied => status.code is .Unauthenticated && status.message == "token"
+                .LateError => status.code is .PermissionDenied && status.message == "scope"
+                _ => !status.is_ok()
+            }
+        }
+    }
+}

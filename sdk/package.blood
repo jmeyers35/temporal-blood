@@ -3,6 +3,7 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_deps: [Dep { name: "verify", source: .Blood }]
     deps: [
+        Dep { name: "grpcmtls", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "wellknown", caps: [] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "proto", source: .Blood }

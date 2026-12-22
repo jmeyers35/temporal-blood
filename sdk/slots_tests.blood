@@ -1,0 +1,140 @@
+namespace temporal
+
+test "invalid sticky and tuning limits fail before polling" {
+    let w = WorkerOptions.local(7233, "q")
+    w.sticky = .Some(StickyOptions { max_cached_workflows: 0 })
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    w.sticky = .Some(StickyOptions { max_cached_workflows: 2, max_history_bytes: 0 })
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    w.sticky = .Some(StickyOptions { max_cached_workflows: 2, schedule_to_start_ms: 0 })
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    w.sticky = .Some(StickyOptions { max_cached_workflows: 2 })
+    let valid = w.clone()
+    w.workflows.pollers = 1
+    valid.validate()?
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    let tuner = ResourceTuner { target_cpu: 1.1 }
+    assert (try tuner.validate()) is .Err(e) && e.code is .InvalidArgument
+    tuner.target_cpu = 0.75
+    tuner.interval_ms = 0
+    assert (try tuner.validate()) is .Err(e) && e.code is .InvalidArgument
+}
+
+priv fn unexpected_load() -> Result<Vec<Vec<u8>>, grpc.Status> {
+    .Err(grpc.Status.internal("unexpected history fetch"))
+}
+
+test "partial histories match a full task snapshot after misses, stale entries and later signals" {
+    verify.property(name: "slots.history", seed: 8102, trials: 256) { mut t =>
+        let previous = t.uint_span(1, 20)
+        let started = previous + t.uint_span(1, 6)
+        let events: Vec<Vec<u8>> = []
+        let bytes: u64 = 0
+        for id in 1..=started {
+            let event = runtime_event(id, 26, 26, t.bytes(12))
+            bytes += event.len()
+            events.push(event)
+        }
+        let delta = events.slice(previous, started)
+        let server = events.clone()
+        server.push(runtime_event(started + 1, 26, 26, b"later signal"))
+        let stale = events.slice(0, t.pick(previous))
+        try {
+            let hit = sticky_history(events.slice(0, previous), delta.clone(), previous, started, unexpected_load, { _ => () })?
+            let miss = sticky_history(move stale, move delta, previous, started, { => .Ok(server.clone()) }, { _ => () })?
+            hit.events == events && miss.events == events && hit.bytes == bytes && miss.bytes == bytes
+        } catch { grpc.Status { .. } => false }
+    }
+}
+
+test "an empty sticky query needs the right run prefix and malformed histories cannot replay" {
+    let first = runtime_event(1, 1, 6, b"")
+    let query = sticky_history([first.clone()], [], 1, 0, unexpected_load, { _ => () })?
+    assert query.events == [first.clone()]
+    let gap: Vec<Vec<u8>> = [first, runtime_event(3, 5, 10, b"")]
+    assert (try sticky_history([], move gap, 0, 2, unexpected_load, { _ => () })) is .Err(e) && e.code is .DataLoss
+}
+
+// The reference queue keeps the most recently touched runs in a plain list.
+// Every access consumes the previous entry and writes the new task snapshot.
+priv struct CacheLine {
+    run: str
+    data: Vec<u8>
+}
+
+priv fn check_cache(mut tape: std.Tape) -> bool {
+    let limit = StickyOptions {
+        max_cached_workflows: tape.uint_span(1, 5)
+        max_history_bytes: tape.uint_span(1, 42)
+    }
+    let cache = HistoryCache {}
+    let model: Vec<CacheLine> = []
+    for _step in 0..24 {
+        let run = "run-${tape.pick(7)}"
+        let expected: Vec<Vec<u8>> = []
+        for i in 0..model.len() {
+            if model[i].run == run {
+                expected.push(model[i].data.clone())
+                let _ = model.remove(i) catch { NotFound => return false }
+                break
+            }
+        }
+        if take_history(mut cache, run) != expected { return false }
+        let data = tape.bytes(20)
+        data.push(1)
+        let evicted = save_history(mut cache, limit, run, CachedHistory { events: [data.clone()], bytes: data.len() })
+        let count: u64 = 0
+        if data.len() <= limit.max_history_bytes {
+            model.push(CacheLine { run, data })
+            loop {
+                let total: u64 = 0
+                for line in model { total += line.data.len() }
+                if model.len() <= limit.max_cached_workflows && total <= limit.max_history_bytes { break }
+                let _ = model.remove(0) catch { NotFound => return false }
+                count += 1
+            }
+        }
+        if evicted != count { return false }
+    }
+    for line in model {
+        if take_history(mut cache, line.run) != [line.data.clone()] { return false }
+    }
+    true
+}
+
+test "LRU eviction follows both workflow count and byte budgets across interleaved runs" {
+    verify.property(name: "slots.lru", seed: 8123, trials: 256) { mut t => check_cache(mut t) }
+}
+
+test "CPU quotas, memory pressure and idle samples move both limits without losing sticky polling" {
+    let w = WorkerOptions.local(7233, "q")
+    w.sticky = .Some(StickyOptions { max_cached_workflows: 1 })
+    w.workflows.slots = 8
+    w.activities.slots = 6
+    let tuner = ResourceTuner {}
+    let instance = provide { std.sys.Random.Live } { new_worker_instance(w, tuner)? }
+    let before = std.sys.TelemetrySnapshot { now_ns: 100, proc_cpu_ns: 30 }
+    let after = std.sys.TelemetrySnapshot { now_ns: 200, proc_cpu_ns: 75, logical_cpus: 4, quota_us: 50_000 }
+    tuner.sample(before, after)
+    tune_slots(instance, w, tuner, { _ => () })
+    assert slot_enabled(instance, .Workflow, 3) && !slot_enabled(instance, .Workflow, 4)
+    assert slot_enabled(instance, .Activity, 2) && !slot_enabled(instance, .Activity, 3)
+    tune_slots(instance, w, tuner, { _ => () })
+    assert slot_enabled(instance, .Workflow, 3)
+    after.mem_pressure_high = true
+    for _i in 0..4 {
+        tuner.sample(before, after)
+        tune_slots(instance, w, tuner, { _ => () })
+    }
+    assert slot_enabled(instance, .Workflow, 1) && !slot_enabled(instance, .Workflow, 2)
+    assert slot_enabled(instance, .Activity, 0) && !slot_enabled(instance, .Activity, 1)
+    tuner.record(0.77, false)
+    tune_slots(instance, w, tuner, { _ => () })
+    assert !slot_enabled(instance, .Workflow, 2)
+    for _i in 0..10 {
+        tuner.record(0.05, false)
+        tune_slots(instance, w, tuner, { _ => () })
+    }
+    assert slot_enabled(instance, .Workflow, 7) && !slot_enabled(instance, .Workflow, 8)
+    assert slot_enabled(instance, .Activity, 5) && !slot_enabled(instance, .Activity, 6)
+}

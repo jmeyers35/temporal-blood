@@ -1,0 +1,23 @@
+Package {
+    name: "grpcmtls"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi { symbols: [
+        "TLS_client_method", "SSL_CTX_new", "SSL_CTX_free",
+        "SSL_CTX_ctrl", "SSL_CTX_set_verify", "SSL_CTX_set_default_verify_paths",
+        "SSL_CTX_get_cert_store", "X509_STORE_add_cert", "BIO_new_mem_buf",
+        "BIO_free", "PEM_read_bio_X509", "X509_free",
+        "PEM_read_bio_PrivateKey", "EVP_PKEY_free", "SSL_CTX_use_certificate",
+        "SSL_CTX_use_PrivateKey", "SSL_CTX_check_private_key", "SSL_new",
+        "SSL_free", "SSL_set_fd", "SSL_ctrl",
+        "SSL_set1_host", "SSL_get0_param", "X509_VERIFY_PARAM_set1_ip_asc",
+        "SSL_set_alpn_protos", "SSL_get0_alpn_selected", "memcmp",
+        "ERR_clear_error", "SSL_get_error", "SSL_connect",
+        "SSL_read", "SSL_write", "SSL_shutdown",
+    ] }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

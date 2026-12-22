@@ -22,3 +22,106 @@ test "binary and null match Temporal payload wire format including empty bytes" 
     assert decoded.get<i64>(2)? == 7
     assert decoded.get<Vec<u8>>(3)? == bytes
 }
+
+test "codec chain is wire-compatible with independent nested zlib and gzip decoders" {
+    verify.property(name: "codec.wire", seed: 0xc0de, trials: 128) { mut t =>
+        let value = t.bytes(384)
+        let n = t.draw<u64>()
+        let converter = DataConverter {}.then(.Zlib).then(.Gzip)
+        let original = proto.Writer.new()
+        original.raw(payload(value))
+        original.present_uint64(63, n)
+        try {
+            let wrapped = converter.encode(original.view_of())?
+            let gzip = bytes_field(wrapped, 2)?
+            let inner = std.compress.gzip.decompress(gzip, 2048) ?? []
+            let zlib = bytes_field(inner, 2)?
+            let raw = std.compress.deflate.inflate_zlib(zlib, std.compress.deflate.Options { max_out: 2048 }) ?? []
+            let args = Arguments.new()
+            args.binary(value)
+            args.null()
+            args.push(n)
+            let decoded = Arguments.decode(args.encode())?
+            std.bytes.eq(raw, original.view_of()) && std.bytes.eq(converter.decode(wrapped)?, raw) &&
+                std.bytes.eq(decoded.get<Vec<u8>>(0)?, value) && decoded.get<Option<Vec<u8>>>(1)?.is_none() &&
+                decoded.get<u64>(2)? == n && (try decoded.get<u64>(3)).is_err()
+        } catch { grpc.Status { .. } => false }
+    }
+}
+
+test "codec limits reject oversized decoded bytes and corrupt input" {
+    let plain = payload("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    for codec in [PayloadCodec.Zlib, PayloadCodec.Gzip, PayloadCodec.Zstd] {
+        let converter = DataConverter {}.then(codec)
+        let wire = converter.encode(plain)?
+        assert converter.decode(wire)? == plain
+        assert converter.decode(plain)? == plain
+        converter.max_payload_bytes = 80
+        assert (try converter.decode(wire)).is_err()
+        assert (try converter.encode(plain)).is_err()
+    }
+    let corrupt = envelope("binary/zlib", b"\x00")
+    let c = DataConverter {}.then(.Zlib)
+    assert (try c.decode(corrupt)) is .Err(e) && e.code is .DataLoss
+}
+
+test "storage reference uses Rust protobuf JSON names and preserves encoded size" {
+    let converter = DataConverter {}.then(.Zstd)
+    let key = storage_key(b"contents")
+    let plain = storage_reference(converter, key, 128, false)?
+    let wire = storage_reference(converter, key, 128, true)?
+    assert has_metadata(plain, "encoding", "json/protobuf")?
+    assert has_metadata(plain, "messageType", "temporal.api.sdk.v1.ExternalStorageReference")?
+    assert has_metadata(wire, "__temporal_external_storage_reference", "true")?
+    assert number_field(bytes_field(wire, 3)?, 1)? == 128
+    assert storage_claim(converter.decode(wire)?)? == key
+    assert text_field(plain, 2)? == "{\"driverName\":\"blood.http\",\"claimData\":{\"key\":\"$key\"}}"
+    assert (try storage_claim(payload(key))).is_err()
+}
+
+test "request conversion excludes searchable values and preserves unknown bytes" {
+    provide { std.sys.Host } {
+        let options = StartOptions {}
+        options.search_attributes.put_search("Category", .Keyword("tea"))
+        options.memo.put("name", "tea")
+        let start = Start { workflow_id: "id", request_id: "req", workflow_type: "Brew", task_queue: "q" }
+        let req = start_request("ns", "me", start, payloads("tea"), options, false)?
+        req.bytes(1000, b"\xff")
+        let c = DataConverter {}.then(.Zlib)
+        let encoded = convert_fields(c, "StartWorkflowExecutionRequest", req.view_of(), true, 0)?
+        assert bytes_field(encoded, 15)? == options.search_attributes.encode()
+        assert bytes_field(encoded, 14)? != options.memo.encode()
+        assert bytes_field(encoded, 5)? != payloads("tea")
+        assert std.bytes.eq(bytes_field(encoded, 1000)?, b"\xff")
+        let plain = convert_fields(c, "StartWorkflowExecutionRequest", encoded, false, 0)?
+        assert std.bytes.eq(plain, req.view_of())
+    }
+}
+
+test "update protocol Any encodes only recognized update bodies" {
+    provide { std.sys.Host } {
+        let converter = DataConverter {}.then(.Gzip)
+        let request = update_request("ns", "me", Run.current("id"), "add", payloads("tea"), UpdateOptions { update_id: "u" })?
+        let raw = bytes_field(request.view_of(), 5)?
+        for name in ["temporal.api.update.v1.Request", "example.Request"] {
+            let any = wellknown.Any.pack(name, raw.clone())
+            let message = proto.Writer.new()
+            message.message(5, any.encode())
+            let wire = convert_fields(converter, "protocol.Message", message.view_of(), true, 0)?
+            assert std.bytes.eq(wire, message.view_of()) == (name == "example.Request")
+            let plain = convert_fields(converter, "protocol.Message", wire, false, 0)?
+            assert std.bytes.eq(plain, message.view_of())
+        }
+    }
+}
+
+test "generated accessors validate positional count before invoking workflow code" {
+    let args = Arguments.new()
+    args.push("tea")
+    args.push<i64>(5)
+    let wf = Workflow { name: "Brew", queue: "q", input: args.encode() }
+    assert wf.argument_at<str>(0, 2)? == "tea"
+    assert wf.argument_at<i64>(1, 2)? == 5
+    assert (try wf.argument_at<str>(0, 1)).is_err()
+    assert (try wf.argument_at<str>(0, 3)).is_err()
+}

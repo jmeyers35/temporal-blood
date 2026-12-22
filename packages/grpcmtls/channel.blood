@@ -1,0 +1,165 @@
+namespace grpcmtls
+
+pub struct Config {
+    pub host: str
+    pub port: u16
+    pub roots: Option<Vec<u8>>
+    pub allow_private_ips: bool
+    pub connect_timeout_ms: u64
+    pub rpc_timeout_ms: u64
+}
+
+priv struct Request {
+    path: str
+    payload: Vec<u8>
+    options: grpc.CallOptions
+}
+
+pub struct Channel {
+    priv requests: std.sync.Sink<Request>
+    priv responses: std.sync.Channel<Result<grpc.UnaryReply, grpc.Status>>
+}
+
+pub fn Channel.close(move ch: Channel) {
+    ch.requests.close()
+    ch.requests.release()
+    ch.responses.release()
+}
+
+pub fn Channel.unary(mut ch: Channel, path: str, request: [u8], move options: grpc.CallOptions)
+    -> grpc.UnaryReply fails { grpc.Status } {
+    if ch.requests.send(Request { path: path.clone(), payload: std.slice.to_vec(request), options }).is_err() {
+        fail grpc.Status.unavailable("mTLS connection closed")
+    }
+    let reply = ch.responses.recv() ?? fail grpc.Status.unavailable("mTLS connection lost")
+    reply?
+}
+
+priv fn unbracket(name: str) -> str {
+    if name.starts_with("[") { name[1..name.len() - 1].clone() } else { name.clone() }
+}
+
+pub fn with_channel(config: Config, identity: Identity, body: (move Channel) -> Result<(), grpc.Status>)
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks }
+    fails { grpc.Status } {
+    let domain = identity.domain.clone() ?? config.host.clone()
+    if config.connect_timeout_ms == 0 || config.rpc_timeout_ms == 0 {
+        fail grpc.Status.invalid_argument("positive timeouts required")
+    }
+    if config.port == 0 || (try tls.ServerName.parse(config.host)).is_err() ||
+        (try tls.ServerName.parse(domain)).is_err() {
+        fail grpc.Status.invalid_argument("invalid TLS host or port")
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), config.connect_timeout_ms)
+    let host = unbracket(config.host)
+    let ssl = create_session(unbracket(domain), identity, config.roots)?
+    defer Native.free_session(ssl)
+    let fd = dial(host, config.port, config.allow_private_ips, deadline)?
+    defer std.sys.Net.close_quiet(move fd)
+    handshake(fd, ssl, deadline)?
+    let requests = std.sync.Channel.new<Request>(1)
+    defer { requests.release() }
+    let responses = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(1)
+    let sink = responses.sink()
+    defer { sink.release() }
+    let authority = if host.contains(":") { "[$host]:${config.port}" } else { "$host:${config.port}" }
+    scope {
+        let worker = fork {
+            defer { sink.close() }
+            defer { requests.close() }
+            let state = Session.new()
+            while (try requests.recv()) is .Ok(request) {
+                let reply = try state.unary(fd, ssl, authority, config.rpc_timeout_ms, move request)
+                if sink.send(move reply).is_err() || state.failed { break }
+            }
+            if !state.failed { let _ = Native.shutdown(ssl) }
+        }
+        let result = body(Channel { requests: requests.sink(), responses })
+        requests.close()
+        worker.join_ok()
+        result?
+    }
+}
+
+priv struct Session {
+    conn: http.H2Conn
+    output: std.bytes.Bytes
+    failed: bool = false
+}
+
+priv fn Session.new() -> Session {
+    let output = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open(.Client, http.H2Config { max_body: 4_194_309 }, mut output)
+    Session { conn, output }
+}
+
+priv fn Session.exchange(mut s: Session, fd: std.os.Fd, ssl: u64, deadline: u64, id: u32)
+    -> http.H2Message needs { Native, std.sys.Poll, std.sys.Clock } fails { grpc.Status, http.H2Error } {
+    let data: [u8; 16384] = [0; 16384]
+    loop {
+        if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("RPC deadline exceeded") }
+        let at: u64 = 0
+        while at < s.output.len() {
+            let end = s.output.len()
+            Native.clear_errors()
+            let n = Native.write(ssl, s.output.view_range(at, end), (end - at).to_i32())
+            if n <= 0 { wait_ready(fd, ssl, n, deadline)? } else { at += n.to_u64() }
+        }
+        s.output.clear()
+        Native.clear_errors()
+        let n = Native.read(ssl, mut data, 16384)
+        if n <= 0 {
+            wait_ready(fd, ssl, n, deadline)?
+            continue
+        }
+        let message: Option<http.H2Message> = .None
+        at = 0
+        while s.conn.receive(data[0..n.to_u64()], mut at, mut s.output)? is .Some(event) {
+            match event {
+                .Message { stream, message: reply } if stream == id => message = .Some(reply)
+                .Reset { stream, code } if stream == id => fail grpc.Status.h2_reset(code)
+                .GoAway { last, code } if last < id || code != 0 => fail grpc.Status.unavailable("server closed HTTP/2")
+                _ => {}
+            }
+        }
+        if message is .Some(reply) { return reply }
+    }
+}
+
+priv fn Session.unary(mut s: Session, fd: std.os.Fd, ssl: u64, authority: str, timeout: u64, move request: Request)
+    -> grpc.UnaryReply needs { Native, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let options = move request.options
+    if options.deadline is .None { options = options.with_timeout_ms(timeout) }
+    let now = std.time.wall_ns().to_u64()
+    let budget = options.remaining_ns(now) ?? std.u64.MAX
+    let start = std.sys.Clock.now()
+    let end = start + std.num.min(budget, std.u64.MAX - start)
+    let body = grpc.frame_message(request.payload, options.compression, grpc.EnvelopeLimits.default())?
+    let headers = grpc.request_headers(request.path, "https", authority, move options, now)?
+    s.failed = true
+    let reply = try {
+        let id = s.conn.request(http.H2Message { headers, body }, mut s.output)?
+        s.exchange(fd, ssl, end, id)?
+    } catch {
+        http.H2Error { .. } => fail grpc.Status.unavailable("HTTP/2 protocol error")
+        _ => ?
+    }
+    s.failed = false
+    decode_reply(reply)?
+}
+
+priv fn decode_reply(reply: http.H2Message) -> grpc.UnaryReply fails { grpc.Status } {
+    let call = grpc.CallState.new(1, std.u64.MAX, .Identity, grpc.EnvelopeLimits.default(), 2, 8_388_608)
+    if reply.trailers.is_empty() && reply.body.is_empty() {
+        call.apply_trailers_only(grpc.parse_trailers_only(reply.headers)?)
+    } else {
+        call.apply_initial_headers(grpc.parse_response_headers(reply.headers)?)?
+        call.feed_data(reply.body)?
+        call.apply_trailers(grpc.parse_trailers(reply.trailers)?)
+    }
+    let status = call.terminal_status() ?? fail grpc.Status.internal("missing terminal status")
+    let _ = status.ensure_ok()?
+    let payload = call.take_message() ?? fail grpc.Status.internal("missing unary response")
+    if call.take_message().is_some() { fail grpc.Status.internal("multiple unary responses") }
+    grpc.UnaryReply { payload, headers: call.headers() ?? grpc.Metadata.new(), trailers: call.trailers() }
+}

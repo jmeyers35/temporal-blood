@@ -100,7 +100,7 @@ def read_interfaces(files, output):
 def inputs(args, receiver):
     if len(args) == 1:
         return [f"{receiver}.argument<{args[0][1]}>()?"]
-    return [f"{receiver}.argument_at<{typ}>({i})?" for i, (_, typ) in enumerate(args)]
+    return [f"{receiver}.argument_at<{typ}>({i}, {len(args)})?" for i, (_, typ) in enumerate(args)]
 
 
 def parameters(args):

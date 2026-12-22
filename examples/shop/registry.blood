@@ -216,8 +216,8 @@ impl temporal.Registry for Workflows {
                 temporal.output(LocalPrice.run(mut ctx, input0)?)?
             }
             "Order" => {
-                let input0 = ctx.history().argument_at<str>(0)?
-                let input1 = ctx.history().argument_at<i64>(1)?
+                let input0 = ctx.history().argument_at<str>(0, 2)?
+                let input1 = ctx.history().argument_at<i64>(1, 2)?
                 temporal.output(Order.run(mut ctx, input0, input1)?)?
             }
             "Quote" => {
@@ -253,7 +253,7 @@ impl temporal.Registry for Workflows {
 
 priv fn Workflows.invoke(task: temporal.Activity) -> std.json.Value needs { Catalog } fails { temporal.Failure } {
     match task.name {
-        "FormatOrder" => temporal.output(FormatOrder.activity(task.argument_at<str>(0)?, task.argument_at<i64>(1)?)?)?
+        "FormatOrder" => temporal.output(FormatOrder.activity(task.argument_at<str>(0, 2)?, task.argument_at<i64>(1, 2)?)?)?
         "LookupPrice" => temporal.output(LookupPrice.activity(task.argument<str>()?)?)?
         _ => fail temporal.Failure { message: "unknown activity ${task.name}" }
     }
@@ -270,7 +270,7 @@ pub fn Workflows.activities(mut _client: temporal.Client, task: temporal.Activit
 
 priv fn Workflows.invoke_local(task: temporal.LocalActivity) -> std.json.Value needs { Catalog } fails { temporal.Failure } {
     match task.name {
-        "FormatOrder" => temporal.output(FormatOrder.activity(task.argument_at<str>(0)?, task.argument_at<i64>(1)?)?)?
+        "FormatOrder" => temporal.output(FormatOrder.activity(task.argument_at<str>(0, 2)?, task.argument_at<i64>(1, 2)?)?)?
         "LookupPrice" => temporal.output(LookupPrice.activity(task.argument<str>()?)?)?
         _ => fail temporal.Failure { message: "unknown activity ${task.name}" }
     }

@@ -1,0 +1,18 @@
+namespace slots
+
+@derive(Copy)
+pub struct Sum {
+    value: i64 = 0
+    done: bool = false
+}
+
+pub fn Sum.init(initial: i64) -> Sum { Sum { value: initial } }
+
+pub fn Sum.signal_add(mut state: Sum, delta: i64) { state.value += delta }
+pub fn Sum.signal_finish(mut state: Sum) { state.done = true }
+pub fn Sum.query_value(state: Sum) -> i64 { state.value }
+
+pub fn Sum.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
+    let state = Sum.wait_until(mut wf) { s => s.done }?
+    state.value
+}

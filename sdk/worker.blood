@@ -8,12 +8,16 @@ priv fn poll(mut c: Client, method: str, queue: str) -> Vec<u8>
 }
 
 priv fn poll_request(c: Client, queue: str) -> proto.Writer {
-    let request = proto.Writer.new()
-    request.string(1, c.ns)
     let task_queue = proto.Writer.new()
     task_queue.string(1, queue)
     task_queue.uint32(2, 1)
-    request.message(2, task_queue.view_of())
+    queue_request(c, task_queue.view_of())
+}
+
+priv fn queue_request(c: Client, queue: [u8]) -> proto.Writer {
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.message(2, queue)
     request.string(3, c.identity)
     request
 }
@@ -52,16 +56,23 @@ priv fn respond_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: Mes
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
     local: (LocalActivity) -> LocalActivityOutcome<U>
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let name = text_field(bytes_field(task, 3)?, 1)?
     let events = task_history(mut c, task)?
-    let reply = proto.Writer.new()
+    let _ = respond_workflow<T, H, M, U>(mut c, queue, handler, messages, task, token, local, events, proto.Writer.new())?
+}
+
+priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
+    mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
+    local: (LocalActivity) -> LocalActivityOutcome<U>, events: Vec<Vec<u8>>, move reply: proto.Writer
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let name = text_field(bytes_field(task, 3)?, 1)?
+    let closed = false
     reply.bytes(1, token)
     try {
         let wf = replay(name, queue, events)?
         let query = bytes_field(task, 10)?
         if !query.is_empty() {
             legacy_query(mut c, token, messages, wf, query)?
-            return
+            return true
         }
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
@@ -71,7 +82,13 @@ priv fn respond_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: Mes
         if !wf.locals.is_empty() && run_local_activities(wf, mut next, local)? {
             reply.bool(6, true)
         }
-        for item in next { reply.message(2, item) }
+        for item in next {
+            match number_field(item, 1)? {
+                4 | 5 | 7 | 10 => closed = true
+                _ => {}
+            }
+            reply.message(2, item)
+        }
         answer_queries(mut reply, messages, wf, task)?
     } catch {
         grpc.Status { code, message, .. } => {
@@ -87,7 +104,8 @@ priv fn respond_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: Mes
     }
     reply.string(3, c.identity)
     reply.string(9, c.ns)
-    let _ = call(mut c, "RespondWorkflowTaskCompleted", reply)?
+    let response = call(mut c, "RespondWorkflowTaskCompleted", reply)?
+    !closed && number_field(response, 3)? == 0
 }
 
 pub struct Activity {

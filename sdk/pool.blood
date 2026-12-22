@@ -15,6 +15,7 @@ pub struct WorkerLimits {
 pub struct WorkerOptions {
     pub connection: ConnectionOptions
     pub task_queue: str
+    pub sticky: Option<StickyOptions> = .None
     pub workflows: WorkerLimits = WorkerLimits { slots: 2, pollers: 2 }
     pub activities: WorkerLimits = WorkerLimits { slots: 4, pollers: 2 }
     pub poll_timeout_ms: u64 = 60_000
@@ -23,6 +24,12 @@ pub struct WorkerOptions {
 
 pub enum WorkerEvent {
     Started
+    SlotsChanged { workflows: u64, activities: u64 }
+    HistoryHit
+    HistoryMiss
+    HistoryEvicted { count: u64 }
+    ShutdownRequested
+    ShutdownFailed { error: grpc.Status }
     Polling { kind: WorkerTask }
     Empty { kind: WorkerTask }
     Received { kind: WorkerTask }
@@ -44,6 +51,12 @@ pub fn WorkerOptions.validate(w: WorkerOptions) fails { grpc.Status } {
     }
     w.workflows.validate()?
     w.activities.validate()?
+    if w.sticky is .Some(sticky) {
+        if w.workflows.pollers < 2 || sticky.max_cached_workflows == 0 || sticky.max_history_bytes == 0 ||
+            sticky.schedule_to_start_ms == 0 || sticky.schedule_to_start_ms > 315_576_000_000_000 {
+            fail grpc.Status.invalid_argument("sticky execution requires two workflow pollers and positive cache and timeout limits")
+        }
+    }
     if w.workflows.slots > std.u64.MAX - w.activities.slots {
         fail grpc.Status.invalid_argument("total worker slots overflow")
     }
@@ -56,9 +69,14 @@ pub fn WorkerOptions.validate(w: WorkerOptions) fails { grpc.Status } {
     let _ = connection_headers(w.connection)?
 }
 
-priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask) -> Vec<u8>
+priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance: WorkerInstance, sticky: bool) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let request = poll_request(c, w.task_queue)
+    let request = if sticky {
+        queue_request(c, sticky_queue(instance.sticky_name, w.task_queue))
+    } else {
+        poll_request(c, w.task_queue)
+    }
+    request.string(8, instance.key)
     if kind is .Activity && w.max_task_queue_activities_per_second is .Some(rate) {
         let value = proto.Writer.new()
         value.double(1, rate)
@@ -72,8 +90,8 @@ priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask) -> Vec<u8
     }
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
     let options = grpc.CallOptions.default().with_metadata(c.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
-    let response = c.channel.unary(path, request.view_of(), move options)?
-    response.payload
+    let response = transport_unary(mut c, path, request.view_of(), move options)?
+    convert_reply(mut c, method, move response.payload)?
 }
 
 priv fn worker_backoff(stop: std.tasks.CancelSource, mut delay_ms: u64) needs { std.tasks.Tasks } {
@@ -84,6 +102,7 @@ priv fn worker_backoff(stop: std.tasks.CancelSource, mut delay_ms: u64) needs { 
 priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
     w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
+    instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, index: u64,
     stop: std.tasks.CancelSource, parent: std.tasks.CancelToken, mut delay_ms: u64,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
@@ -94,14 +113,25 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     let c = Client.connect(w.connection)?
     defer { c.close() }
     while !stop.is_cancelled() && !parent.is_cancelled() {
-        if !permits.acquire_timeout(1, std.time.millis(100)) { continue }
-        if stop.is_cancelled() || parent.is_cancelled() {
-            permits.release(1)
-            return
+        if !slot_enabled(instance, kind, index) {
+            let _ = stop.token().wait_timeout(100_000_000)
+            continue
         }
-        observe(.Polling(kind))
-        let result = try poll_worker(mut c, w, kind)
-        permits.release(1)
+        let sticky = kind is .Workflow && index != 0 && instance.sticky_poll.try_acquire_one()
+        if kind is .Workflow && w.sticky.is_some() && index == 1 && !sticky {
+            let _ = stop.token().wait_timeout(50_000_000)
+            continue
+        }
+        if !sticky && !permits.acquire_timeout(1, std.time.millis(100)) { continue }
+        let result = try {
+            defer {
+                if sticky { instance.sticky_poll.release(1) } else { permits.release(1) }
+            }
+            if stop.is_cancelled() || parent.is_cancelled() { return }
+            if !slot_enabled(instance, kind, index) { continue }
+            observe(.Polling(kind))
+            poll_worker(mut c, w, kind, instance, sticky)?
+        }
         let task = result?
         let token = bytes_field(task, 1)?
         if token.is_empty() {
@@ -112,7 +142,7 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
         observe(.Received(kind))
         try {
             match kind {
-                .Workflow => respond_with_local_activities<T, H, M, V>(mut c, w.task_queue, handler, messages, task, token, local)?
+                .Workflow => pooled_workflow<T, H, M, V>(mut c, w, instance, histories, handler, messages, task, token, local, observe)?
                 .Activity => {
                     let .Some(a) = activity_task(task, c.ns, w.task_queue)? else {
                         fail grpc.Status.data_loss("missing activity token")
@@ -138,6 +168,7 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
 priv fn worker_slot<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
     w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
+    instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, index: u64,
     stop: std.tasks.CancelSource,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
@@ -149,7 +180,8 @@ priv fn worker_slot<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
         let delay_ms: u64 = 100
         while !stop.is_cancelled() && !parent.is_cancelled() {
             try {
-                worker_session<T, H, M, U, V>(w, kind, permits, stop, parent, mut delay_ms, handler, messages, activity, local, observe)?
+                worker_session<T, H, M, U, V>(w, kind, permits, instance, histories, index,
+                    stop, parent, mut delay_ms, handler, messages, activity, local, observe)?
             } catch {
                 grpc.Status { code, message, .. } => {
                     let error = grpc.Status.new(code, message)
@@ -173,24 +205,42 @@ priv fn worker_slot<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
 
 priv fn run_pool<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
-    w: WorkerOptions, stop: std.tasks.CancelSource,
+    w: WorkerOptions, tuner: ResourceTuner, stop: std.tasks.CancelSource,
+    instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     local: (LocalActivity) -> LocalActivityOutcome<V>,
     observe: (WorkerEvent) -> ())
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
-    let workflows = std.sync.Semaphore.new(w.workflows.pollers)
+    let workflows = std.sync.Semaphore.new(if w.sticky.is_some() { w.workflows.pollers - 1 } else { w.workflows.pollers })
     let activities = std.sync.Semaphore.new(w.activities.pollers)
     let error: Option<grpc.Status> = .None
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<Option<grpc.Status>, std.tasks.NoError>>()
-        for i in 0..(w.workflows.slots + w.activities.slots) {
+        let total = w.workflows.slots + w.activities.slots
+        for i in 0..=total {
             let slot = fork {
-                if i < w.workflows.slots {
-                    worker_slot<T, H, M, U, V>(w, .Workflow, workflows, stop, handler, messages, activity, local, observe)
+                if i == total {
+                    scope {
+                        let parent = std.tasks.scope_token()
+                        while !parent.is_cancelled() && !stop.token().wait_timeout(tuner.interval_ms * 1_000_000) {
+                            tune_slots(instance, w, tuner, observe)
+                        }
+                        stop.cancel()
+                        observe(.ShutdownRequested)
+                        if (try shutdown_worker(instance, w)) is .Err(error) {
+                            observe(.ShutdownFailed(error))
+                        }
+                    }
+                    let done: Option<grpc.Status> = .None
+                    done
+                } else if i < w.workflows.slots {
+                    worker_slot<T, H, M, U, V>(w, .Workflow, workflows, instance, histories,
+                        i, stop, handler, messages, activity, local, observe)
                 } else {
-                    worker_slot<T, H, M, U, V>(w, .Activity, activities, stop, handler, messages, activity, local, observe)
+                    worker_slot<T, H, M, U, V>(w, .Activity, activities, instance, histories,
+                        i - w.workflows.slots, stop, handler, messages, activity, local, observe)
                 }
             }
             tasks.push_linear(move slot)
@@ -212,10 +262,31 @@ pub fn WorkerOptions.run_with_local_activities<T: std.Json, H: WorkflowHandler<T
     observe: (WorkerEvent) -> ())
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
+    w.run_tuned<T, H, M, U, V>(ResourceTuner {}, stop, handler, messages, activity, local, observe)?
+}
+
+pub fn WorkerOptions.run_tuned<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
+    M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    w: WorkerOptions, tuner: ResourceTuner, stop: std.tasks.CancelSource,
+    handler: H, messages: M,
+    activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    local: (LocalActivity) -> LocalActivityOutcome<V>,
+    observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    tuner.validate()?
     w.validate()?
     observe(.Started)
     defer { observe(.Stopped) }
-    run_pool<T, H, M, U, V>(w, stop, handler, messages, activity, local, observe)?
+    if stop.is_cancelled() { return }
+    let instance = new_worker_instance(w, tuner)?
+    let histories = std.sync.Mutex.new(HistoryCache {})
+    defer { let _ = histories.into_inner() }
+    if tuner.start_at_min {
+        observe(.SlotsChanged { workflows: instance.workflows.load(.Relaxed), activities: instance.activities.load(.Relaxed) })
+    }
+    tune_slots(instance, w, tuner, observe)
+    run_pool<T, H, M, U, V>(w, tuner, stop, instance, histories, handler, messages, activity, local, observe)?
 }
 
 pub fn WorkerOptions.run<T: std.Json, H: WorkflowHandler<T> + std.Shareable, U: std.Json>(

@@ -53,8 +53,7 @@ pub fn Arguments.decode(data: [u8]) -> Arguments fails { grpc.Status } {
 
 /// Blood has no generic downcast. Only convert values of the exact built-in types.
 pub fn payloads<T: std.Json>(value: T) -> Vec<u8> {
-    if std.mem.same_type<T, Arguments>() {
-        let args = std.json.decode<Arguments>(std.json.encode(value)) ?? Arguments {}
+    if std.mem.same_type<T, Arguments>() && (try std.json.decode<Arguments>(std.json.encode(value))) is .Ok(args) {
         return args.encode()
     }
     let out = proto.Writer.new()
@@ -177,22 +176,29 @@ pub fn WorkflowMessage.arguments(m: WorkflowMessage) -> Arguments fails { grpc.S
 pub fn Activity.arguments(task: Activity) -> Arguments fails { grpc.Status } { Arguments.decode(task.input_payloads)? }
 pub fn LocalActivity.arguments(task: LocalActivity) -> Arguments fails { grpc.Status } { Arguments.decode(task.input_payloads)? }
 
-pub fn Workflow.argument_at<T: std.Json>(wf: Workflow, index: u64) -> T fails { WorkflowError } {
-    try { wf.arguments()?.get<T>(index)? } catch {
+priv fn positional<T: std.Json>(args: Arguments, index: u64, expected_count: u64) -> T fails { grpc.Status } {
+    if expected_count != 0 && args.len() != expected_count {
+        fail grpc.Status.invalid_argument("expected $expected_count arguments, got ${args.len()}")
+    }
+    args.get<T>(index)?
+}
+
+pub fn Workflow.argument_at<T: std.Json>(wf: Workflow, index: u64, expected_count: u64 = 0) -> T fails { WorkflowError } {
+    try { positional<T>(wf.arguments()?, index, expected_count)? } catch {
         grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
     }
 }
 
-pub fn WorkflowMessage.argument_at<T: std.Json>(m: WorkflowMessage, index: u64) -> T fails { WorkflowError } {
-    try { m.arguments()?.get<T>(index)? } catch {
+pub fn WorkflowMessage.argument_at<T: std.Json>(m: WorkflowMessage, index: u64, expected_count: u64 = 0) -> T fails { WorkflowError } {
+    try { positional<T>(m.arguments()?, index, expected_count)? } catch {
         grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
     }
 }
 
-pub fn Activity.argument_at<T: std.Json>(task: Activity, index: u64) -> T fails { Failure } {
-    try { task.arguments()?.get<T>(index)? } catch { grpc.Status { message, .. } => fail Failure { message } }
+pub fn Activity.argument_at<T: std.Json>(task: Activity, index: u64, expected_count: u64 = 0) -> T fails { Failure } {
+    try { positional<T>(task.arguments()?, index, expected_count)? } catch { grpc.Status { message, .. } => fail Failure { message } }
 }
 
-pub fn LocalActivity.argument_at<T: std.Json>(task: LocalActivity, index: u64) -> T fails { Failure } {
-    try { task.arguments()?.get<T>(index)? } catch { grpc.Status { message, .. } => fail Failure { message } }
+pub fn LocalActivity.argument_at<T: std.Json>(task: LocalActivity, index: u64, expected_count: u64 = 0) -> T fails { Failure } {
+    try { positional<T>(task.arguments()?, index, expected_count)? } catch { grpc.Status { message, .. } => fail Failure { message } }
 }

@@ -1,0 +1,237 @@
+namespace temporal
+
+@derive(Copy)
+pub struct StickyOptions {
+    pub max_cached_workflows: u64
+    pub max_history_bytes: u64 = 67_108_864
+    pub schedule_to_start_ms: u64 = 5000
+}
+
+priv const REDUCE_SLOTS: u64 = 1
+priv const HOLD_SLOTS: u64 = 2
+priv const ADD_SLOT: u64 = 3
+
+pub struct ResourceTuner {
+    pub start_at_min: bool = false
+    pub target_cpu: f64 = 0.8
+    pub min_workflows: u64 = 1
+    pub min_activities: u64 = 1
+    pub interval_ms: u64 = 500
+    priv pressure: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+pub fn ResourceTuner.new() -> ResourceTuner { ResourceTuner {} }
+
+pub fn ResourceTuner.validate(t: ResourceTuner) fails { grpc.Status } {
+    if !t.target_cpu.is_finite() || t.target_cpu <= 0.0 || t.target_cpu > 1.0 ||
+        t.min_workflows == 0 || t.min_activities == 0 || t.interval_ms == 0 ||
+        t.interval_ms > 60_000 {
+        fail grpc.Status.invalid_argument("invalid slot tuner CPU target, floor or sample interval")
+    }
+}
+
+pub fn ResourceTuner.record(t: ResourceTuner, cpu: f64, memory_pressure: bool) {
+    let level: u64 = if memory_pressure || !cpu.is_finite() || cpu < 0.0 || cpu >= t.target_cpu {
+        REDUCE_SLOTS
+    } else if cpu < t.target_cpu * 0.9 {
+        ADD_SLOT
+    } else {
+        HOLD_SLOTS
+    }
+    t.pressure.store(level, .Release)
+}
+
+/// Sample on the host thread. The worker needs no new host effects.
+pub fn ResourceTuner.sample(t: ResourceTuner, before: std.sys.TelemetrySnapshot, after: std.sys.TelemetrySnapshot) {
+    if after.mem_pressure_high {
+        t.record(0.0, true)
+        return
+    }
+    if after.now_ns <= before.now_ns || after.proc_cpu_ns < before.proc_cpu_ns { return }
+    let cpus = std.num.max(after.logical_cpus.to_f64(), 1.0)
+    if after.quota_us > 0 && after.period_us > 0 {
+        cpus = std.num.min(cpus, after.quota_us.to_f64() / after.period_us.to_f64())
+    }
+    t.record((after.proc_cpu_ns - before.proc_cpu_ns).to_f64() / (after.now_ns - before.now_ns).to_f64() / cpus, false)
+}
+
+priv fn slot_limit(current: u64, min: u64, max: u64, pressure: u64) -> u64 {
+    if pressure == REDUCE_SLOTS { return std.num.max(std.num.min(min, max), current / 2) }
+    if pressure == ADD_SLOT && current < max { return current + 1 }
+    current
+}
+
+priv struct CachedHistory {
+    events: Vec<Vec<u8>>
+    bytes: u64
+}
+
+priv struct HistoryCache {
+    entries: Map<str, CachedHistory> = Map.new()
+    bytes: u64 = 0
+}
+
+priv fn take_history(mut cache: HistoryCache, id: str) -> Vec<Vec<u8>> {
+    let .Some(entry) = cache.entries.shift_remove(id) else { return [] }
+    cache.bytes -= entry.bytes
+    entry.events
+}
+
+priv fn save_history(mut cache: HistoryCache, limits: StickyOptions, id: str, move history: CachedHistory) -> u64 {
+    if cache.entries.get_view(id) is .Some(newer) && newer.events.len() >= history.events.len() { return 0 }
+    let _ = take_history(mut cache, id)
+    if history.bytes > limits.max_history_bytes { return 0 }
+    let evicted: u64 = 0
+    while cache.entries.len() >= limits.max_cached_workflows || cache.bytes > limits.max_history_bytes - history.bytes {
+        let oldest = cache.entries.keys_view()[0].clone()
+        let _ = take_history(mut cache, oldest)
+        evicted += 1
+    }
+    cache.bytes += history.bytes
+    cache.entries.insert(id.clone(), move history)
+    evicted
+}
+
+priv struct WorkerInstance {
+    key: str
+    sticky_name: str
+    workflows: std.sync.Atomic<u64>
+    activities: std.sync.Atomic<u64>
+    sticky_poll: std.sync.Semaphore
+}
+
+priv fn workflow_floor(w: WorkerOptions, tuner: ResourceTuner) -> u64 {
+    if w.sticky.is_some() { std.num.max(tuner.min_workflows, 2) } else { tuner.min_workflows }
+}
+
+priv fn new_worker_instance(w: WorkerOptions, tuner: ResourceTuner) -> WorkerInstance needs { std.sys.Random } fails { grpc.Status } {
+    let key = std.Uuid.v4() catch { std.os.Errno { .. } => fail grpc.Status.internal("cannot generate worker ID") }
+    let workflows = if tuner.start_at_min { std.num.min(workflow_floor(w, tuner), w.workflows.slots) } else { w.workflows.slots }
+    let activities = if tuner.start_at_min { std.num.min(tuner.min_activities, w.activities.slots) } else { w.activities.slots }
+    WorkerInstance {
+        key: key.text()
+        sticky_name: if w.sticky.is_some() { "blood-${key.text()}" } else { "" }
+        workflows: std.sync.Atomic.new(workflows)
+        activities: std.sync.Atomic.new(activities)
+        sticky_poll: std.sync.Semaphore.new(if w.sticky.is_some() { 1 } else { 0 })
+    }
+}
+
+priv fn tune_slots(i: WorkerInstance, w: WorkerOptions, tuner: ResourceTuner, observe: (WorkerEvent) -> ()) {
+    let pressure = tuner.pressure.swap(0, .AcqRel)
+    if pressure == 0 { return }
+    let wf = i.workflows.load(.Relaxed)
+    let act = i.activities.load(.Relaxed)
+    let workflows = slot_limit(wf, workflow_floor(w, tuner), w.workflows.slots, pressure)
+    let activities = slot_limit(act, tuner.min_activities, w.activities.slots, pressure)
+    if workflows != wf || activities != act {
+        i.workflows.store(workflows, .Release)
+        i.activities.store(activities, .Release)
+        observe(.SlotsChanged { workflows, activities })
+    }
+}
+
+priv fn shutdown_worker(i: WorkerInstance, w: WorkerOptions)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let options = w.connection.clone()
+    options.connect_timeout_ms = std.num.min(options.connect_timeout_ms, 1000)
+    options.rpc_timeout_ms = std.num.min(options.rpc_timeout_ms, 1000)
+    let c = Client.connect(options)?
+    defer { c.close() }
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.string(2, i.sticky_name)
+    request.string(3, c.identity)
+    request.string(4, "worker shutdown")
+    request.string(6, i.key)
+    request.string(7, w.task_queue)
+    if w.workflows.slots > 0 { request.uint32(8, 1) }
+    if w.activities.slots > 0 { request.uint32(8, 2) }
+    let _ = call(mut c, "ShutdownWorker", request)?
+}
+
+priv fn sticky_queue(name: str, normal: str) -> Vec<u8> {
+    let queue = proto.Writer.new()
+    queue.string(1, name)
+    queue.uint32(2, 2)
+    queue.string(3, normal)
+    queue.finish()
+}
+
+priv fn slot_enabled(i: WorkerInstance, kind: WorkerTask, index: u64) -> bool {
+    match kind {
+        .Workflow => index < i.workflows.load(.Acquire)
+        .Activity => index < i.activities.load(.Acquire)
+    }
+}
+
+// History fetched on a miss may include later signals. Keep only the prefix
+// preceding this task and append its own events, including speculative ones.
+priv fn sticky_history(move events: Vec<Vec<u8>>, move delta: Vec<Vec<u8>>, previous: u64, started: u64,
+    load: () -> Result<Vec<Vec<u8>>, grpc.Status>, observe: (WorkerEvent) -> ()) -> CachedHistory
+    fails { grpc.Status } {
+    let first = if delta.is_empty() { 0 } else { number_field(delta[0], 1)? }
+    if first == 1 {
+        events.clear()
+    } else if previous > 0 && events.len() == previous && (delta.is_empty() || first == previous + 1) {
+        observe(.HistoryHit)
+    } else {
+        observe(.HistoryMiss)
+        events = load()?
+        if !delta.is_empty() {
+            if first == 0 || first - 1 > events.len() { fail grpc.Status.data_loss("missing workflow history prefix") }
+            events.truncate(first - 1)
+        }
+    }
+    events.append_move(move delta)
+    if started != 0 && events.len() != started { fail grpc.Status.data_loss("incomplete workflow task history") }
+    let bytes: u64 = 0
+    for i in 0..events.len() {
+        if number_field(events[i], 1)? != i + 1 { fail grpc.Status.data_loss("discontinuous workflow history") }
+        bytes += events[i].len()
+    }
+    CachedHistory { events, bytes }
+}
+
+priv fn pooled_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, V: std.Json>(
+    mut c: Client, w: WorkerOptions, instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, handler: H, messages: M, task: [u8],
+    token: Vec<u8>, local: (LocalActivity) -> LocalActivityOutcome<V>, observe: (WorkerEvent) -> ())
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let reply = proto.Writer.new()
+    reply.string(19, instance.key)
+    let .Some(limits) = w.sticky else {
+        let events = task_history(mut c, task)?
+        let _ = respond_workflow<T, H, M, V>(mut c, w.task_queue, handler, messages, task, token, local, events, move reply)?
+        return
+    }
+    let execution = bytes_field(task, 2)?
+    let run = Run { workflow_id: text_field(execution, 1)?, run_id: text_field(execution, 2)? }
+    if run.run_id.is_empty() { fail grpc.Status.data_loss("sticky workflow task has no run ID") }
+    let delta = task_history(mut c, task)?
+    let events = histories.with { mut cache => take_history(mut cache, run.run_id) }
+    let history = sticky_history(move events, move delta, number_field(task, 4)?, number_field(task, 5)?,
+        { => try c.history(run) }, observe)?
+    if history.bytes <= limits.max_history_bytes {
+        let attrs = proto.Writer.new()
+        attrs.message(1, sticky_queue(instance.sticky_name, w.task_queue))
+        attrs.message(2, activity_duration(limits.schedule_to_start_ms)?)
+        reply.message(4, attrs.view_of())
+    }
+    if respond_workflow<T, H, M, V>(mut c, w.task_queue, handler, messages, task, token, local, history.events, move reply)? {
+        let evictions = histories.with { mut cache => save_history(mut cache, limits, run.run_id, move history) }
+        if evictions != 0 { observe(.HistoryEvicted(evictions)) }
+    }
+}
+
+pub fn Registered.run_tuned<R: Registry + std.Shareable>(h: Registered<R>, options: WorkerOptions,
+    tuner: ResourceTuner, stop: std.tasks.CancelSource,
+    activity: (mut Client, Activity) -> ActivityOutcome<std.json.Value>,
+    local: (LocalActivity) -> LocalActivityOutcome<std.json.Value>, observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { Failure } {
+    options.run_tuned<std.json.Value, Registered<R>, Registered<R>, std.json.Value, std.json.Value>(
+        tuner, stop, h, h, activity, local, observe) catch {
+        grpc.Status { message, .. } => fail Failure { message }
+    }
+}

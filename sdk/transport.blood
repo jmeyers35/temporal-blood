@@ -3,7 +3,8 @@ namespace temporal
 pub struct Client {
     priv ns: str
     priv identity: str
-    priv channel: grpc.Channel
+    priv channel: Transport
+    priv converter: DataConverter = DataConverter {}
     priv headers: grpc.Metadata = grpc.Metadata.new()
 }
 
@@ -16,18 +17,23 @@ pub fn Client.connect_local(port: u16, ns: str, identity: str) -> Client
     let channel = provide { http.LiteralLookup } {
         grpc.Channel.open(cfg.with_private_ips().with_default_timeout_ms(75_000))?
     }
-    Client { ns: ns.clone(), identity: identity.clone(), channel }
+    Client { ns: ns.clone(), identity: identity.clone(), channel: .Grpc(move channel) }
 }
 
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    c.channel.close()
+    close_transport(move c.channel)
 }
 
 priv fn call(mut c: Client, method: str, request: proto.Writer) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
-    let reply = c.channel.unary(path, request.view_of(), grpc.CallOptions.default().with_metadata(c.headers.clone()))?
-    reply.payload
+    let opts = grpc.CallOptions.default().with_metadata(c.headers.clone())
+    if !converter_active(c.converter) {
+        return transport_unary(mut c, path, request.view_of(), move opts)?.payload
+    }
+    let body = convert_fields(c.converter, "${method}Request", request.view_of(), true, 0)?
+    let reply = transport_unary(mut c, path, body, move opts)?
+    convert_reply(mut c, method, move reply.payload)?
 }
 
 priv fn named(name: str) -> Vec<u8> {
