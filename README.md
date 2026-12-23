@@ -2,7 +2,7 @@
 
 Write workflows in Blood, run them on Temporal and check access to host services at compile time. This experimental SDK connects to Temporal directly over gRPC.
 
-```blood
+```rust
 pub fn Quote.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     let price = LookupPrice.call(mut wf, item, 15)?
     wf.sleep(1)?
@@ -45,7 +45,7 @@ pkg/macros/src/temporal-gen -o pkg/sdk/examples/shop/registry.blood pkg/sdk/exam
 
 Use a struct per workflow. The generator discovers `run`, optional `init`, and methods named `signal_*`, `query_*`, `validate_*` and `update_*`. Register the generated set once with `temporal.register(Workflows {})`. The [shop worker](pkg/sdk/examples/shop/main.blood) wires up activities and local activities.
 
-```blood
+```rust
 pub fn Counter.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
     let _ = Counter.wait_until(mut wf) { c => c.done || c.value >= 100 }?
     wf.wait_for_handlers()?
@@ -64,7 +64,7 @@ Use `unfinished_policy()` to select `.Wait`, `.Cancel` or the default `.Abandon`
 
 `wait_for` checks the predicate immediately and again at each workflow task. It returns true when the predicate wins, including a tie with the timer. It cancels an outstanding timer on early success. Zero seconds performs one check. Use `wait_until` for an unbounded wait.
 
-```blood
+```rust
 let decided = Approval.wait_for(mut wf, 30) { s =>
     s.withdrawn || !s.reviewer.is_empty()
 }?
@@ -84,7 +84,7 @@ Application mode discovers the package’s top-level Blood sources, excluding it
 
 At the entry point, provide `std.sys.Host`, `std.tasks.PoolTasks` and any application services. Call `Workflows.worker(options)?` to manage the stop source and log worker errors. Use `Workflows.serve` to supply your own stop source and observer.
 
-```blood
+```rust
 let review = Approval.start(mut client, "review-72", "approvals", "release")?
 let current = review.status(mut client)?
 let reviewer = review.approve(mut client, "ada")?
@@ -97,7 +97,7 @@ The returned handle targets the started run. `Approval.handle("review-72")` targ
 
 For application workflows with `Eq`, `std.Json` and synchronous message handlers, `modify` reads the latest state and applies a synchronous change. The workflow reconstructs these changes during replay. Keep the callback deterministic. It adds no commands or extra history payloads.
 
-```blood
+```rust
 Approval.modify(mut wf) { mut s => s.reminded = true }?
 ```
 
@@ -111,7 +111,7 @@ All three forms can declare `fails { temporal.ActivityFailure }`. Use `ActivityF
 
 ### Test without a server
 
-```blood
+```rust
 let env = Approval.test_start("release")?
 env.advance(std.time.millis(30000))?
 assert env.activity_count("Remind") == 1
