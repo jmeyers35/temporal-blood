@@ -12,6 +12,15 @@ impl temporal.WorkflowHandler<str> for BatchWorker {
                 let approval = wf.signal<str>("approve")?
                 "$approval $input"
             }
+            "StopReview" => {
+                let replaying = wf.is_replaying()
+                let request = wf.cancel_external(temporal.Run.current(input), "no review needed")?
+                if !wf.wait(request)? { fail temporal.Failure { message: "cancellation was not acknowledged" } }
+                if !replaying || wf.is_replaying() {
+                    fail temporal.Failure { message: "expected replay followed by a live cancellation acknowledgment" }
+                }
+                "acknowledged"
+            }
             "BatchResult" => input
             "Batch" => batch(mut wf, input)?
             _ => fail grpc.Status.unimplemented("unknown batch workflow")

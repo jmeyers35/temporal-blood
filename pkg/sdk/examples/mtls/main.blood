@@ -18,6 +18,9 @@ pub fn main() -> u8 {
             connect_timeout_ms: 3000
             rpc_timeout_ms: 5000
         }
+        config.headers.append("x-blood-client", "example") catch {
+            grpc.Status { .. } => return 2
+        }
         let identity = grpcmtls.Identity {
             domain: .Some(args[2].clone())
             certificate: std.sys.Fs.read(args[4]) ?? return 2
@@ -25,7 +28,9 @@ pub fn main() -> u8 {
         }
         temporal.Client.with_mtls(config, identity) { mut client =>
             try {
-                let first = client.count("")?
+                let options = temporal.RpcOptions { retry_options: .Some(temporal.RpcRetryOptions { max_retries: 1 }) }
+                options.headers.append("x-blood-client", "scoped")?
+                let first = client.with_rpc<temporal.WorkflowCount>(options) { mut c => c.count("")? }?
                 let second = client.count("")?
                 std.sys.Stdio.write_out("${first.count} ${second.count}\n") ?? fail grpc.Status.internal("stdout")
             }

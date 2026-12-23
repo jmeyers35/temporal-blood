@@ -2,6 +2,8 @@
 
 Write Temporal workflows and activities in [Blood](https://github.com/anomalyco/blood). This SDK is experimental.
 
+Compare [Blood and Rust SDK features](docs/parity.md). Each supported behavior links to its end-to-end test.
+
 ## Quick start
 
 Run the [tea shop](pkg/sdk/examples/teashop) to get a price quote. Blood builds this worker directly from the activity and workflow definitions.
@@ -80,5 +82,7 @@ Browse [all examples](pkg/sdk/examples) or read about [message handlers and repl
 ## Development
 
 The [tea shop worker](pkg/sdk/examples/teashop/main.blood) registers one stateless workflow with `temporal.register(Quote.Registry {})`. For multiple workflows or message handlers, see the [shop example](pkg/sdk/examples/shop) and its [registry generator](pkg/macros/src/temporal-gen).
+
+Run [`etc/verify-parity`](etc/verify-parity) to check the matrix against a disposable Temporal server with Testcontainers. See the [prerequisites](docs/parity.md#run-the-tests).
 
 Run [`etc/verify`](etc/verify) for the full SDK checks, including [workflow history comparisons with the Rust SDK](pkg/sdk-core/tests/parity.py).

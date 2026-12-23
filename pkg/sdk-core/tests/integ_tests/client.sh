@@ -17,6 +17,10 @@ cleanup() {
 }
 trap cleanup EXIT
 bin/clientdemo "$port" "$queue" interact
+temporal workflow show --address "127.0.0.1:$port" --workflow-id "$queue-cron" -o json |
+    jq -e '.events[0].workflowExecutionStartedEventAttributes |
+        .cronSchedule == "0 0 * * *" and .firstWorkflowTaskBackoff != null and
+        .priority.priorityKey == 3 and .retryPolicy.maximumAttempts == 2' >/dev/null
 echo "PASS  signal and update with start, query, rejection, description, history, termination"
 # Visibility can lag the workflow service.
 for i in {1..40}; do
