@@ -160,7 +160,7 @@ priv fn TestEnvironment.step<R: Registry + std.Clone>(mut env: TestEnvironment<R
     env.record(6, 11, b"")
     let wf = offline_workflow(env.events)?
     let completion = proto.Writer.new()
-    if first_workflow_task(wf) { completion.message(6, first_task_metadata()) }
+    if first_workflow_task(wf) { completion.message(6, first_task_metadata(Registry.concurrent(env.registry, wf.name))) }
     env.record(7, 12, completion.view_of())
     if update is .Some(pair) {
         let message = incoming_update(pair.0)?

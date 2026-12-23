@@ -2,7 +2,7 @@
 
 Write workflows in Blood, run them on Temporal and check access to host services at compile time. This experimental SDK connects to Temporal directly over gRPC.
 
-```blood
+```rust
 pub fn Quote.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     let price = LookupPrice.call(mut wf, item, 15)?
     wf.sleep(1)?
@@ -45,7 +45,7 @@ pkg/macros/src/temporal-gen -o pkg/sdk/examples/shop/registry.blood pkg/sdk/exam
 
 Use a struct per workflow. The generator discovers `run`, optional `init`, and methods named `signal_*`, `query_*`, `validate_*` and `update_*`. Register the generated set once with `temporal.register(Workflows {})`. The [shop worker](pkg/sdk/examples/shop/main.blood) wires up activities and local activities.
 
-```blood
+```rust
 pub fn Counter.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
     let _ = Counter.wait_until(mut wf) { c => c.done || c.value >= 100 }?
     wf.wait_for_handlers()?
@@ -64,7 +64,7 @@ Use `unfinished_policy()` to select `.Wait`, `.Cancel` or the default `.Abandon`
 
 `wait_for` checks the predicate immediately and again at each workflow task. It returns true when the predicate wins, including a tie with the timer. It cancels an outstanding timer on early success. Zero seconds performs one check. Use `wait_until` for an unbounded wait.
 
-```blood
+```rust
 let decided = Approval.wait_for(mut wf, 30) { s =>
     s.withdrawn || !s.reviewer.is_empty()
 }?
@@ -84,7 +84,7 @@ Application mode discovers the package’s top-level Blood sources, excluding it
 
 At the entry point, provide `std.sys.Host`, `std.tasks.PoolTasks` and any application services. Call `Workflows.worker(options)?` to manage the stop source and log worker errors. Use `Workflows.serve` to supply your own stop source and observer.
 
-```blood
+```rust
 let review = Approval.start(mut client, "review-72", "approvals", "release")?
 let current = review.status(mut client)?
 let reviewer = review.approve(mut client, "ada")?
@@ -93,15 +93,24 @@ let result = review.result(mut client)?
 
 The returned handle targets the started run. `Approval.handle("review-72")` targets the current run. Start, update and signal methods generate a fresh ID per call. For retries across calls, reuse a stable ID through `start_with_id`, `approve_with_id` or `withdraw_with_id`. Queries take exactly the arguments declared on the workflow.
 
-### Publish progress from the main workflow
+### Publish progress from workflows and handlers
 
-For application workflows with `Eq`, `std.Json` and synchronous message handlers, `modify` reads the latest state and applies a synchronous change. The workflow reconstructs these changes during replay. Keep the callback deterministic. It adds no commands or extra history payloads.
+For workflows derived with `Eq` and `std.Json`, application mode generates `modify`. The explicit registry mode also generates it for workflows with suspending handlers. It reads the latest state and applies a synchronous change. The workflow reconstructs these changes during replay. Keep the callback deterministic. It adds no commands or extra history payloads.
 
-```blood
+```rust
 Approval.modify(mut wf) { mut s => s.reminded = true }?
 ```
 
-Queries see these changes alongside signal and update reductions. When a query or validator arrives before normal execution, the SDK can replay a private copy to reconstruct committed writes. This costs extra work on long histories. Workflows with suspending handlers still use `apply_*` to merge completed handler results.
+Queries see these changes alongside signal and update reductions. When a query or validator arrives before normal execution, the SDK can replay a private copy to reconstruct committed writes. This costs extra work on long histories. Use `modify` to publish a change before a wait. Use `apply_*` for a change that depends only on a successful result. Applying the same change with both methods will double it.
+
+```rust
+// Inside a handler with mut wf: temporal.Context
+Counter.modify(mut wf) { mut state => state.value += amount }?
+wf.sleep(1)?
+let current = Counter.state(wf)?.value
+```
+
+An accepted update can fail after publishing a change. Its failure does not roll the change back. Validate first for input rejection, or write only after the operation succeeds. A mutation closure borrows the state just for that call. The context cannot be borrowed again to suspend inside it. See [handler behavior and migration](HANDLERS.md).
 
 ### Configure activities
 
@@ -111,7 +120,7 @@ All three forms can declare `fails { temporal.ActivityFailure }`. Use `ActivityF
 
 ### Test without a server
 
-```blood
+```rust
 let env = Approval.test_start("release")?
 env.advance(std.time.millis(30000))?
 assert env.activity_count("Remind") == 1
@@ -150,7 +159,7 @@ Start independent local activities with `Validate.start_local(mut wf, item, opti
 
 ## Compare Blood with Rust
 
-The [history harness](pkg/sdk-core/tests/parity.py) uses the official [Rust SDK 1.4.0](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6). Install Python 3.9+, Cargo with Rust 2024 support, and protoc. Run all 29 scenarios or select a subset.
+The [history harness](pkg/sdk-core/tests/parity.py) uses the official [Rust SDK 1.4.0](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6). Install Python 3.9+, Cargo with Rust 2024 support, and protoc. Run all 31 scenarios or select a subset.
 
 ```sh
 python3 pkg/sdk-core/tests/parity.py
@@ -170,12 +179,16 @@ The [Blood client](pkg/sdk-core/tests/fixtures/approval/main.blood) drives both 
 | `approval-retry` | A retryable reminder failure reaches attempt two. The status query retains the reminder after restart. |
 | `approval-inflight` | An approval accepted during delivery survives the workflow's subsequent state change. |
 | `heartbeat-retry` | The second attempt restores the checkpoint saved before a typed failure. |
+| `deposit`, `overlap`, `async-signal` | Timers, interleaved state changes and results replay without private markers. |
+| `reserve` | A cold query sees a pending write. Two updates finish in reverse order across three timers. |
+| `decline` | Failure after acceptance preserves the write. The harness checks each SDK's exact failure structure. |
+| `patch` | A patch marker precedes its visibility upsert and the first completed task carries Core flag 2. |
 
 For the tie, the Rust fixture places the decision branch first in its ordered `select!` and disables sticky routing on that queue. This tests an explicit workflow choice. Other SDKs can choose a different order. The virtual runner also checks the three non-tie approval results using mocked activity completions. Only live workers exercise server retries and events delivered together in one task.
 
 The comparator checks ordered application events, payloads, durations, causal references and terminal outcomes. Client assertions cover queries and rejected updates. It ignores successful workflow-task bookkeeping, worker identity, the Blood failure source label and wall time, and maps generated identifiers by role. Only the deliberate heartbeat crash allows a sticky schedule-to-start timeout followed by normal requeue. Use `--strict-markers` to include Blood's private handler markers. A task failure, truncated run or semantic difference fails the check.
 
-Both SDKs replay their own histories offline. Blood also replays Rust histories except for `deposit`, `overlap` and `async-signal`. Rust omits the markers Blood uses to associate commands with suspended handlers and restore signal results. Use `--cross-replay` to require those histories too. The Nexus case compares callers against one Blood endpoint. Deployment tests compare stable, canary and pinned routing.
+Each scenario requires both workers to replay both original histories. Handler cases always compare markers strictly. The old `--cross-replay` flag is accepted for compatibility. See [the optional Python and Go checks](HANDLERS.md#reproduce). The Nexus case compares callers against one Blood endpoint. Deployment tests compare stable, canary and pinned routing.
 
 Compare existing CLI exports without starting a server, or replay a Blood history against the shop implementation.
 
@@ -186,16 +199,16 @@ bin/shop replay blood.json
 
 ### Replay in both directions
 
-The five scenarios in the table require each SDK to replay the other worker’s original history as well as its own. The replayers use the exported events without renumbering IDs or inserting metadata. To repeat the cross-SDK checks offline, use the binaries from the live run and replace `RUN_ID` with its directory name.
+The replayers use the exported events without renumbering IDs or inserting metadata. To repeat the cross-SDK checks offline, use the binaries from the live run and replace `RUN_ID` with its directory name.
 
 ```sh
 python3 pkg/sdk-core/tests/parity.py --replay-pairs bin/parity/RUN_ID \
     approval approval-tie approval-retry approval-inflight heartbeat-retry
 ```
 
-New Blood runs number workflow timers from 1 independently of activities. The first successful workflow task records the SDK name and Core’s `MoveTerminalCommands` flag. That flag keeps a timer cancellation ahead of workflow completion during Rust replay.
+New Blood runs number workflow timers from 1 independently of activities. The first successful workflow task records the SDK name, Core’s `MoveTerminalCommands` flag and `UpsertSearchAttributeOnPatch`. They preserve timer cancellation before workflow closure and the visibility upsert after a patch. Older Blood histories missing these flags may still fail Rust replay.
 
-Blood preserves the original `timer-0` naming scheme when replaying or continuing older runs whose first completed task lacked SDK metadata. Rust 1.4.0 can still reject those historical exports. Omitting the scenario names checks every pair in a complete recording and exits nonzero on incompatibilities. Suspended handlers, child races and patch histories can still limit migration. Test recorded histories before moving a deployment.
+Blood preserves the original `timer-0` naming scheme when replaying or continuing older runs whose first completed task lacked SDK metadata. Rust 1.4.0 can still reject those historical exports. Omitting the scenario names checks every pair in a complete recording and exits nonzero on incompatibilities. Versionless Blood runs keep their original handler markers. Rust cannot consume those markers. Test recorded histories before moving a deployment.
 
 ## Verify the SDK
 

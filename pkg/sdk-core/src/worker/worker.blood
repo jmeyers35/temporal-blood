@@ -72,16 +72,24 @@ priv fn respond_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: Mes
 }
 
 priv const BLOOD_SDK_NAME: str = "temporal-blood"
+// Versionless Blood workers wrote explicit ownership and signal markers.
+priv const BLOOD_SDK_VERSION: str = "0.0.0+handlers.1"
+
+// Blood emits TemporalChangeVersion immediately after core_patch, just
+// like Core's patch machine. Record this even when the first patch is later.
+priv const UPSERT_SEARCH_ATTRIBUTE_ON_PATCH: u32 = 2
 
 // CoreInternalFlags.MoveTerminalCommands. Blood emits nonterminal commands
 // (including CancelTimer) before workflow completion. Without this flag Core
 // can truncate the cancellation when replaying a task that also closes the run.
 priv const MOVE_TERMINAL_COMMANDS: u32 = 3
 
-priv fn first_task_metadata() -> Vec<u8> {
+priv fn first_task_metadata(concurrent: bool = false) -> Vec<u8> {
     let metadata = proto.Writer.new()
+    metadata.uint32(1, UPSERT_SEARCH_ATTRIBUTE_ON_PATCH)
     metadata.uint32(1, MOVE_TERMINAL_COMMANDS)
     metadata.string(3, BLOOD_SDK_NAME)
+    if concurrent { metadata.string(4, BLOOD_SDK_VERSION) }
     metadata.finish()
 }
 
@@ -95,6 +103,8 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
 ) -> Option<ExecutionState> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let saved: Option<ExecutionState> = .None
     let name = text_field(bytes_field(task, 3)?, 1)?
+    let concurrent = WorkflowHandler.concurrent(handler, name)
+    history.concurrent = concurrent
     let closed = false
     let started = std.sys.Clock.now()
     let current = token.clone()
@@ -116,7 +126,7 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
             saved = .Some(state)
             working
         }
-        if first_workflow_task(wf) { reply.message(12, first_task_metadata()) }
+        if first_workflow_task(wf) { reply.message(12, first_task_metadata(concurrent)) }
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
         for result in wf.completions {

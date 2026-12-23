@@ -40,6 +40,7 @@ priv enum Operation {
 priv struct Record {
     owner: str = ""
     visited: bool = false
+    scheduled_at: u64 = 0
     event_id: u64
     kind: Operation
     attrs: Vec<u8>
@@ -89,6 +90,11 @@ pub struct Workflow {
     priv completions: Vec<Completion> = []
     priv wake_handlers: bool = false
     priv rust_replay: bool = false
+    priv legacy_handlers: bool = false
+    priv staged: bool = false
+    priv history_events: Vec<Vec<u8>> = []
+    priv turn: u64 = std.u64.MAX
+    priv writes: Vec<WorkflowSnapshot> = []
     priv legacy_timer_ids: bool = false
     priv timer_sequence: u64 = 0
     priv activity_sequence: u64 = 0
@@ -110,7 +116,7 @@ priv fn mismatch(index: u64) -> grpc.Status {
 priv fn start_operation<T>(mut wf: Workflow, kind: Operation, move data: Vec<u8>) -> Handle<T> fails { grpc.Status } {
     let index = wf.cursor
     if index == wf.records.len() {
-        if !wf.owner.is_empty() {
+        if !wf.staged && !wf.owner.is_empty() {
             wf.commands.push(ownership_marker(wf.owner)?)
         }
         let command_index = wf.commands.len()
@@ -118,6 +124,10 @@ priv fn start_operation<T>(mut wf: Workflow, kind: Operation, move data: Vec<u8>
         wf.records.push(Record { event_id: 0, kind, attrs: [], command_index, owner: wf.owner.clone() })
     } else if !matches_command(wf.records[index], kind, data, wf.run_timeout)? {
         fail mismatch(index)
+    }
+    if wf.staged && wf.records[index].event_id != 0 {
+        if wf.records[index].scheduled_at != wf.history_length() { fail mismatch(index) }
+        wf.records[index].owner = wf.owner.clone()
     }
     if kind == .Activity || kind == .LocalActivity { wf.activity_sequence += 1 }
     wf.records[index].visited = true
@@ -355,7 +365,9 @@ priv fn apply_history(mut wf: Workflow, mut ids: Map<u64, u64>, mut local: Local
                 if wf.tasks.is_empty() {
                     let metadata = bytes_field(bytes_field(event, 12)?, 6)?
                     let sdk = text_field(metadata, 3)?
-                    wf.legacy_timer_ids = sdk != BLOOD_SDK_NAME && sdk != "temporal-rust"
+                    let core = sdk == "temporal-rust" || sdk == "temporal-python"
+                    wf.legacy_handlers = !core && (sdk != BLOOD_SDK_NAME || text_field(metadata, 4)?.is_empty())
+                    wf.legacy_timer_ids = sdk != BLOOD_SDK_NAME && !core
                 }
                 task.recorded = true
                 wf.tasks.push(task)
@@ -365,6 +377,9 @@ priv fn apply_history(mut wf: Workflow, mut ids: Map<u64, u64>, mut local: Local
             25 => {
                 let attrs = bytes_field(event, 25)?
                 let marker = text_field(attrs, 1)?
+                if !wf.legacy_handlers && (marker == "blood-update" || marker == "blood-signal-owner" || marker == "blood-signal") {
+                    fail mismatch(before)
+                }
                 if marker == "blood-update" || marker == "blood-signal-owner" {
                     if !owner.is_empty() { fail mismatch(before) }
                     let data = bytes_field(bytes_field(attrs, 2)?, 2)?
@@ -406,6 +421,7 @@ priv fn apply_history(mut wf: Workflow, mut ids: Map<u64, u64>, mut local: Local
             _ => apply_event(mut wf.records, mut ids, mut local, kind, event_id, event)?
         }
         if wf.records.len() > before {
+            if !wf.tasks.is_empty() { wf.records[before].scheduled_at = wf.tasks[wf.tasks.len() - 1].id }
             if !owner.is_empty() { wf.records[before].owner = std.mem.take(mut owner) }
             // Handlers can revisit commands in a different order. Allocate IDs
             // in schedule order, including timers canceled before submission.
@@ -422,12 +438,27 @@ priv fn apply_history(mut wf: Workflow, mut ids: Map<u64, u64>, mut local: Local
 }
 
 pub trait WorkflowHandler<T> {
+    fn concurrent(_h: Self, _name: str) -> bool { false }
+    fn deferred(_h: Self, _name: str, _m: WorkflowMessage) -> bool { false }
     fn snapshot(_h: Self, _wf: Workflow) -> Option<WorkflowSnapshot> { .None }
     fn on_cancel(_h: Self, mut _wf: Workflow) fails { grpc.Status, Suspended, Failure } {}
     fn run(h: Self, mut wf: Workflow) -> T from {} fails { grpc.Status, Suspended, Failure }
 }
 
 priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<Vec<u8>>
+    fails { grpc.Status } {
+    if !wf.legacy_handlers && !wf.tasks.is_empty() && WorkflowHandler.concurrent(handler, wf.name) {
+        // Most runs of a workflow type may never receive a suspending
+        // message. Keep those on the ordinary single traversal.
+        let active = for message in wf.inbox {
+            if WorkflowHandler.deferred(handler, wf.name, message) { break true }
+        } else { false }
+        if active { reconstruct<T, H>(mut wf, handler)? }
+    }
+    decide_task<T, H>(mut wf, handler)?
+}
+
+priv fn decide_task<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<Vec<u8>>
     fails { grpc.Status } {
     wf.evaluated = true
     if wf.canceled {
@@ -470,6 +501,7 @@ priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H)
         if !wf.records[i].visited { fail mismatch(i) }
         if wf.records[i].cancel_requested && !wf.records[i].canceled_by_handler { fail mismatch(i) }
     }
+    if wf.staged { wf.turn = std.u64.MAX; wf.main_state = .None }
     if !next.is_empty() { wf.commands.push(next) }
     std.mem.take(mut wf.commands)
 }

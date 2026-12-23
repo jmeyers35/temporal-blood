@@ -62,6 +62,7 @@ priv fn slot_limit(current: u64, min: u64, max: u64, pressure: u64) -> u64 {
 }
 
 priv struct TaskHistory {
+    concurrent: bool = false
     prefix: Option<ExecutionState> = .None
     events: Vec<Vec<u8>>
     bytes: u64 = 0
@@ -75,6 +76,9 @@ priv fn resume_task(move history: TaskHistory, move name: str, queue: str) -> Ex
             prefix
         }
         .None => replay_state(move name, queue, history.events)?
+    }
+    if history.concurrent && !state.wf.legacy_handlers {
+        state.wf.history_events.append_move(move history.events)
     }
     state.bytes = history.bytes
     state

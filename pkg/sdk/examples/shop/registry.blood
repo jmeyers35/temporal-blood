@@ -13,6 +13,13 @@ pub fn Counter.start_child(mut wf: temporal.Context, input: i64, move id: str)
     wf.start_child<i64, i64>("Counter", input, options)?
 }
 
+pub fn Counter.modify(mut wf: temporal.Context, change: (mut Counter) -> ())
+    fails { temporal.WorkflowError } {
+    let state = Counter.state(wf)?
+    change(mut state)
+    wf.store_state(state, true)?
+}
+
 pub fn Counter.wait_for(mut wf: temporal.Context, seconds: u64, ready: Counter -> bool)
     -> bool fails { temporal.WorkflowError } {
     wf.wait_for(seconds) { current => ready(Counter.state(current)?) }?
@@ -71,6 +78,10 @@ priv fn Counter.route(mut state: Counter, m: temporal.WorkflowMessage, validate:
     if m.kind is .Update && m.name == "deposit" {
         let input0 = m.argument<i64>()?
         if validate { Counter.validate_deposit(state, input0)? }
+        return temporal.Answer.deferred()
+    }
+    if m.kind is .Update && m.name == "reserve" {
+        let _ = m.argument<i64>()?
         return temporal.Answer.deferred()
     }
     if m.kind is .Update && m.name == "set" {
@@ -207,6 +218,21 @@ pub fn Review.start_child(mut wf: temporal.Context, input: str, move id: str)
 }
 
 impl temporal.Registry for Workflows {
+    fn concurrent(_r: Workflows, name: str) -> bool {
+        if name == "Counter" { return true }
+        false
+    }
+
+    fn deferred(_r: Workflows, workflow: str, m: temporal.WorkflowMessage) -> bool {
+        if workflow == "Counter" {
+            return (m.kind is .Signal && m.name == "delayed_add") ||
+                (m.kind is .Update && m.name == "deposit") ||
+                (m.kind is .Update && m.name == "reserve") ||
+                (m.kind is .Update && m.name == "wait_for")
+        }
+        false
+    }
+
     fn snapshot(_r: Workflows, wf: temporal.Workflow) -> Option<temporal.WorkflowSnapshot> {
         if wf.name == "Counter" {
             let state: Option<Counter> = try Counter.restore(wf, std.u64.MAX)
@@ -227,6 +253,9 @@ impl temporal.Registry for Workflows {
         }
         if workflow == "Counter" && m.kind is .Update && m.name == "deposit" {
             return temporal.Answer.json(Counter.update_deposit(mut context, m.argument<i64>()?)?)
+        }
+        if workflow == "Counter" && m.kind is .Update && m.name == "reserve" {
+            return temporal.Answer.json(Counter.update_reserve(mut context, m.argument<i64>()?)?)
         }
         if workflow == "Counter" && m.kind is .Update && m.name == "wait_for" {
             return temporal.Answer.json(Counter.update_wait_for(mut context, m.argument<i64>()?)?)
@@ -253,9 +282,7 @@ impl temporal.Registry for Workflows {
             "Counter" => {
                 for i in 0..ctx.history().inbox.len() {
                     let m = ctx.history().inbox[i].clone()
-                    if (m.kind is .Signal && m.name == "delayed_add") ||
-                        (m.kind is .Update && m.name == "deposit") ||
-                        (m.kind is .Update && m.name == "wait_for") {
+                    if temporal.Registry.deferred(_r, "Counter", m) {
                         ctx.run_handler(i, _r, Counter.unfinished_policy())?
                     }
                 }
@@ -289,7 +316,7 @@ impl temporal.Registry for Workflows {
         -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
         match wf.name {
             "Counter" => {
-                let state = Counter.restore(wf, std.u64.MAX)?
+                let state = Counter.restore(wf.project(_r)?, std.u64.MAX)?
                 Counter.route(mut state, request, true)?
             }
             "Reminder" => {

@@ -16,7 +16,7 @@ from history import normalize, render, compare
 
 ROOT = Path(__file__).resolve().parents[3]
 APPROVAL = ROOT / "bin/approvals"
-BIDIRECTIONAL = {"approval", "approval-tie", "approval-retry", "approval-inflight", "heartbeat-retry"}
+HANDLERS = {"deposit", "overlap", "async-signal", "reserve", "decline"}
 
 
 def status(item, reviewer="", *, reminded=False, withdrawn=False):
@@ -35,6 +35,8 @@ CASES = {
     "deposit": ("Counter", 5, 32),
     "child": ("Checkout", "tea", "approved tea"),
     "restart": ("Counter", 5, 18),
+    "reserve": ("Counter", 5, 34),
+    "decline": ("Counter", 5, 4),
     "overlap": ("Counter", 5, 32),
     "async-signal": ("Counter", 5, 17),
     "parallel": ("Lifecycle", "parallel", "fast/slow"),
@@ -198,6 +200,35 @@ def drive(port, queue, case, target, restart):
         workflow("signal", "--name", "add", "--input", "3")
         query(8)
         workflow("signal", "--name", "finish", "--input", '"done"')
+    if case == "reserve":
+        query(5)
+        handles = []
+        with ExitStack() as pending:
+            for index, amount in enumerate((10, 15), 1):
+                log = target.with_suffix(f".{index}.update")
+                proc = pending.enter_context(process(command("update", "execute", "--name",
+                    "reserve", "--input", str(amount)), log))
+                handles.append((proc, log))
+                recorded("TIMER_STARTED", index)
+                query(15 if index == 1 else 30)
+                if index == 1:
+                    restart()
+                    query(15)
+            workflow("signal", "--name", "add", "--input", "2")
+            for (proc, log), balance in zip(reversed(handles), [33, 34]):
+                if proc.wait(timeout=20):
+                    raise ValueError(log.read_text())
+                expect("settled", json.loads(log.read_text())["result"], balance)
+        query(expected)
+        workflow("signal", "--name", "finish", "--input", '"done"')
+    if case == "decline":
+        query(5)
+        workflow("update", "execute", "--name", "reserve", "--input=-1", reject="reservation declined")
+        recorded("WORKFLOW_EXECUTION_UPDATE_COMPLETED")
+        query(4)
+        restart()
+        query(4)
+        workflow("signal", "--name", "finish", "--input", '"done"')
     if case == "overlap":
         query(5)
         handles = []
@@ -271,6 +302,26 @@ def drive(port, queue, case, target, restart):
             if sim.returncode:
                 raise ValueError(f"virtual approval: {sim.stderr}")
             expect("virtual result", json.loads(sim.stdout), result["result"])
+    if case in HANDLERS:
+        expect("markers", types.count("MARKER_RECORDED"), 0)
+        timers = [e["timerStartedEventAttributes"] for e in history["events"] if "timerStartedEventAttributes" in e]
+        expect("raw timer IDs", [t["timerId"] for t in timers],
+               ["1", "2", "3"] if case == "reserve" else ["1", "2"] if case == "overlap" else ["1"])
+        if case == "reserve":
+            expect("timer order", [t["startToFireTimeout"] for t in timers], ["4s", "1s", "1s"])
+            expect("fired", [e["timerFiredEventAttributes"]["timerId"] for e in history["events"]
+                             if "timerFiredEventAttributes" in e], ["2", "1", "3"])
+            accepted = [e["eventId"] for e in history["events"] if "workflowExecutionUpdateAcceptedEventAttributes" in e]
+            completed = [e["workflowExecutionUpdateCompletedEventAttributes"]["acceptedEventId"]
+                         for e in history["events"] if "workflowExecutionUpdateCompletedEventAttributes" in e]
+            expect("reverse completion", len(accepted) == 2 and completed == accepted[::-1], True)
+    if case == "patch":
+        first_task = history["events"][types.index("WORKFLOW_TASK_COMPLETED")]
+        flags = first_task["workflowTaskCompletedEventAttributes"]["sdkMetadata"]["coreUsedFlags"]
+        expect("Core patch upsert", 2 in flags, True)
+        marker = types.index("MARKER_RECORDED")
+        expect("patch then index", types[marker:marker + 2],
+               ["MARKER_RECORDED", "UPSERT_WORKFLOW_SEARCH_ATTRIBUTES"])
     if case == "parallel":
         expect("markers", types.count("MARKER_RECORDED"), 2)
         expect("renewed", types.count("WORKFLOW_TASK_COMPLETED") >= 2, True)
@@ -400,12 +451,27 @@ def replay_blood(blood, saved, mode="replay"):
         raise ValueError(f"Blood replay failed for {saved.name}: {replay.stderr}")
 
 
-def check(paths, strict, restart=False):
+def check(paths, strict, restart=False, decline=False):
     traces = []
     for path in paths:
         trace = normalize(json.loads(path.read_text()), strict, restart=restart)
         traces.append(trace)
-    compare(*traces)
+    if decline:
+        # Preserve both exact exceptions. Rust wraps boxed handler errors, even
+        # ApplicationFailure. Validate each wire tree and compare every other field.
+        message = "reservation declined"
+        cause = {"message": message, "applicationFailureInfo": {}}
+        expected = [{"message": message, "applicationFailureInfo": {"type": "BloodError", "nonRetryable": True}},
+                    dict(cause, cause=cause)]
+        for trace, failure in zip(traces, expected):
+            row, = [r for r in trace if r["event"] == "WORKFLOW_EXECUTION_UPDATE_COMPLETED"]
+            compare([row["attributes"]["outcome"]], [{"failure": failure}])
+        wanted = json.loads(render(traces[0]))
+        row, = [r for r in wanted if r["event"] == "WORKFLOW_EXECUTION_UPDATE_COMPLETED"]
+        row["attributes"]["outcome"] = {"failure": expected[1]}
+        compare(wanted, traces[1])
+    else:
+        compare(*traces)
     return len(traces[0])
 
 
@@ -447,7 +513,7 @@ def main():
                          help="use existing binaries to replay each saved history on the other SDK")
     p.add_argument("--strict-markers", action="store_true", help="also compare private handler markers")
     p.add_argument("--cross-replay", action="store_true",
-                   help="also require Rust histories with async handlers to replay on Blood")
+                   help="retained for compatibility, handler replay is always required")
     p.add_argument("--skip-build", action="store_true")
     p.add_argument("--output", type=Path, default=ROOT / "bin" / "parity")
     args = p.parse_args()
@@ -531,6 +597,8 @@ def main():
                     queue = f"parity-{sdk}-{binary.name}-{tag}"
                     if case == "codec":
                         queue = f"parity-codec-{sdk}-{tag}"
+                    if case in ("reserve", "decline"):
+                        queue = f"parity-reserve-{sdk}-{tag}"
                     if case == "approval-tie":
                         queue = f"parity-tie-{sdk}-{tag}"
                     ensure_worker(binary, queue)
@@ -547,20 +615,18 @@ def main():
                 mode = "replay-zlib" if case == "codec" else "replay"
                 for saved in [paths[0], *first[:1]]:
                     replay_blood(blood, saved, mode)
-                    if case in BIDIRECTIONAL:
-                        replay_blood_on_rust(lifecycle, binaries["rust"], saved)
-                # Rust histories lack the ownership and completion markers used by
-                # suspended Blood handlers. Keep portability separate from parity.
-                portable = case not in {"deposit", "overlap", "async-signal"}
+                    replay_blood_on_rust(lifecycle, binaries["rust"], saved)
                 for saved in [paths[1], *first[1:]]:
                     replay_rust(lifecycle, binaries["rust"], queue, saved)
-                    if portable or args.cross_replay:
-                        replay_blood(blood, saved, mode)
+                    replay_blood(blood, saved, mode)
                 compare(*observed)
-                count = check(paths, args.strict_markers, restart=case == "heartbeat")
+                count = check(paths, args.strict_markers or case in HANDLERS, restart=case == "heartbeat",
+                              decline=case == "decline")
                 if first:
                     count += check(first, args.strict_markers)
-                extra = ", replayed both ways" if case in BIDIRECTIONAL else ""
+                extra = ", replayed both ways"
+                if case == "decline":
+                    extra += ", distinct failure envelopes checked"
                 print(f"PASS  {case}: {count} history events and {len(observed[0])} observations{extra}", flush=True)
             except (ValueError, KeyError, sp.TimeoutExpired) as exc:
                 print(f"FAIL  {case}: {exc}", file=sys.stderr, flush=True)

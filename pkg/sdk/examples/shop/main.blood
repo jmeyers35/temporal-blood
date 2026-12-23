@@ -16,7 +16,11 @@ pub fn main() -> u8 {
         let port = std.num.parse_u64(args[0]) ?? 0
         if port == 0 || port > 65535 { return 2 }
         let options = temporal.WorkerOptions.local(port.to_u16(), args[1])
-        options.sticky = .Some(temporal.StickyOptions { max_cached_workflows: 16 })
+        // The paired restart test needs immediate delivery to the replacement
+        // process, before a one-second timer fires on the server.
+        if !args[1].starts_with("parity-reserve-") {
+            options.sticky = .Some(temporal.StickyOptions { max_cached_workflows: 16 })
+        }
         let stop = std.tasks.CancelSource.new()
         defer { stop.close() }
         let tea = std.sys.Env.var("ITEM_PRICE") ?? "10"
