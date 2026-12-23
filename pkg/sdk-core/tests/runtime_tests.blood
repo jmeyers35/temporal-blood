@@ -168,6 +168,8 @@ test "waiting on a canceled timer does not need an extra workflow task" {
     a.message(2, duration(30))
     let events: Vec<Vec<u8>> = [
         runtime_event(1, 1, 6, b"")
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, b"")
         runtime_event(5, 17, 20, a.view_of())
     ]
     let wf = replay("Timer", "batch", events)?

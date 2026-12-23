@@ -71,6 +71,24 @@ priv fn respond_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: Mes
     }?
 }
 
+priv const BLOOD_SDK_NAME: str = "temporal-blood"
+
+// CoreInternalFlags.MoveTerminalCommands. Blood emits nonterminal commands
+// (including CancelTimer) before workflow completion. Without this flag Core
+// can truncate the cancellation when replaying a task that also closes the run.
+priv const MOVE_TERMINAL_COMMANDS: u32 = 3
+
+priv fn first_task_metadata() -> Vec<u8> {
+    let metadata = proto.Writer.new()
+    metadata.uint32(1, MOVE_TERMINAL_COMMANDS)
+    metadata.string(3, BLOOD_SDK_NAME)
+    metadata.finish()
+}
+
+priv fn first_workflow_task(wf: Workflow) -> bool {
+    wf.tasks.len() == 1 && !wf.tasks[0].recorded
+}
+
 priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
     jobs: std.sync.Channel<LocalJob>, move history: TaskHistory, move reply: proto.Writer
@@ -98,6 +116,7 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
             saved = .Some(state)
             working
         }
+        if first_workflow_task(wf) { reply.message(12, first_task_metadata()) }
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
         for result in wf.completions {

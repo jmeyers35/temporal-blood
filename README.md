@@ -184,7 +184,18 @@ python3 pkg/sdk-core/tests/parity.py --compare blood.json rust.json
 bin/shop replay blood.json
 ```
 
-To check migration in both directions offline, reuse the binaries from the live run and run `python3 pkg/sdk-core/tests/parity.py --replay-pairs bin/parity/<run>`. Supply scenario names for a partial recording. This stricter check reports every incompatible history and exits nonzero. In addition to suspended handlers, Rust replay can reject Blood timer IDs, child races and patch histories. In particular, Rust 1.4.0 rejects the Blood approval histories at timer cancellation or firing. The underlying exports are passed to the replayers without ID substitution. Matching application traces alone do not establish that the SDKs can take over each other's running workflows. Test recorded histories before moving a deployment.
+### Replay in both directions
+
+The five scenarios in the table require each SDK to replay the other worker’s original history as well as its own. The replayers use the exported events without renumbering IDs or inserting metadata. To repeat the cross-SDK checks offline, use the binaries from the live run and replace `RUN_ID` with its directory name.
+
+```sh
+python3 pkg/sdk-core/tests/parity.py --replay-pairs bin/parity/RUN_ID \
+    approval approval-tie approval-retry approval-inflight heartbeat-retry
+```
+
+New Blood runs number workflow timers from 1 independently of activities. The first successful workflow task records the SDK name and Core’s `MoveTerminalCommands` flag. That flag keeps a timer cancellation ahead of workflow completion during Rust replay.
+
+Blood preserves the original `timer-0` naming scheme when replaying or continuing older runs whose first completed task lacked SDK metadata. Rust 1.4.0 can still reject those historical exports. Omitting the scenario names checks every pair in a complete recording and exits nonzero on incompatibilities. Suspended handlers, child races and patch histories can still limit migration. Test recorded histories before moving a deployment.
 
 ## Verify the SDK
 

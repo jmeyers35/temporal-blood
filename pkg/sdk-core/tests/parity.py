@@ -16,6 +16,7 @@ from history import normalize, render, compare
 
 ROOT = Path(__file__).resolve().parents[3]
 APPROVAL = ROOT / "bin/approvals"
+BIDIRECTIONAL = {"approval", "approval-tie", "approval-retry", "approval-inflight", "heartbeat-retry"}
 
 
 def status(item, reviewer="", *, reminded=False, withdrawn=False):
@@ -253,6 +254,16 @@ def drive(port, queue, case, target, restart):
     types = [e["eventType"].removeprefix("EVENT_TYPE_") for e in history["events"]]
     if name == "Approval":
         check_approval(case, types, history, expect)
+        # The trace comparator aliases IDs and skips workflow tasks. Check the
+        # original wire values independently, including the canceled timer.
+        start_attrs = history["events"][types.index("TIMER_STARTED")]["timerStartedEventAttributes"]
+        end_type, field = (("TIMER_CANCELED", "timerCanceledEventAttributes") if case == "approval"
+                           else ("TIMER_FIRED", "timerFiredEventAttributes"))
+        end_attrs = history["events"][types.index(end_type)][field]
+        expect("timer IDs", [start_attrs["timerId"], end_attrs["timerId"]], ["1", "1"])
+        first_task = history["events"][types.index("WORKFLOW_TASK_COMPLETED")]
+        metadata = first_task["workflowTaskCompletedEventAttributes"]["sdkMetadata"]
+        expect("terminal command ordering", 3 in metadata["coreUsedFlags"], True)
         # The simulator advances one activation per step. Only live workers
         # can consume an offline timer and a signal in the same task.
         if case != "approval-tie":
@@ -376,6 +387,13 @@ def replay_rust(lifecycle, rust, queue, saved):
         raise ValueError(f"Rust replay failed for {saved.name}: {replay.stderr.decode()}")
 
 
+def replay_blood_on_rust(lifecycle, rust, saved):
+    # Use the queue and IDs from the original export, never the comparison trace.
+    first = json.loads(saved.read_text())["events"][0]
+    queue = first["workflowExecutionStartedEventAttributes"]["taskQueue"]["name"]
+    replay_rust(lifecycle, rust, queue, saved)
+
+
 def replay_blood(blood, saved, mode="replay"):
     replay = sp.run([blood, mode, saved], timeout=15, capture_output=True, text=True)
     if replay.returncode:
@@ -409,9 +427,7 @@ def replay_pairs(directory, cases, binaries, lifecycle, deployment):
                     if source == "rust":
                         replay_blood(blood, path, "replay-zlib" if case == "codec" else "replay")
                     else:
-                        first = json.loads(path.read_text())["events"][0]
-                        queue = first["workflowExecutionStartedEventAttributes"]["taskQueue"]["name"]
-                        replay_rust(lifecycle, binaries["rust"], queue, path)
+                        replay_blood_on_rust(lifecycle, binaries["rust"], path)
                 except (OSError, IndexError, KeyError, ValueError, sp.TimeoutExpired) as error:
                     print(f"FAIL  {path.name}: {error}", file=sys.stderr)
                     failed += 1
@@ -531,6 +547,8 @@ def main():
                 mode = "replay-zlib" if case == "codec" else "replay"
                 for saved in [paths[0], *first[:1]]:
                     replay_blood(blood, saved, mode)
+                    if case in BIDIRECTIONAL:
+                        replay_blood_on_rust(lifecycle, binaries["rust"], saved)
                 # Rust histories lack the ownership and completion markers used by
                 # suspended Blood handlers. Keep portability separate from parity.
                 portable = case not in {"deposit", "overlap", "async-signal"}
@@ -542,7 +560,8 @@ def main():
                 count = check(paths, args.strict_markers, restart=case == "heartbeat")
                 if first:
                     count += check(first, args.strict_markers)
-                print(f"PASS  {case}: {count} history events and {len(observed[0])} observations", flush=True)
+                extra = ", replayed both ways" if case in BIDIRECTIONAL else ""
+                print(f"PASS  {case}: {count} history events and {len(observed[0])} observations{extra}", flush=True)
             except (ValueError, KeyError, sp.TimeoutExpired) as exc:
                 print(f"FAIL  {case}: {exc}", file=sys.stderr, flush=True)
                 failed += 1

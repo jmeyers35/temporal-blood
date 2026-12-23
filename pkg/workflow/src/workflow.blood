@@ -53,6 +53,7 @@ priv struct Record {
     retry: LocalRetry = .None
     nexus: NexusState = NexusState {}
     command_index: u64 = 0
+    timer_ordinal: u64 = 0
 }
 
 priv struct Signal {
@@ -88,6 +89,7 @@ pub struct Workflow {
     priv completions: Vec<Completion> = []
     priv wake_handlers: bool = false
     priv rust_replay: bool = false
+    priv legacy_timer_ids: bool = false
     priv timer_sequence: u64 = 0
     priv activity_sequence: u64 = 0
     priv locals: Vec<PendingLocal> = []
@@ -348,6 +350,13 @@ priv fn apply_history(mut wf: Workflow, mut ids: Map<u64, u64>, mut local: Local
         match kind {
             6 => task = activation(event, event_id)?
             7 => {
+                // The first successful task selects the ID scheme for the run,
+                // including timers scheduled after eviction or a worker upgrade.
+                if wf.tasks.is_empty() {
+                    let metadata = bytes_field(bytes_field(event, 12)?, 6)?
+                    let sdk = text_field(metadata, 3)?
+                    wf.legacy_timer_ids = sdk != BLOOD_SDK_NAME && sdk != "temporal-rust"
+                }
                 task.recorded = true
                 wf.tasks.push(task)
                 task = Activation {}
@@ -396,8 +405,15 @@ priv fn apply_history(mut wf: Workflow, mut ids: Map<u64, u64>, mut local: Local
             }
             _ => apply_event(mut wf.records, mut ids, mut local, kind, event_id, event)?
         }
-        if wf.records.len() > before && !owner.is_empty() {
-            wf.records[before].owner = std.mem.take(mut owner)
+        if wf.records.len() > before {
+            if !owner.is_empty() { wf.records[before].owner = std.mem.take(mut owner) }
+            // Handlers can revisit commands in a different order. Allocate IDs
+            // in schedule order, including timers canceled before submission.
+            let op = wf.records[before].kind
+            if op == .Timer || (op == .CanceledBeforeStart && number_field(wf.records[before].attrs, 1)? == 3) {
+                wf.timer_sequence += 1
+                wf.records[before].timer_ordinal = wf.timer_sequence
+            }
         }
     }
     if !local.timers.is_empty() { fail grpc.Status.data_loss("missing local retry timer") }
@@ -421,7 +437,6 @@ priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H)
         while wf.cursor < wf.records.len() && wf.records[wf.cursor].event_id < wf.canceled_at {
             let kind = wf.records[wf.cursor].kind
             if kind == .Activity || kind == .LocalActivity { wf.activity_sequence += 1 }
-            if kind == .Timer { wf.timer_sequence += 1 }
             wf.cursor += 1
         }
         let close = try {

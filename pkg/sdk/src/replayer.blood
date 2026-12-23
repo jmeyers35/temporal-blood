@@ -42,8 +42,8 @@ priv fn replay_committed<T: std.Json, H: WorkflowHandler<T>>(events: Vec<Vec<u8>
     }
 }
 
-// Rust defaults use separate one-based timer and activity sequences. Only
-// select them for offline histories explicitly identified by their first worker.
+// Rust also numbers activities separately. Use that convention only for
+// offline histories explicitly identified by their first worker.
 priv fn offline_workflow(events: Vec<Vec<u8>>) -> Workflow fails { grpc.Status } {
     let start = bytes_field(events[0], 6)?
     let name = text_field(bytes_field(start, 1)?, 1)?
