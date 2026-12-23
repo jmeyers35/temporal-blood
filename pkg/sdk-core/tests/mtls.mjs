@@ -11,6 +11,7 @@ const server = createSecureServer({
   rejectUnauthorized: true,
 })
 const upstream = connect(`http://127.0.0.1:${port}`)
+let attempts = 0
 server.on('stream', (stream, headers) => {
   const socket = stream.session.socket
   if (!socket.authorized || socket.getPeerCertificate().subject.CN !== 'blood-client' ||
@@ -21,6 +22,12 @@ server.on('stream', (stream, headers) => {
   }
   if (headers.authorization !== 'Bearer test-token') {
     stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '16' }, { endStream: true })
+    return
+  }
+  const scope = headers['x-blood-client']
+  if (scope !== (attempts < 2 ? 'scoped' : 'example')) throw Error('wrong RPC metadata')
+  if (++attempts === 1) {
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '14' }, { endStream: true })
     return
   }
   const call = upstream.request({

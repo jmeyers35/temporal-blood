@@ -64,6 +64,25 @@ priv fn interact(mut c: temporal.Client, queue: str)
         false
     } catch { grpc.Status { code, .. } => code is .FailedPrecondition }
     if !rejected { fail grpc.Status.internal("expected rejection of query on closed workflow") }
+
+    let duplicate = temporal.Start { request_id: "duplicate-$queue", ..set_start }
+    let forbid = temporal.StartOptions { id_reuse_policy: .RejectDuplicate }
+    let reuse = try c.start_with_options<i64>(duplicate, 0, forbid)
+    if !(reuse is .Err(e) && e.code is .AlreadyExists) {
+        fail grpc.Status.internal("expected a duplicate ID error after termination")
+    }
+
+    let scheduled = temporal.Start {
+        workflow_id: "$queue-cron"
+        request_id: "cron-$queue"
+        ..duplicate
+    }
+    let cron = c.start_with_options<i64>(scheduled, 0, temporal.StartOptions {
+        cron_schedule: "0 0 * * *"
+        priority: .Some(temporal.WorkflowPriority { key: 3 })
+        retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 2 })
+    })?
+    c.terminate(cron, "test complete")?
 }
 
 priv fn visible(mut c: temporal.Client, queue: str) -> bool

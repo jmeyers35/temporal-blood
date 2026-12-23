@@ -24,3 +24,14 @@ workflow show --run-id "$run" | jq -e '
     $types[-1] == "EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW"
 ' >/dev/null
 echo 'PASS  reverse activity completion, timer cancellation, child signal, child result and continue-as-new'
+
+temporal workflow start --address "$address" --workflow-id "$queue-other" --task-queue "$queue" \
+    --type ReviewBatch --input '"other"' --execution-timeout 30s >/dev/null
+temporal workflow start --address "$address" --workflow-id "$queue-stop" --task-queue "$queue" \
+    --type StopReview --input "\"$queue-other\"" --execution-timeout 30s >/dev/null
+temporal workflow result --address "$address" --workflow-id "$queue-stop" -o json |
+    jq -e '.status == "COMPLETED" and .result == "acknowledged"' >/dev/null
+temporal workflow show --address "$address" --workflow-id "$queue-other" -o json |
+    jq -e --arg caller "$queue-stop" 'any(.events[].workflowExecutionCancelRequestedEventAttributes;
+        .externalWorkflowExecution.workflowId == $caller)' >/dev/null
+echo 'PASS  cancel an unrelated workflow and resume on the acknowledgment'

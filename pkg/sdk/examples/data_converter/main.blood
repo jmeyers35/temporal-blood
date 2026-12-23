@@ -41,10 +41,10 @@ impl temporal.WorkflowHandler<Vec<u8>> for Echo {
     }
 }
 
-priv fn run(port: u16, storage_port: u16, id: str)
+priv fn run(port: u16, storage_port: u16, id: str, codec: temporal.PayloadCodec)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let storage = temporal.ExternalStorage { port: storage_port, threshold: 0, encode_references: true }
-    let converter = temporal.DataConverter { storage: .Some(storage) }.then(.Zlib).then(.Gzip)
+    let converter = temporal.DataConverter { storage: .Some(storage) }.then(.Zlib).then(codec)
     let client = temporal.Client.connect_local(port, "default", "starter")?
     defer { client.close() }
     client.set_converter(converter)?
@@ -85,10 +85,16 @@ pub fn main() -> u8 {
             }
             return 0
         }
-        if args.len() != 3 { return 2 }
+        if args.len() != 3 && args.len() != 4 { return 2 }
+        let encoding = if args.len() == 4 { args[3].clone() } else { "gzip" }
+        let codec = match encoding {
+            "gzip" => temporal.PayloadCodec.Gzip
+            "zstd" => temporal.PayloadCodec.Zstd
+            _ => return 2
+        }
         let port = std.num.parse_u64(args[0]) ?? 0
         if port == 0 || port > 65535 { return 2 }
-        run(port.to_u16(), storage.to_u16(), args[2]) catch {
+        run(port.to_u16(), storage.to_u16(), args[2], codec) catch {
             grpc.Status { message, .. } => {
                 std.sys.Stdio.eprintln(message)
                 return 1

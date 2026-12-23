@@ -4,10 +4,15 @@ namespace audit
 pub struct Audit {}
 
 pub fn Audit.run(mut wf: temporal.Context) -> str fails { temporal.WorkflowError } {
+    if wf.info().task_queue != wf.id() || wf.info().attempt != 1 {
+        fail temporal.WorkflowError.application("unexpected workflow identity or attempt")
+    }
+    let first = wf.history_length()
     let before = wf.now()
     let sample = wf.random_u64()
     let tenant = wf.header<str>("tenant")?
     let revision = if wf.patched("audit-v2")? { "v2" } else { "v1" }
+    wf.deprecate_patch("audit-v1")?
     let changes = temporal.PayloadFields {}
     changes.put("audit", "$tenant-$revision-$sample")
     wf.upsert_memo(changes)?
@@ -15,6 +20,7 @@ pub fn Audit.run(mut wf: temporal.Context) -> str fails { temporal.WorkflowError
     search.put_search("BloodAuditTenant", .Keyword(tenant.clone()))
     wf.upsert_search_attributes(search)?
     wf.sleep(1)?
+    if wf.history_length() <= first { fail temporal.WorkflowError.application("history did not advance") }
     if before.seconds >= wf.now().seconds { fail temporal.WorkflowError.application("clock did not advance") }
     wf.memo<str>("audit")?
 }
