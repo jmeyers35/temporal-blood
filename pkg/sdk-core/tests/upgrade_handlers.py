@@ -63,9 +63,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("old", type=Path)
     parser.add_argument("--port", type=int, default=19761)
+    parser.add_argument("--use-running-server", action="store_true")
     args = parser.parse_args()
     directory = ROOT / "bin" / "upgrade" / uuid.uuid4().hex[:12]
     directory.mkdir(parents=True)
+    if args.use_running_server:
+        upgrade(args.old.resolve(), ROOT / "bin/shop", args.port, directory)
+        raise SystemExit(0)
     log = directory / "server.log"
     with process(["temporal", "server", "start-dev", "--headless", "--ip", "127.0.0.1",
                   "--port", str(args.port)], log) as server:
