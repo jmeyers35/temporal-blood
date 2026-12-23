@@ -15,7 +15,19 @@ from deployment import ROUTES, deployment_pair
 from history import normalize, render, compare
 
 ROOT = Path(__file__).resolve().parents[3]
+APPROVAL = ROOT / "bin/approvals"
+
+
+def status(item, reviewer="", *, reminded=False, withdrawn=False):
+    return dict(item=item, reviewer=reviewer, reminded=reminded, withdrawn=withdrawn)
+
+
 CASES = {
+    "approval": ("Approval", "release", status("release", "ada")),
+    "approval-tie": ("Approval", "urgent", status("urgent", withdrawn=True)),
+    "approval-retry": ("Approval", "urgent", status("urgent", reminded=True, withdrawn=True)),
+    "approval-inflight": ("Approval", "slow", status("slow", "ada", reminded=True)),
+    "heartbeat-retry": ("Lifecycle", "heartbeat-retry", "resumed page-7"),
     "deployment": ("Route", None, None),
     "quote": ("Quote", "tea", "tea costs 10"),
     "counter": ("Counter", 5, 14),
@@ -119,9 +131,45 @@ def drive(port, queue, case, target, restart):
         until(lambda: sum(e["eventType"] == "EVENT_TYPE_" + event
                           for e in workflow("show")["events"]) >= count, event)
 
-    start = workflow("start", "--type", name, "--task-queue", queue, "--input", json.dumps(value),
-                     *(["--task-timeout", "1s"] if case == "parallel" else []),
-                     "--execution-timeout", "3s" if case == "run-timeout" else "60s")
+    if name == "Approval":
+        def client(*args, reject=None):
+            cmd = [APPROVAL, str(port), "client", queue, workflow_id, *args]
+            proc = sp.run(cmd, capture_output=True, text=True, timeout=21)
+            if reject:
+                if not proc.returncode or reject not in proc.stderr:
+                    raise ValueError(f"expected {reject}: {proc.stdout} {proc.stderr}")
+                observations.append({"rejected": reject})
+            elif proc.returncode:
+                raise ValueError(proc.stderr or proc.stdout)
+            return proc.stdout
+
+        run = client("start", value)
+        expect("stable start ID", bool(run) and client("start", value) == run, True)
+        recorded("TIMER_STARTED")
+        expect("initial", json.loads(client("status")), status(value))
+        if case == "approval":
+            client("approve", "", reject="invalid approval")
+            expect("approved", client("approve", "ada"), "ada")
+        elif case == "approval-tie":
+            # Queue both events while no worker can consume either one.
+            def withdraw_after_expiry():
+                recorded("TIMER_FIRED")
+                expect("withdraw", client("withdraw"), "sent")
+            restart(withdraw_after_expiry)
+        elif case == "approval-inflight":
+            recorded("ACTIVITY_TASK_SCHEDULED")
+            expect("approved", client("approve", "ada"), "ada")
+        elif case == "approval-retry":
+            recorded("ACTIVITY_TASK_COMPLETED")
+            expect("reminded", json.loads(client("status")), status(value, reminded=True))
+            restart()
+            expect("cold query", json.loads(client("status")), status(value, reminded=True))
+            expect("withdraw", client("withdraw"), "sent")
+        expect("typed result", json.loads(client("result")), expected)
+    else:
+        start = workflow("start", "--type", name, "--task-queue", queue, "--input", json.dumps(value),
+                         *(["--task-timeout", "1s"] if case == "parallel" else []),
+                         "--execution-timeout", "3s" if case == "run-timeout" else "60s")
     if case == "terminate":
         recorded("TIMER_STARTED")
         workflow("terminate", "--reason", "inventory unavailable")
@@ -203,6 +251,15 @@ def drive(port, queue, case, target, restart):
     history = workflow("show")
     target.write_text(render(history))
     types = [e["eventType"].removeprefix("EVENT_TYPE_") for e in history["events"]]
+    if name == "Approval":
+        check_approval(case, types, history, expect)
+        # The simulator advances one activation per step. Only live workers
+        # can consume an offline timer and a signal in the same task.
+        if case != "approval-tie":
+            sim = sp.run([APPROVAL, "simulate", value], capture_output=True, text=True, timeout=10)
+            if sim.returncode:
+                raise ValueError(f"virtual approval: {sim.stderr}")
+            expect("virtual result", json.loads(sim.stdout), result["result"])
     if case == "parallel":
         expect("markers", types.count("MARKER_RECORDED"), 2)
         expect("renewed", types.count("WORKFLOW_TASK_COMPLETED") >= 2, True)
@@ -244,9 +301,15 @@ def drive(port, queue, case, target, restart):
         for event, count in (("STARTED", 2), ("COMPLETED", 2), ("FAILED", 1), ("CANCEL_REQUESTED", 1),
                              ("CANCEL_REQUEST_COMPLETED", 1), ("CANCELED", 1)):
             expect(event, types.count("NEXUS_OPERATION_" + event), count)
-    if case == "heartbeat":
+    if case in ("heartbeat", "heartbeat-retry", "approval-retry"):
         attrs = history["events"][types.index("ACTIVITY_TASK_STARTED")]["activityTaskStartedEventAttributes"]
         expect("attempt", attrs["attempt"], 2)
+        if case != "heartbeat":
+            failure = attrs["lastFailure"]
+            info = failure["applicationFailureInfo"]
+            expect("retryable", info.get("nonRetryable", False), False)
+            expect("retry cause", [info["type"], failure["message"]],
+                   ["Transient", "try again"] if case == "heartbeat-retry" else ["Unavailable", "mailbox busy"])
     if case == "continue":
         original = workflow("show", "--run-id", start["runId"])
         target.with_suffix(".first.json").write_text(render(original))
@@ -264,6 +327,42 @@ def drive(port, queue, case, target, restart):
     expect("status", result["status"], "COMPLETED")
     expect("result", result["result"], expected)
     return observations
+
+
+def check_approval(case, types, history, expect):
+    # Check the contract even when both implementations make the same mistake.
+    expect("timers", types.count("TIMER_STARTED"), 1)
+    expect("canceled", types.count("TIMER_CANCELED"), int(case == "approval"))
+    expect("expired", types.count("TIMER_FIRED"), int(case != "approval"))
+    reminder = case in ("approval-retry", "approval-inflight")
+    expect("reminders", types.count("ACTIVITY_TASK_SCHEDULED"), int(reminder))
+    if case == "approval":
+        expect("accepted updates", types.count("WORKFLOW_EXECUTION_UPDATE_ACCEPTED"), 1)
+        expect("canceled on approval", types.index("WORKFLOW_EXECUTION_UPDATE_ACCEPTED")
+               < types.index("TIMER_CANCELED"), True)
+    if case == "approval-tie":
+        expect("withdrawals", types.count("WORKFLOW_EXECUTION_SIGNALED"), 1)
+        fired = types.index("TIMER_FIRED")
+        signal = types.index("WORKFLOW_EXECUTION_SIGNALED")
+        expect("one activation", fired < signal and "WORKFLOW_TASK_STARTED" not in types[fired:signal], True)
+    if case == "approval-inflight":
+        expect("updates", types.count("WORKFLOW_EXECUTION_UPDATE_ACCEPTED"), 1)
+        expect("update during activity", types.index("ACTIVITY_TASK_SCHEDULED")
+               < types.index("WORKFLOW_EXECUTION_UPDATE_ACCEPTED") < types.index("ACTIVITY_TASK_COMPLETED"), True)
+    if reminder:
+        expect("reminders completed", types.count("ACTIVITY_TASK_COMPLETED"), 1)
+        done = history["events"][types.index("ACTIVITY_TASK_COMPLETED")]["activityTaskCompletedEventAttributes"]
+        payload, = done["result"]["payloads"]
+        expect("attempt metadata", json.loads(base64.b64decode(payload["data"])),
+               "review urgent on attempt 2" if case == "approval-retry" else "review slow on attempt 1")
+        attrs = history["events"][types.index("ACTIVITY_TASK_SCHEDULED")]["activityTaskScheduledEventAttributes"]
+        expect("timeouts", [attrs["startToCloseTimeout"], attrs["scheduleToCloseTimeout"]], ["5s", "30s"])
+        policy = attrs["retryPolicy"]
+        expect("retry budget", [policy["maximumAttempts"], policy["initialInterval"]], [4, "0.500s"])
+
+
+def blood_binary(case, binaries, lifecycle):
+    return {"Lifecycle": lifecycle, "Approval": APPROVAL}.get(CASES[case][0], binaries["blood"])
 
 
 def replay_rust(lifecycle, rust, queue, saved):
@@ -296,7 +395,7 @@ def replay_pairs(directory, cases, binaries, lifecycle, deployment):
     """Check both migration directions offline, including every run and route."""
     failed = 0
     for case in cases:
-        blood = lifecycle if CASES[case][0] == "Lifecycle" else binaries["blood"]
+        blood = blood_binary(case, binaries, lifecycle)
         runs = [(case, "")]
         if case == "deployment":
             blood = deployment
@@ -357,6 +456,10 @@ def main():
     binaries["blood"].parent.mkdir(exist_ok=True)
     nexus = "nexus" in (args.cases or CASES)
     if not args.skip_build:
+        if any(CASES[case][0] == "Approval" for case in args.cases or CASES):
+            sp.run(["pkg/macros/src/temporal-gen", "--app", "pkg/sdk-core/tests/fixtures/approval", "--check"],
+                   cwd=ROOT, check=True)
+            sp.run(["blood", "build", "--dev", "approvals.main", "-o", str(APPROVAL)], cwd=ROOT, check=True)
         if not args.cases or "deployment" in args.cases:
             sp.run(["blood", "build", "--dev", "deployment.main", "-o", str(deployment)], cwd=ROOT, check=True)
         if nexus:
@@ -380,7 +483,7 @@ def main():
                 raise ValueError("dev server did not start")
         workers = {}
 
-        def ensure_worker(binary, queue, restart=False):
+        def ensure_worker(binary, queue, restart=False, offline=None):
             if queue in workers:
                 if not restart:
                     return
@@ -390,7 +493,12 @@ def main():
                 proc.kill()
                 proc.wait(timeout=5)
             log = out / (queue + (".restart.log" if restart else ".log"))
-            workers[queue] = stack.enter_context(process([binary, str(port), queue], log))
+            if offline is not None:
+                offline()
+            command = [binary, str(port), queue]
+            if binary == APPROVAL:
+                command.insert(2, "worker")
+            workers[queue] = stack.enter_context(process(command, log))
 
         failed = 0
         for case in args.cases or CASES:
@@ -402,16 +510,20 @@ def main():
                     deployment_pair(port, out, deployment, binaries["rust"], process,
                                     lambda queue, path: replay_rust(lifecycle, binaries["rust"], queue, path))
                     continue
-                blood = lifecycle if CASES[case][0] == "Lifecycle" else binaries["blood"]
+                blood = blood_binary(case, binaries, lifecycle)
                 for sdk, binary in (("blood", blood), ("rust", binaries["rust"])):
                     queue = f"parity-{sdk}-{binary.name}-{tag}"
                     if case == "codec":
                         queue = f"parity-codec-{sdk}-{tag}"
+                    if case == "approval-tie":
+                        queue = f"parity-tie-{sdk}-{tag}"
                     ensure_worker(binary, queue)
                     path = out / f"{case}.{sdk}.json"
                     paths.append(path)
-                    observed.append(drive(port, queue, case, path,
-                                          lambda: ensure_worker(binary, queue, restart=True)))
+                    def restart(offline=None):
+                        ensure_worker(binary, queue, restart=True, offline=offline)
+
+                    observed.append(drive(port, queue, case, path, restart))
                     path.with_suffix(".observed.json").write_text(render(observed[-1]))
                     trace = normalize(json.loads(path.read_text()), args.strict_markers, restart=case == "heartbeat")
                     path.with_suffix(".trace.json").write_text(render(trace))

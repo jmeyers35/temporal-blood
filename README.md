@@ -150,17 +150,30 @@ Start independent local activities with `Validate.start_local(mut wf, item, opti
 
 ## Compare Blood with Rust
 
-The [history harness](pkg/sdk-core/tests/parity.py) uses the official [Rust SDK 1.4.0](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6). Install Python 3.9+, Cargo with Rust 2024 support, and protoc. Run all 24 scenarios or select a subset.
+The [history harness](pkg/sdk-core/tests/parity.py) uses the official [Rust SDK 1.4.0](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6). Install Python 3.9+, Cargo with Rust 2024 support, and protoc. Run all 29 scenarios or select a subset.
 
 ```sh
 python3 pkg/sdk-core/tests/parity.py
+python3 pkg/sdk-core/tests/parity.py approval approval-tie approval-retry approval-inflight heartbeat-retry
 python3 pkg/sdk-core/tests/parity.py overlap heartbeat parallel continue
 python3 pkg/sdk-core/tests/parity.py --port 7233 quote child timeout
 ```
 
 By default the harness builds both workers, starts a disposable loopback server on port 19473, uses distinct queues and stops the processes it started. Pass `--port` to use a running local server. Raw histories, normalized traces, worker logs and client observations stay in `bin/parity/<run>/`.
 
-The comparator checks ordered application events, payloads, durations, causal references and terminal outcomes. Client assertions cover queries and rejected updates. It ignores successful workflow-task bookkeeping, worker identity and wall time, and maps generated identifiers by role. Only the deliberate heartbeat crash allows a sticky schedule-to-start timeout followed by normal requeue. Use `--strict-markers` to include Blood's private handler markers. A task failure, truncated run or semantic difference fails the check.
+The [Blood client](pkg/sdk-core/tests/fixtures/approval/main.blood) drives both the [Blood workflow](pkg/sdk-core/tests/fixtures/approval/workflows.blood) and its [Rust counterpart](pkg/sdk-core/tests/integ_tests/rust/src/approval.rs). Both return the same status object. The harness also checks the expected events and observations independently for each worker.
+
+| Scenario | Required behavior |
+| --- | --- |
+| `approval` | A repeated start returns the same run. A rejected update leaves the deadline armed. A valid approval cancels it. |
+| `approval-tie` | The worker stops before expiry. Withdrawal arrives after the timer fires but before the next task starts. Neither worker schedules a reminder. |
+| `approval-retry` | A retryable reminder failure reaches attempt two. The status query retains the reminder after restart. |
+| `approval-inflight` | An approval accepted during delivery survives the workflow's subsequent state change. |
+| `heartbeat-retry` | The second attempt restores the checkpoint saved before a typed failure. |
+
+For the tie, the Rust fixture places the decision branch first in its ordered `select!` and disables sticky routing on that queue. This tests an explicit workflow choice. Other SDKs can choose a different order. The virtual runner also checks the three non-tie approval results using mocked activity completions. Only live workers exercise server retries and events delivered together in one task.
+
+The comparator checks ordered application events, payloads, durations, causal references and terminal outcomes. Client assertions cover queries and rejected updates. It ignores successful workflow-task bookkeeping, worker identity, the Blood failure source label and wall time, and maps generated identifiers by role. Only the deliberate heartbeat crash allows a sticky schedule-to-start timeout followed by normal requeue. Use `--strict-markers` to include Blood's private handler markers. A task failure, truncated run or semantic difference fails the check.
 
 Both SDKs replay their own histories offline. Blood also replays Rust histories except for `deposit`, `overlap` and `async-signal`. Rust omits the markers Blood uses to associate commands with suspended handlers and restore signal results. Use `--cross-replay` to require those histories too. The Nexus case compares callers against one Blood endpoint. Deployment tests compare stable, canary and pinned routing.
 
@@ -171,17 +184,17 @@ python3 pkg/sdk-core/tests/parity.py --compare blood.json rust.json
 bin/shop replay blood.json
 ```
 
-To check migration in both directions offline, reuse the binaries from the live run and run `python3 pkg/sdk-core/tests/parity.py --replay-pairs bin/parity/<run>`. Supply scenario names for a partial recording. This stricter check reports every incompatible history and exits nonzero. In addition to suspended handlers, Rust replay can reject Blood timer IDs, child races and patch histories. Test recorded histories before moving a deployment.
+To check migration in both directions offline, reuse the binaries from the live run and run `python3 pkg/sdk-core/tests/parity.py --replay-pairs bin/parity/<run>`. Supply scenario names for a partial recording. This stricter check reports every incompatible history and exits nonzero. In addition to suspended handlers, Rust replay can reject Blood timer IDs, child races and patch histories. In particular, Rust 1.4.0 rejects the Blood approval histories at timer cancellation or firing. The underlying exports are passed to the replayers without ID substitution. Matching application traces alone do not establish that the SDKs can take over each other's running workflows. Test recorded histories before moving a deployment.
 
 ## Verify the SDK
 
 ```sh
 blood pkg fetch
 etc/verify
-BLOOD_NO_VERDICT_CACHE=1 FUZZ_CASES=1024 RUST_INTEROP=1 MTLS_TEST=1 etc/verify
+BLOOD_NO_VERDICT_CACHE=1 FUZZ_CASES=1024 MTLS_TEST=1 etc/verify
 ```
 
-The default suite requires Bash, Python 3.9+, jq, uuidgen, netcat and the Temporal CLI. It starts an in-memory server on port 18233. Override it with `TEMPORAL_TEST_PORT`. The optional mTLS test uses Node.js and OpenSSL 3, with Homebrew on macOS. The tested environment used Apple Silicon, Blood 0.0.19, Temporal CLI 1.6.0 and Server 1.30.0.
+`etc/verify` requires the paired Rust history comparison and exits unsuccessfully if a pair fails. Install Bash, Python 3.9+, jq, uuidgen, netcat, the Temporal CLI, Cargo with Rust 2024 support and protoc. It starts an in-memory server on port 18233. Override it with `TEMPORAL_TEST_PORT`. The optional mTLS test uses Node.js and OpenSSL 3, with Homebrew on macOS. The tested environment used Apple Silicon, Blood 0.0.19, Temporal CLI 1.6.0 and Server 1.30.0.
 
 - [Compiler checks](pkg/sdk-core/tests/workflows_trybuild/check) reject host reads and sleeps in workflows, direct catalog access, mutable queries, bad activity arguments and reuse of a consumed activity task.
 - [Blood verification](pkg/sdk-core/tests/integ_tests/properties.sh) exercises race safety, fair progress, update visibility, linearizability and fuzzing. The saved decoder witness is expected to pass against the repaired decoder.

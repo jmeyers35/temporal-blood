@@ -23,11 +23,12 @@ pub fn Lifecycle.run(mut wf: temporal.Context, scenario: str) -> str fails { tem
         "propagate" => Validate.call(mut wf, "empty", 10)?
         "codec" => Validate.call(mut wf, "packed", 10)?
         "failure" => Validate.call(mut wf, "empty", 10) ?? "rejected"
-        "heartbeat" | "deadline" | "activity-cancel" => {
+        "heartbeat" | "heartbeat-retry" | "deadline" | "activity-cancel" => {
+            let retries = scenario == "heartbeat" || scenario == "heartbeat-retry"
             let handle = Transfer.start(mut wf, scenario, temporal.ActivityOptions {
                 start_to_close_seconds: if scenario == "deadline" { 1 } else { 10 }
                 heartbeat_seconds: 2
-                retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: if scenario == "heartbeat" { 2 } else { 1 } })
+                retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: if retries { 2 } else { 1 } })
             })?
             if scenario == "activity-cancel" {
                 wf.sleep(2)?
@@ -42,11 +43,11 @@ pub fn Lifecycle.run(mut wf: temporal.Context, scenario: str) -> str fails { tem
 @derive(Copy)
 pub struct Validate {}
 
-pub fn Validate.activity(item: str) -> str needs { std.sys.Clock } fails { temporal.Failure } {
+pub fn Validate.activity(item: str) -> str needs { std.sys.Clock } fails { temporal.ActivityFailure } {
     if item == "fast" || item == "slow" {
         std.time.sleep(std.time.millis(if item == "fast" { 1600 } else { 1900 }))
     }
-    if item == "empty" { fail temporal.Failure { message: "out of stock" } }
+    if item == "empty" { fail temporal.ActivityFailure.permanent("out of stock") }
     item.clone()
 }
 
@@ -54,14 +55,18 @@ pub fn Validate.activity(item: str) -> str needs { std.sys.Clock } fails { tempo
 pub struct Transfer {}
 
 pub fn Transfer.activity(ctx: temporal.ActivityContext, scenario: str) -> str
-    needs { std.tasks.Tasks } fails { temporal.Failure } {
+    needs { std.tasks.Tasks } fails { temporal.ActivityFailure } {
     if ctx.info().attempt == 1 {
-        if scenario == "heartbeat" { ctx.record_heartbeat("page-7") }
+        if scenario == "heartbeat" || scenario == "heartbeat-retry" { ctx.record_heartbeat("page-7") }
+        if scenario == "heartbeat-retry" { fail temporal.ActivityFailure.retryable("Transient", "try again") }
         let _ = ctx.wait_cancelled(8000)
         return "late"
     }
-    let .Some(saved) = ctx.heartbeat_details<str>()? else { fail temporal.Failure { message: "missing checkpoint" } }
-    "resumed $saved"
+    let saved = ctx.heartbeat_details<str>() catch {
+        temporal.Failure { message } => fail temporal.ActivityFailure.permanent(move message)
+    }
+    let .Some(checkpoint) = saved else { fail temporal.ActivityFailure.permanent("missing checkpoint") }
+    "resumed $checkpoint"
 }
 
 priv fn order(mut wf: temporal.Context, endpoint: str) -> str

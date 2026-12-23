@@ -59,7 +59,7 @@ impl temporal.Registry for Workflows {
     }
 }
 
-priv fn Workflows.invoke(task: temporal.Activity) -> std.json.Value needs { std.sys.Clock } fails { temporal.Failure } {
+priv fn Workflows.invoke(task: temporal.Activity) -> std.json.Value needs { std.sys.Clock } fails { temporal.Failure, temporal.ActivityFailure } {
     match task.name {
         "Validate" => temporal.output(Validate.activity(task.argument<str>()?)?)?
         _ => fail temporal.Failure { message: "unknown activity ${task.name}" }
@@ -69,18 +69,22 @@ priv fn Workflows.invoke(task: temporal.Activity) -> std.json.Value needs { std.
 pub fn Workflows.activities(mut client: temporal.Client, task: temporal.Activity)
     -> temporal.ActivityOutcome<std.json.Value> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     if task.name == "Transfer" {
-        return client.with_heartbeat<std.json.Value>(task) { ctx =>
-            try { temporal.output(Transfer.activity(ctx, ctx.info().argument<str>()?)?)? }
+        return client.with_heartbeat_failure<std.json.Value>(task) { ctx =>
+            try { .Ok(temporal.output(Transfer.activity(ctx, ctx.info().argument<str>()?)?)?) } catch {
+                temporal.Failure { message } => .Err(temporal.ActivityFailure.permanent(move message))
+                error => .Err(error)
+            }
         }
     }
     try {
         .Complete(Workflows.invoke(task)?)
     } catch {
         temporal.Failure { message } => .Failed(temporal.ActivityFailure { message, non_retryable: true })
+        error => .Failed(error)
     }
 }
 
-priv fn Workflows.invoke_local(task: temporal.LocalActivity) -> std.json.Value needs { std.sys.Clock } fails { temporal.Failure } {
+priv fn Workflows.invoke_local(task: temporal.LocalActivity) -> std.json.Value needs { std.sys.Clock } fails { temporal.Failure, temporal.ActivityFailure } {
     match task.name {
         "Validate" => temporal.output(Validate.activity(task.argument<str>()?)?)?
         _ => fail temporal.Failure { message: "unknown activity ${task.name}" }
@@ -93,6 +97,7 @@ pub fn Workflows.local_activities(task: temporal.LocalActivity)
         .Complete(Workflows.invoke_local(task)?)
     } catch {
         temporal.Failure { message } => .Failed(temporal.ActivityFailure { message, non_retryable: true })
+        error => .Failed(error)
     }
 }
 

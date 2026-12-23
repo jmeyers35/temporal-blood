@@ -37,8 +37,14 @@ impl Inventory {
     #[activity(name = "Transfer")]
     pub async fn transfer(ctx: ActivityContext, scenario: String) -> Result<String, ActivityError> {
         if ctx.info().attempt == 1 {
-            if scenario == "heartbeat" {
+            if scenario == "heartbeat" || scenario == "heartbeat-retry" {
                 ctx.record_heartbeat("page-7".to_string()).await?;
+                if scenario == "heartbeat-retry" {
+                    return Err(ApplicationFailure::builder("try again")
+                        .type_name("Transient".to_string())
+                        .build()
+                        .into());
+                }
             }
             // Keep the attempt running until the driver kills this worker or cancels it.
             loop {
@@ -115,7 +121,7 @@ impl Lifecycle {
                 )
                 .await
                 .unwrap_or_else(|_| "rejected".into())),
-            "heartbeat" | "deadline" | "activity-cancel" => {
+            "heartbeat" | "heartbeat-retry" | "deadline" | "activity-cancel" => {
                 let timeout = if scenario == "deadline" { 1 } else { 10 };
                 let options =
                     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(timeout))
@@ -123,7 +129,11 @@ impl Lifecycle {
                         .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
                         .retry_policy(
                             RetryPolicy::builder()
-                                .maximum_attempts(if scenario == "heartbeat" { 2 } else { 1 })
+                                .maximum_attempts(if scenario.starts_with("heartbeat") {
+                                    2
+                                } else {
+                                    1
+                                })
                                 .build(),
                         )
                         .build();

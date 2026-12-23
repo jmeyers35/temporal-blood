@@ -5,6 +5,7 @@ import zlib
 from copy import deepcopy
 
 from history import compare, normalize
+from parity import check_approval
 
 
 def event(index, name, **attrs):
@@ -25,6 +26,49 @@ def history(worker, timer, data):
 
 
 class Comparison(unittest.TestCase):
+    def test_retry_keeps_failure_details_attempt_and_policy(self):
+        raw = history("blood", "timer-0", {"source": "Blood"})
+        raw["events"][2] = event(3, "ACTIVITY_TASK_SCHEDULED", activityId="activity-1",
+                                 retryPolicy={"initialInterval": "0.500s", "maximumAttempts": 4})
+        raw["events"][3] = event(4, "ACTIVITY_TASK_STARTED", scheduledEventId="3", attempt=2,
+                                 lastFailure={"source": "Blood", "message": "mailbox busy",
+                                              "applicationFailureInfo": {"type": "Unavailable"}})
+        other = deepcopy(raw)
+        del other["events"][3]["testEventAttributes"]["lastFailure"]["source"]
+        compare(normalize(raw), normalize(other))
+        for index, path, changed in [
+            (2, "retryPolicy.initialInterval", "1s"),
+            (2, "retryPolicy.maximumAttempts", 1),
+            (3, "attempt", 3),
+            (3, "lastFailure.message", "another cause"),
+            (3, "lastFailure.source", "unknown"),
+            (3, "lastFailure.applicationFailureInfo.type", "Other"),
+            (3, "lastFailure.applicationFailureInfo.nonRetryable", True),
+        ]:
+            with self.subTest(path=path):
+                altered = deepcopy(other)
+                attrs = altered["events"][index]["testEventAttributes"]
+                *keys, key = path.split(".")
+                for part in keys:
+                    attrs = attrs[part]
+                attrs[key] = changed
+                with self.assertRaisesRegex(ValueError, "first difference"):
+                    compare(normalize(raw), normalize(altered))
+
+    def test_tie_requires_both_events_before_the_same_workflow_task(self):
+        def expect(label, actual, expected):
+            if actual != expected:
+                raise ValueError(label)
+
+        events = ["TIMER_STARTED", "TIMER_FIRED", "WORKFLOW_TASK_SCHEDULED",
+                  "WORKFLOW_EXECUTION_SIGNALED", "WORKFLOW_TASK_STARTED"]
+        check_approval("approval-tie", events, {}, expect)
+        events.insert(3, "WORKFLOW_TASK_STARTED")
+        with self.assertRaisesRegex(ValueError, "one activation"):
+            check_approval("approval-tie", events, {}, expect)
+        with self.assertRaisesRegex(ValueError, "reminders"):
+            check_approval("approval-tie", events + ["ACTIVITY_TASK_SCHEDULED"], {}, expect)
+
     def test_crash_allows_only_a_sticky_requeue(self):
         raw = history("blood", "timer-0", 1)
         def scheduled(index, kind):

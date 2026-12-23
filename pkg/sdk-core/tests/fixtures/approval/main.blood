@@ -1,17 +1,74 @@
 namespace approvals
 
+// Exercise the same generated client against both SDK workers.
+priv fn drive(mut client: temporal.Client, args: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { grpc.Status } {
+    let review = Approval.handle(args[3])
+    match args[4] {
+        "start" if args.len() == 6 => {
+            let options = temporal.StartOptions { execution_timeout_seconds: 60 }
+            Approval.start_with_id(mut client, args[3], args[2], args[5], options, "start-${args[3]}")?.run.run_id
+        }
+        "status" => std.json.encode(review.status(mut client)?)
+        "withdraw" => { review.withdraw(mut client)?; "sent" }
+        "approve" if args.len() == 6 => review.approve(mut client, args[5])?
+        "result" => std.json.encode(review.result(mut client)?)
+        _ => fail grpc.Status.invalid_argument("invalid approval command")
+    }
+}
+
+// Compare the virtual runner's decisions with the two live implementations.
+// Only the terminal activity result is supplied here. Retries happen on the server.
+priv fn simulate(item: str) -> Approval fails { grpc.Status } {
+    let env = Approval.test_start(item)?
+    if item == "release" {
+        let _ = env.update<Workflows, str, str>("approve", "ada")?
+    } else {
+        env.advance(std.time.millis(3000))?
+        let input: str = env.activity_input(0)?
+        if input != item { fail grpc.Status.failed_precondition("wrong reminder input") }
+        if item == "slow" { let _ = env.update<Workflows, str, str>("approve", "ada")? }
+        env.complete_activity(0, "sent")?
+        if item == "urgent" { env.signal("withdraw", temporal.Arguments.new())? }
+    }
+    env.result()?
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 2 { return 2 }
+        if args[0] == "replay" {
+            try {
+                Workflows.replay(temporal.history_from_json(std.sys.Fs.read_text(args[1])?)?)?
+                return 0
+            } catch {
+                temporal.Failure { message } => { std.sys.Stdio.eprintln(message); return 1 }
+                std.Malformed { .. } | std.sys.IoError { .. } => return 1
+            }
+        }
+        if args[0] == "simulate" {
+            try {
+                std.sys.Stdio.write_out(std.json.encode(simulate(args[1])?))?
+                return 0
+            } catch {
+                grpc.Status { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+                std.sys.IoError { .. } => return 1
+            }
+        }
         let port = std.num.parse_u64(args[0]) ?? 0
         if port == 0 || port > 65535 { return 2 }
         try {
             if args[1] == "worker" {
-                Workflows.worker(temporal.WorkerOptions.local(port.to_u16(), "approvals"))?
+                let queue = if args.len() == 3 { args[2].clone() } else { "approvals" }
+                Workflows.worker(temporal.WorkerOptions.local(port.to_u16(), queue))?
             } else {
                 let client = temporal.Client.connect_local(port.to_u16(), "default", "approvals")?
                 defer { client.close() }
+                if args[1] == "client" && args.len() >= 5 {
+                    std.sys.Stdio.write_out(drive(mut client, args)?)?
+                    return 0
+                }
                 let review = Approval.start(mut client, args[1], "approvals", "release")?
                 let _ = review.approve(mut client, "ada")?
                 let result = review.result(mut client)?

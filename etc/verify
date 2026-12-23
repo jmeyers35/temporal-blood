@@ -128,4 +128,4 @@ COUNTER_BIN=bin/counter "$suite"/client.sh "$port"
 "$suite"/worker.sh "$port"
 "$suite"/schedule.sh "$port"
 "$suite"/nexus.sh "$port"
-if [[ ${RUST_INTEROP:-0} == 1 ]]; then "$suite"/rust.sh "$port"; fi
+"$suite"/rust.sh "$port"

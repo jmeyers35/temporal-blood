@@ -1,3 +1,4 @@
+mod approval;
 mod codec;
 mod deployment;
 mod lifecycle;
@@ -109,6 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .data_converter(converter)
             .register_workflow::<deployment::Route>()?
             .register_workflow::<Counter>()?
+            .register_workflow::<approval::Approval>()?
             .register_workflow::<shop::Quote>()?
             .register_workflow::<shop::Review>()?
             .register_workflow::<shop::Checkout>()?
@@ -140,16 +142,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return deployment::run(&runtime, client, queue, build).await;
     }
     if args.get(3).is_none() {
-        let options = WorkerOptions::new(queue)
+        let offline_tie = queue.starts_with("parity-tie-");
+        let mut options = WorkerOptions::new(queue)
             .register_workflow::<Counter>()?
+            .register_workflow::<approval::Approval>()?
             .register_workflow::<shop::Quote>()?
             .register_workflow::<shop::Review>()?
             .register_workflow::<shop::Checkout>()?
             .register_workflow::<shop::LocalPrice>()?
             .register_workflow::<lifecycle::Lifecycle>()?
             .register_activities(lifecycle::Inventory)
+            .register_activities(approval::Reminders)
             .register_activities(shop::Catalog)
             .build();
+        // Both events must be available to the next worker without waiting
+        // for a sticky task assigned to the stopped worker to time out.
+        if offline_tie {
+            options.max_cached_workflows = 0;
+        }
         Worker::new(&runtime, client, options)?.run().await?;
         return Ok(());
     }

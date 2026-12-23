@@ -26,16 +26,21 @@ pub fn Approval.update_approve(mut s: Approval, name: str) -> str {
 @derive(Copy)
 pub struct Remind {}
 
-pub fn Remind.activity(info: temporal.ActivityInfo, item: str) -> str fails { temporal.ActivityFailure } {
+pub fn Remind.activity(info: temporal.ActivityInfo, item: str) -> str needs { std.sys.Clock } fails { temporal.ActivityFailure } {
     if item.is_empty() { fail temporal.ActivityFailure.permanent("missing item") }
+    if item == "urgent" && info.attempt == 1 {
+        fail temporal.ActivityFailure.retryable("Unavailable", "mailbox busy")
+    }
+    if item == "slow" { std.time.sleep(std.time.millis(2000)) }
     "review $item on attempt ${info.attempt}"
 }
 
 priv fn decided(s: Approval) -> bool { s.withdrawn || !s.reviewer.is_empty() }
 
 pub fn Approval.run(mut wf: temporal.Context) -> Approval fails { temporal.WorkflowError } {
-    if !Approval.wait_for(mut wf, 30, decided)? {
-        let item = Approval.state(wf)?.item
+    let item = Approval.state(wf)?.item
+    let seconds: u64 = if item == "urgent" || item == "slow" { 3 } else { 30 }
+    if !Approval.wait_for(mut wf, seconds, decided)? {
         let options = temporal.ActivityOptions.retrying(5, 30, 4, std.time.millis(500))
         let reminder = Remind.start(mut wf, item, options)?
         let _ = wf.wait(reminder)?

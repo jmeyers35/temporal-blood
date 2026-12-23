@@ -210,6 +210,7 @@ dependencies = [
  "flate2",
  "futures",
  "prost",
+ "serde",
  "temporalio-client",
  "temporalio-common",
  "temporalio-macros",

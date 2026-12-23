@@ -143,11 +143,14 @@ def normalize(history, strict=False, *, restart=False):
                 raise ValueError("invalid child run ID")
             runs[run] = f"$child-{len(trace) + 1}"
         row = canonical(attrs)
-        failure = row.get("failure", {})
-        while failure:
-            if failure.get("source") == "Blood":
-                del failure["source"]
-            failure = failure.get("cause")
+        # A retried Activity records its previous failure on the start event.
+        # Apply the same SDK source normalization as terminal failures.
+        for field in ("failure", "lastFailure"):
+            failure = row.get(field)
+            while failure:
+                if failure.get("source") == "Blood":
+                    del failure["source"]
+                failure = failure.get("cause")
         if name == "MARKER_RECORDED" and row["markerName"] == "core_local_activity":
             meta = row["details"]["data"]["payloads"][0]["data"]
             for field in ("complete_time", "original_schedule_time"):

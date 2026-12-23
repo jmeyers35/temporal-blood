@@ -177,7 +177,7 @@ impl temporal.Registry for Workflows {
     }
 }
 
-priv fn Workflows.invoke(task: temporal.Activity) -> std.json.Value fails { temporal.Failure, temporal.ActivityFailure } {
+priv fn Workflows.invoke(task: temporal.Activity) -> std.json.Value needs { std.sys.Clock } fails { temporal.Failure, temporal.ActivityFailure } {
     match task.name {
         "Remind" => temporal.output(Remind.activity(task.info(), task.argument<str>()?)?)?
         _ => fail temporal.Failure { message: "unknown activity ${task.name}" }
@@ -185,7 +185,7 @@ priv fn Workflows.invoke(task: temporal.Activity) -> std.json.Value fails { temp
 }
 
 pub fn Workflows.activities(mut _client: temporal.Client, task: temporal.Activity)
-    -> temporal.ActivityOutcome<std.json.Value> {
+    -> temporal.ActivityOutcome<std.json.Value> needs { std.sys.Clock } {
     try {
         .Complete(Workflows.invoke(task)?)
     } catch {
@@ -194,7 +194,7 @@ pub fn Workflows.activities(mut _client: temporal.Client, task: temporal.Activit
     }
 }
 
-priv fn Workflows.invoke_local(task: temporal.LocalActivity) -> std.json.Value fails { temporal.Failure, temporal.ActivityFailure } {
+priv fn Workflows.invoke_local(task: temporal.LocalActivity) -> std.json.Value needs { std.sys.Clock } fails { temporal.Failure, temporal.ActivityFailure } {
     match task.name {
         "Remind" => temporal.output(Remind.activity(task.info(), task.argument<str>()?)?)?
         _ => fail temporal.Failure { message: "unknown activity ${task.name}" }
@@ -202,7 +202,7 @@ priv fn Workflows.invoke_local(task: temporal.LocalActivity) -> std.json.Value f
 }
 
 pub fn Workflows.local_activities(task: temporal.LocalActivity)
-    -> temporal.LocalActivityOutcome<std.json.Value> {
+    -> temporal.LocalActivityOutcome<std.json.Value> needs { std.sys.Clock } {
     try {
         .Complete(Workflows.invoke_local(task)?)
     } catch {
