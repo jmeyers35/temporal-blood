@@ -1,0 +1,37 @@
+namespace teashop
+
+test "Quote schedules one lookup and replays its result after the timer" {
+    let env = temporal.test_workflow(workflows(), "Quote", "tea")?
+    assert env.activity_count("LookupPrice") == 1
+    let item: str = env.activity_input(0)?
+    assert item == "tea"
+    env.complete_activity(0, "10")?
+    assert env.timer_count() == 1
+    env.advance(std.time.millis(1000))?
+    let result: str = env.result()?
+    assert result == "tea costs 10"
+}
+
+@derive(temporal.activity)
+fn IsTea(item: str) -> bool { item == "tea" }
+
+@derive(Copy)
+struct CheckItem {}
+
+impl temporal.WorkflowImplementation<str, bool> for CheckItem {
+    fn name(_q: CheckItem) -> str { "CheckItem" }
+
+    fn run(_q: CheckItem, mut wf: temporal.Context, item: str) -> bool fails { temporal.WorkflowError } {
+        IsTea.call(mut wf, item, 15)?
+    }
+}
+
+test "an infallible activity takes a string and returns a boolean" {
+    let registry: temporal.SingleWorkflow<CheckItem, str, bool> = temporal.SingleWorkflow { definition: CheckItem {} }
+    let env = temporal.test_workflow(registry, "CheckItem", "tea")?
+    assert env.activity_count("IsTea") == 1
+    let item: str = env.activity_input(0)?
+    env.complete_activity(0, IsTea(item))?
+    let result: bool = env.result()?
+    assert result
+}

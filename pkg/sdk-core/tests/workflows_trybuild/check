@@ -48,6 +48,16 @@ sed 's/state.value += amount/let _ = std.sys.Env.var("ITEM_PRICE"); state.value 
 reject service_wiring 'handler mutation cannot read the environment'
 cp "$shop" pkg/sdk/examples/shop/workflows.blood
 
+native=pkg/sdk/examples/teashop/main.blood
+cp "$native" native.original
+sed 's/LookupPrice(item: str)/LookupPrice(item: bool)/;s/Catalog.price(item)/Catalog.price(if item { "tea" } else { "coffee" })/' native.original >"$native"
+reject type_mismatch 'changing an activity signature invalidates the old workflow call'
+sed 's/let price = LookupPrice.call/let _ = Catalog.price(item); let price = LookupPrice.call/' native.original >"$native"
+reject service_wiring 'native workflow cannot access the catalog'
+sed 's/Value> needs { Catalog }/Value>/' native.original >"$native"
+reject service_wiring 'derived activity invocation requires the catalog'
+cp native.original "$native"
+
 if [[ -n ${1:-} ]]; then
     sed 's/LookupPrice", item, 15/LookupPrice", item, 30/' "$original" > pkg/sdk-core/tests/fixtures/basic/quote.blood
     blood build --dev example.main -o "$1"

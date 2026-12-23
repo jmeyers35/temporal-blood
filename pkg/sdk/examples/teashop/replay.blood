@@ -1,0 +1,23 @@
+namespace teashop
+priv fn replay_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 1 }
+    let history = if text.trim().starts_with("[") {
+        let .Ok(saved) = try std.json.decode<Vec<Vec<u8>>>(text) else { return 1 }
+        saved
+    } else {
+        temporal.history_from_json(text) catch {
+            temporal.Failure { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+        }
+    }
+    let worker = temporal.register(workflows())
+    worker.replay(history) catch {
+        temporal.Failure { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
+    0
+}

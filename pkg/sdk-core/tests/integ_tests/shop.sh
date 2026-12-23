@@ -154,3 +154,22 @@ jq '.events[-1].workflowExecutionCompletedEventAttributes.result.payloads[0].dat
 if bin/shop replay bin/changed.history.json 2>bin/changed.error; then exit 1; fi
 grep -Fq 'workflow close decision changed' bin/changed.error
 echo 'PASS  replayed nine Temporal CLI histories offline and rejected a changed result'
+
+blood build --dev teashop.main -o bin/teashop
+bin/teashop replay bin/Quote.history.json
+ITEM_PRICE=10 bin/teashop "$port" "$queue" &
+worker=$!
+begin Quote '"tea"' NativeQuote
+workflow result | jq -e '.status == "COMPLETED" and .result == "tea costs 10"' >/dev/null
+save
+jq -e '[.events[].activityTaskScheduledEventAttributes | select(.) |
+    [.activityType.name, .startToCloseTimeout, (.input.payloads[0].data | @base64d | fromjson)]] ==
+    [["LookupPrice", "15s", "tea"]]' bin/NativeQuote.history.json >/dev/null
+bin/shop replay bin/NativeQuote.history.json
+begin Quote '"coffee"' UnknownProduct
+if workflow result >bin/unknown-product.json 2>bin/unknown-product.error; then exit 1; fi
+jq -e '.status == "FAILED"' bin/unknown-product.json >/dev/null
+workflow show | jq -e '[.events[].activityTaskFailedEventAttributes | select(.) |
+    [.failure.message, .failure.applicationFailureInfo.nonRetryable]] == [["unknown product", true]]' >/dev/null
+stop
+echo 'PASS  native activity, permanent failure and quote replay in both directions'
