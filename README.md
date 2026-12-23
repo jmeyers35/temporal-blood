@@ -18,28 +18,20 @@ pub fn LookupPrice(item: str) -> str needs { Catalog } fails { temporal.Failure 
 }
 ```
 
-Temporal records the function name in workflow history. Keep it stable across deployments.
-
 ### Workflows
 
-The `Quote` workflow calls `LookupPrice`, waits one second, and returns the quote.
+Mark a function with `@derive(temporal.workflow)`. The `Quote` workflow calls `LookupPrice`, waits one second, and returns the quote.
 
 ```rust
-@derive(Copy)
-pub struct Quote {}
-
-impl temporal.WorkflowImplementation<str, str> for Quote {
-	fn name(_q: Quote) -> str { "Quote" }
-
-	fn run(_q: Quote, mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
-		let price = LookupPrice.call(mut wf, item, 15)?
-		wf.sleep(1)?
-		"$item costs $price"
-	}
+@derive(temporal.workflow)
+pub fn Quote(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+	let price = LookupPrice.call(mut wf, item, 15)?
+	wf.sleep(1)?
+	"$item costs $price"
 }
 ```
 
-Temporal records the activity result. If the worker restarts during the wait, the workflow uses the recorded price even if the catalog has changed.
+If the worker restarts during the wait, the workflow uses the recorded price even if the catalog has changed. Keep both function names stable across deployments. Temporal uses them to identify the workflow and activity in history.
 
 ### Try the typed worker
 
@@ -87,6 +79,6 @@ Browse [all examples](pkg/sdk/examples) or read about [message handlers and repl
 
 ## Development
 
-Use [`SingleWorkflow`](pkg/sdk/src/bindings.blood) for one stateless workflow. Derived activities take one JSON argument and can return a value or fail with `temporal.Failure`. For multiple workflows or message handlers, see the [shop example](pkg/sdk/examples/shop) and its [registry generator](pkg/macros/src/temporal-gen).
+The [tea shop worker](pkg/sdk/examples/teashop/main.blood) registers one stateless workflow with `temporal.register(Quote.Registry {})`. For multiple workflows or message handlers, see the [shop example](pkg/sdk/examples/shop) and its [registry generator](pkg/macros/src/temporal-gen).
 
 Run [`etc/verify`](etc/verify) for the full SDK checks, including [workflow history comparisons with the Rust SDK](pkg/sdk-core/tests/parity.py).

@@ -13,17 +13,23 @@ pub struct SingleWorkflow<W, I, O> { pub definition: W }
 impl<W: WorkflowImplementation<I, O>, I: std.Json, O: std.Json> Registry for SingleWorkflow<W, I, O> {
     fn execute(r: SingleWorkflow<W, I, O>, mut ctx: Context) -> std.json.Value
         fails { WorkflowError, Failure } {
-        if ctx.history().name != WorkflowImplementation.name(r.definition) {
-            fail Failure { message: "unknown workflow ${ctx.history().name}" }
-        }
-        let input = ctx.history().argument<I>()?
+        let input = temporal.internal.workflow_input<I>(WorkflowImplementation.name(r.definition), ctx)?
         output(WorkflowImplementation.run(r.definition, mut ctx, input)?)?
     }
 
     fn dispatch(_r: SingleWorkflow<W, I, O>, _wf: Workflow, m: WorkflowMessage)
         -> Answer fails { WorkflowError, Failure } {
-        fail Failure { message: "unknown message ${m.name}" }
+        temporal.internal.unknown_message(m)?
     }
+}
+
+pub fn temporal.internal.workflow_input<I: std.Json>(name: str, ctx: Context) -> I fails { WorkflowError, Failure } {
+    if name != ctx.history().name { fail Failure { message: "unknown workflow ${ctx.history().name}" } }
+    ctx.history().argument<I>()?
+}
+
+pub fn temporal.internal.unknown_message(m: WorkflowMessage) -> Answer fails { Failure } {
+    fail Failure { message: "unknown message ${m.name}" }
 }
 
 pub fn temporal.internal.call_activity<I: std.Json, O: std.Json>(name: str, mut wf: Context, input: I, seconds: u64)
@@ -44,6 +50,12 @@ pub fn temporal.internal.activity_input<I: std.Json>(name: str, task: Activity) 
         std.json.Value, output, Failure])
 pub trait activity {}
 
+/// Derives a single-workflow Registry from a function with a mutable Context and one borrowed JSON input.
+/// The function name is the workflow type on the wire. Keep it stable across worker releases and replay.
+@deriver(temporal.internal.derive_workflow, outputs: ["struct {T}.Registry", "impl temporal.Registry for {T}.Registry"],
+    uses: [Context, WorkflowError, Registry, temporal.internal.workflow_input, output, temporal.internal.unknown_message])
+pub trait workflow {}
+
 priv fn param(name: str, ty: std.meta.Ty, mode: std.meta.Convention) -> std.meta.ParamSig {
     std.meta.ParamSig { name: name.clone(), ty, convention: mode, attrs: [], refined: .None }
 }
@@ -52,6 +64,46 @@ priv fn forward(mut b: std.meta.Builder, callee: std.meta.Def,
     move type_args: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>, propagate: bool = true) -> std.meta.Expr {
     let value = std.meta.push_expr(mut b, .Call { callee, type_args, args, has_member: false, member: "" })
     if propagate { std.meta.push_expr(mut b, .Propagate { value }) } else { value }
+}
+
+pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let d = s.defs[s.target.id]
+    let .Fn { sig, .. } = d.shape else { return .Refuse { field: "", reason: "expected a workflow function" } }
+    let valid_context = sig.params.len() == 2 && sig.params[0].convention is .Inout && match s.types[sig.params[0].ty.id] {
+        .Named { def, .. } => def.id == s.uses[0].id
+        _ => false
+    }
+    if !valid_context || !(sig.params[1].convention is .Read) {
+        return .Refuse { field: "", reason: "expected mut temporal.Context and one borrowed JSON argument" }
+    }
+    if sig.needs.len() != 0 {
+        return .Refuse { field: "", reason: "a workflow cannot require services" }
+    }
+    for error in sig.fails {
+        if error.id != s.uses[1].id {
+            return .Refuse { field: "", reason: "a workflow can only fail with temporal.WorkflowError" }
+        }
+    }
+    let b = std.meta.builder(s)
+    let registry = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let name = std.meta.push_expr(mut b, .Lit { lit: .Str { value: d.name.clone() } })
+    let input = sig.params[1].ty
+    let payload = forward(mut b, s.uses[3], [input], [
+        std.meta.read_arg(name), std.meta.read_arg(std.meta.param(mut b, 1))
+    ])
+    let result = forward(mut b, s.target, [], [
+        std.meta.inout_arg(std.meta.param(mut b, 1)), std.meta.read_arg(std.meta.local(mut b, "input"))
+    ], sig.fails.len() != 0)
+    let body = forward(mut b, s.uses[4], [sig.return_type], [std.meta.read_arg(result)])
+    let execute = std.meta.push_expr(mut b, .Let { name: "input", ty: input, value: payload, body })
+    let dispatch = forward(mut b, s.uses[5], [], [std.meta.read_arg(std.meta.param(mut b, 2))])
+    std.meta.items(b, [
+        .Struct { name: "${d.name}.Registry", fields: [] }
+        .Impl { trait_def: s.uses[2], self_type: registry, fns: [
+            std.meta.ImplFn { name: "execute", overflow: .Default, body: execute }
+            std.meta.ImplFn { name: "dispatch", overflow: .Default, body: dispatch }
+        ] }
+    ])
 }
 
 pub fn temporal.internal.derive_activity(s: std.meta.Schema) -> std.meta.DerivePlan {

@@ -16,17 +16,11 @@ pub fn LookupPrice(item: str) -> str needs { Catalog } fails { temporal.Failure 
     price
 }
 
-@derive(Copy)
-pub struct Quote {}
-
-impl temporal.WorkflowImplementation<str, str> for Quote {
-    fn name(_q: Quote) -> str { "Quote" }
-
-    fn run(_q: Quote, mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
-        let price = LookupPrice.call(mut wf, item, 15)?
-        wf.sleep(1)?
-        "$item costs $price"
-    }
+@derive(temporal.workflow)
+pub fn Quote(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+    let price = LookupPrice.call(mut wf, item, 15)?
+    wf.sleep(1)?
+    "$item costs $price"
 }
 
 fn activities(mut _client: temporal.Client, task: temporal.Activity)
@@ -34,10 +28,6 @@ fn activities(mut _client: temporal.Client, task: temporal.Activity)
     try { .Complete(LookupPrice.invoke(task)?) } catch {
         temporal.Failure { message } => .Failed(temporal.ActivityFailure { message, non_retryable: true })
     }
-}
-
-fn workflows() -> temporal.SingleWorkflow<Quote, str, str> {
-    temporal.SingleWorkflow { definition: Quote {} }
 }
 
 pub fn main() -> u8 {
@@ -52,7 +42,7 @@ pub fn main() -> u8 {
         defer { stop.close() }
         let tea = std.sys.Env.var("ITEM_PRICE") ?? "10"
         provide { Catalog.Fixed(move tea) } {
-            let worker = temporal.register(workflows())
+            let worker = temporal.register(Quote.Registry {})
             worker.run(options, stop, activities, { _ => {} }) catch {
                 temporal.Failure { message } => {
                     std.sys.Stdio.eprintln(message)
