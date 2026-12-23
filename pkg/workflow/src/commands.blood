@@ -173,3 +173,13 @@ priv fn canceled_marker(data: [u8]) -> Vec<u8> {
     attrs.message(2, entry.view_of())
     command(9, 10, attrs)
 }
+
+/// Bound each attempt and the whole activity, including server-side backoff.
+pub fn ActivityOptions.retrying(attempt_seconds: u64, total_seconds: u64, attempts: u32,
+    initial: std.time.Duration) -> ActivityOptions {
+    ActivityOptions {
+        start_to_close_seconds: attempt_seconds
+        schedule_to_close_seconds: total_seconds
+        retry_policy: .Some(RetryPolicy { maximum_attempts: attempts, initial_interval: .Some(initial) })
+    }
+}

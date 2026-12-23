@@ -47,8 +47,11 @@ priv fn Workflows.invoke(task: temporal.Activity) -> std.json.Value fails { temp
 pub fn Workflows.activities(mut client: temporal.Client, task: temporal.Activity)
     -> temporal.ActivityOutcome<std.json.Value> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     if task.name == "Transfer" {
-        return client.with_heartbeat<std.json.Value>(task) { ctx =>
-            try { temporal.output(Transfer.activity(ctx, ctx.info().argument<str>()?)?)? }
+        return client.with_heartbeat_failure<std.json.Value>(task) { ctx =>
+            try { .Ok(temporal.output(Transfer.activity(ctx, ctx.info().argument<str>()?)?)?) } catch {
+                temporal.Failure { message } => .Err(temporal.ActivityFailure.permanent(move message))
+                error => .Err(error)
+            }
         }
     }
     try {

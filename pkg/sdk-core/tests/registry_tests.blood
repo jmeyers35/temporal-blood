@@ -38,3 +38,31 @@ test "a catch-all cannot complete a suspended workflow or schedule later work" {
     assert done.len() == 1
     assert decode_payloads<str>(bytes_field(bytes_field(done[0], 4)?, 1)?)? == "done"
 }
+
+test "timer_fired hides future firings and ignores cancellations" {
+    let ctx = Context { workflow: Workflow {
+        name: "Incident", queue: "queue", input: []
+        tasks: [Activation { id: 3 }, Activation { id: 7 }, Activation { id: 11 }]
+        records: [
+            Record { event_id: 5, kind: .Timer, attrs: [], completion_id: 9, outcome: .Returned { data: payloads(true) } }
+            Record { event_id: 6, kind: .Timer, attrs: [] }
+        ]
+    } }
+    let first = Handle<bool> { index: 0 }
+    let second = Handle<bool> { index: 1 }
+    assert !ctx.timer_fired(first) && ctx.history_length() == 3
+    ctx.next_task()?
+    assert !ctx.timer_fired(first) && ctx.history_length() == 7
+    ctx.next_task()?
+    assert ctx.timer_fired(first) && !ctx.timer_fired(second)
+    assert ctx.wait(first)?
+    ctx.cancel(second)?
+    assert !ctx.timer_fired(second)
+}
+
+test "a timed wait checks a ready predicate and polls zero deadlines without a timer" {
+    let ctx = Context { workflow: Workflow { name: "Ready", queue: "queue", input: [] } }
+    let ready = ctx.wait_for(60) { _wf => true }?
+    let expired = ctx.wait_for(0) { _wf => false }?
+    assert ready && !expired && ctx.workflow.commands.is_empty()
+}

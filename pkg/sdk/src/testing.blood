@@ -1,0 +1,261 @@
+namespace temporal
+
+// A single execution with an in-memory event history. The worker's normal
+// decision and replay paths run on every step. No activity code is executed.
+pub struct TestEnvironment<R> {
+    priv registry: R
+    priv events: Vec<Vec<u8>> = []
+    priv clock_ns: u64 = 0
+    priv timers: Vec<TestTimer> = []
+    priv activities: Vec<TestActivity> = []
+    priv closed: bool = false
+}
+
+priv struct TestTimer {
+    id: str
+    started: u64
+    due: u64
+    pending: bool = true
+}
+
+priv struct TestActivity {
+    name: str
+    scheduled: u64
+    input: Vec<u8>
+    pending: bool = true
+}
+
+priv fn TestEnvironment.record<R>(mut env: TestEnvironment<R>, kind: u64, tag: proto.FieldNumber, attrs: [u8]) {
+    let event = proto.Writer.new()
+    event.uint64(1, env.events.len() + 1)
+    event.message(2, encode_timeout(ReplayTimeout {
+        seconds: env.clock_ns / 1_000_000_000, nanos: env.clock_ns % 1_000_000_000
+    }))
+    event.uint64(3, kind)
+    event.message(tag, attrs)
+    env.events.push(event.finish())
+}
+
+pub fn test_workflow<R: Registry + std.Clone, I: std.Json>(move registry: R, name: str, input: I,
+    id: str = "test") -> TestEnvironment<R> fails { grpc.Status } {
+    let env = TestEnvironment<R> { registry }
+    let start = proto.Writer.new()
+    start.message(1, named(name))
+    start.message(5, named("test"))
+    start.message(6, payloads(input))
+    start.string(14, "test-run")
+    start.string(16, "test-run")
+    start.string(28, id)
+    env.record(1, 6, start.view_of())
+    env.step(.None)?
+    env
+}
+
+pub fn TestEnvironment.is_closed<R>(env: TestEnvironment<R>) -> bool { env.closed }
+
+pub fn TestEnvironment.activity_count<R>(env: TestEnvironment<R>, name: str) -> u64 {
+    let count: u64 = 0
+    for task in env.activities {
+        if task.name == name { count += 1 }
+    }
+    count
+}
+
+/// Zero-based scheduling order, independent of completion order.
+pub fn TestEnvironment.activity_input<R, I: std.Json>(env: TestEnvironment<R>, index: u64) -> I fails { grpc.Status } {
+    if index >= env.activities.len() { fail grpc.Status.not_found("activity index $index") }
+    decode_payloads<I>(env.activities[index].input)?
+}
+
+pub fn TestEnvironment.timer_count<R>(env: TestEnvironment<R>) -> u64 {
+    let count: u64 = 0
+    for timer in env.timers { if timer.pending && !env.closed { count += 1 } }
+    count
+}
+
+pub fn TestEnvironment.result<R, O: std.Json>(env: TestEnvironment<R>) -> O fails { grpc.Status } {
+    if !env.closed { fail grpc.Status.failed_precondition("workflow still running") }
+    let last = env.events[env.events.len() - 1]
+    if number_field(last, 3)? == 3 {
+        let cause = bytes_field(bytes_field(last, 8)?, 1)?
+        fail grpc.Status.failed_precondition(text_field(cause, 1)?)
+    }
+    decode_payloads<O>(bytes_field(bytes_field(last, 7)?, 1)?)?
+}
+
+pub fn TestEnvironment.complete_activity<R: Registry + std.Clone, O: std.Json>(
+    mut env: TestEnvironment<R>, index: u64, value: O) fails { grpc.Status } {
+    env.finish_activity(index, payloads(value), false)?
+}
+
+/// Inject the terminal failure seen by the workflow after any server retries.
+pub fn TestEnvironment.fail_activity<R: Registry + std.Clone>(
+    mut env: TestEnvironment<R>, index: u64, error: ActivityFailure) fails { grpc.Status } {
+    env.finish_activity(index, activity_failure(error)?, true)?
+}
+
+priv fn TestEnvironment.finish_activity<R: Registry + std.Clone>(
+    mut env: TestEnvironment<R>, index: u64, data: [u8], failed: bool) fails { grpc.Status } {
+    if env.closed || index >= env.activities.len() || !env.activities[index].pending {
+        fail grpc.Status.failed_precondition("no pending activity at index $index")
+    }
+    env.activities[index].pending = false
+    let attrs = proto.Writer.new()
+    attrs.message(1, data)
+    attrs.uint64(2, env.activities[index].scheduled)
+    if failed {
+        attrs.uint32(5, 4)
+        env.record(13, 18, attrs.view_of())
+    } else { env.record(12, 17, attrs.view_of()) }
+    env.step(.None)?
+}
+
+pub fn TestEnvironment.signal<R: Registry + std.Clone, I: std.Json>(
+    mut env: TestEnvironment<R>, name: str, input: I) fails { grpc.Status } {
+    if env.closed { fail grpc.Status.failed_precondition("workflow closed") }
+    let attrs = proto.Writer.new()
+    attrs.string(1, name)
+    attrs.message(2, payloads(input))
+    env.record(26, 26, attrs.view_of())
+    env.step(.None)?
+}
+
+pub fn TestEnvironment.query<R: Registry + std.Clone, O: std.Json>(
+    env: TestEnvironment<R>, name: str, args: Arguments = Arguments {}) -> O fails { grpc.Status } {
+    let wf = offline_workflow(env.events)?
+    let message = WorkflowMessage { name: name.clone(), kind: .Query, args: args.encode() }
+    let response = env.answer(wf, message)?
+    decode_payloads<O>(response.data)?
+}
+
+priv fn TestEnvironment.answer<R: Registry + std.Clone>(env: TestEnvironment<R>, wf: Workflow,
+    message: WorkflowMessage) -> Answer fails { grpc.Status } {
+    match handle_message(register(env.registry.clone()), wf, message) {
+        .Err(reason) => fail grpc.Status.failed_precondition(reason)
+        .Ok(answer) if answer.deferred => fail grpc.Status.unimplemented("deferred test update")
+        .Ok(answer) => answer
+    }
+}
+
+pub fn TestEnvironment.update<R: Registry + std.Clone, I: std.Json, O: std.Json>(
+    mut env: TestEnvironment<R>, name: str, input: I) -> O fails { grpc.Status } {
+    if env.closed { fail grpc.Status.failed_precondition("workflow closed") }
+    let request = proto.Writer.new()
+    let meta = request.begin_message(1)
+    request.string(1, "test-${env.events.len()}")
+    request.end_message(1, meta)
+    let args = request.begin_message(2)
+    request.string(2, name)
+    request.message(3, payloads(input))
+    request.end_message(2, args)
+    let message = incoming_update(request.view_of())?
+    let answer = env.answer(offline_workflow(env.events)?, message)?
+    let result = decode_payloads<O>(answer.data)?
+    env.step(.Some((request.finish(), answer.data)))?
+    result
+}
+
+priv fn TestEnvironment.step<R: Registry + std.Clone>(mut env: TestEnvironment<R>,
+    update: Option<(Vec<u8>, Vec<u8>)>) fails { grpc.Status } {
+    env.record(6, 11, b"")
+    let wf = offline_workflow(env.events)?
+    env.record(7, 12, b"")
+    if update is .Some(pair) {
+        let message = incoming_update(pair.0)?
+        message.visible_at = env.events.len() - 1
+        let accepted = proto.Writer.new()
+        accepted.string(1, message.id)
+        accepted.message(4, pair.0)
+        env.record(41, 46, accepted.view_of())
+        let completed = proto.Writer.new()
+        completed.message(1, message.meta)
+        let outcome = completed.begin_message(2)
+        completed.message(1, pair.1)
+        completed.end_message(2, outcome)
+        completed.uint64(3, env.events.len())
+        env.record(43, 48, completed.view_of())
+        wf.inbox.push(message)
+    }
+    let worker = register(env.registry.clone())
+    let commands = decide<std.json.Value, Registered<R>>(mut wf, worker)?
+    if !wf.locals.is_empty() || wf.wake_handlers {
+        fail grpc.Status.unimplemented("test environment requires remote activities and synchronous handlers")
+    }
+    for cmd in commands { env.apply_command(cmd)? }
+    replay_history<std.json.Value, Registered<R>>(env.events, worker)?
+}
+
+priv fn TestEnvironment.apply_command<R>(mut env: TestEnvironment<R>, cmd: [u8]) fails { grpc.Status } {
+    let kind = number_field(cmd, 1)?
+    match kind {
+        1 => {
+            let attrs = bytes_field(cmd, 2)?
+            // Scheduled events put retry policy in field 12, commands in 11.
+            let scheduled = proto.Writer.new()
+            for tag in [1u32, 2, 4, 5, 6, 7, 8, 9, 10, 11] {
+                let field = bytes_field(attrs, tag)?
+                if !field.is_empty() { scheduled.message(if tag == 11 { 12 } else { proto.FieldNumber(tag) }, field) }
+            }
+            env.record(10, 15, scheduled.view_of())
+            env.activities.push(TestActivity {
+                name: text_field(bytes_field(attrs, 2)?, 1)?, input: bytes_field(attrs, 6)?, scheduled: env.events.len()
+            })
+        }
+        3 => {
+            let attrs = bytes_field(cmd, 3)?
+            let delay = replay_timeout(attrs, 2)?
+            if delay.nanos > std.u64.MAX - env.clock_ns ||
+                delay.seconds > (std.u64.MAX - delay.nanos - env.clock_ns) / 1_000_000_000 {
+                fail grpc.Status.invalid_argument("timer exceeds virtual clock range")
+            }
+            env.record(17, 20, attrs)
+            env.timers.push(TestTimer {
+                id: text_field(attrs, 1)?, started: env.events.len()
+                due: env.clock_ns + delay.seconds * 1_000_000_000 + delay.nanos
+            })
+        }
+        6 => {
+            let id = text_field(bytes_field(cmd, 7)?, 1)?
+            for i in 0..env.timers.len() {
+                if env.timers[i].pending && env.timers[i].id == id {
+                    env.end_timer(i, true)
+                    return
+                }
+            }
+            fail grpc.Status.failed_precondition("unknown timer $id")
+        }
+        4 => { env.record(2, 7, bytes_field(cmd, 4)?); env.closed = true }
+        5 => { env.record(3, 8, bytes_field(cmd, 5)?); env.closed = true }
+        _ => fail grpc.Status.unimplemented("unsupported test command $kind")
+    }
+}
+
+priv fn TestEnvironment.end_timer<R>(mut env: TestEnvironment<R>, index: u64, cancel: bool) {
+    let attrs = proto.Writer.new()
+    attrs.string(1, env.timers[index].id)
+    attrs.uint64(2, env.timers[index].started)
+    env.timers[index].pending = false
+    if cancel { env.record(19, 24, attrs.view_of()) }
+    else { env.record(18, 21, attrs.view_of()) }
+}
+
+pub fn TestEnvironment.advance<R: Registry + std.Clone>(mut env: TestEnvironment<R>, duration: std.time.Duration)
+    fails { grpc.Status } {
+    if duration.ns < 0 || duration.ns.to_u64() > std.u64.MAX - env.clock_ns {
+        fail grpc.Status.invalid_argument("invalid virtual clock advance")
+    }
+    let target = env.clock_ns + duration.ns.to_u64()
+    while !env.closed {
+        let next: Option<u64> = .None
+        for timer in env.timers {
+            if timer.pending && timer.due <= target && timer.due <= (next ?? target) { next = .Some(timer.due) }
+        }
+        let .Some(due) = next else { break }
+        env.clock_ns = due
+        for i in 0..env.timers.len() {
+            if env.timers[i].pending && env.timers[i].due == due { env.end_timer(i, false) }
+        }
+        env.step(.None)?
+    }
+    env.clock_ns = target
+}

@@ -69,6 +69,10 @@ pub struct Workflow {
     priv run_timeout: ReplayTimeout = ReplayTimeout {}
     priv tasks: Vec<Activation> = []
     priv snapshots: Vec<WorkflowSnapshot> = []
+    // Decision-local writes are reconstructed by deterministic execution.
+    priv main_state: Option<WorkflowSnapshot> = .None
+    priv committed_state: Option<WorkflowSnapshot> = .None
+    priv evaluated: bool = false
     priv epoch: u64 = 0
     priv patches: Map<str, bool> = Map.new()
     priv used: Map<str, bool> = Map.new()
@@ -409,6 +413,7 @@ pub trait WorkflowHandler<T> {
 
 priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<Vec<u8>>
     fails { grpc.Status } {
+    wf.evaluated = true
     if wf.canceled {
         // The original run may have suspended with open operations. Cleanup owns
         // only commands scheduled after the cancellation was delivered.

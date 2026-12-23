@@ -130,3 +130,9 @@ pub fn Client.query_with_options<I: std.Json, O: std.Json>(
     }
     decode_payloads<O>(bytes_field(reply, 1)?)?
 }
+
+/// Allocate once per logical call. Use an explicit ID for application retries.
+pub fn request_id() -> str needs { std.sys.Random } fails { grpc.Status } {
+    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail grpc.Status.internal("cannot generate request ID") }
+    id.text()
+}

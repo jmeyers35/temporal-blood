@@ -66,6 +66,15 @@ pub fn Context.sleep(mut ctx: Context, seconds: u64) fails { WorkflowError } {
     let _ = ctx.wait(timer)?
 }
 
+/// A timer can race a signal or update without advancing past either one.
+/// Inspect only this activation's prefix, even during full-history replay.
+/// A canceled timer never counts as a firing.
+pub fn Context.timer_fired(ctx: Context, timer: Handle<bool>) -> bool {
+    let record = ctx.workflow.records[timer.index]
+    record.kind == .Timer && record.completion_id != 0 &&
+        record.completion_id <= ctx.history_length() && record.outcome is .Returned(_)
+}
+
 pub fn Context.wait<T: std.Json>(mut ctx: Context, handle: Handle<T>) -> T fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.wait(handle) catch {
@@ -229,4 +238,22 @@ pub fn Context.scoped<T>(mut ctx: Context, body: (mut Context) -> T from {} fail
         }
     }
     body(mut ctx)?
+}
+
+/// Test the predicate first at each activation, including the deadline task.
+/// A zero timeout is a nonblocking check. No wall clock or polling is involved.
+pub fn Context.wait_for(mut ctx: Context, seconds: u64, ready: Context -> bool from {} fails E)
+    -> bool fails { WorkflowError, E } {
+    active(ctx)?
+    if ready(ctx)? { return true }
+    if seconds == 0 { return false }
+    let timer = ctx.timer(seconds)?
+    loop {
+        ctx.next_task()?
+        if ready(ctx)? {
+            ctx.cancel(timer)?
+            return true
+        }
+        if ctx.timer_fired(timer) { return false }
+    }
 }

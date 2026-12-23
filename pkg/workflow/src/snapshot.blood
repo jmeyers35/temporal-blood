@@ -17,6 +17,11 @@ pub fn WorkflowSnapshot.new<T: std.Json + Eq>(state: T, count: u64) -> Option<Wo
 /// A deferred handler sees its own prefix, which can end before the main timeline.
 priv fn Workflow.saved_state<T: std.Json>(wf: Workflow, through: u64) -> Option<(T, u64)> {
     if !wf.owner.is_empty() { return .None }
+    // Cached inbox snapshots do not contain writes made by the main function.
+    if wf.main_state is .Some(saved) && saved.through <= through {
+        let .Ok(state) = try std.json.decode<T>(saved.data) else { return .None }
+        return .Some((state, saved.count))
+    }
     let lo: u64 = 0
     let hi = wf.snapshots.len()
     while lo < hi {
@@ -81,4 +86,39 @@ priv fn checkpoint<T, H: WorkflowHandler<T>>(mut state: ExecutionState, handler:
     state.bytes += snapshot.data.len()
     snapshot.through = state.last
     state.wf.snapshots.push(snapshot)
+}
+
+/// Generated synchronous reducers apply writes after messages in this task.
+/// Only the working copy gets these snapshots. A cold replay rebuilds them.
+pub fn Context.store_state<T: std.Json + Eq>(mut ctx: Context, state: T) fails { WorkflowError } {
+    active(ctx)?
+    if !ctx.workflow.owner.is_empty() {
+        fail WorkflowError.application("deferred handlers must use an apply method")
+    }
+    let through = ctx.history_length()
+    let count: u64 = 0
+    for message in ctx.workflow.inbox {
+        if message.visible_at > through { break }
+        count += 1
+    }
+    let .Some(saved) = WorkflowSnapshot.new(state, count) else {
+        fail WorkflowError.application("workflow state cannot round-trip through JSON")
+    }
+    saved.through = through
+    if ctx.is_replaying() { ctx.workflow.committed_state = .Some(saved.clone()) }
+    ctx.workflow.main_state = .Some(saved)
+}
+
+/// Legacy queries and update validation can arrive before decide. Replay on
+/// a private copy, discarding commands. A validator sees only prior committed
+/// writes plus the messages already present in the current task.
+pub fn Workflow.project<R: Registry + std.Clone>(wf: Workflow, registry: R) -> Workflow fails { WorkflowError } {
+    let view_state = wf.clone()
+    if !wf.evaluated {
+        let _ = decide<std.json.Value, Registered<R>>(mut view_state, register(registry.clone())) catch {
+            grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+        }
+        view_state.main_state = std.mem.take(mut view_state.committed_state)
+    }
+    view_state
 }

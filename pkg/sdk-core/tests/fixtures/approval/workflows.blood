@@ -1,0 +1,45 @@
+namespace approvals
+
+@derive(Eq, std.Json)
+pub struct Approval {
+    item: str
+    reviewer: str = ""
+    withdrawn: bool = false
+    reminded: bool = false
+}
+
+pub fn Approval.init(item: str) -> Approval { Approval { item: item.clone() } }
+pub fn Approval.query_status(s: Approval) -> Approval { s.clone() }
+pub fn Approval.signal_withdraw(mut s: Approval) { s.withdrawn = true }
+
+pub fn Approval.validate_approve(s: Approval, name: str) fails { temporal.Failure } {
+    if name.is_empty() || s.withdrawn || !s.reviewer.is_empty() {
+        fail temporal.Failure { message: "invalid approval" }
+    }
+}
+
+pub fn Approval.update_approve(mut s: Approval, name: str) -> str {
+    s.reviewer = name.clone()
+    s.reviewer.clone()
+}
+
+@derive(Copy)
+pub struct Remind {}
+
+pub fn Remind.activity(info: temporal.ActivityInfo, item: str) -> str fails { temporal.ActivityFailure } {
+    if item.is_empty() { fail temporal.ActivityFailure.permanent("missing item") }
+    "review $item on attempt ${info.attempt}"
+}
+
+priv fn decided(s: Approval) -> bool { s.withdrawn || !s.reviewer.is_empty() }
+
+pub fn Approval.run(mut wf: temporal.Context) -> Approval fails { temporal.WorkflowError } {
+    if !Approval.wait_for(mut wf, 30, decided)? {
+        let item = Approval.state(wf)?.item
+        let options = temporal.ActivityOptions.retrying(5, 30, 4, std.time.millis(500))
+        let reminder = Remind.start(mut wf, item, options)?
+        let _ = wf.wait(reminder)?
+        Approval.modify(mut wf) { mut s => s.reminded = true }?
+    }
+    Approval.wait_until(mut wf, decided)?
+}

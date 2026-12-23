@@ -212,3 +212,30 @@ pub fn Client.finish_activity<T: std.Json>(mut c: Client, move task: Activity, m
         .Async => {}
     }
 }
+
+pub fn ActivityFailure.retryable(move kind: str, move message: str) -> ActivityFailure {
+    ActivityFailure { message, error_type: kind }
+}
+
+pub fn ActivityFailure.permanent(move message: str) -> ActivityFailure {
+    ActivityFailure { message, non_retryable: true }
+}
+
+/// Metadata common to local and remote attempts. Does not start heartbeats.
+pub struct ActivityInfo {
+    pub id: str
+    pub name: str
+    pub workflow_id: str
+    pub attempt: u64
+    pub local: bool
+}
+
+pub fn Activity.info(task: Activity) -> ActivityInfo {
+    ActivityInfo { id: task.id.clone(), name: task.name.clone(), workflow_id: task.run.workflow_id.clone(),
+        attempt: task.attempt, local: false }
+}
+
+pub fn LocalActivity.info(task: LocalActivity) -> ActivityInfo {
+    ActivityInfo { id: task.id.clone(), name: task.name.clone(), workflow_id: task.workflow.workflow_id.clone(),
+        attempt: task.attempt.to_u64(), local: true }
+}

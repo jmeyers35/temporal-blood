@@ -28,12 +28,14 @@ kill "$worker"
 wait "$worker" || true
 bin/activityext "$port" "$queue" >>"$log" 2>&1 &
 worker=$!
-for item in keep cancel; do
+for item in keep cancel transient; do
     workflow "$item" start --type Upload --input "\"$item\"" --task-queue "$queue" --execution-timeout 15s >/dev/null
 done
 workflow keep result | jq -e '.status == "COMPLETED" and .result == "keep on attempt 1"' >/dev/null
 workflow cancel result | jq -e '.status == "COMPLETED" and .result == "cancelled"' >/dev/null
 workflow cancel show | jq -e 'any(.events[]; .eventType == "EVENT_TYPE_ACTIVITY_TASK_CANCELED")' >/dev/null
 workflow retry result | jq -e '.status == "COMPLETED" and .result == "retry on attempt 2"' >/dev/null
+workflow transient result | jq -e '.result == "transient on attempt 2"' >/dev/null
+workflow transient show | jq -e 'any(.events[]; .activityTaskStartedEventAttributes.lastFailure.applicationFailureInfo.type == "Transient")' >/dev/null
 grep -qx 'stopped cancel' "$log"
 echo 'PASS  generated remote activities recover a checkpoint, heartbeat past timeout and acknowledge cancellation'

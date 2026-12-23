@@ -7,6 +7,11 @@ pub fn Sum.start_child(mut wf: temporal.Context, input: i64, move id: str)
     wf.start_child<i64, i64>("Sum", input, options)?
 }
 
+pub fn Sum.wait_for(mut wf: temporal.Context, seconds: u64, ready: Sum -> bool)
+    -> bool fails { temporal.WorkflowError } {
+    wf.wait_for(seconds) { current => ready(Sum.state(current)?) }?
+}
+
 priv fn Sum.restore(wf: temporal.Workflow, through: u64) -> Sum fails { temporal.WorkflowError, temporal.Failure } {
     wf.reduce<Sum>(through, wf.inbox, { => Sum.init(wf.argument<i64>()?) }) { move state, event =>
         let _ = Sum.route(mut state, event, false)?

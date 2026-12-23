@@ -47,6 +47,18 @@ priv fn heartbeat_snapshot(checkpoint: std.sync.Shared<std.sync.Mutex<Vec<u8>>>)
 pub fn Client.with_heartbeat<T: std.Portable>(mut c: Client, task: Activity,
     handler: (ActivityContext) -> Result<T, Failure>) -> ActivityOutcome<T>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    heartbeat_task<T, Failure>(mut c, task, handler) { move error => ActivityFailure.permanent(error.message) }
+}
+
+pub fn Client.with_heartbeat_failure<T: std.Portable>(mut c: Client, task: Activity,
+    handler: (ActivityContext) -> Result<T, ActivityFailure>) -> ActivityOutcome<T>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    heartbeat_task<T, ActivityFailure>(mut c, task, handler) { move error => error }
+}
+
+priv fn heartbeat_task<T: std.Portable, F: std.Portable>(mut c: Client, task: Activity,
+    handler: (ActivityContext) -> Result<T, F>, convert: (move F) -> ActivityFailure) -> ActivityOutcome<T>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let checkpoint = std.sync.Shared.new_mutex(task.heartbeat_payloads.clone())
     defer { checkpoint.release_mutex() }
     let cancelled = std.tasks.CancelSource.new()
@@ -84,10 +96,12 @@ pub fn Client.with_heartbeat<T: std.Portable>(mut c: Client, task: Activity,
     if cancelled.is_cancelled() { return .Canceled([]) }
     match result {
         .Ok(value) => .Complete(value)
-        .Err(error) => .Failed(ActivityFailure {
-            message: error.message
-            non_retryable: true
-            last_heartbeat_details: heartbeat_snapshot(checkpoint)
-        })
+        .Err(fault) => {
+            let error = convert(move fault)
+            if error.last_heartbeat_details.is_empty() {
+                error.last_heartbeat_details = heartbeat_snapshot(checkpoint)
+            }
+            .Failed(error)
+        }
     }
 }

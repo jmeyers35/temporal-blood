@@ -60,6 +60,72 @@ Read state again after waiting because a handler may have changed it. A validato
 
 Use `unfinished_policy()` to select `.Wait`, `.Cancel` or the default `.Abandon` on return or continue-as-new. Define `on_cancel` for cleanup that can suspend. In `Checkout`, a `wf.scoped` block cancels the outstanding child or timer when the race ends. For remote activities, inspect `WorkflowError.activity()` to distinguish failure, timeout and cancellation, or propagate the error with its original cause.
 
+### Wait for state with a deadline
+
+`wait_for` checks the predicate immediately and again at each workflow task. It returns true when the predicate wins, including a tie with the timer. It cancels an outstanding timer on early success. Zero seconds performs one check. Use `wait_until` for an unbounded wait.
+
+```blood
+let decided = Approval.wait_for(mut wf, 30) { s =>
+    s.withdrawn || !s.reviewer.is_empty()
+}?
+```
+
+### Generate an application
+
+The [approval fixture](pkg/sdk-core/tests/fixtures/approval) runs a worker and a typed client from one executable. Its [manifest](pkg/sdk-core/tests/fixtures/approval/package.blood) includes `temporal`, `grpc` and the capabilities needed by the worker. Run the generator from the workspace root.
+
+```sh
+pkg/macros/src/temporal-gen --app pkg/sdk-core/tests/fixtures/approval --build bin/approvals
+```
+
+With the local server running, start `bin/approvals 7233 worker` in one terminal. Run `bin/approvals 7233 "review-$(uuidgen)"` in another. The client starts a review, approves it and prints `ada`.
+
+Application mode discovers the package’s top-level Blood sources, excluding its manifest, generated registry and `*_tests.blood`. It owns the `Workflows` type and generates typed clients, test constructors, offline replay and worker startup. Pass `--check` in place of `--build bin/approvals` to detect stale output. The explicit `-o` form still supports packages with a hand-written registry type.
+
+At the entry point, provide `std.sys.Host`, `std.tasks.PoolTasks` and any application services. Call `Workflows.worker(options)?` to manage the stop source and log worker errors. Use `Workflows.serve` to supply your own stop source and observer.
+
+```blood
+let review = Approval.start(mut client, "review-72", "approvals", "release")?
+let current = review.status(mut client)?
+let reviewer = review.approve(mut client, "ada")?
+let result = review.result(mut client)?
+```
+
+The returned handle targets the started run. `Approval.handle("review-72")` targets the current run. Start, update and signal methods generate a fresh ID per call. For retries across calls, reuse a stable ID through `start_with_id`, `approve_with_id` or `withdraw_with_id`. Queries take exactly the arguments declared on the workflow.
+
+### Publish progress from the main workflow
+
+For application workflows with `Eq`, `std.Json` and synchronous message handlers, `modify` reads the latest state and applies a synchronous change. The workflow reconstructs these changes during replay. Keep the callback deterministic. It adds no commands or extra history payloads.
+
+```blood
+Approval.modify(mut wf) { mut s => s.reminded = true }?
+```
+
+Queries see these changes alongside signal and update reductions. When a query or validator arrives before normal execution, the SDK can replay a private copy to reconstruct committed writes. This costs extra work on long histories. Workflows with suspending handlers still use `apply_*` to merge completed handler results.
+
+### Configure activities
+
+Accept an optional first `temporal.ActivityInfo` parameter to inspect the activity ID, type, workflow ID, attempt and local flag. For remote heartbeats and cancellation, use `temporal.ActivityContext` instead. Neither parameter goes on the wire.
+
+All three forms can declare `fails { temporal.ActivityFailure }`. Use `ActivityFailure.permanent("bad key")` for invalid input and `ActivityFailure.retryable("Unavailable", "try later")` for transient errors. The heartbeat path preserves the latest checkpoint on failure. The original `temporal.Failure` remains non-retryable. To cap each attempt at five seconds, all attempts at 30 seconds, and the attempt count at four, use `temporal.ActivityOptions.retrying(5, 30, 4, std.time.millis(500))`.
+
+### Test without a server
+
+```blood
+let env = Approval.test_start("release")?
+env.advance(std.time.millis(30000))?
+assert env.activity_count("Remind") == 1
+let item: str = env.activity_input(0)?
+assert item == "release"
+env.complete_activity(0, "sent")?
+let status: Approval = env.query("status")?
+assert status.reminded
+```
+
+The [in-process runner](pkg/sdk/src/testing.blood) executes registered workflow code and replays a synthetic history after every step. It supports virtual timers, synchronous updates, signals, queries and manually completed remote activities. Use zero-based scheduling indexes to supply mock results in any order or inject terminal failures through `fail_activity`. Use `temporal.Arguments` for positional input. See the [approval tests](pkg/sdk-core/tests/fixtures/approval/approval_tests.blood).
+
+Use the live suite for server retries, worker restarts, heartbeat transport, local activities, deferred handlers, children and other commands. Unsupported commands fail explicitly in the runner.
+
 ## Worker execution
 
 Sticky workers retain parsed history and append new events. Derive `Eq` and `std.Json` on a generated workflow to reuse reducer snapshots. Eviction and restart rebuild state from service history. Workflow functions still run again and can scan earlier messages. Keep them deterministic.

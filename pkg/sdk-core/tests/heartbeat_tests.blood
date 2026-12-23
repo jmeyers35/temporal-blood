@@ -45,3 +45,21 @@ test "heartbeat interval is positive, bounded and below the timeout when millise
         interval > 0 && interval <= 30_000 && (ms <= 1 || interval < ms)
     }
 }
+
+test "ordinary activity metadata uses the same ID and attempt fields locally and remotely" {
+    let wire = proto.Writer.new()
+    wire.bytes(1, "token")
+    wire.string(6, "job")
+    wire.message(5, named("Notify"))
+    wire.uint32(13, 3)
+    let .Some(remote) = activity_task(wire.view_of(), "default", "q")? else { assert false; return }
+    let local = LocalActivity {
+        name: "Notify", id: "job", attempt: 3, workflow: WorkflowInfo { workflow_id: "test" },
+        input_payloads: [], seq: 1
+    }
+    let a = remote.info()
+    let b = local.info()
+    assert a.attempt == 3 && b.attempt == 3
+    assert !a.local && b.local && b.workflow_id == "test"
+    assert a.id == b.id && a.name == b.name
+}

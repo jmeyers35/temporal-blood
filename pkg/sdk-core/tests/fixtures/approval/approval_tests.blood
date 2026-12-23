@@ -1,0 +1,50 @@
+namespace approvals
+
+test "a rejected update leaves the deadline armed and approval cancels it" {
+    let env = Approval.test_start("release")?
+    let rejected: Option<str> = try env.update("approve", "")
+    assert rejected.is_none() && env.timer_count() == 1
+    let reviewer: str = env.update("approve", "ada")?
+    assert reviewer == "ada" && env.timer_count() == 0
+    env.advance(std.time.millis(60000))?
+    assert env.activity_count("Remind") == 0
+    let result: Approval = env.result()?
+    assert result.reviewer == reviewer && !result.reminded
+}
+
+test "the virtual deadline runs one reminder and publishes progress to queries" {
+    let env = Approval.test_start("release")?
+    env.advance(std.time.millis(29999))?
+    assert env.activity_count("Remind") == 0
+    env.advance(std.time.millis(1))?
+    assert env.activity_count("Remind") == 1
+    let item: str = env.activity_input(0)?
+    assert item == "release"
+    env.complete_activity(0, "sent")?
+    let status: Approval = env.query("status")?
+    assert status.reminded && !env.is_closed()
+    env.signal("withdraw", temporal.Arguments.new())?
+    let result: Approval = env.result()?
+    assert result.withdrawn && result.reminded
+}
+
+test "an update during a reminder survives a main workflow write and replay" {
+    let env = Approval.test_start("release")?
+    env.advance(std.time.millis(30000))?
+    let reviewer: str = env.update("approve", "ada")?
+    assert !env.is_closed()
+    env.complete_activity(0, "sent")?
+    let closed: Approval = env.query("status")?
+    assert closed.reminded && closed.reviewer == reviewer
+    let result: Approval = env.result()?
+    assert result == closed
+}
+
+test "a terminal reminder failure closes the workflow" {
+    let env = Approval.test_start("release")?
+    env.advance(std.time.millis(30000))?
+    env.fail_activity(0, temporal.ActivityFailure.permanent("invalid request"))?
+    assert env.is_closed()
+    let result: Option<Approval> = try env.result()
+    assert result.is_none()
+}
