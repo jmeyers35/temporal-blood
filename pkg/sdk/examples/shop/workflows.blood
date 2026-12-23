@@ -115,3 +115,12 @@ pub fn Counter.apply_deposit(mut counter: Counter, balance: i64) {
 pub fn Counter.update_wait_for(mut wf: temporal.Context, minimum: i64) -> i64 fails { temporal.WorkflowError } {
     Counter.wait_until(mut wf) { c => c.value >= minimum }?.value
 }
+
+pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
+    Counter.modify(mut wf) { mut state => state.value += amount }?
+    wf.sleep(if amount == 10 { 4 } else { 1 })?
+    if amount == 10 { wf.sleep(1)? }
+    if amount < 0 { fail temporal.WorkflowError.application("reservation declined") }
+    Counter.modify(mut wf) { mut state => state.value += 1 }?
+    Counter.state(wf)?.value
+}

@@ -86,6 +86,32 @@ impl Counter {
     }
 
     #[update]
+    pub async fn reserve(
+        ctx: &mut WorkflowContext<Self>,
+        amount: i64,
+    ) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
+        ctx.state_mut(|s| s.value += amount);
+        let delay = if amount == 10 { 4 } else { 1 };
+        ctx.timer(std::time::Duration::from_secs(delay)).await;
+        if amount == 10 {
+            ctx.timer(std::time::Duration::from_secs(1)).await;
+        }
+        if amount < 0 {
+            return Err(
+                temporalio_common::error::ApplicationFailure::builder("reservation declined")
+                    .type_name("BloodError".to_string())
+                    .non_retryable(true)
+                    .build()
+                    .into(),
+            );
+        }
+        Ok(ctx.state_mut(|s| {
+            s.value += 1;
+            s.value
+        }))
+    }
+
+    #[update]
     pub fn set(&mut self, _ctx: &mut SyncWorkflowContext<Self>, value: i64) -> i64 {
         self.value = value;
         value
@@ -142,7 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return deployment::run(&runtime, client, queue, build).await;
     }
     if args.get(3).is_none() {
-        let offline_tie = queue.starts_with("parity-tie-");
+        let cold_restart = queue.starts_with("parity-tie-") || queue.starts_with("parity-reserve-");
         let mut options = WorkerOptions::new(queue)
             .register_workflow::<Counter>()?
             .register_workflow::<approval::Approval>()?
@@ -157,7 +183,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build();
         // Both events must be available to the next worker without waiting
         // for a sticky task assigned to the stopped worker to time out.
-        if offline_tie {
+        if cold_restart {
             options.max_cached_workflows = 0;
         }
         Worker::new(&runtime, client, options)?.run().await?;

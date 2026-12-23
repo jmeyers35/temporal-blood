@@ -154,3 +154,45 @@ test "all_handlers_finished ignores future starts and future completions" {
         ctx.all_handlers_finished() == (count == 0)
     }
 }
+
+test "a markerless signal settles in its turn among already recorded updates" {
+    let wf = Workflow { name: "Counter", queue: "q", input: [], staged: true }
+    for i in 0..4 {
+        let kind: MessageKind = if i == 1 { .Signal } else { .Update }
+        wf.inbox.push(WorkflowMessage { kind, id: "$i", visible_at: i + 1, name: "change", args: [] })
+        if i != 1 {
+            wf.completions.push(Completion { index: i, after: 4, visible_at: 9, value: .Ok(payloads(i)) })
+        }
+    }
+    record_settlement(mut wf, Completion { index: 1, after: 4, visible_at: 9, value: .Ok(payloads(1u64)) })
+    wf.owner = "u2"
+    let prefix = wf.timeline()
+    assert prefix.len() == 6 && prefix[5].kind == .Signal && prefix[5].completed
+    wf.owner = ""
+    let events = wf.timeline()
+    for i in 0..4 { assert events[4 + i].input<u64>()? == i }
+}
+
+test "a standalone query cannot consume a firing before its worker gets a task" {
+    let events = timer_prefix(3)
+    let fired = proto.Writer.new()
+    fired.string(1, "timer-0")
+    fired.uint64(2, 5)
+    events.push(runtime_event(6, 18, 21, fired.view_of()))
+    let wf = offline_workflow(events)?
+    assert wf.records[0].completion_id == 6
+    trim_pending_input(mut wf)?
+    assert wf.records[0].completion_id == 0
+    assert wf.records[0].outcome is .Pending
+}
+
+test "first task metadata distinguishes versionless runs from concurrent workers" {
+    for versioned in [false, true] {
+        let done = proto.Writer.new()
+        done.message(6, first_task_metadata(versioned))
+        let events = timer_prefix(3)
+        events[3] = runtime_event(4, 7, 12, done.view_of())
+        let wf = offline_workflow(events)?
+        assert wf.legacy_handlers != versioned && !wf.legacy_timer_ids
+    }
+}

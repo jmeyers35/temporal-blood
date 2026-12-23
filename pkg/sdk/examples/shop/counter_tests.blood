@@ -93,3 +93,9 @@ test "overlapping read may see either value but a later read cannot lose the upd
     let stale = check_history(after, before)
     verify.breaks("lost write", stale, verify.BreakOptions { kind: .Some(.Linearizability) }).assert_caught()
 }
+
+test "generated routing distinguishes workflows with and without suspending handlers" {
+    let worker = Workflows {}
+    assert temporal.Registry.concurrent(worker, "Counter")
+    assert !temporal.Registry.concurrent(worker, "Reminder")
+}

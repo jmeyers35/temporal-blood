@@ -1,11 +1,17 @@
 namespace temporal
 
-// Each concurrent handler has an independent replay cursor. Record ownership only
-// for commands issued by handlers so existing synchronous histories stay valid.
+// Previously claimed operations belong to one deterministic turn. Unclaimed
+// operations from this task are consumed in order, never searched by payload.
 priv fn seek_operation(mut wf: Workflow) {
     while wf.cursor < wf.records.len() && wf.records[wf.cursor].owner != wf.owner {
+        if available(wf, wf.cursor) { break }
         wf.cursor += 1
     }
+}
+
+priv fn available(wf: Workflow, i: u64) -> bool {
+    wf.staged && !wf.records[i].visited && wf.records[i].owner.is_empty() &&
+        wf.records[i].scheduled_at == wf.tasks[wf.tasks.len() - 1].id
 }
 
 priv struct Completion {
@@ -45,6 +51,7 @@ priv fn restore_completion(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } 
     let failure = bytes_field(outcome, 2)?
     for i in 0..wf.inbox.len() {
         if accepted == 0 || wf.tasks.is_empty() || wf.inbox[i].accepted != accepted || wf.inbox[i].id != id { continue }
+        if completion_time(wf, i) != 0 { fail grpc.Status.data_loss("duplicate update completion") }
         let value: Result<Vec<u8>, str> = if failure.is_empty() {
             .Ok(bytes_field(outcome, 1)?)
         } else {
@@ -69,6 +76,11 @@ pub fn Workflow.timeline(wf: Workflow) -> Vec<WorkflowMessage> {
             // The running handler can see earlier completions in this task,
             // never the outcome it is currently replaying or anything after it.
             if !wf.owner.is_empty() && owner_key(wf.inbox[c.index]) == wf.owner { return out }
+            if wf.staged && c.visible_at == wf.history_length() && c.index + 1 > wf.turn {
+                // A later turn can wake this waiter on the next workflow task.
+                n += 1
+                continue
+            }
             if c.value is .Ok(data) {
                 let m = wf.inbox[c.index].clone()
                 m.visible_at = c.visible_at
@@ -96,6 +108,7 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
     let rng = ctx.workflow.rng.clone()
     let sequence = ctx.workflow.activity_sequence
     ctx.workflow.owner = owner_key(m)
+    ctx.workflow.turn = index + 1
     ctx.workflow.cursor = 0
     ctx.workflow.epoch = 0
     ctx.workflow.activity_sequence = 0
@@ -109,13 +122,17 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
         .Err(error) => .Err(error.cause)
     }
     let cursor = ctx.workflow.cursor
+    let leftover = cursor < ctx.workflow.records.len() && !available(ctx.workflow, cursor)
+    let finished = ctx.history_length()
     ctx.workflow.owner = ""
+    ctx.workflow.turn = std.u64.MAX - 1
+    if ctx.workflow.staged { ctx.workflow.main_state = .None }
     ctx.workflow.cursor = 0
     ctx.workflow.epoch = epoch
     ctx.workflow.activity_sequence = sequence
     ctx.workflow.rng = rng
     seek_operation(mut ctx.workflow)
-    if cursor != ctx.workflow.records.len() { fail block(mut ctx, .Status(mismatch(cursor))) }
+    if leftover { fail block(mut ctx, .Status(mismatch(cursor))) }
     let blocked = std.mem.take(mut ctx.blocked)
     let checked: Result<Answer, Cause> = match blocked {
         .None => result
@@ -146,16 +163,43 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
             return
         }
     }
-    for previous in ctx.workflow.completions {
+    for i in 0..ctx.workflow.completions.len() {
+        let previous = ctx.workflow.completions[i]
         if previous.index != index { continue }
-        if previous.value != value { fail block(mut ctx, .Status(mismatch(index))) }
+        if ctx.workflow.staged && m.kind is .Update && finished == ctx.workflow.tasks[ctx.workflow.tasks.len() - 1].id {
+            if i < ctx.response_cursor { fail block(mut ctx, .Status(mismatch(index))) }
+            ctx.response_cursor = i + 1
+        }
+        if previous.value != value || (ctx.workflow.staged && previous.visible_at != finished) {
+            fail block(mut ctx, .Status(mismatch(index)))
+        }
         return
     }
     // A later reducer can satisfy an earlier handler's predicate. Ask for one
     // more activation after the service commits the result, even with no timers.
     if ctx.has_state_waiter && value is .Ok(_) { ctx.workflow.wake_handlers = true }
-    let tasks = ctx.workflow.tasks.len()
-    ctx.workflow.completions.push(Completion {
-        index, after: ctx.workflow.inbox.len(), visible_at: ctx.workflow.tasks[tasks - 1].id, value, send: true
-    })
+    let task = ctx.workflow.tasks[ctx.workflow.tasks.len() - 1]
+    let send = !ctx.workflow.staged || !(m.kind is .Signal)
+    if task.recorded && send {
+        fail block(mut ctx, .Status(grpc.Status.failed_precondition("missing recorded handler completion")))
+    }
+    let result = Completion {
+        index, after: ctx.workflow.inbox.len(), visible_at: task.id, value, send
+    }
+    record_settlement(mut ctx.workflow, move result)
+}
+
+// A replay can already contain update responses for this task. A signal
+// has no wire response. Insert it at its actual turn, leaving all recorded
+// responses in their original relative order.
+priv fn record_settlement(mut wf: Workflow, move result: Completion) {
+    if !result.send {
+        for i in 0..wf.completions.len() {
+            let saved = wf.completions[i]
+            if saved.visible_at == result.visible_at && saved.after == result.after && saved.index > result.index {
+                result = std.mem.replace(mut wf.completions[i], move result)
+            }
+        }
+    }
+    wf.completions.push(move result)
 }

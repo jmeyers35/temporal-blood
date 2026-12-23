@@ -46,10 +46,10 @@ wait "$first"
 wait "$second"
 jq -es 'map(.result) == [18,38] or map(.result) == [38,28]' bin/first.json bin/second.json >/dev/null
 workflow result | jq -e '.status == "COMPLETED" and .result == 38' >/dev/null
-workflow query --type count | jq -e '.queryResult == [38]' >/dev/null
 workflow show >bin/drain.history.json
+workflow query --type count | jq -e '.queryResult == [38]' >/dev/null
 jq -e '([.events[] | select(.workflowExecutionUpdateCompletedEventAttributes)] | length == 2) and
-       ([.events[] | select(.markerRecordedEventAttributes.markerName == "blood-signal")] | length == 1) and
+       ([.events[] | select(.markerRecordedEventAttributes)] | length == 0) and
        all(.events[]; .eventType != "EVENT_TYPE_WORKFLOW_TASK_FAILED")' bin/drain.history.json >/dev/null
 bin/shop replay bin/drain.history.json
 echo 'PASS  two accepted updates and an async signal settle once across restart and early finish'
@@ -90,12 +90,48 @@ workflow show >bin/wake.history.json
 bin/shop replay bin/wake.history.json
 echo 'PASS  a later signal completion wakes a blocked update without another client request'
 
+legacy=pkg/sdk-core/tests/fixtures/legacy
+bin/shop replay "$legacy/async-signal.json"
+bin/shop replay "$legacy/overlap.json"
+jq -e '([.events[] | select(.markerRecordedEventAttributes.markerName == "blood-signal")] | length == 1)' \
+    "$legacy/async-signal.json" >/dev/null
 jq '(.events[] | select(.markerRecordedEventAttributes.markerName == "blood-signal")
     | .markerRecordedEventAttributes.details.result.payloads[0].data) = ("4" | @base64)' \
-    bin/wake.history.json >bin/changed-signal.history.json
+    "$legacy/async-signal.json" >bin/changed-signal.history.json
 if bin/shop replay bin/changed-signal.history.json 2>bin/changed-signal.error; then
     echo 'replay accepted a changed signal result' >&2
     exit 1
 fi
 grep -Fq 'workflow no longer matches history' bin/changed-signal.error
 echo 'PASS  replay rejects a changed signal result'
+
+# The task that completes the update is committed. An open export cannot
+# silently replace its missing protocol response with a newly calculated one.
+jq '.events |= .[:(map(.eventType) | index("EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED"))]' \
+    "$legacy/overlap.json" >bin/missing-completion.json
+if bin/shop replay bin/missing-completion.json 2>bin/missing-completion.error; then
+    echo 'replay accepted a missing update completion' >&2
+    exit 1
+fi
+grep -Fq 'missing recorded handler completion' bin/missing-completion.error
+echo 'PASS  open history must contain the committed handler response'
+
+# Keep IDs and durations individually valid but exchange two timer delays.
+jq '([.events | to_entries[] | select(.value.timerStartedEventAttributes) | .key]) as $i |
+    .events[$i[0]].timerStartedEventAttributes.startToFireTimeout = "2s" |
+    .events[$i[1]].timerStartedEventAttributes.startToFireTimeout = "1s"' \
+    bin/drain.history.json >bin/changed-order.json
+if bin/shop replay bin/changed-order.json 2>bin/changed-order.error; then
+    echo 'replay accepted changed timer order' >&2
+    exit 1
+fi
+grep -Fq 'workflow no longer matches history' bin/changed-order.error
+jq '(.events[] | select(.workflowExecutionUpdateCompletedEventAttributes)
+    | .workflowExecutionUpdateCompletedEventAttributes.outcome.success.payloads[0].data) = ("41" | @base64)' \
+    bin/drain.history.json >bin/changed-update.json
+if bin/shop replay bin/changed-update.json 2>bin/changed-update.error; then
+    echo 'replay accepted changed handler results' >&2
+    exit 1
+fi
+grep -Fq 'workflow no longer matches history' bin/changed-update.error
+echo 'PASS  replay rejects changed timer order and update results'

@@ -219,6 +219,8 @@ def emit(namespace, methods, cacheable, registry, app=False):
     remote_effects = set()
     cancellations = []
     snapshots = []
+    concurrent = []
+    predicates = []
     resumes = []
     runs, routes, tasks, effects = [], [], [], set()
     for owner, group in sorted(methods.items()):
@@ -379,11 +381,15 @@ pub fn {owner}.local(mut wf: temporal.Context, {signature}options: temporal.Loca
             messages += [f"        return temporal.Answer.json({call})", "    }"]
         require(not policy or handlers, f"{owner}: unfinished_policy requires an async handler")
         if handlers:
+            concurrent.append(f'        if name == "{owner}" {{ return true }}')
+            predicates.append(f'        if workflow == "{owner}" {{')
+            predicates.append("            return " + " ||\n                ".join(f"({h})" for h in handlers))
+            predicates.append("        }")
             selected = policy.call() if policy else ".Abandon"
             runs[position:position] = [
                 "                for i in 0..ctx.history().inbox.len() {",
                 "                    let m = ctx.history().inbox[i].clone()",
-                "                    if " + " ||\n                        ".join(f"({h})" for h in handlers) + " {",
+                f'                    if temporal.Registry.deferred(_r, "{owner}", m) {{',
                 f"                        ctx.run_handler(i, _r, {selected})?",
                 "                    }", "                }"]
         if app:
@@ -422,13 +428,13 @@ pub fn {owner}.local(mut wf: temporal.Context, {signature}options: temporal.Loca
         temporal.Failure {{ message }} => fail temporal.WorkflowError.application(message)
         _ => ?
     }}"""
-        mutable = app and owner in cacheable and not handlers
+        mutable = (app or handlers) and owner in cacheable
         if mutable:
             write(f"""pub fn {owner}.modify(mut wf: temporal.Context, change: (mut {owner}) -> ())
     fails {{ temporal.WorkflowError }} {{
     let state = {owner}.state(wf)?
     change(mut state)
-    wf.store_state(state)?
+    wf.store_state(state{", true" if handlers else ""})?
 }}
 """)
         write(f"""pub fn {owner}.wait_for(mut wf: temporal.Context, seconds: u64, ready: {owner} -> bool)
@@ -462,11 +468,18 @@ priv fn {owner}.route(mut state: {owner}, m: temporal.WorkflowMessage, {validate
         lines.extend(messages)
         write('    if m.kind is .Signal { return temporal.Answer.json(false) }')
         write('    fail temporal.Failure { message: "unknown message ${m.name}" }\n}\n')
-        source = "wf.project(_r)?" if mutable else "wf"
+        source = "wf.project(_r)?" if mutable or handlers else "wf"
         routes += [f'            "{owner}" => {{', f"                let state = {owner}.restore({source}, std.u64.MAX)?",
                    f"                {owner}.route(mut state, request, true)?", "            }"]
     require(runs, "no workflows found")
     write(f"impl temporal.Registry for {registry} {{")
+    if concurrent:
+        write(f"    fn concurrent(_r: {registry}, name: str) -> bool {{")
+        lines.extend(concurrent)
+        write("        false\n    }\n")
+        write(f"    fn deferred(_r: {registry}, workflow: str, m: temporal.WorkflowMessage) -> bool {{")
+        lines.extend(predicates)
+        write("        false\n    }\n")
     if snapshots:
         write(f"    fn snapshot(_r: {registry}, wf: temporal.Workflow) -> Option<temporal.WorkflowSnapshot> {{")
         lines.extend(snapshots)

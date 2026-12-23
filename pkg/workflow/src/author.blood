@@ -4,6 +4,7 @@ namespace temporal
 pub struct Context {
     priv workflow: Workflow
     priv handlers: Vec<u64> = []
+    priv response_cursor: u64 = 0
     priv has_state_waiter: bool = false
     priv policy: UnfinishedPolicy = .Abandon
     priv blocked: Option<Cause> = .None

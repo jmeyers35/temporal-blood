@@ -3,6 +3,7 @@ namespace temporal
 /// Process-local reducer state at a workflow task boundary.
 pub struct WorkflowSnapshot {
     priv through: u64 = 0
+    priv turn: u64 = 0
     priv count: u64
     priv data: str
 }
@@ -16,6 +17,23 @@ pub fn WorkflowSnapshot.new<T: std.Json + Eq>(state: T, count: u64) -> Option<Wo
 
 /// A deferred handler sees its own prefix, which can end before the main timeline.
 priv fn Workflow.saved_state<T: std.Json>(wf: Workflow, through: u64) -> Option<(T, u64)> {
+    if wf.staged {
+        // A replayed turn must see the writes of earlier turns, but never its
+        // own future. The local copy covers multiple writes in a single turn.
+        if wf.main_state is .Some(local) && local.through == through {
+            let .Ok(state) = try std.json.decode<T>(local.data) else { return .None }
+            return .Some((state, local.count))
+        }
+        let i = wf.writes.len()
+        while i > 0 {
+            i -= 1
+            let saved = wf.writes[i]
+            if saved.through > through || (saved.through == through && saved.turn >= wf.turn) { continue }
+            let .Ok(state) = try std.json.decode<T>(saved.data) else { return .None }
+            return .Some((state, saved.count))
+        }
+        return .None
+    }
     if !wf.owner.is_empty() { return .None }
     // Cached inbox snapshots do not contain writes made by the main function.
     if wf.main_state is .Some(saved) && saved.through <= through {
@@ -39,6 +57,16 @@ pub fn Context.wait_state<T: std.Json + Eq>(mut ctx: Context, include_results: b
     init: Workflow -> T from {} fails E, apply: (move T, WorkflowMessage) -> T from {} fails E,
     ready: T -> bool) -> T fails { WorkflowError, E } {
     active(ctx)?
+    // Handler visibility depends on its turn within each task. Rebuild that
+    // prefix after every wait. The main routine can walk the timeline once.
+    if include_results && ctx.workflow.staged && !ctx.workflow.owner.is_empty() {
+        loop {
+            let state = ctx.workflow.reduce<T>(ctx.history_length(), ctx.workflow.timeline(),
+                { => init(ctx.workflow)? }, apply)?
+            if ready(state) { return state }
+            ctx.next_task()?
+        }
+    }
     let events = if include_results { ctx.workflow.timeline() } else { ctx.workflow.inbox.clone() }
     // A completion can refer back to an earlier activation. Such streams must
     // be filtered in history order separately at each task boundary.
@@ -59,7 +87,7 @@ pub fn Context.wait_state<T: std.Json + Eq>(mut ctx: Context, include_results: b
         if ready(state) { return state }
         ctx.next_task()?
         match ctx.workflow.saved_state<T>(ctx.history_length()) {
-            .Some(saved) if !ordered || saved.1 > index => { state = saved.0; index = saved.1 }
+            .Some(saved) if !ordered || saved.1 > index || (ctx.workflow.staged && saved.1 == index) => { state = saved.0; index = saved.1 }
             _ if !ordered => { state = init(ctx.workflow)?; index = 0 }
             _ => {}
         }
@@ -90,14 +118,16 @@ priv fn checkpoint<T, H: WorkflowHandler<T>>(mut state: ExecutionState, handler:
 
 /// Generated synchronous reducers apply writes after messages in this task.
 /// Only the working copy gets these snapshots. A cold replay rebuilds them.
-pub fn Context.store_state<T: std.Json + Eq>(mut ctx: Context, state: T) fails { WorkflowError } {
+pub fn Context.store_state<T: std.Json + Eq>(mut ctx: Context, state: T, include_results: bool = false)
+    fails { WorkflowError } {
     active(ctx)?
-    if !ctx.workflow.owner.is_empty() {
+    if !ctx.workflow.staged && !ctx.workflow.owner.is_empty() {
         fail WorkflowError.application("deferred handlers must use an apply method")
     }
     let through = ctx.history_length()
     let count: u64 = 0
-    for message in ctx.workflow.inbox {
+    let messages = if include_results { ctx.workflow.timeline() } else { ctx.workflow.inbox.clone() }
+    for message in messages {
         if message.visible_at > through { break }
         count += 1
     }
@@ -105,6 +135,11 @@ pub fn Context.store_state<T: std.Json + Eq>(mut ctx: Context, state: T) fails {
         fail WorkflowError.application("workflow state cannot round-trip through JSON")
     }
     saved.through = through
+    if ctx.workflow.staged && through == ctx.workflow.tasks[ctx.workflow.tasks.len() - 1].id {
+        saved.turn = if ctx.workflow.owner.is_empty() { std.u64.MAX - 1 } else { ctx.workflow.turn }
+        ctx.workflow.writes.push(saved.clone())
+        if ctx.has_state_waiter && !ctx.workflow.owner.is_empty() { ctx.workflow.wake_handlers = true }
+    }
     if ctx.is_replaying() { ctx.workflow.committed_state = .Some(saved.clone()) }
     ctx.workflow.main_state = .Some(saved)
 }
@@ -114,11 +149,26 @@ pub fn Context.store_state<T: std.Json + Eq>(mut ctx: Context, state: T) fails {
 /// writes plus the messages already present in the current task.
 pub fn Workflow.project<R: Registry + std.Clone>(wf: Workflow, registry: R) -> Workflow fails { WorkflowError } {
     let view_state = wf.clone()
+    // Versionless handlers persisted their reducer inputs. A standalone
+    // query can include a timer firing awaiting its next workflow task.
+    // Re-running such a handler would invent an uncommitted completion.
+    if wf.legacy_handlers && Registry.concurrent(registry, wf.name) { return view_state }
     if !wf.evaluated {
+        if Registry.concurrent(registry, wf.name) && !wf.tasks.is_empty() && wf.tasks[wf.tasks.len() - 1].recorded {
+            // Standalone queries see the last committed decision, even if
+            // more input is waiting for a worker after a sticky timeout.
+            trim_pending_input(mut view_state) catch {
+                grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+            }
+        }
         let _ = decide<std.json.Value, Registered<R>>(mut view_state, register(registry.clone())) catch {
             grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
         }
         view_state.main_state = std.mem.take(mut view_state.committed_state)
+        if view_state.staged {
+            view_state.main_state = .None
+            view_state.turn = std.u64.MAX
+        }
     }
     view_state
 }

@@ -2,6 +2,8 @@ namespace temporal
 
 /// The generated registry implements these pure operations once per package.
 pub trait Registry {
+    fn concurrent(_r: Self, _name: str) -> bool { false }
+    fn deferred(_r: Self, _name: str, _m: WorkflowMessage) -> bool { false }
     fn snapshot(_r: Self, _wf: Workflow) -> Option<WorkflowSnapshot> { .None }
     fn resume_handler(_r: Self, mut _ctx: Context, _m: WorkflowMessage) -> Answer fails { WorkflowError } {
         fail WorkflowError.application("unknown deferred handler")
@@ -43,6 +45,12 @@ pub struct Registered<R> {
 pub fn register<R: Registry>(move registry: R) -> Registered<R> { Registered { registry } }
 
 impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
+    fn concurrent(h: Registered<R>, name: str) -> bool { Registry.concurrent(h.registry, name) }
+
+    fn deferred(h: Registered<R>, name: str, m: WorkflowMessage) -> bool {
+        Registry.deferred(h.registry, name, m)
+    }
+
     fn snapshot(h: Registered<R>, wf: Workflow) -> Option<WorkflowSnapshot> {
         Registry.snapshot(h.registry, wf)
     }

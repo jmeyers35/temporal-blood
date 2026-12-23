@@ -159,7 +159,9 @@ priv fn TestEnvironment.step<R: Registry + std.Clone>(mut env: TestEnvironment<R
     update: Option<(Vec<u8>, Vec<u8>)>) fails { grpc.Status } {
     env.record(6, 11, b"")
     let wf = offline_workflow(env.events)?
-    env.record(7, 12, b"")
+    let completion = proto.Writer.new()
+    if first_workflow_task(wf) { completion.message(6, first_task_metadata(Registry.concurrent(env.registry, wf.name))) }
+    env.record(7, 12, completion.view_of())
     if update is .Some(pair) {
         let message = incoming_update(pair.0)?
         message.visible_at = env.events.len() - 1

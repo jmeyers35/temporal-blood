@@ -74,8 +74,7 @@ def deployment_pair(port, out, blood, rust, process, replay_rust):
             path = out / f"deployment-{label}.{sdk}.json"
             path.write_text(render(history))
             run(blood, "replay", path)
-            if sdk == "rust":
-                replay_rust(queue, path)
+            replay_rust(queue, path)
             trace, observed = observe(history, queue, label, sdk)
             path.with_suffix(".trace.json").write_text(render(trace))
             runs.extend(trace)
@@ -85,4 +84,4 @@ def deployment_pair(port, out, blood, rust, process, replay_rust):
         observations.append(versions)
     compare(*observations)
     compare(*traces)
-    print(f"PASS  deployment: {len(traces[0])} history events and {len(ROUTES)} routes", flush=True)
+    print(f"PASS  deployment: {len(traces[0])} history events and {len(ROUTES)} routes, replayed both ways", flush=True)

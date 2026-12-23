@@ -1,0 +1,568 @@
+{
+  "events": [
+    {
+      "eventId": "1",
+      "eventTime": "2026-12-23T14:18:51.230656Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+      "taskId": "1048729",
+      "workflowExecutionStartedEventAttributes": {
+        "attempt": 1,
+        "firstExecutionRunId": "01a2a344-e5de-7a02-9ef4-20c9c69fd83b",
+        "firstWorkflowTaskBackoff": "0s",
+        "header": {},
+        "identity": "temporal-cli:test@localhost",
+        "input": {
+          "payloads": [
+            {
+              "data": "NQ==",
+              "metadata": {
+                "encoding": "anNvbi9wbGFpbg=="
+              }
+            }
+          ]
+        },
+        "originalExecutionRunId": "01a2a344-e5de-7a02-9ef4-20c9c69fd83b",
+        "taskQueue": {
+          "kind": "TASK_QUEUE_KIND_NORMAL",
+          "name": "parity-blood-shop-0851fb33dc83"
+        },
+        "workflowExecutionExpirationTime": "2026-12-23T14:19:51.231Z",
+        "workflowExecutionTimeout": "60s",
+        "workflowId": "parity-blood-shop-0851fb33dc83-overlap",
+        "workflowRunTimeout": "60s",
+        "workflowTaskTimeout": "10s",
+        "workflowType": {
+          "name": "Counter"
+        }
+      }
+    },
+    {
+      "eventId": "2",
+      "eventTime": "2026-12-23T14:18:51.230698Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "taskId": "1048730",
+      "workflowTaskScheduledEventAttributes": {
+        "attempt": 1,
+        "startToCloseTimeout": "10s",
+        "taskQueue": {
+          "kind": "TASK_QUEUE_KIND_NORMAL",
+          "name": "parity-blood-shop-0851fb33dc83"
+        }
+      }
+    },
+    {
+      "eventId": "3",
+      "eventTime": "2026-12-23T14:18:51.231746Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "taskId": "1048736",
+      "workflowTaskStartedEventAttributes": {
+        "historySizeBytes": "367",
+        "identity": "temporal-blood",
+        "requestId": "ed195ea4-ab14-4842-8331-8b9aa90b8935",
+        "scheduledEventId": "2"
+      }
+    },
+    {
+      "eventId": "4",
+      "eventTime": "2026-12-23T14:18:51.232907Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "taskId": "1048740",
+      "workflowTaskCompletedEventAttributes": {
+        "identity": "temporal-blood",
+        "scheduledEventId": "2",
+        "sdkMetadata": {
+          "coreUsedFlags": [
+            3
+          ],
+          "sdkName": "temporal-blood"
+        },
+        "startedEventId": "3"
+      }
+    },
+    {
+      "eventId": "5",
+      "eventTime": "2026-12-23T14:18:51.291153Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "taskId": "1048747",
+      "workflowTaskScheduledEventAttributes": {
+        "attempt": 1,
+        "startToCloseTimeout": "10s",
+        "taskQueue": {
+          "kind": "TASK_QUEUE_KIND_STICKY",
+          "name": "blood-7657fd05-b58f-438a-8357-faf945c8d5d7",
+          "normalName": "parity-blood-shop-0851fb33dc83"
+        }
+      }
+    },
+    {
+      "eventId": "6",
+      "eventTime": "2026-12-23T14:18:51.291457Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "taskId": "1048748",
+      "workflowTaskStartedEventAttributes": {
+        "historySizeBytes": "517",
+        "identity": "temporal-blood",
+        "requestId": "9b9e2279-dc5d-4350-a4e4-c1f09f829ef9",
+        "scheduledEventId": "5"
+      }
+    },
+    {
+      "eventId": "7",
+      "eventTime": "2026-12-23T14:18:51.292309Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "taskId": "1048749",
+      "workflowTaskCompletedEventAttributes": {
+        "identity": "temporal-blood",
+        "scheduledEventId": "5",
+        "startedEventId": "6"
+      }
+    },
+    {
+      "eventId": "8",
+      "eventTime": "2026-12-23T14:18:51.292344Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED",
+      "taskId": "1048750",
+      "workflowExecutionUpdateAcceptedEventAttributes": {
+        "acceptedRequest": {
+          "input": {
+            "args": {
+              "payloads": [
+                {
+                  "data": "MTA=",
+                  "metadata": {
+                    "encoding": "anNvbi9wbGFpbg=="
+                  }
+                }
+              ]
+            },
+            "header": {},
+            "name": "deposit"
+          },
+          "meta": {
+            "identity": "temporal-cli:test@localhost",
+            "updateId": "c3c1576d-3420-4ffd-8b00-4243c45378ac"
+          }
+        },
+        "acceptedRequestMessageId": "c3c1576d-3420-4ffd-8b00-4243c45378ac/request",
+        "acceptedRequestSequencingEventId": "5",
+        "protocolInstanceId": "c3c1576d-3420-4ffd-8b00-4243c45378ac"
+      }
+    },
+    {
+      "eventId": "9",
+      "eventTime": "2026-12-23T14:18:51.292363Z",
+      "eventType": "EVENT_TYPE_MARKER_RECORDED",
+      "markerRecordedEventAttributes": {
+        "details": {
+          "id": {
+            "payloads": [
+              {
+                "data": "ImMzYzE1NzZkLTM0MjAtNGZmZC04YjAwLTQyNDNjNDUzNzhhYyI=",
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                }
+              }
+            ]
+          }
+        },
+        "markerName": "blood-update",
+        "workflowTaskCompletedEventId": "7"
+      },
+      "taskId": "1048751"
+    },
+    {
+      "eventId": "10",
+      "eventTime": "2026-12-23T14:18:51.292367Z",
+      "eventType": "EVENT_TYPE_TIMER_STARTED",
+      "taskId": "1048752",
+      "timerStartedEventAttributes": {
+        "startToFireTimeout": "2s",
+        "timerId": "1",
+        "workflowTaskCompletedEventId": "7"
+      }
+    },
+    {
+      "eventId": "11",
+      "eventTime": "2026-12-23T14:18:51.648064Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "taskId": "1048760",
+      "workflowTaskScheduledEventAttributes": {
+        "attempt": 1,
+        "startToCloseTimeout": "10s",
+        "taskQueue": {
+          "kind": "TASK_QUEUE_KIND_STICKY",
+          "name": "blood-7657fd05-b58f-438a-8357-faf945c8d5d7",
+          "normalName": "parity-blood-shop-0851fb33dc83"
+        }
+      }
+    },
+    {
+      "eventId": "12",
+      "eventTime": "2026-12-23T14:18:51.648375Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "taskId": "1048761",
+      "workflowTaskStartedEventAttributes": {
+        "historySizeBytes": "1157",
+        "identity": "temporal-blood",
+        "requestId": "2b9f56f2-6ca8-474a-9c8f-e9151cc2aa8f",
+        "scheduledEventId": "11"
+      }
+    },
+    {
+      "eventId": "13",
+      "eventTime": "2026-12-23T14:18:51.649345Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "taskId": "1048762",
+      "workflowTaskCompletedEventAttributes": {
+        "identity": "temporal-blood",
+        "scheduledEventId": "11",
+        "startedEventId": "12"
+      }
+    },
+    {
+      "eventId": "14",
+      "eventTime": "2026-12-23T14:18:51.649383Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED",
+      "taskId": "1048763",
+      "workflowExecutionUpdateAcceptedEventAttributes": {
+        "acceptedRequest": {
+          "input": {
+            "args": {
+              "payloads": [
+                {
+                  "data": "MTU=",
+                  "metadata": {
+                    "encoding": "anNvbi9wbGFpbg=="
+                  }
+                }
+              ]
+            },
+            "header": {},
+            "name": "deposit"
+          },
+          "meta": {
+            "identity": "temporal-cli:test@localhost",
+            "updateId": "893664df-9188-4d6f-9b23-da1ed9af8d0b"
+          }
+        },
+        "acceptedRequestMessageId": "893664df-9188-4d6f-9b23-da1ed9af8d0b/request",
+        "acceptedRequestSequencingEventId": "11",
+        "protocolInstanceId": "893664df-9188-4d6f-9b23-da1ed9af8d0b"
+      }
+    },
+    {
+      "eventId": "15",
+      "eventTime": "2026-12-23T14:18:51.649403Z",
+      "eventType": "EVENT_TYPE_MARKER_RECORDED",
+      "markerRecordedEventAttributes": {
+        "details": {
+          "id": {
+            "payloads": [
+              {
+                "data": "Ijg5MzY2NGRmLTkxODgtNGQ2Zi05YjIzLWRhMWVkOWFmOGQwYiI=",
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                }
+              }
+            ]
+          }
+        },
+        "markerName": "blood-update",
+        "workflowTaskCompletedEventId": "13"
+      },
+      "taskId": "1048764"
+    },
+    {
+      "eventId": "16",
+      "eventTime": "2026-12-23T14:18:51.649407Z",
+      "eventType": "EVENT_TYPE_TIMER_STARTED",
+      "taskId": "1048765",
+      "timerStartedEventAttributes": {
+        "startToFireTimeout": "2s",
+        "timerId": "2",
+        "workflowTaskCompletedEventId": "13"
+      }
+    },
+    {
+      "eventId": "17",
+      "eventTime": "2026-12-23T14:18:52.184492Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED",
+      "taskId": "1048768",
+      "workflowExecutionSignaledEventAttributes": {
+        "identity": "temporal-cli:test@localhost",
+        "input": {
+          "payloads": [
+            {
+              "data": "Mg==",
+              "metadata": {
+                "encoding": "anNvbi9wbGFpbg=="
+              }
+            }
+          ]
+        },
+        "signalName": "add"
+      }
+    },
+    {
+      "eventId": "18",
+      "eventTime": "2026-12-23T14:18:52.184495Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "taskId": "1048769",
+      "workflowTaskScheduledEventAttributes": {
+        "attempt": 1,
+        "startToCloseTimeout": "10s",
+        "taskQueue": {
+          "kind": "TASK_QUEUE_KIND_STICKY",
+          "name": "blood-7657fd05-b58f-438a-8357-faf945c8d5d7",
+          "normalName": "parity-blood-shop-0851fb33dc83"
+        }
+      }
+    },
+    {
+      "eventId": "19",
+      "eventTime": "2026-12-23T14:18:52.185486Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "taskId": "1048773",
+      "workflowTaskStartedEventAttributes": {
+        "historySizeBytes": "2012",
+        "identity": "temporal-blood",
+        "requestId": "b9e5f4ff-e09d-4406-8820-9aaeb70d83b1",
+        "scheduledEventId": "18"
+      }
+    },
+    {
+      "eventId": "20",
+      "eventTime": "2026-12-23T14:18:52.187237Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "taskId": "1048777",
+      "workflowTaskCompletedEventAttributes": {
+        "identity": "temporal-blood",
+        "scheduledEventId": "18",
+        "startedEventId": "19"
+      }
+    },
+    {
+      "eventId": "21",
+      "eventTime": "2026-12-23T14:18:53.294573Z",
+      "eventType": "EVENT_TYPE_TIMER_FIRED",
+      "taskId": "1048779",
+      "timerFiredEventAttributes": {
+        "startedEventId": "10",
+        "timerId": "1"
+      }
+    },
+    {
+      "eventId": "22",
+      "eventTime": "2026-12-23T14:18:53.294582Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "taskId": "1048780",
+      "workflowTaskScheduledEventAttributes": {
+        "attempt": 1,
+        "startToCloseTimeout": "10s",
+        "taskQueue": {
+          "kind": "TASK_QUEUE_KIND_STICKY",
+          "name": "blood-7657fd05-b58f-438a-8357-faf945c8d5d7",
+          "normalName": "parity-blood-shop-0851fb33dc83"
+        }
+      }
+    },
+    {
+      "eventId": "23",
+      "eventTime": "2026-12-23T14:18:53.296258Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "taskId": "1048785",
+      "workflowTaskStartedEventAttributes": {
+        "historySizeBytes": "2285",
+        "identity": "temporal-blood",
+        "requestId": "ff35ddd5-eda2-4967-b977-a208b918f65d",
+        "scheduledEventId": "22"
+      }
+    },
+    {
+      "eventId": "24",
+      "eventTime": "2026-12-23T14:18:53.298328Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "taskId": "1048789",
+      "workflowTaskCompletedEventAttributes": {
+        "identity": "temporal-blood",
+        "scheduledEventId": "22",
+        "startedEventId": "23"
+      }
+    },
+    {
+      "eventId": "25",
+      "eventTime": "2026-12-23T14:18:53.298395Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED",
+      "taskId": "1048790",
+      "workflowExecutionUpdateCompletedEventAttributes": {
+        "acceptedEventId": "8",
+        "meta": {
+          "identity": "temporal-cli:test@localhost",
+          "updateId": "c3c1576d-3420-4ffd-8b00-4243c45378ac"
+        },
+        "outcome": {
+          "success": {
+            "payloads": [
+              {
+                "data": "MTc=",
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "eventId": "26",
+      "eventTime": "2026-12-23T14:18:54.297131Z",
+      "eventType": "EVENT_TYPE_TIMER_FIRED",
+      "taskId": "1048792",
+      "timerFiredEventAttributes": {
+        "startedEventId": "16",
+        "timerId": "2"
+      }
+    },
+    {
+      "eventId": "27",
+      "eventTime": "2026-12-23T14:18:54.297144Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "taskId": "1048793",
+      "workflowTaskScheduledEventAttributes": {
+        "attempt": 1,
+        "startToCloseTimeout": "10s",
+        "taskQueue": {
+          "kind": "TASK_QUEUE_KIND_STICKY",
+          "name": "blood-7657fd05-b58f-438a-8357-faf945c8d5d7",
+          "normalName": "parity-blood-shop-0851fb33dc83"
+        }
+      }
+    },
+    {
+      "eventId": "28",
+      "eventTime": "2026-12-23T14:18:54.299450Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "taskId": "1048797",
+      "workflowTaskStartedEventAttributes": {
+        "historySizeBytes": "2706",
+        "identity": "temporal-blood",
+        "requestId": "f2a49a1a-5262-45a9-b32e-3ed1ff66df33",
+        "scheduledEventId": "27"
+      }
+    },
+    {
+      "eventId": "29",
+      "eventTime": "2026-12-23T14:18:54.302647Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "taskId": "1048801",
+      "workflowTaskCompletedEventAttributes": {
+        "identity": "temporal-blood",
+        "scheduledEventId": "27",
+        "startedEventId": "28"
+      }
+    },
+    {
+      "eventId": "30",
+      "eventTime": "2026-12-23T14:18:54.302704Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED",
+      "taskId": "1048802",
+      "workflowExecutionUpdateCompletedEventAttributes": {
+        "acceptedEventId": "14",
+        "meta": {
+          "identity": "temporal-cli:test@localhost",
+          "updateId": "893664df-9188-4d6f-9b23-da1ed9af8d0b"
+        },
+        "outcome": {
+          "success": {
+            "payloads": [
+              {
+                "data": "MzI=",
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "eventId": "31",
+      "eventTime": "2026-12-23T14:18:54.411691Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED",
+      "taskId": "1048804",
+      "workflowExecutionSignaledEventAttributes": {
+        "identity": "temporal-cli:test@localhost",
+        "input": {
+          "payloads": [
+            {
+              "data": "ImRvbmUi",
+              "metadata": {
+                "encoding": "anNvbi9wbGFpbg=="
+              }
+            }
+          ]
+        },
+        "signalName": "finish"
+      }
+    },
+    {
+      "eventId": "32",
+      "eventTime": "2026-12-23T14:18:54.411696Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "taskId": "1048805",
+      "workflowTaskScheduledEventAttributes": {
+        "attempt": 1,
+        "startToCloseTimeout": "10s",
+        "taskQueue": {
+          "kind": "TASK_QUEUE_KIND_STICKY",
+          "name": "blood-7657fd05-b58f-438a-8357-faf945c8d5d7",
+          "normalName": "parity-blood-shop-0851fb33dc83"
+        }
+      }
+    },
+    {
+      "eventId": "33",
+      "eventTime": "2026-12-23T14:18:54.412538Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "taskId": "1048809",
+      "workflowTaskStartedEventAttributes": {
+        "historySizeBytes": "3208",
+        "identity": "temporal-blood",
+        "requestId": "13cafb03-c979-4dec-8619-8e838f71bd4d",
+        "scheduledEventId": "32"
+      }
+    },
+    {
+      "eventId": "34",
+      "eventTime": "2026-12-23T14:18:54.413672Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "taskId": "1048813",
+      "workflowTaskCompletedEventAttributes": {
+        "identity": "temporal-blood",
+        "scheduledEventId": "32",
+        "startedEventId": "33"
+      }
+    },
+    {
+      "eventId": "35",
+      "eventTime": "2026-12-23T14:18:54.413691Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED",
+      "taskId": "1048814",
+      "workflowExecutionCompletedEventAttributes": {
+        "result": {
+          "payloads": [
+            {
+              "data": "MzI=",
+              "metadata": {
+                "encoding": "anNvbi9wbGFpbg=="
+              }
+            }
+          ]
+        },
+        "workflowTaskCompletedEventId": "34"
+      }
+    }
+  ]
+}

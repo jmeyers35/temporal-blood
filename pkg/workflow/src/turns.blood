@@ -1,0 +1,45 @@
+namespace temporal
+
+// Blood restarts a suspended function at its entry point. Replay committed
+// tasks in order on isolated copies. Keep the turn's writes and claims, never
+// its tentative commands, RNG, wait cursors or future operation outcomes.
+priv fn reconstruct<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H) fails { grpc.Status } {
+    wf.staged = true
+    wf.turn = std.u64.MAX - 1
+    let events = std.mem.take(mut wf.history_events)
+    if wf.tasks.len() < 2 { return }
+    if events.is_empty() { fail grpc.Status.data_loss("missing handler history") }
+    let prefix = replay_state(wf.name.clone(), wf.queue, events.slice(0, 1))?
+    prefix.wf.staged = true
+    prefix.wf.turn = wf.turn
+    prefix.wf.rust_replay = wf.rust_replay
+    let start: u64 = 1
+    let committed = false
+    for i in 1..events.len() {
+        let kind = number_field(events[i], 3)?
+        if kind == 7 { committed = true; continue }
+        if !committed || command_event(kind) { continue }
+        append_events(mut prefix, events.slice(start, i))?
+        start = i
+        committed = false
+        if prefix.wf.canceled || prefix.wf.tasks.len() >= wf.tasks.len() { break }
+        let past = prefix.wf.clone()
+        let pending = decide_task<T, H>(mut past, handler)?
+        if !pending.is_empty() { fail grpc.Status.failed_precondition("unrecorded command in completed handler task") }
+        for n in 0..past.records.len() {
+            prefix.wf.records[n].owner = past.records[n].owner.clone()
+        }
+        prefix.wf.writes = move past.writes
+        prefix.wf.completions = move past.completions
+        if prefix.wf.tasks.len() + 1 == wf.tasks.len() { break }
+    }
+    for i in 0..prefix.wf.records.len() {
+        wf.records[i].owner = prefix.wf.records[i].owner.clone()
+    }
+    wf.writes = move prefix.wf.writes
+    let last = wf.tasks[wf.tasks.len() - 1].id
+    for completion in wf.completions {
+        if completion.visible_at >= last { prefix.wf.completions.push(completion.clone()) }
+    }
+    wf.completions = move prefix.wf.completions
+}

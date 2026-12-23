@@ -111,3 +111,70 @@ test "patch visibility is sorted, idempotent and bounded" {
     assert wf.patched(large)?
     assert wf.commands.len() == 5
 }
+
+test "numeric timers ignore activity slots and continue across sticky replay" {
+    let completed = proto.Writer.new()
+    completed.message(6, first_task_metadata())
+    let prefix: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(3, 6, 11, b"")]
+    let warm = replay_state("Timers", "batch", prefix)?
+    assert first_workflow_task(warm.wf)
+    let first = warm.wf.clone()
+    let options = ActivityOptions { start_to_close_seconds: 8 }
+    let _ = first.start_activity<str, str>("One", "item", options)?
+    let _ = first.timer(3)?
+    assert text_field(bytes_field(first.commands[1], 3)?, 1)? == "1"
+    let delta: Vec<Vec<u8>> = [
+        runtime_event(4, 7, 12, completed.view_of())
+        runtime_event(5, 10, 15, bytes_field(first.commands[0], 2)?)
+        runtime_event(6, 17, 20, bytes_field(first.commands[1], 3)?)
+        runtime_event(8, 6, 11, b"")
+    ]
+    append_events(mut warm, delta)?
+    assert !first_workflow_task(warm.wf)
+    for event in delta { prefix.push(event.clone()) }
+    let cold = replay("Timers", "batch", prefix)?
+    let _ = warm.wf.start_activity<str, str>("One", "item", options)?
+    let _ = warm.wf.timer(3)?
+    let _ = warm.wf.timer(4)?
+    let _ = cold.start_activity<str, str>("One", "item", options)?
+    let _ = cold.timer(3)?
+    let _ = cold.timer(4)?
+    assert cold.commands == warm.wf.commands && cold.commands.len() == 1
+    assert text_field(bytes_field(cold.commands[0], 3)?, 1)? == "2"
+}
+
+test "a canceled timer consumes an ordinal even before submission" {
+    let first = Workflow { name: "Timers", queue: "batch", input: [] }
+    let pending = first.timer(2)?
+    first.cancel(pending)?
+    let _ = first.timer(3)?
+    assert text_field(bytes_field(first.commands[1], 3)?, 1)? == "2"
+    let completed = proto.Writer.new()
+    completed.message(6, first_task_metadata())
+    let wf = replay("Timers", "batch", [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, completed.view_of())
+        runtime_event(5, 25, 25, bytes_field(first.commands[0], 10)?)
+        runtime_event(6, 17, 20, bytes_field(first.commands[1], 3)?)
+    ])?
+    let again = wf.timer(2)?
+    wf.cancel(again)?
+    let _ = wf.timer(3)?
+    assert wf.commands.is_empty()
+}
+
+test "the first completed task pins timer IDs for upgraded runs" {
+    let completed = proto.Writer.new()
+    completed.message(6, first_task_metadata())
+    let events = timer_prefix(3)
+    events.push(runtime_event(7, 6, 11, b""))
+    events.push(runtime_event(8, 7, 12, completed.view_of()))
+    let legacy = replay("Timers", "batch", events)?
+    let _ = legacy.timer(3)?
+    let _ = legacy.timer(4)?
+    assert text_field(bytes_field(legacy.commands[0], 3)?, 1)? == "timer-1"
+    events[3] = runtime_event(4, 7, 12, completed.view_of())
+    let numeric = replay("Timers", "batch", events)?
+    assert (try numeric.timer(3)) is .Err(e) && e.code is .FailedPrecondition
+}
