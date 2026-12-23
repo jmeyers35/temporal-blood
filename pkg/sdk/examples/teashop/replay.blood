@@ -12,7 +12,7 @@ priv fn replay_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
         }
     }
-    let worker = temporal.register(workflows())
+    let worker = temporal.register(Quote.Registry {})
     worker.replay(history) catch {
         temporal.Failure { message } => {
             std.sys.Stdio.eprintln(message)

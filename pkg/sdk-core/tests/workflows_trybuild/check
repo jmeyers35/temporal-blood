@@ -56,6 +56,20 @@ sed 's/let price = LookupPrice.call/let _ = Catalog.price(item); let price = Loo
 reject service_wiring 'native workflow cannot access the catalog'
 sed 's/Value> needs { Catalog }/Value>/' native.original >"$native"
 reject service_wiring 'derived activity invocation requires the catalog'
+
+reject_workflow() {
+    cp native.original "$native"
+    printf '\n@derive(temporal.workflow)\nfn Invalid(%s) -> str %s { "invalid" }\n' "$1" "$2" >>"$native"
+    reject "$3" "$4"
+}
+signature='mut _wf: temporal.Context, _item: str'
+expected='expected mut temporal.Context and one borrowed JSON argument'
+reject_workflow '_wf: temporal.Context, _item: str' '' "$expected" 'workflow requires a mutable context'
+reject_workflow 'mut _wf: str, _item: str' '' "$expected" 'workflow requires a Temporal context'
+reject_workflow 'mut _wf: temporal.Context' '' "$expected" 'workflow requires an input'
+reject_workflow 'mut _wf: temporal.Context, move _item: str' '' "$expected" 'workflow borrows its input'
+reject_workflow "$signature" 'needs { Catalog }' 'a workflow cannot require services' 'workflow rejects host services'
+reject_workflow "$signature" 'fails { temporal.Failure }' 'a workflow can only fail with temporal.WorkflowError' 'workflow rejects activity errors'
 cp native.original "$native"
 
 if [[ -n ${1:-} ]]; then

@@ -1,7 +1,7 @@
 namespace teashop
 
 test "Quote schedules one lookup and replays its result after the timer" {
-    let env = temporal.test_workflow(workflows(), "Quote", "tea")?
+    let env = temporal.test_workflow(Quote.Registry {}, "Quote", "tea")?
     assert env.activity_count("LookupPrice") == 1
     let item: str = env.activity_input(0)?
     assert item == "tea"
@@ -15,23 +15,32 @@ test "Quote schedules one lookup and replays its result after the timer" {
 @derive(temporal.activity)
 fn IsTea(item: str) -> bool { item == "tea" }
 
-@derive(Copy)
-struct CheckItem {}
-
-impl temporal.WorkflowImplementation<str, bool> for CheckItem {
-    fn name(_q: CheckItem) -> str { "CheckItem" }
-
-    fn run(_q: CheckItem, mut wf: temporal.Context, item: str) -> bool fails { temporal.WorkflowError } {
-        IsTea.call(mut wf, item, 15)?
-    }
+@derive(temporal.workflow)
+fn CheckItem(mut wf: temporal.Context, item: str) -> bool fails { temporal.WorkflowError } {
+    IsTea.call(mut wf, item, 15)?
 }
 
 test "an infallible activity takes a string and returns a boolean" {
-    let registry: temporal.SingleWorkflow<CheckItem, str, bool> = temporal.SingleWorkflow { definition: CheckItem {} }
-    let env = temporal.test_workflow(registry, "CheckItem", "tea")?
+    let env = temporal.test_workflow(CheckItem.Registry {}, "CheckItem", "tea")?
     assert env.activity_count("IsTea") == 1
     let item: str = env.activity_input(0)?
     env.complete_activity(0, IsTea(item))?
     let result: bool = env.result()?
     assert result
+}
+
+@derive(temporal.workflow)
+fn InStock(mut _wf: temporal.Context, count: u64) -> bool { count > 0 }
+
+test "an infallible workflow decodes a number and returns a boolean" {
+    let env = temporal.test_workflow(InStock.Registry {}, "InStock", 3u64)?
+    let result: bool = env.result()?
+    assert result
+}
+
+test "a workflow rejects a different workflow name" {
+    let env = temporal.test_workflow(InStock.Registry {}, "Other", 3u64)?
+    assert env.is_closed()
+    let result: Option<bool> = try env.result()
+    assert result.is_none()
 }
