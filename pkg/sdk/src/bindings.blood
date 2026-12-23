@@ -1,0 +1,92 @@
+namespace temporal
+
+/// A stateless workflow. Keep the name stable across worker releases and replay.
+pub trait WorkflowImplementation<I, O> {
+    fn name(definition: Self) -> str from {}
+    fn run(definition: Self, mut ctx: Context, input: I) -> O from {} fails { WorkflowError }
+}
+
+/// Registers one workflow with JSON input and output and no message handlers.
+@derive(Copy)
+pub struct SingleWorkflow<W, I, O> { pub definition: W }
+
+impl<W: WorkflowImplementation<I, O>, I: std.Json, O: std.Json> Registry for SingleWorkflow<W, I, O> {
+    fn execute(r: SingleWorkflow<W, I, O>, mut ctx: Context) -> std.json.Value
+        fails { WorkflowError, Failure } {
+        if ctx.history().name != WorkflowImplementation.name(r.definition) {
+            fail Failure { message: "unknown workflow ${ctx.history().name}" }
+        }
+        let input = ctx.history().argument<I>()?
+        output(WorkflowImplementation.run(r.definition, mut ctx, input)?)?
+    }
+
+    fn dispatch(_r: SingleWorkflow<W, I, O>, _wf: Workflow, m: WorkflowMessage)
+        -> Answer fails { WorkflowError, Failure } {
+        fail Failure { message: "unknown message ${m.name}" }
+    }
+}
+
+pub fn temporal.internal.call_activity<I: std.Json, O: std.Json>(name: str, mut wf: Context, input: I, seconds: u64)
+    -> O fails { WorkflowError } {
+    let handle = wf.start_activity<I, O>(name, input, ActivityOptions { start_to_close_seconds: seconds })?
+    wf.wait(handle)?
+}
+
+pub fn temporal.internal.activity_input<I: std.Json>(name: str, task: Activity) -> I fails { Failure } {
+    if name != task.name { fail Failure { message: "unknown activity ${task.name}" } }
+    task.argument<I>()?
+}
+
+/// Derives a workflow call and a worker invocation from a function with one borrowed JSON input.
+/// The function name is the activity type on the wire. Only invoke requires the function's services.
+@deriver(temporal.internal.derive_activity, outputs: ["fn {T}.call", "fn {T}.invoke"],
+    uses: [Context, temporal.internal.call_activity, Activity, temporal.internal.activity_input,
+        std.json.Value, output, Failure])
+pub trait activity {}
+
+priv fn param(name: str, ty: std.meta.Ty, mode: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention: mode, attrs: [], refined: .None }
+}
+
+priv fn forward(mut b: std.meta.Builder, callee: std.meta.Def,
+    move type_args: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>, propagate: bool = true) -> std.meta.Expr {
+    let value = std.meta.push_expr(mut b, .Call { callee, type_args, args, has_member: false, member: "" })
+    if propagate { std.meta.push_expr(mut b, .Propagate { value }) } else { value }
+}
+
+pub fn temporal.internal.derive_activity(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let d = s.defs[s.target.id]
+    let .Fn { sig, .. } = d.shape else { return .Refuse { field: "", reason: "expected an activity function" } }
+    if sig.params.len() != 1 || !(sig.params[0].convention is .Read) {
+        return .Refuse { field: "", reason: "expected one borrowed JSON argument without move or mut" }
+    }
+    for error in sig.fails {
+        if error.id != s.uses[6].id {
+            return .Refuse { field: "", reason: "an activity can only fail with temporal.Failure" }
+        }
+    }
+    let b = std.meta.builder(s)
+    let name = std.meta.push_expr(mut b, .Lit { lit: .Str { value: d.name.clone() } })
+    let ctx = std.meta.push_ty(mut b, .Named { def: s.uses[0], args: [] })
+    let seconds = std.meta.u64_ty(mut b)
+    let input = sig.params[0].ty
+    let call = forward(mut b, s.uses[1], [input, sig.return_type], [
+        std.meta.read_arg(name), std.meta.inout_arg(std.meta.param(mut b, 0)),
+        std.meta.read_arg(std.meta.param(mut b, 1)), std.meta.read_arg(std.meta.param(mut b, 2))
+    ])
+    let task = std.meta.push_ty(mut b, .Named { def: s.uses[2], args: [] })
+    let payload = forward(mut b, s.uses[3], [input], [
+        std.meta.read_arg(name), std.meta.read_arg(std.meta.param(mut b, 0))
+    ])
+    let result = forward(mut b, s.target, [], [std.meta.read_arg(payload)], sig.fails.len() != 0)
+    let json = std.meta.push_ty(mut b, .Named { def: s.uses[4], args: [] })
+    let invoke = forward(mut b, s.uses[5], [sig.return_type], [std.meta.read_arg(result)])
+    let needs: Vec<std.meta.Ty> = []
+    for def in sig.needs { needs.push(std.meta.push_ty(mut b, .Named { def, args: [] })) }
+    std.meta.items(b, [
+        .Fn { name: "${d.name}.call", params: [param("wf", ctx, .Inout), param("input", input, .Read),
+            param("seconds", seconds, .Read)], return_type: sig.return_type, needs: [], overflow: .Default, body: call }
+        .Fn { name: "${d.name}.invoke", params: [param("task", task, .Read)],
+            return_type: json, needs, overflow: .Default, body: invoke }
+    ])
+}

@@ -4,34 +4,38 @@ Write Temporal workflows and activities in [Blood](https://github.com/anomalyco/
 
 ## Quick start
 
-Run the [shop example](pkg/sdk/examples/shop) to get a price quote for tea.
+Run the [tea shop](pkg/sdk/examples/teashop) to get a price quote. Blood builds this worker directly from the activity and workflow definitions.
 
 ### Activities
 
-The [`LookupPrice` activity](pkg/sdk/examples/shop/activities.blood) reads the price from a catalog. The `needs { Catalog }` clause tells Blood that the worker must supply the catalog.
+Mark a function with `@derive(temporal.activity)`. The workflow calls `LookupPrice.call`. The worker runs `LookupPrice.invoke` with access to the catalog.
 
 ```rust
-@derive(Copy)
-pub struct LookupPrice {}
-
-pub fn LookupPrice.activity(item: str) -> str needs { Catalog } fails { temporal.Failure } {
+@derive(temporal.activity)
+pub fn LookupPrice(item: str) -> str needs { Catalog } fails { temporal.Failure } {
 	let .Some(price) = Catalog.price(item) else { fail temporal.Failure { message: "unknown product" } }
 	price
 }
 ```
 
+Temporal records the function name in workflow history. Keep it stable across deployments.
+
 ### Workflows
 
-The [`Quote` workflow](pkg/sdk/examples/shop/workflows.blood) calls `LookupPrice`, waits one second, and returns the quote. Blood rejects direct calls to `Catalog.price` in the workflow at compile time.
+The `Quote` workflow calls `LookupPrice`, waits one second, and returns the quote.
 
 ```rust
 @derive(Copy)
 pub struct Quote {}
 
-pub fn Quote.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
-	let price = LookupPrice.call(mut wf, item, 15)?
-	wf.sleep(1)?
-	"$item costs $price"
+impl temporal.WorkflowImplementation<str, str> for Quote {
+	fn name(_q: Quote) -> str { "Quote" }
+
+	fn run(_q: Quote, mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+		let price = LookupPrice.call(mut wf, item, 15)?
+		wf.sleep(1)?
+		"$item costs $price"
+	}
 }
 ```
 
@@ -47,13 +51,13 @@ Start a local Temporal server in one terminal.
 temporal server start-dev --headless --ip 127.0.0.1 --port 7233
 ```
 
-In a second terminal, build the [shop worker](pkg/sdk/examples/shop/main.blood) and run it with a tea price of `10`.
+In a second terminal, build the [tea shop worker](pkg/sdk/examples/teashop/main.blood) and run it with a tea price of `10`.
 
 ```sh
 blood pkg fetch
 mkdir -p bin
-blood build --dev shop.main -o bin/shop
-ITEM_PRICE=10 bin/shop 7233 quotes
+blood build --dev teashop.main -o bin/teashop
+ITEM_PRICE=10 bin/teashop 7233 quotes
 ```
 
 In a third terminal, start a `Quote` workflow on the worker's `quotes` task queue.
@@ -67,10 +71,10 @@ The CLI shows `"tea costs 10"` as the workflow result. Press Ctrl+C in the worke
 
 ### Testing
 
-The [approval tests](pkg/sdk-core/tests/fixtures/approval/approval_tests.blood) use a virtual clock to check that an approval cancels a pending reminder. Run them without a Temporal server.
+The [quote test](pkg/sdk/examples/teashop/quote_tests.blood) supplies the activity result and advances the clock without a Temporal server.
 
 ```sh
-blood test pkg/sdk-core/tests/fixtures/approval/approval_tests.blood
+blood test pkg/sdk/examples/teashop/
 ```
 
 ## Examples
@@ -83,11 +87,6 @@ Browse [all examples](pkg/sdk/examples) or read about [message handlers and repl
 
 ## Development
 
-The shop example includes its [generated registry](pkg/sdk/examples/shop/registry.blood). If you change a workflow or activity signature, regenerate it with Python 3.9 or later.
-
-```sh
-pkg/macros/src/temporal-gen -o pkg/sdk/examples/shop/registry.blood \
-  pkg/sdk/examples/shop/workflows.blood pkg/sdk/examples/shop/activities.blood
-```
+Use [`SingleWorkflow`](pkg/sdk/src/bindings.blood) for one stateless workflow. Derived activities take one JSON argument and can return a value or fail with `temporal.Failure`. For multiple workflows or message handlers, see the [shop example](pkg/sdk/examples/shop) and its [registry generator](pkg/macros/src/temporal-gen).
 
 Run [`etc/verify`](etc/verify) for the full SDK checks, including [workflow history comparisons with the Rust SDK](pkg/sdk-core/tests/parity.py).
