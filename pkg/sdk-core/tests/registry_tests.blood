@@ -66,3 +66,47 @@ test "a timed wait checks a ready predicate and polls zero deadlines without a t
     let expired = ctx.wait_for(0) { _wf => false }?
     assert ready && !expired && ctx.workflow.commands.is_empty()
 }
+
+@derive(Copy)
+priv struct StreamProbe {}
+
+impl Registry for StreamProbe {
+    fn execute(r: StreamProbe, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+        let first = ctx.random_stream_u64("orders")
+        for i in 0..ctx.history().inbox.len() { ctx.run_handler(i, r, .Wait)? }
+        let next = ctx.random_stream_u64("orders")
+        output("$first/$next")?
+    }
+
+    fn resume_handler(_r: StreamProbe, mut ctx: Context, _m: WorkflowMessage) -> Answer fails { WorkflowError } {
+        let draw = ctx.random_stream_u64("orders")
+        ctx.set_current_details("$draw")
+        Answer.json(true)
+    }
+
+    fn dispatch(_r: StreamProbe, _wf: Workflow, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+        fail Failure { message: "unexpected dispatch" }
+    }
+}
+
+test "the workflow and a handler share a named stream in call order" {
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(2, 26, 26, named("draw"))
+        runtime_event(3, 6, 11, b"")
+    ]
+    let wf = replay("StreamProbe", "q", events)?
+    let reference = replay("StreamProbe", "q", events)?
+    let first = reference.random_stream_u64("orders")
+    let middle = reference.random_stream_u64("orders")
+    let next = reference.random_stream_u64("orders")
+    let worker = register(StreamProbe {})
+    let commands = decide<std.json.Value, Registered<StreamProbe>>(mut wf, worker)?
+    let result = decode_payloads<str>(bytes_field(bytes_field(commands[0], 4)?, 1)?)?
+    assert result == "$first/$next"
+    let query = WorkflowMessage { kind: .Query, name: "__temporal_workflow_metadata", args: [] }
+    let answer = worker.handle(wf, query)?
+    let details = decode_payloads<Map<str, str>>(answer.data)?
+    let draw = details.lookup("currentDetails") ?? ""
+    assert draw == "$middle"
+}

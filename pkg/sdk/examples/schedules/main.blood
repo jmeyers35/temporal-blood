@@ -64,8 +64,8 @@ priv fn run_schedule(port: u16, id: str)
         paused: true
         note: "draft"
     }
-    options.memo.put("owner", "reports")
-    let handle = c.create_schedule(id, options)?
+    let handle = c.intercept<temporal.CreateScheduleOptions, temporal.ScheduleHandle, ReportDefaults>(
+        [ReportDefaults {}], move options) { mut client, request => try client.create_schedule(id, request) }?
     errdefer {
         c.delete_schedule(handle) catch {
             grpc.Status { message, .. } => std.sys.Stdio.eprintln("could not delete $id. $message")
@@ -123,4 +123,15 @@ pub fn main() -> u8
         }
     }
     0
+}
+
+@derive(Copy)
+priv struct ReportDefaults {}
+
+impl temporal.ClientOperationInterceptor<temporal.CreateScheduleOptions, temporal.ScheduleHandle> for ReportDefaults {
+    fn before_operation(_h: ReportDefaults, mut request: temporal.CreateScheduleOptions)
+        -> Option<temporal.ScheduleHandle> fails { grpc.Status } {
+        request.memo.put("owner", "reports")
+        .None
+    }
 }

@@ -1,5 +1,9 @@
+import { gzipSync, gunzipSync } from 'node:zlib'
+import assert from 'node:assert/strict'
 import { createSecureServer, connect } from 'node:http2'
 import { readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { createConnection } from 'node:net'
 
 const [directory, port] = process.argv.slice(2)
 const read = name => readFileSync(`${directory}/${name}`)
@@ -24,21 +28,139 @@ server.on('stream', (stream, headers) => {
     stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '16' }, { endStream: true })
     return
   }
+  assert.equal(headers['proxy-authorization'], undefined)
+  if (headers['x-test-compression']) return checkCompression(stream, headers)
   const scope = headers['x-blood-client']
   if (scope !== (attempts < 2 ? 'scoped' : 'example')) throw Error('wrong RPC metadata')
   if (++attempts === 1) {
     stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '14' }, { endStream: true })
     return
   }
+  if (headers['x-test-profile']) assert.equal(headers[':authority'], 'temporal.test')
+  if (attempts === 3) attempts = 0
+  forward(stream, headers)
+})
+
+function forward(stream, headers) {
   const call = upstream.request({
     ':path': headers[':path'],
     ':method': 'POST',
     'content-type': 'application/grpc',
-    te: 'trailers',
+    te: "trailers", "grpc-encoding": headers["grpc-encoding"] ?? "identity",
   })
   call.on('response', head => stream.respond(head, { waitForTrailers: true }))
   call.on('trailers', trailers => stream.once('wantTrailers', () => stream.sendTrailers(trailers)))
   call.pipe(stream)
   stream.pipe(call)
+}
+
+const tls = createSecureServer({ cert: read('server.pem'), key: read('server.key') })
+tls.on('stream', (stream, headers) => {
+  if (headers[':path'] !== '/temporal.api.workflowservice.v1.WorkflowService/CountWorkflowExecutions') {
+    throw Error('unexpected TLS request')
+  }
+  if (headers['x-test-profile']) {
+    assert.equal(stream.session.socket.servername, 'localhost')
+    assert.equal(headers[':authority'], 'localhost')
+  } else if (headers[':authority'] !== `localhost:${tls.address().port}`) {
+    assert.equal(stream.session.socket.servername, 'temporal.test')
+    assert.equal(headers[':authority'], 'temporal.test:7233')
+    assert.equal(headers.authorization, 'Bearer origin-token')
+    assert.equal(headers['proxy-authorization'], undefined)
+  }
+  if (headers['x-test-plugin']) return checkPlugin(stream, headers)
+  checkCompression(stream, headers)
 })
-server.listen(0, '127.0.0.1', () => writeFileSync(`${directory}/port`, String(server.address().port)))
+tls.listen(0, '127.0.0.1', () => {
+  server.listen(0, '127.0.0.1', () => {
+    proxy.listen(0, '127.0.0.1', () => {
+      writeFileSync(`${directory}/port`, `${server.address().port} ${tls.address().port} ${proxy.address().port}\n`)
+    })
+  })
+})
+
+
+function frame(body, compressed) {
+  const header = Buffer.alloc(5)
+  header[0] = Number(compressed)
+  header.writeUInt32BE(body.length, 1)
+  return Buffer.concat([header, body])
+}
+
+async function checkCompression(stream, headers) {
+  const mode = headers['x-test-compression']
+  const gzip = mode === 'gzip' || mode === 'unsupported'
+  assert.equal(headers['grpc-accept-encoding'], gzip ? 'identity,gzip' : undefined)
+  assert.equal(headers['grpc-encoding'] ?? 'identity', gzip ? 'gzip' : 'identity')
+  const chunks = []
+  for await (const chunk of stream) chunks.push(chunk)
+  const request = Buffer.concat(chunks)
+  assert.equal(request[0], Number(gzip))
+  assert.equal(request.readUInt32BE(1), request.length - 5)
+  const body = gzip ? gunzipSync(request.subarray(5)) : request.subarray(5)
+  assert.ok(body.includes(Buffer.from('default')))
+  const call = upstream.request({
+    ':path': headers[':path'], ':method': 'POST', 'content-type': 'application/grpc', te: 'trailers',
+  })
+  call.on('trailers', trailers => stream.once('wantTrailers', () => stream.sendTrailers(trailers)))
+  call.end(frame(body, false))
+  const reply = []
+  for await (const chunk of call) reply.push(chunk)
+  const message = Buffer.concat(reply)
+  assert.equal(message[0], 0)
+  assert.equal(message.readUInt32BE(1), message.length - 5)
+  const encoding = { unsupported: 'br', unsolicited: 'gzip' }[mode] ?? mode
+  stream.respond({
+    ':status': 200, 'content-type': 'application/grpc',
+    'grpc-encoding': encoding,
+  }, { waitForTrailers: true })
+  stream.end(encoding !== 'identity' ? frame(gzipSync(message.subarray(5)), true) : message)
+}
+
+const proxy = createServer()
+const unix = createServer()
+unix.listen(`${directory}/proxy.sock`)
+unix.on('connect', tunnel)
+proxy.on('connect', tunnel)
+function tunnel(request, client, head) {
+  const target = request.url
+  assert.equal(request.headers.host, target)
+  assert.equal(request.headers.authorization, undefined)
+  assert.equal(head.length, 0)
+  if (target === 'stall.test:7233') {
+    client.write('HTTP/1.1 200')
+    return
+  }
+  const mutual = target === '127.0.0.1:7234'
+  if (mutual) {
+    assert.equal(request.headers['proxy-authorization'], undefined)
+  } else {
+    assert.ok(['temporal.test:7233', 'wrong.test:7233'].includes(target))
+    if (request.headers['proxy-authorization'] !== 'Basic dXNlcjpwYXNz') {
+      client.write('HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 6\r\n\r\ndenied')
+      return
+    }
+  }
+  const origin = createConnection((mutual ? server : tls).address().port, '127.0.0.1', () => {
+    client.write('HTTP/1.1 200 Connection established\r\n')
+    setTimeout(() => {
+      client.write('\r\n')
+      client.pipe(origin).pipe(client)
+    }, 5)
+  })
+  client.on('error', () => origin.destroy())
+  origin.on('error', () => client.destroy())
+}
+
+let intercepted = 0
+function checkPlugin(stream, headers) {
+  const index = ++intercepted
+  assert.equal(headers['x-initialized'], index <= 3 ? 'once' : undefined)
+  assert.equal(headers['x-first'], index <= 2 ? 'yes' : undefined)
+  assert.equal(headers['x-plugin'], index <= 2 ? 'second' : index === 3 ? 'only' : undefined)
+  if (index === 1) {
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '14' }, { endStream: true })
+    return
+  }
+  checkCompression(stream, headers)
+}

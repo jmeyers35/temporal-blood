@@ -19,10 +19,11 @@ priv struct TestTimer {
 }
 
 priv struct TestActivity {
-    name: str
+    info: ActivityInfo
     scheduled: u64
     input: Vec<u8>
-    pending: bool = true
+    ready_at: Option<u64>
+    last_failure: Vec<u8> = []
 }
 
 priv fn TestEnvironment.record<R>(mut env: TestEnvironment<R>, kind: u64, tag: proto.FieldNumber, attrs: [u8]) {
@@ -56,7 +57,7 @@ pub fn TestEnvironment.is_closed<R>(env: TestEnvironment<R>) -> bool { env.close
 pub fn TestEnvironment.activity_count<R>(env: TestEnvironment<R>, name: str) -> u64 {
     let count: u64 = 0
     for task in env.activities {
-        if task.name == name { count += 1 }
+        if task.info.name == name { count += 1 }
     }
     count
 }
@@ -65,6 +66,14 @@ pub fn TestEnvironment.activity_count<R>(env: TestEnvironment<R>, name: str) -> 
 pub fn TestEnvironment.activity_input<R, I: std.Json>(env: TestEnvironment<R>, index: u64) -> I fails { grpc.Status } {
     if index >= env.activities.len() { fail grpc.Status.not_found("activity index $index") }
     decode_payloads<I>(env.activities[index].input)?
+}
+
+/// Returns the current attempt once its backoff has elapsed.
+pub fn TestEnvironment.activity_info<R>(env: TestEnvironment<R>, index: u64) -> ActivityInfo fails { grpc.Status } {
+    if !env.closed && index < env.activities.len() && env.activities[index].ready_at is .Some(due) && due <= env.clock_ns {
+        return env.activities[index].info.clone()
+    }
+    fail grpc.Status.failed_precondition("no ready activity at index $index")
 }
 
 pub fn TestEnvironment.timer_count<R>(env: TestEnvironment<R>) -> u64 {
@@ -85,26 +94,65 @@ pub fn TestEnvironment.result<R, O: std.Json>(env: TestEnvironment<R>) -> O fail
 
 pub fn TestEnvironment.complete_activity<R: Registry + std.Clone, O: std.Json>(
     mut env: TestEnvironment<R>, index: u64, value: O) fails { grpc.Status } {
-    env.finish_activity(index, payloads(value), false)?
+    env.finish_activity(index, payloads(value), 0)?
 }
 
 /// Inject the terminal failure seen by the workflow after any server retries.
 pub fn TestEnvironment.fail_activity<R: Registry + std.Clone>(
     mut env: TestEnvironment<R>, index: u64, error: ActivityFailure) fails { grpc.Status } {
-    env.finish_activity(index, activity_failure(error)?, true)?
+    env.finish_activity(index, activity_failure(error)?, 4)?
+}
+
+/// Fail one attempt. Advance virtual time by the retry delay before supplying another outcome.
+pub fn TestEnvironment.fail_activity_attempt<R: Registry + std.Clone>(
+    mut env: TestEnvironment<R>, index: u64, error: ActivityFailure) fails { grpc.Status } {
+    let info = env.activity_info(index)?
+    let failure = activity_failure(error)?
+    let event = env.events[env.activities[index].scheduled - 1]
+    let attrs = bytes_field(event, 15)?
+    let policy = activity_retry(bytes_field(attrs, 12)?)? ?? RetryPolicy {}
+    if error.non_retryable || policy.non_retryable_error_types.contains(error.error_type) {
+        return env.finish_activity(index, failure, 2)?
+    }
+    if info.attempt >= 2_147_483_647 || (policy.maximum_attempts > 0 && info.attempt >= policy.maximum_attempts.to_u64()) {
+        return env.finish_activity(index, failure, 4)?
+    }
+    let (delay, _) = retry_backoff(policy, info.attempt)
+    if error.next_retry_delay_ms is .Some(ms) {
+        if ms > std.u64.MAX / 1_000_000 { fail grpc.Status.invalid_argument("retry exceeds virtual clock range") }
+        delay = ms * 1_000_000
+    }
+    if delay > std.u64.MAX - env.clock_ns { fail grpc.Status.invalid_argument("retry exceeds virtual clock range") }
+    let due = env.clock_ns + delay
+    let timeout = replay_timeout(attrs, 7)?
+    if timeout.seconds > 0 || timeout.nanos > 0 {
+        let start = replay_timeout(event, 2)?
+        let elapsed = due - (start.seconds * 1_000_000_000 + start.nanos)
+        if elapsed / 1_000_000_000 > timeout.seconds ||
+            (elapsed / 1_000_000_000 == timeout.seconds && elapsed % 1_000_000_000 >= timeout.nanos) {
+            return env.finish_activity(index, failure, 3)?
+        }
+    }
+    env.activities[index].info.attempt += 1
+    env.activities[index].ready_at = .Some(due)
+    env.activities[index].last_failure = failure
 }
 
 priv fn TestEnvironment.finish_activity<R: Registry + std.Clone>(
-    mut env: TestEnvironment<R>, index: u64, data: [u8], failed: bool) fails { grpc.Status } {
-    if env.closed || index >= env.activities.len() || !env.activities[index].pending {
-        fail grpc.Status.failed_precondition("no pending activity at index $index")
-    }
-    env.activities[index].pending = false
+    mut env: TestEnvironment<R>, index: u64, data: [u8], retry_state: u32) fails { grpc.Status } {
+    let info = env.activity_info(index)?
+    env.activities[index].ready_at = .None
+    let started = proto.Writer.new()
+    started.uint64(1, env.activities[index].scheduled)
+    started.uint64(4, info.attempt)
+    if info.attempt > 1 { started.message(5, env.activities[index].last_failure) }
+    env.record(11, 16, started.view_of())
     let attrs = proto.Writer.new()
     attrs.message(1, data)
     attrs.uint64(2, env.activities[index].scheduled)
-    if failed {
-        attrs.uint32(5, 4)
+    attrs.uint64(3, env.events.len())
+    if retry_state != 0 {
+        attrs.uint32(5, retry_state)
         env.record(13, 18, attrs.view_of())
     } else { env.record(12, 17, attrs.view_of()) }
     env.step(.None)?
@@ -194,13 +242,17 @@ priv fn TestEnvironment.apply_command<R>(mut env: TestEnvironment<R>, cmd: [u8])
             let attrs = bytes_field(cmd, 2)?
             // Scheduled events put retry policy in field 12, commands in 11.
             let scheduled = proto.Writer.new()
-            for tag in [1u32, 2, 4, 5, 6, 7, 8, 9, 10, 11] {
+            for tag in [1u32, 2, 4, 5, 6, 7, 8, 9, 10, 11, 14] {
                 let field = bytes_field(attrs, tag)?
                 if !field.is_empty() { scheduled.message(if tag == 11 { 12 } else { proto.FieldNumber(tag) }, field) }
             }
             env.record(10, 15, scheduled.view_of())
             env.activities.push(TestActivity {
-                name: text_field(bytes_field(attrs, 2)?, 1)?, input: bytes_field(attrs, 6)?, scheduled: env.events.len()
+                info: ActivityInfo {
+                    id: text_field(attrs, 1)?, name: text_field(bytes_field(attrs, 2)?, 1)?
+                    workflow_id: text_field(bytes_field(env.events[0], 6)?, 28)?, attempt: 1, local: false
+                }
+                input: bytes_field(attrs, 6)?, scheduled: env.events.len(), ready_at: .Some(env.clock_ns)
             })
         }
         3 => {

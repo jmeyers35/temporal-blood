@@ -16,7 +16,8 @@ priv fn codec_child(message: str, tag: u32) -> str {
             2 => "failure.Failure"
             _ => ""
         }
-        "activity.CallbackInfo" => match tag { 2 => "callback.CallbackInfo", _ => "" }
+        "activity.CallbackInfo" |
+        "nexusoperation.CallbackInfo" => match tag { 2 => "callback.CallbackInfo", _ => "" }
         "callback.CallbackInfo" => match tag {
             1 => "common.Callback"
             6 => "failure.Failure"
@@ -116,6 +117,7 @@ priv fn codec_child(message: str, tag: u32) -> str {
             _ => ""
         }
         "history.ActivityTaskStartedEventAttributes" |
+        "nexus.NexusOperationExecutionCancellationInfo" |
         "workflow.NexusOperationCancellationInfo" |
         "RespondNexusTaskFailedRequest" => match tag { 5 => "failure.Failure", _ => "" }
         "history.ChildWorkflowExecutionStartedEventAttributes" => match tag { 5 => "common.Header", _ => "" }
@@ -220,6 +222,12 @@ priv fn codec_child(message: str, tag: u32) -> str {
         "schedule.ScheduleListEntry" => match tag { 2 => "common.Memo", _ => "" }
         "history.WorkflowPropertiesModifiedExternallyEventAttributes" => match tag { 5 => "common.Memo", _ => "" }
         "history.WorkflowTaskFailedEventAttributes" => match tag { 4 => "failure.Failure", _ => "" }
+        "nexus.NexusOperationExecutionInfo" => match tag {
+            16 => "failure.Failure"
+            19 => "nexus.NexusOperationExecutionCancellationInfo"
+            26 => "sdk.UserMetadata"
+            _ => ""
+        }
         "nexus.Request" => match tag { 3 => "nexus.StartOperationRequest", _ => "" }
         "nexus.Response" => match tag { 1 => "nexus.StartOperationResponse", _ => "" }
         "nexus.StartOperationRequest" => match tag { 5 => "common.Payload", _ => "" }
@@ -295,6 +303,13 @@ priv fn codec_child(message: str, tag: u32) -> str {
             6 => "activity.CallbackInfo"
             _ => ""
         }
+        "DescribeNexusOperationExecutionResponse" => match tag {
+            2 => "nexus.NexusOperationExecutionInfo"
+            3 | 4 => "common.Payload"
+            5 => "failure.Failure"
+            7 => "nexusoperation.CallbackInfo"
+            _ => ""
+        }
         "DescribeScheduleResponse" => match tag {
             1 => "schedule.Schedule"
             3 => "common.Memo"
@@ -331,6 +346,11 @@ priv fn codec_child(message: str, tag: u32) -> str {
         "PollActivityTaskQueueResponse" => match tag {
             7 => "common.Header"
             8 | 9 => "common.Payloads"
+            _ => ""
+        }
+        "PollNexusOperationExecutionResponse" => match tag {
+            4 => "common.Payload"
+            5 => "failure.Failure"
             _ => ""
         }
         "PollNexusTaskQueueResponse" => match tag { 2 => "nexus.Request", _ => "" }
@@ -400,6 +420,12 @@ priv fn codec_child(message: str, tag: u32) -> str {
             _ => ""
         }
         "StartActivityExecutionResponse" => match tag { 4 => "PollActivityTaskQueueResponse", _ => "" }
+        "StartNexusOperationExecutionRequest" => match tag {
+            11 => "common.Payload"
+            16 => "sdk.UserMetadata"
+            18 => "common.Callback"
+            _ => ""
+        }
         "StartWorkflowExecutionRequest" => match tag {
             5 | 19 => "common.Payloads"
             14 => "common.Memo"

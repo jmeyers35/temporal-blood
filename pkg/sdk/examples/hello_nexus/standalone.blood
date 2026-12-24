@@ -1,0 +1,77 @@
+namespace nexusdemo
+
+priv fn terminate(mut c: temporal.Client, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let options = temporal.StandaloneNexusOptions {
+        id: "$queue-stop", request_id: "$queue-stop", endpoint: queue.clone()
+        service: "Shop", operation: "Select", schedule_to_close_ms: 15_000
+    }
+    let handle = c.start_nexus_operation(options, "tea")?
+    c.terminate_nexus_operation(handle, "withdrawn", "terminate-$queue")?
+    let .Err(error) = c.nexus_operation_result<str>(handle)? else { fail grpc.Status.data_loss("missing termination") }
+    if !(error.kind is .Terminated) { fail grpc.Status.data_loss("wrong termination: ${error.message}") }
+}
+
+priv fn standalone(mut c: temporal.Client, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let options = temporal.StandaloneNexusOptions {
+        id: "$queue-select", request_id: "$queue-select", endpoint: queue.clone()
+        service: "Shop", operation: "Select", schedule_to_close_ms: 15_000
+    }
+    options.headers.insert("shop-zone", "north")
+    let handle = c.start_nexus_operation(options, "tea")?
+    let selection = c.poll_nexus_operation<str>(handle, .Started)?
+    if selection.operation_token.is_some() || !(selection.outcome is .Some(.Ok("tea in north"))) {
+        fail grpc.Status.data_loss("unexpected synchronous Nexus result")
+    }
+    let description = c.describe_nexus_operation(temporal.NexusOperationHandle { id: handle.id.clone() })?
+    let info = description.info
+    if info.handle.run_id != handle.run_id || info.operation != "Select" || !(info.status is .Completed) ||
+        temporal.decode_payload<str>(description.input)? != "tea" || temporal.decode_payload<str>(description.result)? != "tea in north" {
+        fail grpc.Status.data_loss("wrong Nexus execution")
+    }
+
+    options.id = "$queue-discount"
+    options.request_id = options.id.clone()
+    options.operation = "Discount"
+    let discount = c.start_nexus_operation(options, "tea")?
+    let .Err(error) = c.nexus_operation_result<str>(discount)? else { fail grpc.Status.internal("missing discount failure") }
+    if !(error.kind is .Failed) || error.message != "discount expired" || error.error_type != "BloodError" {
+        fail grpc.Status.data_loss("wrong Nexus failure: ${error.message} ${error.error_type}")
+    }
+
+    options.id = "$queue-hold"
+    options.request_id = options.id.clone()
+    options.operation = "Hold"
+    let hold = c.start_nexus_operation(options, "tea")?
+    let started = c.poll_nexus_operation<str>(hold, .Started)?
+    if started.operation_token.is_none() || started.outcome.is_some() {
+        fail grpc.Status.data_loss("expected async hold token")
+    }
+    options.id_conflict_policy = .UseExisting
+    options.request_id = "$queue-resume"
+    if c.start_nexus_operation(options, "coffee")?.run_id != hold.run_id {
+        fail grpc.Status.data_loss("operation conflict selected a different run")
+    }
+    c.cancel_nexus_operation(hold, "no stock", "cancel-$queue")?
+    let .Err(cancel) = c.nexus_operation_result<str>(hold)? else { fail grpc.Status.internal("missing cancellation") }
+    if !(cancel.kind is .Canceled) { fail grpc.Status.data_loss("wrong cancellation: ${cancel.message}") }
+
+    let query = "Endpoint='$queue'"
+    for _ in 0..50 {
+        if c.count_nexus_operations(query)?.count == 4 { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if c.count_nexus_operations(query)?.count != 4 { fail grpc.Status.data_loss("missing Nexus operations in count") }
+    let ids = Set.new<str>()
+    let token: Vec<u8> = []
+    for _ in 0..5 {
+        let page = c.list_nexus_operations(query, 2, token)?
+        for execution in page.executions { let _ = ids.insert(execution.handle.id.clone()) }
+        token = page.next_page_token
+        if token.is_empty() { break }
+    }
+    if !ids.contains(handle.id) || !ids.contains(discount.id) || !ids.contains(hold.id) || !ids.contains("$queue-stop") {
+        fail grpc.Status.data_loss("missing Nexus operations in listing")
+    }
+}

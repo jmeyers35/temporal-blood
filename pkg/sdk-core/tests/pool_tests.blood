@@ -22,6 +22,14 @@ test "worker rejects invalid dispatch and connection options before starting" {
         max_task_queue_activities_per_second: .Some(0.5)
     }
     w.validate()?
+    w.max_worker_activities_per_second = .Some(0.25)
+    w.validate()?
+    let invalid: Vec<f64> = [0.0, -1.0, std.f64.NAN]
+    for rate in invalid {
+        w.max_worker_activities_per_second = .Some(rate)
+        assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    }
+    w.max_worker_activities_per_second = .None
     w.max_task_queue_activities_per_second = .Some(0.0)
     assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
     w.max_task_queue_activities_per_second = .None
@@ -58,4 +66,52 @@ test "shutdown before run is idempotent and performs no polls" {
     assert events.try_recv() is .Ok(.Started)
     assert events.try_recv() is .Ok(.Stopped)
     assert events.try_recv() is .Err(.Empty)
+}
+
+test "one eager reservation per task leaves the second slot for another workflow" {
+    let pool = new_eager_pool(2, 1)
+    defer { close_eager_pool(move pool) }
+    pool.slots.with { mut slots =>
+        slots[0] = .Available
+        slots[1] = .Available
+    }
+    let task = schedule(0, "Run", "orders", payloads(1i32), ActivityOptions { start_to_close_seconds: 10 })?
+    let first = Vec.new<u64>()
+    let second = Vec.new<u64>()
+    let skip = Set.new<str>()
+    assert request_eager(task, "elsewhere", skip, pool, mut first, 0)?.is_none()
+    let .Some(sent) = request_eager(task, "orders", skip, pool, mut first, 0)? else { assert false; return }
+    assert number_field(bytes_field(sent, 2)?, 12)? == 1
+    assert request_eager(task, "orders", skip, pool, mut first, 0)?.is_none()
+    assert request_eager(task, "orders", skip, pool, mut second, 0)?.is_some()
+    let extra = Vec.new<u64>()
+    assert request_eager(task, "orders", skip, pool, mut extra, 0)?.is_none()
+    release_eager(pool, first, [])
+    release_eager(pool, second, [task.clone()])
+    assert take_eager(pool, 0, { _ => () }).is_none()
+    assert take_eager(pool, 1, { _ => () }) == .Some(task)
+}
+
+test "eager dispatch and polls share a worker grant and only refund the current reservation" {
+    let pool = new_eager_pool(1, 1, .Some(2.0))
+    defer { close_eager_pool(move pool) }
+    let task = schedule(0, "Run", "orders", payloads(1i32), ActivityOptions { start_to_close_seconds: 10 })?
+    let reserved = Vec.new<u64>()
+    let skip = Set.new<str>()
+    assert request_eager(task, "orders", skip, pool, mut reserved, 0)?.is_none()
+    assert try_activity_grant(pool, 0).is_some()
+    pool.slots.with { mut slots => slots[0] = .Available }
+    assert request_eager(task, "orders", skip, pool, mut reserved, 499_999_999)?.is_none()
+    assert request_eager(task, "orders", skip, pool, mut reserved, 500_000_000)?.is_some()
+    assert try_activity_grant(pool, 510_000_000).is_none()
+    release_eager(pool, reserved, [])
+    assert take_eager(pool, 0, { _ => () }).is_none()
+    reserved.clear()
+    pool.slots.with { mut slots => slots[0] = .Available }
+    assert request_eager(task, "orders", skip, pool, mut reserved, 510_000_000)?.is_some()
+    assert try_activity_grant(pool, 1_010_000_000).is_some()
+    release_eager(pool, reserved, [])
+    assert take_eager(pool, 0, { _ => () }).is_none()
+    assert try_activity_grant(pool, 1_020_000_000).is_none()
+    assert try_activity_grant(pool, 1_510_000_000).is_some()
 }

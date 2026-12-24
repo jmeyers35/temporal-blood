@@ -1,0 +1,61 @@
+namespace temporal
+
+@derive(Copy)
+priv struct EchoCalls {}
+
+priv fn echo_inputs(wf: Workflow) -> str fails { WorkflowError } {
+    let text = wf.argument<str>()?
+    for message in wf.inbox { text = "$text/${message.argument<str>()?}" }
+    text
+}
+
+impl Registry for EchoCalls {
+    fn snapshot(_r: EchoCalls, wf: Workflow) -> Option<WorkflowSnapshot> {
+        let text: Option<str> = try echo_inputs(wf)
+        WorkflowSnapshot.new(text?, wf.inbox.len())
+    }
+
+    fn execute(_r: EchoCalls, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+        ctx.wait_until(ctx.history().inbox.len() == 2)?
+        output(echo_inputs(ctx.history())?)?
+    }
+
+    fn dispatch(_r: EchoCalls, wf: Workflow, m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+        Answer.json("${echo_inputs(wf)?}/${m.argument<str>()?}")
+    }
+}
+
+priv struct AppendLetter { letter: str }
+
+impl WorkflowInterceptor for AppendLetter {
+    fn inbound(i: AppendLetter, _wf: str, call: WorkflowCall, mut args: Arguments) fails { WorkflowError } {
+        if call is .Update(name) && name == "deny" { fail WorkflowError.application("denied") }
+        let text = args.get<str>(0) ?? ""
+        args = Arguments.new()
+        args.push("$text${i.letter}")
+    }
+}
+
+test "interceptors project the same inputs on query, update, replay and sticky snapshots" {
+    let worker = register(EchoCalls {}).intercept(AppendLetter { letter: "a" }).intercept(AppendLetter { letter: "b" })
+    let env = test_workflow(worker.registry.clone(), "EchoCalls", "start")?
+    env.signal("send", "signal")?
+    let args = Arguments.new()
+    args.push("query")
+    let query: str = env.query("read", args)?
+    assert query == "startab/signalab/queryab"
+    let rejected: Option<str> = try env.update("deny", "bad")
+    assert rejected.is_none()
+    let wf = offline_workflow(env.events)?
+    let .Some(saved) = WorkflowHandler.snapshot(worker, wf) else { assert false; return }
+    assert saved.data == std.json.encode("startab/signalab")
+    assert wf.input<str>()? == "start" && wf.inbox[0].input<str>()? == "signal"
+    let projected = registry_inputs(worker.registry, wf)?
+    assert projected.signal<str>("send")? == "signalab"
+    let second: Option<str> = try projected.signal<str>("send")
+    assert second.is_none()
+    let accepted: str = env.update("write", "update")?
+    let result: str = env.result()?
+    assert accepted == "startab/signalab/updateab" && result == accepted
+    worker.replay(env.events)?
+}

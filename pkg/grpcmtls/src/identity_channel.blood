@@ -1,0 +1,61 @@
+namespace grpcmtls
+
+/// grpc.Channel always advertises gzip. Use the same HTTP/2 socket directly
+/// when callers opt out, so the request and reply share one compression policy.
+pub struct IdentityChannel {
+    priv socket: http.H2Socket
+    priv scheme: str
+    priv authority: str
+    priv timeout: u64
+}
+
+priv fn fetch_status(err: http.FetchError) -> grpc.Status {
+    match err {
+        .Timeout => grpc.Status.deadline_exceeded("deadline exceeded")
+        .Cancelled => grpc.Status.cancelled("cancelled")
+        _ => {
+            let text = ""
+            err.show(mut text)
+            grpc.Status.unavailable(text)
+        }
+    }
+}
+
+pub fn IdentityChannel.open(url: http.Url, policy: http.H2Policy, roots: tls.TrustStore, connect_ms: u64, timeout: u64)
+    -> IdentityChannel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), connect_ms)
+    let socket = http.H2Socket.connect(url, policy, roots, http.H2Config { max_body: 4_194_309 }, deadline) catch {
+        err => fail fetch_status(err)
+    }
+    let scheme = if url.scheme is .Https { "https" } else { "http" }
+    let authority = url.host.clone()
+    if url.port != http.default_port(url.scheme) { authority.push(":${url.port}") }
+    IdentityChannel { socket, scheme, authority, timeout }
+}
+
+pub fn IdentityChannel.close(move ch: IdentityChannel) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    ch.socket.close()
+}
+
+pub fn IdentityChannel.unary(mut ch: IdentityChannel, path: str, payload: [u8], move options: grpc.CallOptions)
+    -> grpc.UnaryReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let rpc = prepare_unary(path, ch.scheme, ch.authority, payload, move options, ch.timeout)?
+    let id = ch.socket.request(move rpc.message) catch { err => fail grpc.Status.h2_reset(err.code.to_u32()) }
+    errdefer { ch.socket.cancel(id) }
+    loop {
+        let event = try {
+            ch.socket.next(rpc.deadline)?
+        } catch {
+            http.H2Error { code, .. } => fail grpc.Status.h2_reset(code.to_u32())
+            err => fail fetch_status(err)
+        }
+        match event {
+            .None => fail grpc.Status.unavailable("connection closed")
+            .Some(.Message { stream, message }) if stream == id => return decode_reply(message, rpc.compression)?
+            .Some(.Reset { stream, code }) if stream == id => fail grpc.Status.h2_reset(code)
+            .Some(.GoAway { last, code }) if last < id || code != 0 => fail grpc.Status.unavailable("server closed HTTP/2")
+            _ => {}
+        }
+    }
+}

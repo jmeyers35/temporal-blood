@@ -57,17 +57,14 @@ priv struct Record {
     timer_ordinal: u64 = 0
 }
 
-priv struct Signal {
-    name: str
-    input: Vec<u8>
-    event_id: u64
-    consumed: bool = false
-}
-
 pub struct Workflow {
     pub info: WorkflowInfo = WorkflowInfo {}
     priv rng: std.rand.Rng = std.rand.seeded(0)
+    priv streams: Map<str, NamedStream> = Map.new()
+    priv stream_positions: Map<str, u64> = Map.new()
+    priv random_resets: Vec<RandomReset> = []
     priv task_timeout: ReplayTimeout = ReplayTimeout {}
+    priv execution_timeout: ReplayTimeout = ReplayTimeout {}
     priv run_timeout: ReplayTimeout = ReplayTimeout {}
     priv tasks: Vec<Activation> = []
     priv snapshots: Vec<WorkflowSnapshot> = []
@@ -75,6 +72,7 @@ pub struct Workflow {
     priv main_state: Option<WorkflowSnapshot> = .None
     priv committed_state: Option<WorkflowSnapshot> = .None
     priv evaluated: bool = false
+    priv current_details: str = ""
     priv epoch: u64 = 0
     priv patches: Map<str, bool> = Map.new()
     priv used: Map<str, bool> = Map.new()
@@ -99,10 +97,11 @@ pub struct Workflow {
     priv timer_sequence: u64 = 0
     priv activity_sequence: u64 = 0
     priv locals: Vec<PendingLocal> = []
-    priv signals: Vec<Signal> = []
     priv canceled: bool = false
     priv canceled_at: u64 = 0
     priv commands: Vec<Vec<u8>> = []
+    priv command_groups: Map<u64, Vec<u8>> = Map.new()
+    priv skip_eager: Set<str> = Set.new()
 }
 
 pub fn Workflow.input<T: std.Json>(wf: Workflow) -> T fails { grpc.Status } {
@@ -147,6 +146,9 @@ pub fn Workflow.start_activity<I: std.Json, O: std.Json>(mut wf: Workflow, name:
         configured.activity_id = "${wf.activity_sequence + 1}"
     }
     let data = schedule(wf.cursor, name, wf.queue, payloads(input), configured)?
+    if options.do_not_eagerly_execute && wf.cursor == wf.records.len() {
+        let _ = wf.skip_eager.insert(text_field(bytes_field(data, 2)?, 1)?)
+    }
     start_operation<O>(mut wf, .Activity, data)?
 }
 
@@ -297,12 +299,12 @@ pub fn Workflow.activity<I: std.Json, O: std.Json>(mut wf: Workflow, name: str, 
 }
 
 pub fn Workflow.signal<T: std.Json>(mut wf: Workflow, name: str) -> T fails { grpc.Status, Suspended } {
-    for i in 0..wf.signals.len() {
-        if !wf.signals[i].consumed && wf.signals[i].name == name {
-            wf.signals[i].consumed = true
-            let id = wf.signals[i].event_id
+    for i in 0..wf.inbox.len() {
+        if wf.inbox[i].kind == .Signal && !wf.inbox[i].consumed && wf.inbox[i].name == name {
+            wf.inbox[i].consumed = true
+            let id = wf.inbox[i].visible_at
             advance(mut wf, id)
-            return decode_payloads<T>(wf.signals[i].input)?
+            return wf.inbox[i].input<T>()?
         }
     }
     fail Suspended { pending: [] }
@@ -331,7 +333,9 @@ priv fn replay_state(move name: str, queue: str, events: Vec<Vec<u8>>) -> Execut
     let input = bytes_field(start, 6)?
     let wf = Workflow { name, queue: queue.clone(), input }
     wf.info = info_from_start(start, queue)?
-    wf.run_timeout = cap_timeout(replay_timeout(start, 8)?, replay_timeout(start, 7)?)
+    wf.info.start_time = workflow_time(events[0])?
+    wf.execution_timeout = replay_timeout(start, 7)?
+    wf.run_timeout = cap_timeout(replay_timeout(start, 8)?, wf.execution_timeout)
     wf.task_timeout = replay_timeout(start, 9)?
     wf.rng = std.rand.seeded(std.hash.fnv1a(wf.info.original_run_id))
     let state = ExecutionState { wf }
@@ -373,7 +377,14 @@ priv fn apply_history(mut wf: Workflow, mut ids: Map<u64, u64>, mut local: Local
                 wf.tasks.push(task)
                 task = Activation {}
             }
-            8 | 9 => task = Activation {}
+            8 => task = Activation {}
+            9 => {
+                task = Activation {}
+                let failure = bytes_field(event, 14)?
+                if number_field(failure, 3)? == 20 {
+                    wf.random_resets.push(RandomReset { event_id, run_id: text_field(failure, 7)? })
+                }
+            }
             25 => {
                 let attrs = bytes_field(event, 25)?
                 let marker = text_field(attrs, 1)?
@@ -402,8 +413,10 @@ priv fn apply_history(mut wf: Workflow, mut ids: Map<u64, u64>, mut local: Local
             20 => { wf.canceled = true; wf.canceled_at = event_id }
             26 => {
                 let a = bytes_field(event, 26)?
-                wf.inbox.push(WorkflowMessage { kind: .Signal, visible_at: event_id, name: text_field(a, 1)?, args: bytes_field(a, 2)? })
-                wf.signals.push(Signal { event_id, name: text_field(a, 1)?, input: bytes_field(a, 2)? })
+                wf.inbox.push(WorkflowMessage {
+                    kind: .Signal, visible_at: event_id, name: text_field(a, 1)?, args: bytes_field(a, 2)?
+                    identity: text_field(a, 3)?, header: PayloadFields.decode(bytes_field(a, 4)?)?
+                })
             }
             41 => {
                 let attrs = bytes_field(event, 46)?
@@ -445,7 +458,7 @@ pub trait WorkflowHandler<T> {
     fn run(h: Self, mut wf: Workflow) -> T from {} fails { grpc.Status, Suspended, Failure }
 }
 
-priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<Vec<u8>>
+priv fn decide<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<Vec<u8>>
     fails { grpc.Status } {
     if !wf.legacy_handlers && !wf.tasks.is_empty() && WorkflowHandler.concurrent(handler, wf.name) {
         // Most runs of a workflow type may never receive a suspending
@@ -458,7 +471,7 @@ priv fn decide<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H)
     decide_task<T, H>(mut wf, handler)?
 }
 
-priv fn decide_task<T: std.Json, H: WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<Vec<u8>>
+priv fn decide_task<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<Vec<u8>>
     fails { grpc.Status } {
     wf.evaluated = true
     if wf.canceled {

@@ -1,0 +1,9 @@
+namespace wasmtime
+
+pub shareable extern service Native {
+    fn seed(run: [u8]) -> u64 = "tb_seed"
+    fn compile(bytes: [u8]) -> u64 = "tb_component"
+    fn start(id: u64, name: [u8], ns: [u8], queue: [u8], run: [u8], init: [u8]) -> bool = "tb_start"
+    fn activate(id: u64, activation: [u8], mut output: [u8], mut written: u64) -> i32 = "tb_activate"
+    fn release(id: u64) = "tb_drop"
+}

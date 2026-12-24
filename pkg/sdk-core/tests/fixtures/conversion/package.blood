@@ -1,0 +1,10 @@
+Package {
+    name: "conversion"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    entry: "conversion.main"
+    deps: [
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "temporal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

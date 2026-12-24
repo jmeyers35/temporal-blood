@@ -3,8 +3,8 @@ namespace mtls
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
         let args = std.os.args()
-        if args.len() != 6 {
-            std.sys.Stdio.eprintln("expected HOST PORT DOMAIN CA.pem CERT.pem KEY.pem")
+        if args.len() != 6 && args.len() != 8 {
+            std.sys.Stdio.eprintln("expected HOST PORT DOMAIN CA.pem|- CERT.pem KEY.pem [PROXY_HOST PROXY_PORT]")
             return 2
         }
         let port = std.num.parse_u64(args[1]) ?? return 2
@@ -13,11 +13,18 @@ pub fn main() -> u8 {
             host: args[0].clone()
             port: port.to_u16()
             allow_private_ips: true
-            security: .Pem(std.sys.Fs.read(args[3]) ?? return 2)
             api_key: std.sys.Env.var("TEMPORAL_API_KEY")
             connect_timeout_ms: 3000
             rpc_timeout_ms: 5000
         }
+        if args.len() == 8 {
+            let proxy = std.num.parse_u64(args[7]) ?? return 2
+            if proxy == 0 || proxy > 65535 { return 2 }
+            config.http_connect_proxy = .Some(temporal.HttpConnectProxyOptions {
+                host: args[6].clone(), port: proxy.to_u16()
+            })
+        }
+        if args[3] != "-" { config.security = .Pem(std.sys.Fs.read(args[3]) ?? return 2) }
         config.headers.append("x-blood-client", "example") catch {
             grpc.Status { .. } => return 2
         }

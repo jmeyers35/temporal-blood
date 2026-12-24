@@ -1,0 +1,166 @@
+namespace conversion
+
+priv fn inventory_failure() -> temporal.FailureDetail {
+    let error = temporal.FailureDetail.new("declined", .Application(temporal.ApplicationFailureInfo {
+        error_type: "Inventory", non_retryable: true, details: temporal.payloads("empty")
+        next_retry_delay: .Some(temporal.RetryDelay { seconds: 1, nanos: 250_000_000 })
+        category: .Benign
+    }))
+    let child = temporal.FailureDetail.new("child", .ChildWorkflow(temporal.ChildWorkflowExecutionFailureInfo {
+        namespace_name: "warehouse", workflow_id: "check", run_id: "run", workflow_type: "Stock"
+        initiated_event_id: 17, started_event_id: 19, retry_state: .MaximumAttemptsReached
+    }))
+    let activity = temporal.FailureDetail.new("activity", .Activity(temporal.ActivityFailureInfo {
+        scheduled_event_id: 7, started_event_id: 9, identity: "picker"
+        activity_type: "Pick", activity_id: "pick-1", retry_state: .Timeout
+    }))
+    let operation = temporal.FailureDetail.new("operation", .NexusOperation(temporal.NexusOperationFailureInfo {
+        scheduled_event_id: 4, endpoint: "east", service: "Shop", operation: "Reserve", operation_token: "token"
+    }))
+    let handler = temporal.FailureDetail.new("handler", .NexusHandler(temporal.NexusHandlerFailureInfo {
+        error_type: "UNAVAILABLE", retry_behavior: .Retryable
+    }))
+    let timeout = temporal.FailureDetail.new("timeout", .Timeout(temporal.TimeoutFailureInfo {
+        timeout_type: .Heartbeat, last_heartbeat_details: temporal.payloads("page")
+    }))
+    timeout.set_cause(temporal.FailureDetail.new("canceled", .Canceled(temporal.CanceledFailureInfo {
+        identity: "buyer", details: temporal.payloads("stop")
+    })))
+    handler.set_cause(timeout)
+    operation.set_cause(handler)
+    activity.set_cause(operation)
+    child.set_cause(activity)
+    error.set_cause(child)
+    error
+}
+
+priv fn next_cause(error: temporal.FailureDetail) -> temporal.FailureDetail fails { grpc.Status } {
+    error.cause()? ?? fail grpc.Status.data_loss("missing cause for ${error.message}")
+}
+
+priv fn check_inventory(error: temporal.FailureDetail) fails { grpc.Status } {
+    if !(error.info is .Application(app) && app.category == .Benign && app.non_retryable &&
+        app.error_type == "Inventory" && app.next_retry_delay is .Some(delay) &&
+        delay.seconds == 1 && delay.nanos == 250_000_000 && temporal.Arguments.decode(app.details)?.get<str>(0)? == "empty") {
+        fail grpc.Status.data_loss("invalid application metadata")
+    }
+    let child = next_cause(error)?
+    if !(child.info is .ChildWorkflow(c) && c.namespace_name == "warehouse" && c.workflow_id == "check" &&
+        c.run_id == "run" && c.workflow_type == "Stock" && c.initiated_event_id == 17 && c.started_event_id == 19 &&
+        c.retry_state == .MaximumAttemptsReached) { fail grpc.Status.data_loss("invalid child failure") }
+    let activity = next_cause(child)?
+    if !(activity.info is .Activity(a) && a.activity_type == "Pick" && a.activity_id == "pick-1" &&
+        a.identity == "picker" && a.scheduled_event_id == 7 && a.started_event_id == 9 && a.retry_state == .Timeout) {
+        fail grpc.Status.data_loss("invalid activity failure")
+    }
+    let operation = next_cause(activity)?
+    if !(operation.info is .NexusOperation(o) && o.scheduled_event_id == 4 && o.endpoint == "east" &&
+        o.service == "Shop" && o.operation == "Reserve" && o.operation_token == "token") {
+        fail grpc.Status.data_loss("invalid operation failure")
+    }
+    let handler = next_cause(operation)?
+    if !(handler.info is .NexusHandler(h) && h.error_type == "UNAVAILABLE" && h.retry_behavior == .Retryable) {
+        fail grpc.Status.data_loss("invalid handler failure")
+    }
+    let timeout = next_cause(handler)?
+    if !(timeout.info is .Timeout(t) && t.timeout_type == .Heartbeat &&
+        temporal.Arguments.decode(t.last_heartbeat_details)?.get<str>(0)? == "page") {
+        fail grpc.Status.data_loss("invalid heartbeat")
+    }
+    let canceled = next_cause(timeout)?
+    if !(canceled.info is .Canceled(x) && x.identity == "buyer" &&
+        temporal.Arguments.decode(x.details)?.get<str>(0)? == "stop" && canceled.cause()?.is_none()) {
+        fail grpc.Status.data_loss("invalid cancellation")
+    }
+}
+
+priv fn typed(op: temporal.FailureConversion, error: temporal.FailureDetail) -> temporal.FailureDetail fails { grpc.Status } {
+    if op == .Encode {
+        if !(error.info is .Application(a) && a.error_type == "Inventory") {
+            fail grpc.Status.data_loss("expected inventory failure")
+        }
+        return inventory_failure()
+    }
+    check_inventory(error)?
+    error.clone()
+}
+
+priv fn check_service_failures() fails { grpc.Status } {
+    let terminated = temporal.FailureDetail.decode(b"\x42\x03\x0a\x01x")?
+    let server = temporal.FailureDetail.decode(b"\x4a\x02\x08\x01")?
+    let heartbeat = temporal.payloads("last")
+    let reset = proto.Writer.new()
+    let metadata = proto.Writer.new()
+    metadata.message(1, heartbeat)
+    reset.message(10, metadata.view_of())
+    let failure = temporal.FailureDetail.decode(reset.view_of())?
+    if !(terminated.info is .Terminated(t) && t.identity == "x" &&
+        server.info is .Server(s) && s.non_retryable &&
+        failure.info is .ResetWorkflow(r) && std.bytes.eq(r.last_heartbeat_details, heartbeat)) {
+        fail grpc.Status.data_loss("invalid service failure")
+    }
+    if !std.bytes.eq(terminated.encode(), b"\x42\x03\x0a\x01x") ||
+        !std.bytes.eq(server.encode(), b"\x4a\x02\x08\x01") ||
+        !std.bytes.eq(failure.encode(), reset.view_of()) { fail grpc.Status.data_loss("lost service failure") }
+}
+
+priv fn check_extensions() fails { grpc.Status } {
+    let details = proto.Writer.new()
+    details.string(99, "future")
+    details.uint64(1, 123)
+    let original = proto.Writer.new()
+    original.string(1, "before")
+    original.string(2, "foreign SDK")
+    original.string(3, "trace")
+    original.message(4, b"\xfa\x01\x00")
+    original.string(100, "extension")
+    original.message(6, details.view_of())
+    let decoded = temporal.FailureDetail.decode(original.view_of())?
+    if !(decoded.info is .Timeout(t) && t.timeout_type == .Unknown(123) && next_cause(decoded)?.info is .Unknown) {
+        fail grpc.Status.data_loss("unknown type lost")
+    }
+    decoded.message = "after"
+    let expected = proto.Writer.new()
+    expected.string(1, "after")
+    expected.string(2, "foreign SDK")
+    expected.string(3, "trace")
+    expected.message(4, b"\xfa\x01\x00")
+    expected.string(100, "extension")
+    expected.message(6, details.view_of())
+    if !std.bytes.eq(decoded.encode(), expected.view_of()) { fail grpc.Status.data_loss("extension lost") }
+    let malformed = try temporal.FailureDetail.decode(b"\x32\x01\x08")
+    if !(malformed is .Err(e) && e.code is .DataLoss) { fail grpc.Status.internal("accepted a truncated timeout") }
+}
+
+priv fn verify_typed(port: u16, queue: str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    check_service_failures()?
+    check_extensions()?
+    let client = temporal.Client.connect_local(port, "default", "typed")?
+    defer { client.close() }
+    let rust = temporal.Run.current("$queue-rust")
+    let _ = client.with_conversion<bool>({ op, data =>
+        try op.convert_failure(data, { direction, error => try typed(direction, error) })
+    }) { mut c =>
+        try {
+            drive(mut c, "$queue-blood", true)?
+            temporal.replay_history<str, Echo>(c.history(rust)?, Echo {})?
+            true
+        }
+    }?
+    let rejected = try client.with_conversion<bool>({ op, data =>
+        try op.convert_failure(data, { _direction, error =>
+            try {
+                let broken = error.clone()
+                broken.clear_cause()
+                check_inventory(broken)?
+                broken
+            }
+        })
+    }) { mut c =>
+        try { temporal.replay_history<str, Echo>(c.history(rust)?, Echo {})?; true }
+    }
+    if !(rejected is .Err(e) && e.code is .DataLoss && e.message == "missing cause for declined") {
+        fail grpc.Status.internal("accepted broken cause chain")
+    }
+}

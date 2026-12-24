@@ -38,7 +38,7 @@ priv fn trim_pending_input(mut wf: Workflow) fails { grpc.Status } {
     if count != events.len() { wf = offline_workflow(events.slice(0, count))? }
 }
 
-priv fn replay_committed<T: std.Json, H: WorkflowHandler<T>>(events: Vec<Vec<u8>>, end: u64, handler: H)
+priv fn replay_committed<T: std.Json, H: ?Discard + WorkflowHandler<T>>(events: Vec<Vec<u8>>, end: u64, handler: H)
     fails { grpc.Status } {
     let count = committed_prefix(events, end)?
     if count == 0 { return }
@@ -79,7 +79,7 @@ priv fn offline_workflow(events: Vec<Vec<u8>>) -> Workflow fails { grpc.Status }
 }
 
 /// Check an execution's recorded commands and terminal decision without opening a connection.
-pub fn replay_history<T: std.Json, H: WorkflowHandler<T>>(events: Vec<Vec<u8>>, handler: H)
+pub fn replay_history<T: std.Json, H: ?Discard + WorkflowHandler<T>>(events: Vec<Vec<u8>>, handler: H)
     fails { grpc.Status } {
     if events.is_empty() { fail grpc.Status.invalid_argument("missing workflow history") }
     let wf = offline_workflow(events)?

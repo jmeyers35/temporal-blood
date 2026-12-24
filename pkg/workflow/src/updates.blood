@@ -20,11 +20,24 @@ priv struct Completion {
     visible_at: u64
     value: Result<Vec<u8>, str>
     send: bool = false
+    wrap_application_error: bool = false
 }
 
 pub fn Answer.deferred() -> Answer { Answer { data: [], deferred: true } }
 
-priv fn complete_update(mut reply: proto.Writer, m: WorkflowMessage, value: Result<Vec<u8>, str>) {
+priv fn boxed_update_failure(message: str) -> Vec<u8> {
+    let cause = proto.Writer.new()
+    cause.string(1, message)
+    cause.message(5, b"")
+    let failure = proto.Writer.new()
+    failure.string(1, message)
+    failure.message(4, cause.view_of())
+    failure.message(5, b"")
+    failure.finish()
+}
+
+priv fn complete_update(mut reply: proto.Writer, m: WorkflowMessage, value: Result<Vec<u8>, str>,
+    wrap_application_error: bool = false) {
     if m.kind is .Signal {
         let marker = proto.Writer.new()
         marker.string(1, "blood-signal")
@@ -38,7 +51,11 @@ priv fn complete_update(mut reply: proto.Writer, m: WorkflowMessage, value: Resu
     let outcome = response.begin_message(2)
     match value {
         .Ok(data) => response.message(1, data)
-        .Err(message) => response.message(2, application_failure(message))
+        .Err(message) => response.message(2, if wrap_application_error {
+            boxed_update_failure(message)
+        } else {
+            application_failure(message)
+        })
     }
     response.end_message(2, outcome)
     send_update(mut reply, m.instance, "${m.instance}/complete", "Response", move response)
@@ -106,6 +123,7 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
     let m = ctx.workflow.inbox[index].clone()
     let epoch = ctx.workflow.epoch
     let rng = ctx.workflow.rng.clone()
+    let positions = std.mem.replace(mut ctx.workflow.stream_positions, Map.new())
     let sequence = ctx.workflow.activity_sequence
     ctx.workflow.owner = owner_key(m)
     ctx.workflow.turn = index + 1
@@ -131,6 +149,7 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
     ctx.workflow.epoch = epoch
     ctx.workflow.activity_sequence = sequence
     ctx.workflow.rng = rng
+    ctx.workflow.stream_positions = move positions
     seek_operation(mut ctx.workflow)
     if leftover { fail block(mut ctx, .Status(mismatch(cursor))) }
     let blocked = std.mem.take(mut ctx.blocked)
@@ -138,6 +157,7 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
         .None => result
         .Some(reason) => .Err(reason)
     }
+    let wrap_application_error = checked is .Err(.Application(_))
     let value: Result<Vec<u8>, str> = match checked {
         .Ok(answer) => .Ok(answer.data)
         .Err(.Status(error)) => fail block(mut ctx, .Status(error))
@@ -184,7 +204,7 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
         fail block(mut ctx, .Status(grpc.Status.failed_precondition("missing recorded handler completion")))
     }
     let result = Completion {
-        index, after: ctx.workflow.inbox.len(), visible_at: task.id, value, send
+        index, after: ctx.workflow.inbox.len(), visible_at: task.id, value, send, wrap_application_error
     }
     record_settlement(mut ctx.workflow, move result)
 }

@@ -19,6 +19,7 @@ workflow show | jq -e --arg id "$id" '
     [.events[].timerStartedEventAttributes?.startToFireTimeout // empty] == ["0.075s"] and
     [.events[].startChildWorkflowExecutionInitiatedEventAttributes?.workflowId // empty] == [$id] and
     any(.events[].activityTaskScheduledEventAttributes;
+        .priority == {priorityKey: 2, fairnessKey: "orders", fairnessWeight: 1.5} and
         .startToCloseTimeout == "1.750s" and .scheduleToCloseTimeout == "5.500s" and
         .scheduleToStartTimeout == "2.250s" and .heartbeatTimeout == "0.900s" and
         .retryPolicy.initialInterval == "0.125s" and .retryPolicy.maximumInterval == "0.375s") and

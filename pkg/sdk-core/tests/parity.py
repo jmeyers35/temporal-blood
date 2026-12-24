@@ -55,6 +55,8 @@ CASES = {
     "heartbeat": ("Lifecycle", "heartbeat", "resumed page-7"),
     "activity-cancel": ("Lifecycle", "activity-cancel", "stopped"),
     "timeout": ("Checkout", "manual", "expired"),
+    "groups": ("Lifecycle", "groups", "tea"),
+    "intercept": ("Lifecycle", "intercept", "order:AB"),
 }
 
 
@@ -93,7 +95,7 @@ def nexus_endpoint(port, endpoint, out):
         operator("delete")
 
 
-def drive(port, queue, case, target, restart):
+def drive(port, queue, case, target, restart, *, rust=None):
     name, value, expected = CASES[case]
     if case == "nexus":
         value = f"nexus-{target.parent.name}"
@@ -173,6 +175,9 @@ def drive(port, queue, case, target, restart):
         start = workflow("start", "--type", name, "--task-queue", queue, "--input", json.dumps(value),
                          *(["--task-timeout", "1s"] if case == "parallel" else []),
                          "--execution-timeout", "3s" if case == "run-timeout" else "60s")
+    if case == "intercept":
+        recorded("WORKFLOW_TASK_COMPLETED")
+        workflow("signal", "--name", "stamp", "--input", '"order:"')
     if case == "terminate":
         recorded("TIMER_STARTED")
         workflow("terminate", "--reason", "inventory unavailable")
@@ -281,8 +286,20 @@ def drive(port, queue, case, target, restart):
     else:
         result = workflow("result")
     history = workflow("show")
+    if case == "groups":
+        check_groups(history, rust, port, workflow_id, expect)
     target.write_text(render(history))
     types = [e["eventType"].removeprefix("EVENT_TYPE_") for e in history["events"]]
+    if case == "intercept":
+        expect("signal count", types.count("WORKFLOW_EXECUTION_SIGNALED"), 1)
+        signal = history["events"][types.index("WORKFLOW_EXECUTION_SIGNALED")]
+        original = signal["workflowExecutionSignaledEventAttributes"]["input"]["payloads"][0]
+        expect("recorded signal", json.loads(base64.b64decode(original["data"])), "order:")
+        expect("timer count", types.count("TIMER_STARTED"), 1)
+        expect("timer fired", types.count("TIMER_FIRED"), 1)
+        timer = history["events"][types.index("TIMER_STARTED")]
+        summary = timer["userMetadata"]["summary"]["data"]
+        expect("outbound timer", json.loads(base64.b64decode(summary)), "BA")
     if name == "Approval":
         check_approval(case, types, history, expect)
         # The trace comparator aliases IDs and skips workflow tasks. Check the
@@ -301,7 +318,7 @@ def drive(port, queue, case, target, restart):
             sim = sp.run([APPROVAL, "simulate", value], capture_output=True, text=True, timeout=10)
             if sim.returncode:
                 raise ValueError(f"virtual approval: {sim.stderr}")
-            expect("virtual result", json.loads(sim.stdout), result["result"])
+            check_virtual(json.loads(sim.stdout), history, result, expect)
     if case in HANDLERS:
         expect("markers", types.count("MARKER_RECORDED"), 0)
         timers = [e["timerStartedEventAttributes"] for e in history["events"] if "timerStartedEventAttributes" in e]
@@ -454,24 +471,17 @@ def replay_blood(blood, saved, mode="replay"):
 def check(paths, strict, restart=False, decline=False):
     traces = []
     for path in paths:
-        trace = normalize(json.loads(path.read_text()), strict, restart=restart)
-        traces.append(trace)
-    if decline:
-        # Preserve both exact exceptions. Rust wraps boxed handler errors, even
-        # ApplicationFailure. Validate each wire tree and compare every other field.
-        message = "reservation declined"
-        cause = {"message": message, "applicationFailureInfo": {}}
-        expected = [{"message": message, "applicationFailureInfo": {"type": "BloodError", "nonRetryable": True}},
-                    dict(cause, cause=cause)]
-        for trace, failure in zip(traces, expected):
-            row, = [r for r in trace if r["event"] == "WORKFLOW_EXECUTION_UPDATE_COMPLETED"]
-            compare([row["attributes"]["outcome"]], [{"failure": failure}])
-        wanted = json.loads(render(traces[0]))
-        row, = [r for r in wanted if r["event"] == "WORKFLOW_EXECUTION_UPDATE_COMPLETED"]
-        row["attributes"]["outcome"] = {"failure": expected[1]}
-        compare(wanted, traces[1])
-    else:
-        compare(*traces)
+        history = json.loads(path.read_text())
+        if decline:
+            accepted, = [e["eventId"] for e in history["events"] if "workflowExecutionUpdateAcceptedEventAttributes" in e]
+            completed, = [e["workflowExecutionUpdateCompletedEventAttributes"] for e in history["events"]
+                          if "workflowExecutionUpdateCompletedEventAttributes" in e]
+            if completed["acceptedEventId"] != accepted:
+                raise ValueError("decline completed a different update")
+            cause = {"message": "reservation declined", "applicationFailureInfo": {}}
+            compare([completed["outcome"]], [{"failure": dict(cause, cause=cause)}])
+        traces.append(normalize(history, strict, restart=restart))
+    compare(*traces)
     return len(traces[0])
 
 
@@ -595,8 +605,8 @@ def main():
                 blood = blood_binary(case, binaries, lifecycle)
                 for sdk, binary in (("blood", blood), ("rust", binaries["rust"])):
                     queue = f"parity-{sdk}-{binary.name}-{tag}"
-                    if case == "codec":
-                        queue = f"parity-codec-{sdk}-{tag}"
+                    if case in ("codec", "intercept"):
+                        queue = f"parity-{case}-{sdk}-{tag}"
                     if case in ("reserve", "decline"):
                         queue = f"parity-reserve-{sdk}-{tag}"
                     if case == "approval-tie":
@@ -607,7 +617,7 @@ def main():
                     def restart(offline=None):
                         ensure_worker(binary, queue, restart=True, offline=offline)
 
-                    observed.append(drive(port, queue, case, path, restart))
+                    observed.append(drive(port, queue, case, path, restart, rust=binaries["rust"]))
                     path.with_suffix(".observed.json").write_text(render(observed[-1]))
                     trace = normalize(json.loads(path.read_text()), args.strict_markers, restart=case == "heartbeat")
                     path.with_suffix(".trace.json").write_text(render(trace))
@@ -624,15 +634,43 @@ def main():
                               decline=case == "decline")
                 if first:
                     count += check(first, args.strict_markers)
-                extra = ", replayed both ways"
-                if case == "decline":
-                    extra += ", distinct failure envelopes checked"
-                print(f"PASS  {case}: {count} history events and {len(observed[0])} observations{extra}", flush=True)
+                print(f"PASS  {case}: {count} history events and {len(observed[0])} observations, replayed both ways",
+                      flush=True)
             except (ValueError, KeyError, sp.TimeoutExpired) as exc:
                 print(f"FAIL  {case}: {exc}", file=sys.stderr, flush=True)
                 failed += 1
         if failed:
             raise SystemExit(1)
+
+
+def check_virtual(simulation, history, result, expect):
+    attempts = [e["activityTaskStartedEventAttributes"]["attempt"] for e in history["events"]
+                if "activityTaskStartedEventAttributes" in e]
+    expect("virtual attempts", [simulation["attempt"]] if simulation["attempt"] else [], attempts)
+    expect("virtual result", simulation["result"], result["result"])
+
+
+def check_groups(history, rust, port, workflow_id, expect):
+    # Older Temporal CLIs omit eventGroupMarkers. Keep the server's values for both replayers.
+    raw = json.loads(sp.check_output([rust, str(port), workflow_id, "history"], timeout=15))
+    for event, source in zip(history["events"], raw["events"], strict=True):
+        if int(event["eventId"]) != source["event_id"]:
+            raise ValueError("CLI and SDK history event IDs disagree")
+        markers = source["event_group_markers"]
+        if event.get("eventGroupMarkers", markers) != markers:
+            raise ValueError("CLI and SDK event group markers disagree")
+        if markers:
+            event["eventGroupMarkers"] = markers
+    timer = "EVENT_TYPE_TIMER_STARTED"
+    activity = "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED"
+    commands = [(e["eventType"], e.get("eventGroupMarkers", [])) for e in history["events"]
+                if e["eventType"] in (timer, activity) or e.get("eventGroupMarkers")]
+    label = {"metadata": {"encoding": base64.b64encode(b"json/plain").decode()},
+             "data": base64.b64encode(b'"Review"').decode()}
+    review = {"label": {"id": "review", "label": label}}
+    check = {"label": {"id": "check"}}
+    expect("group scopes", commands, [(timer, []), (timer, [review]), (activity, [review, check]),
+                                      (timer, [review]), (timer, [])])
 
 
 if __name__ == "__main__":

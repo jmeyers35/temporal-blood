@@ -1,0 +1,32 @@
+namespace lambdadrain
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let args = std.os.args()
+        let .Some(runtime) = std.sys.Env.var("AWS_LAMBDA_RUNTIME_API") else { return 2 }
+        let adapter = temporal.LambdaWorker {
+            options: temporal.WorkerOptions.local(7233, "test")
+            version: temporal.WorkerDeploymentVersion { deployment_name: "test", build_id: "probe" }
+            drain_ms: 200
+            hook_budget_ms: 400
+        }
+        adapter.run_with_hooks<str>(runtime, ["flush", "close"], { name, remaining =>
+            std.sys.Stdio.eprintln("$name $remaining")
+            if name == "flush" {
+                std.sys.Clock.sleep(std.time.millis(if args[0] == "slow" { 500 } else { 50 }))
+                return .Err(temporal.Failure { message: "flush failed" })
+            }
+            .Ok(())
+        }) { _options, stop =>
+            if args[0] == "stuck" {
+                let _ = stop.token().wait_timeout(5_000_000_000)
+                std.sys.Stdio.eprintln("ignoring stop")
+                std.sys.Clock.sleep(std.time.seconds(10))
+            }
+            .Ok(())
+        } catch {
+            grpc.Status { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        0
+    }
+}

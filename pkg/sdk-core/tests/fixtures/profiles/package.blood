@@ -1,0 +1,12 @@
+Package {
+    name: "profiles"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    entry: "profiles.main"
+    ffi: Ffi { common: Link { libs: ["ssl", "crypto"] } }
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "grpcmtls", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "temporal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

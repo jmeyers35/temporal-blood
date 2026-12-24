@@ -1,0 +1,87 @@
+namespace rates
+
+@derive(Copy)
+priv struct Batch {}
+
+impl temporal.WorkflowHandler<str> for Batch {
+    fn run(_b: Batch, mut wf: temporal.Workflow) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let tasks = Vec.new<temporal.Handle<str>>()
+        for i in 0..16 {
+            tasks.push(wf.start_activity<u64, str>("Item", i, temporal.ActivityOptions { start_to_close_seconds: 10 })?)
+        }
+        for task in tasks { let _ = wf.wait(task)? }
+        "done"
+    }
+}
+
+priv fn batch(port: u16, queue: str, start: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "batch")?
+    defer { c.close() }
+    if start {
+        let _ = c.start_with_options(temporal.Start {
+            workflow_id: queue.clone(), workflow_type: "Batch", task_queue: queue.clone(), request_id: queue.clone()
+        }, true, temporal.StartOptions { execution_timeout_seconds: 60 })?
+    }
+    if !c.work_once<str, Batch>(queue, Batch {})? { fail grpc.Status.not_found("missing workflow task") }
+}
+
+priv layer DialDelay(enabled: bool): std.sys.Net needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        if enabled {
+            std.sys.Stdio.eprintln("connecting")
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+        std.sys.Net.connect(addr, timeout)?
+    }
+    ..
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        if args[2] == "start" || args[2] == "finish" {
+            batch(port.to_u16(), args[1], args[2] == "start") catch {
+                grpc.Status { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+            }
+            return 0
+        }
+        if args.len() != 4 { return 2 }
+        let w = temporal.WorkerOptions.local(port.to_u16(), args[1])
+        w.connection.identity = args[3].clone()
+        w.workflows = temporal.WorkerLimits { slots: 0, pollers: 0 }
+        w.activities = temporal.WorkerLimits { slots: 3, pollers: 3 }
+        w.poll_timeout_ms = 3000
+        if args[2] == "queue" { w.max_task_queue_activities_per_second = .Some(4.0) }
+        if args[2] == "worker" { w.max_worker_activities_per_second = .Some(if args[3] == "slow" { 2.0 } else { 4.0 }) }
+        let signals = std.sys.Signals.open([.Term]) catch { std.sys.IoError { .. } => return 1 }
+        defer { let _ = try signals.close() }
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        provide { DialDelay(args[2] == "cancel") } {
+            scope {
+                let worker = fork {
+                    defer { stop.cancel() }
+                    try w.run<str, Batch, str>(stop, Batch {}, { mut _c, _a => .Complete("ok") }) { event =>
+                        match event {
+                            .Polling(.Activity) => std.sys.Stdio.eprintln("poll ${std.sys.Clock.now()}")
+                            .Received(.Activity) => std.sys.Stdio.eprintln("receive ${std.sys.Clock.now()}")
+                            .Finished(.Activity) => std.sys.Stdio.eprintln("done")
+                            .Retrying { error, .. } | .TaskError { error, .. } => std.sys.Stdio.eprintln("error ${error.message}")
+                            _ => {}
+                        }
+                    }
+                }
+                while !stop.is_cancelled() {
+                    let signal = std.sys.Signals.wait(signals, .Some(100_000_000)) catch { std.sys.IoError { .. } => .Some(.Term) }
+                    if signal.is_some() { stop.cancel() }
+                }
+                if worker.join_ok() is .Err(error) { std.sys.Stdio.eprintln(error.message); return 1 }
+            }
+        }
+        0
+    }
+}

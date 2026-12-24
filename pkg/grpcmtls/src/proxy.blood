@@ -1,0 +1,99 @@
+namespace grpcmtls
+
+pub struct Tunnel {
+    priv host: str
+    priv port: u16
+    priv request: str
+}
+
+pub fn Tunnel.new(target: str, target_port: u16, allow_private_ips: bool, host: str, port: u16,
+    auth: Option<(str, str)>) -> Tunnel needs { std.sys.Dns } fails { grpc.Status } {
+    if port == 0 || target_port == 0 || (try tls.ServerName.parse(target)).is_err() ||
+        (try tls.ServerName.parse(host)).is_err() {
+        fail grpc.Status.invalid_argument("invalid proxy or target address")
+    }
+    let name = unbracket(target)
+    if !allow_private_ips {
+        let addresses = provide { http.DnsLookup } {
+            http.HostLookup.resolve(target) ?? fail grpc.Status.unavailable("target DNS lookup failed")
+        }
+        if addresses.is_empty() { fail grpc.Status.unavailable("empty target DNS response") }
+        for address in addresses {
+            if http.parse_ip(address).is_none() || http.is_private(address) {
+                fail grpc.Status.permission_denied("proxy target address is not permitted")
+            }
+        }
+        name = addresses[0].clone()
+    }
+    let authority = if name.contains(":") { "[$name]:$target_port" } else { "$name:$target_port" }
+    let request = "CONNECT $authority HTTP/1.1\r\nHost: $authority\r\n"
+    if auth is .Some(pair) {
+        if pair.0.contains(":") { fail grpc.Status.invalid_argument("invalid proxy username") }
+        let credentials = "${pair.0}:${pair.1}"
+        request.push("Proxy-Authorization: Basic ${std.enc.base64_str(credentials, .Standard)}\r\n")
+    }
+    request.push("\r\n")
+    Tunnel { host: unbracket(host), port, request }
+}
+
+pub layer ProxyLookup(t: Tunnel): http.HostLookup needs { http.HostLookup } {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } {
+        http.HostLookup.resolve(t.host)?
+    }
+}
+
+pub layer ProxySocket(t: Tunnel, deadline: u64): std.sys.Net needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(addr.ip(), t.port), timeout)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        establish_tunnel(t, fd, deadline)?
+        move fd
+    }
+    ..
+}
+
+priv fn establish_tunnel(t: Tunnel, fd: std.os.Fd, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable))?
+    let events = Vec.new<std.sys.PollEvent>()
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(t.request)
+    let rx = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let scanned: u64 = 0
+    loop {
+        match http.poll.wait_until(mut poll, mut events, .Some(deadline))? {
+            .TimedOut => fail std.sys.io(.TimedOut, "proxy deadline")
+            .Cancelled => fail std.sys.io(.Invalid, "proxy cancelled")
+            .Ready => {}
+        }
+        let writing = sent < tx.len()
+        let n = try {
+            if writing { std.sys.Net.send_from(fd, tx, sent)? }
+            else { std.sys.Net.recv_upto(fd, mut rx, 4096)? }
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            _ => ?
+        }
+        if n == 0 { fail std.sys.io(.Invalid, "proxy closed") }
+        if writing {
+            sent += n
+            if sent == tx.len() {
+                std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+            }
+            continue
+        }
+        if rx.len() > http.MAX_REPLY_HEAD { fail std.sys.io(.Invalid, "oversized proxy response") }
+        let bytes = rx.view_of()
+        if (try http.scan_head(bytes, mut scanned)).is_err() { continue }
+        let reply = http.parse_reply_head_span(bytes, true) ?? fail std.sys.io(.Invalid, "bad proxy response")
+        if reply.status < 200 || reply.status >= 300 || reply.body_start != rx.len() {
+            fail std.sys.io(.Invalid, "proxy rejected CONNECT")
+        }
+        return
+    }
+}

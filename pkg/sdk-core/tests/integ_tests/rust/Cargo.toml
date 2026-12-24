@@ -17,3 +17,11 @@ temporalio-workflow = "=1.4.0"
 
 [profile.release]
 strip = "symbols"
+
+[features]
+wasm = ["temporalio-sdk/wasm-workflows"]
+
+[[bin]]
+name = "replay-wasm"
+path = "src/replay_wasm.rs"
+required-features = ["wasm"]

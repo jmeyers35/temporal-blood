@@ -1,0 +1,271 @@
+namespace temporal
+
+@derive(Copy)
+pub enum NexusIdConflictPolicy { Fail, UseExisting }
+
+pub struct StandaloneNexusOptions {
+    pub id: str
+    pub request_id: str
+    pub endpoint: str
+    pub service: str
+    pub operation: str
+    pub headers: Map<str, str> = Map.new()
+    pub schedule_to_close_ms: u64 = 0
+    pub schedule_to_start_ms: u64 = 0
+    pub start_to_close_ms: u64 = 0
+    pub id_reuse_policy: IdReusePolicy = .AllowDuplicate
+    pub id_conflict_policy: NexusIdConflictPolicy = .Fail
+    pub search_attributes: PayloadFields = PayloadFields {}
+    pub static_summary: str = ""
+    pub static_details: str = ""
+}
+
+pub struct NexusOperationHandle {
+    pub id: str
+    pub run_id: str = ""
+}
+
+pub fn Client.start_nexus_operation<T: std.Json>(mut c: Client, options: StandaloneNexusOptions, input: T)
+    -> NexusOperationHandle needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if options.id.is_empty() || options.request_id.is_empty() || options.endpoint.is_empty() ||
+        options.service.is_empty() || options.operation.is_empty() {
+        fail grpc.Status.invalid_argument("expected Nexus operation ID, request ID, endpoint, service and operation")
+    }
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.string(2, c.identity)
+    request.string(3, options.request_id)
+    request.string(4, options.id)
+    request.string(5, options.endpoint)
+    request.string(6, options.service)
+    request.string(7, options.operation)
+    if options.schedule_to_close_ms > 0 { request.message(8, activity_duration(options.schedule_to_close_ms)?) }
+    if options.schedule_to_start_ms > 0 { request.message(9, activity_duration(options.schedule_to_start_ms)?) }
+    if options.start_to_close_ms > 0 { request.message(10, activity_duration(options.start_to_close_ms)?) }
+    request.message(11, payload(input))
+    request.enum_i32(12, match options.id_reuse_policy {
+        .Default => 0
+        .AllowDuplicate => 1
+        .AllowDuplicateFailedOnly => 2
+        .RejectDuplicate => 3
+    })
+    request.enum_i32(13, if options.id_conflict_policy is .UseExisting { 2 } else { 1 })
+    if !options.search_attributes.is_empty() { request.message(14, options.search_attributes.encode()) }
+    write_nexus_headers(mut request, 15, options.headers)
+    if !options.static_summary.is_empty() || !options.static_details.is_empty() {
+        let metadata = request.begin_message(16)
+        if !options.static_summary.is_empty() { request.message(1, payload(options.static_summary)) }
+        if !options.static_details.is_empty() { request.message(2, payload(options.static_details)) }
+        request.end_message(16, metadata)
+    }
+    let reply = call(mut c, "StartNexusOperationExecution", request)?
+    let run_id = text_field(reply, 1)?
+    if run_id.is_empty() { fail grpc.Status.data_loss("Nexus operation returned no run ID") }
+    NexusOperationHandle { id: options.id.clone(), run_id }
+}
+
+priv fn nexus_operation_request(ns: str, handle: NexusOperationHandle) -> proto.Writer fails { grpc.Status } {
+    if handle.id.is_empty() { fail grpc.Status.invalid_argument("expected a Nexus operation ID") }
+    let request = proto.Writer.new()
+    request.string(1, ns)
+    request.string(2, handle.id)
+    request.string(3, handle.run_id)
+    request
+}
+
+priv fn stop_nexus_operation(mut c: Client, method: str, handle: NexusOperationHandle, reason: str, request_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if request_id.is_empty() { fail grpc.Status.invalid_argument("expected a request ID") }
+    let request = nexus_operation_request(c.ns, handle)?
+    request.string(4, c.identity)
+    request.string(5, request_id)
+    request.string(6, reason)
+    let _ = call(mut c, method, request)?
+}
+
+pub fn Client.cancel_nexus_operation(mut c: Client, handle: NexusOperationHandle, reason: str, request_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    stop_nexus_operation(mut c, "RequestCancelNexusOperationExecution", handle, reason, request_id)?
+}
+
+pub fn Client.terminate_nexus_operation(mut c: Client, handle: NexusOperationHandle, reason: str, request_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    stop_nexus_operation(mut c, "TerminateNexusOperationExecution", handle, reason, request_id)?
+}
+
+@derive(Copy)
+pub enum NexusWaitStage { Started, Closed }
+
+@derive(Copy)
+pub enum NexusOperationStatus { Running, Completed, Failed, Canceled, Terminated, TimedOut, Unknown(u64) }
+
+pub struct NexusOperationInfo {
+    pub handle: NexusOperationHandle
+    pub endpoint: str
+    pub service: str
+    pub operation: str
+    pub status: NexusOperationStatus
+    pub raw_info: Vec<u8>
+}
+
+priv fn nexus_info(data: Vec<u8>, status_tag: u32) -> NexusOperationInfo fails { grpc.Status } {
+    let status: NexusOperationStatus = match number_field(data, status_tag)? {
+        1 => .Running
+        2 => .Completed
+        3 => .Failed
+        4 => .Canceled
+        5 => .Terminated
+        6 => .TimedOut
+        n => .Unknown(n)
+    }
+    NexusOperationInfo {
+        handle: NexusOperationHandle { id: text_field(data, 1)?, run_id: text_field(data, 2)? }
+        endpoint: text_field(data, 3)?, service: text_field(data, 4)?, operation: text_field(data, 5)?
+        status, raw_info: data.clone()
+    }
+}
+
+priv fn check_nexus_run(handle: NexusOperationHandle, run_id: str) fails { grpc.Status } {
+    if run_id.is_empty() || (!handle.run_id.is_empty() && handle.run_id != run_id) {
+        fail grpc.Status.data_loss("Nexus response does not match requested run")
+    }
+}
+
+pub struct NexusOperationDescription {
+    pub info: NexusOperationInfo
+    pub input: Vec<u8>
+    pub result: Vec<u8>
+    pub failure: Vec<u8>
+}
+
+pub fn Client.describe_nexus_operation(mut c: Client, handle: NexusOperationHandle) -> NexusOperationDescription
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = nexus_operation_request(c.ns, handle)?
+    request.bool(4, true)
+    request.bool(5, true)
+    let reply = call(mut c, "DescribeNexusOperationExecution", request)?
+    let run_id = text_field(reply, 1)?
+    check_nexus_run(handle, run_id)?
+    let info = nexus_info(bytes_field(reply, 2)?, 6)?
+    if info.handle.id != handle.id || info.handle.run_id != run_id {
+        fail grpc.Status.data_loss("mismatched Nexus operation description")
+    }
+    NexusOperationDescription {
+        info, input: bytes_field(reply, 3)?, result: bytes_field(reply, 4)?, failure: bytes_field(reply, 5)?
+    }
+}
+
+@derive(Copy)
+pub enum NexusOperationExit { Failed, Canceled, Terminated, TimedOut }
+
+pub struct NexusOperationError {
+    pub kind: NexusOperationExit
+    pub message: str
+    pub error_type: str
+    pub handler_type: str
+    pub non_retryable: bool
+    pub details: Vec<u8>
+    pub failure: Vec<u8>
+}
+
+priv fn nexus_operation_error(failure: Vec<u8>) -> NexusOperationError fails { grpc.Status } {
+    let cause = failure.clone()
+    let handler_type = ""
+    for _i in 0..64 {
+        let handler = bytes_field(cause, 14)?
+        if !handler.is_empty() { handler_type = text_field(handler, 1)? }
+        if handler.is_empty() && fields(cause, 13)?.is_empty() { break }
+        let next = bytes_field(cause, 4)?
+        if next.is_empty() { break }
+        cause = next
+    }
+    let kind: NexusOperationExit = if !fields(cause, 7)?.is_empty() { .Canceled }
+        else if !fields(cause, 8)?.is_empty() { .Terminated }
+        else if !fields(cause, 6)?.is_empty() { .TimedOut }
+        else { .Failed }
+    let app = bytes_field(cause, 5)?
+    NexusOperationError {
+        kind, message: text_field(cause, 1)?, handler_type, error_type: text_field(app, 1)?
+        non_retryable: number_field(app, 2)? != 0, details: bytes_field(app, 3)?, failure: failure.clone()
+    }
+}
+
+pub struct NexusOperationPoll<T> {
+    pub handle: NexusOperationHandle
+    pub operation_token: Option<str>
+    pub outcome: Option<Result<T, NexusOperationError>>
+}
+
+/// Wait for a handler to start or for a terminal outcome. The first reply pins the run across long polls.
+pub fn Client.poll_nexus_operation<T: std.Json>(mut c: Client, handle: NexusOperationHandle, stage: NexusWaitStage)
+    -> NexusOperationPoll<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let target = handle.clone()
+    let wanted: u32 = if stage is .Started { 1 } else { 2 }
+    loop {
+        let request = nexus_operation_request(c.ns, target)?
+        request.uint32(4, wanted)
+        let reply = call(mut c, "PollNexusOperationExecution", request)?
+        let run_id = text_field(reply, 1)?
+        check_nexus_run(target, run_id)?
+        target.run_id = run_id
+        let reached = number_field(reply, 2)?
+        if reached > 2 { fail grpc.Status.data_loss("unknown Nexus operation stage") }
+        if reached < wanted.to_u64() { continue }
+        let token = text_field(reply, 3)?
+        let results = fields(reply, 4)?
+        let failures = fields(reply, 5)?
+        if results.len() + failures.len() != (if reached == 2 { 1u64 } else { 0u64 }) {
+            fail grpc.Status.data_loss("invalid Nexus operation outcome")
+        }
+        let outcome: Option<Result<T, NexusOperationError>> = if !results.is_empty() {
+            .Some(.Ok(decode_payload<T>(results[0])?))
+        } else if !failures.is_empty() {
+            .Some(.Err(nexus_operation_error(failures[0])?))
+        } else { .None }
+        break NexusOperationPoll<T> {
+            handle: target, operation_token: if token.is_empty() { .None } else { .Some(token) }, outcome
+        }
+    }
+}
+
+pub fn Client.nexus_operation_result<T: std.Json>(mut c: Client, handle: NexusOperationHandle)
+    -> Result<T, NexusOperationError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.poll_nexus_operation<T>(handle, .Closed)?.outcome ?? fail grpc.Status.data_loss("missing Nexus outcome")
+}
+
+pub struct NexusOperationPage {
+    pub executions: Vec<NexusOperationInfo>
+    pub next_page_token: Vec<u8>
+}
+
+pub fn Client.list_nexus_operations(mut c: Client, query: str, page_size: u32, page_token: [u8]) -> NexusOperationPage
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if page_size > 2147483647 { fail grpc.Status.invalid_argument("Nexus page size out of range") }
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.uint32(2, page_size)
+    request.bytes(3, page_token)
+    request.string(4, query)
+    let reply = call(mut c, "ListNexusOperationExecutions", request)?
+    let executions: Vec<NexusOperationInfo> = []
+    for data in fields(reply, 1)? { executions.push(nexus_info(data, 8)?) }
+    NexusOperationPage { executions, next_page_token: bytes_field(reply, 2)? }
+}
+
+pub struct NexusOperationCount {
+    pub count: u64
+    pub groups: Vec<CountGroup>
+}
+
+pub fn Client.count_nexus_operations(mut c: Client, query: str) -> NexusOperationCount
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.string(2, query)
+    let reply = call(mut c, "CountNexusOperationExecutions", request)?
+    let groups: Vec<CountGroup> = []
+    for group in fields(reply, 2)? {
+        groups.push(CountGroup { values: fields(group, 1)?, count: number_field(group, 2)? })
+    }
+    NexusOperationCount { count: number_field(reply, 1)?, groups }
+}

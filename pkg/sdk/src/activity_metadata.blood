@@ -6,6 +6,15 @@ pub struct ActivityPriority {
     pub fairness_weight: f32 = 0.0
 }
 
+priv fn write_activity_priority(mut out: proto.Writer, tag: proto.FieldNumber, priority: ActivityPriority) {
+    if priority.key == 0 && priority.fairness_key.is_empty() && priority.fairness_weight == 0.0 { return }
+    let field = out.begin_message(tag)
+    out.int32(1, priority.key)
+    out.string(2, priority.fairness_key)
+    out.float(3, priority.fairness_weight)
+    out.end_message(tag, field)
+}
+
 priv fn activity_time(data: [u8], tag: u32) -> ReplayTimeout fails { grpc.Status } {
     let time = bytes_field(data, tag)?
     let seconds = number_field(time, 1)?

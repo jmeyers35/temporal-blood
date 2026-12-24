@@ -22,6 +22,8 @@ pub struct WorkerOptions {
     pub deployment_options: WorkerDeploymentOptions = .Disabled
     pub poll_timeout_ms: u64 = 60_000
     pub max_task_queue_activities_per_second: Option<f64> = .None
+    pub max_worker_activities_per_second: Option<f64> = .None
+    pub max_eager_activity_reservations_per_workflow_task: u64 = 3
 }
 
 pub enum WorkerEvent {
@@ -34,6 +36,7 @@ pub enum WorkerEvent {
     ShutdownFailed { error: grpc.Status }
     Polling { kind: WorkerTask }
     Empty { kind: WorkerTask }
+    EagerActivity { accepted: bool }
     Received { kind: WorkerTask }
     Finished { kind: WorkerTask }
     TaskError { kind: WorkerTask, error: grpc.Status }
@@ -70,6 +73,9 @@ pub fn WorkerOptions.validate(w: WorkerOptions) fails { grpc.Status } {
     if w.max_task_queue_activities_per_second is .Some(rate) && (!rate.is_finite() || rate <= 0.0) {
         fail grpc.Status.invalid_argument("expected a positive activity dispatch rate")
     }
+    if w.max_worker_activities_per_second is .Some(rate) && (!rate.is_finite() || rate <= 0.0) {
+        fail grpc.Status.invalid_argument("expected a positive worker activity poll rate")
+    }
     let _ = connection_headers(w.connection)?
 }
 
@@ -98,12 +104,23 @@ priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance:
     convert_reply(mut c, method, move response.payload)?
 }
 
+priv fn wait_for_activity_poll(pool: EagerPool, stop: std.tasks.CancelSource,
+    parent: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    while !stop.is_cancelled() && !parent.is_cancelled() {
+        let now = std.sys.Clock.now()
+        if try_activity_grant(pool, now).is_some() { return true }
+        let next = pool.next_ns.load(.Relaxed)
+        if next > now && stop.token().wait_timeout(std.num.min(next - now, 100_000_000)) { return false }
+    }
+    false
+}
+
 priv fn worker_backoff(stop: std.tasks.CancelSource, mut delay_ms: u64) needs { std.tasks.Tasks } {
     let _ = stop.token().wait_timeout(delay_ms * 1_000_000)
     delay_ms = std.num.min(delay_ms * 2, 10_000)
 }
 
-priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
+priv fn worker_session<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
     M: MessageHandler + std.Shareable, U: std.Json>(
     w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, index: u64,
@@ -117,27 +134,39 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     let c = Client.connect(w.connection)?
     c.deployment_options = w.deployment_options.clone()
     defer { c.close() }
+    let last_io = std.sys.Clock.now()
     while !stop.is_cancelled() && !parent.is_cancelled() {
-        if !slot_enabled(instance, kind, index) {
-            let _ = stop.token().wait_timeout(100_000_000)
-            continue
-        }
+        if !slot_enabled(instance, kind, index) { return }
+        if (std.sys.Clock.now() - last_io) / 1_000_000 >= w.poll_timeout_ms { return }
         let sticky = kind is .Workflow && index != 0 && instance.sticky_poll.try_acquire_one()
         if kind is .Workflow && w.sticky.is_some() && index == 1 && !sticky {
             let _ = stop.token().wait_timeout(50_000_000)
             continue
         }
-        if !sticky && !permits.acquire_timeout(1, std.time.millis(100)) { continue }
+        let eager = kind is .Activity && instance.eager.limit > 0
+        if eager { instance.eager.slots.with { mut slots => slots[index] = .Available } }
+        let permit = !sticky && permits.acquire_timeout(1, std.time.millis(if eager { 10 } else { 100 }))
+        let ready: Option<Vec<u8>> = if eager { take_eager(instance.eager, index, observe) } else { .None }
+        if ready.is_none() && !sticky && !permit { continue }
         let result = try {
             defer {
-                if sticky { instance.sticky_poll.release(1) } else { permits.release(1) }
+                if sticky { instance.sticky_poll.release(1) }
+                if permit { permits.release(1) }
             }
-            if stop.is_cancelled() || parent.is_cancelled() { return }
-            if !slot_enabled(instance, kind, index) { continue }
-            observe(.Polling(kind))
-            poll_worker(mut c, w, kind, instance, sticky)?
+            if ready is .Some(eager_task) {
+                eager_task.clone()
+            } else {
+                if kind is .Activity && instance.eager.interval_ns > 0 {
+                    if !wait_for_activity_poll(instance.eager, stop, parent) { return }
+                }
+                if stop.is_cancelled() || parent.is_cancelled() { return }
+                if !slot_enabled(instance, kind, index) { return }
+                observe(.Polling(kind))
+                poll_worker(mut c, w, kind, instance, sticky)?
+            }
         }
         let task = result?
+        last_io = std.sys.Clock.now()
         let token = bytes_field(task, 1)?
         if token.is_empty() {
             delay_ms = 100
@@ -179,7 +208,7 @@ priv fn worker_session<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     }
 }
 
-priv fn worker_slot<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
+priv fn worker_slot<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
     M: MessageHandler + std.Shareable, U: std.Json>(
     w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, index: u64,
@@ -193,6 +222,10 @@ priv fn worker_slot<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
         let parent = std.tasks.scope_token()
         let delay_ms: u64 = 100
         while !stop.is_cancelled() && !parent.is_cancelled() {
+            if !slot_enabled(instance, kind, index) {
+                let _ = stop.token().wait_timeout(100_000_000)
+                continue
+            }
             try {
                 worker_session<T, H, M, U>(w, kind, permits, instance, histories, index,
                     stop, parent, mut delay_ms, handler, messages, activity, jobs, observe)?
@@ -217,7 +250,7 @@ priv fn worker_slot<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     .None
 }
 
-priv fn run_pool<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
+priv fn run_pool<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
     M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
     w: WorkerOptions, tuner: ResourceTuner, stop: std.tasks.CancelSource,
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>,
@@ -274,7 +307,7 @@ priv fn run_pool<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
     if error is .Some(status) { fail status }
 }
 
-pub fn WorkerOptions.run_with_local_activities<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
+pub fn WorkerOptions.run_with_local_activities<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
     M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
     w: WorkerOptions, stop: std.tasks.CancelSource,
     handler: H, messages: M,
@@ -288,7 +321,7 @@ pub fn WorkerOptions.run_with_local_activities<T: std.Json, H: WorkflowHandler<T
     }
 }
 
-pub fn WorkerOptions.run_tuned<T: std.Json, H: WorkflowHandler<T> + std.Shareable,
+pub fn WorkerOptions.run_tuned<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
     M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
     w: WorkerOptions, tuner: ResourceTuner, stop: std.tasks.CancelSource,
     handler: H, messages: M,
@@ -303,6 +336,7 @@ pub fn WorkerOptions.run_tuned<T: std.Json, H: WorkflowHandler<T> + std.Shareabl
     defer { observe(.Stopped) }
     if stop.is_cancelled() { return }
     let instance = new_worker_instance(w, tuner)?
+    defer { release_instance(move instance) }
     let histories = std.sync.Mutex.new(HistoryCache {})
     defer { let _ = histories.into_inner() }
     if tuner.start_at_min {
@@ -315,7 +349,7 @@ pub fn WorkerOptions.run_tuned<T: std.Json, H: WorkflowHandler<T> + std.Shareabl
     run_pool<T, H, M, U, V>(w, tuner, stop, instance, histories, jobs, handler, messages, activity, local, observe)?
 }
 
-pub fn WorkerOptions.run<T: std.Json, H: WorkflowHandler<T> + std.Shareable, U: std.Json>(
+pub fn WorkerOptions.run<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable, U: std.Json>(
     w: WorkerOptions, stop: std.tasks.CancelSource, handler: H,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     observe: (WorkerEvent) -> ())
@@ -324,7 +358,7 @@ pub fn WorkerOptions.run<T: std.Json, H: WorkflowHandler<T> + std.Shareable, U: 
     w.run_with_messages<T, H, NoMessages, U>(stop, handler, NoMessages {}, activity, observe)?
 }
 
-pub fn WorkerOptions.run_with_messages<T: std.Json, H: WorkflowHandler<T> + std.Shareable, M: MessageHandler + std.Shareable, U: std.Json>(
+pub fn WorkerOptions.run_with_messages<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable, M: MessageHandler + std.Shareable, U: std.Json>(
     w: WorkerOptions, stop: std.tasks.CancelSource, handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     observe: (WorkerEvent) -> ())

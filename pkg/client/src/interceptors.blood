@@ -1,0 +1,126 @@
+namespace temporal
+
+pub struct RpcRequest {
+    pub path: str
+    pub payload: Vec<u8>
+    pub options: grpc.CallOptions
+}
+
+/// A reply from before_rpc skips the network. Each retry runs both hooks.
+pub trait ClientInterceptor {
+    fn before_rpc(h: Self, mut request: RpcRequest) -> Option<grpc.UnaryReply> fails { grpc.Status } { .None }
+    fn after_rpc(h: Self, request: RpcRequest, move outcome: Result<grpc.UnaryReply, grpc.Status>)
+        -> Result<grpc.UnaryReply, grpc.Status> { move outcome }
+}
+
+pub struct ClientOptions {
+    pub namespace_name: str
+    pub identity: str
+    pub converter: DataConverter
+}
+
+pub trait ClientPlugin {
+    fn name(plugin: Self) -> str
+    fn configure_connection(plugin: Self, mut options: ConnectionOptions) fails { grpc.Status } {}
+    fn configure_client(plugin: Self, mut options: ClientOptions) fails { grpc.Status } {}
+}
+
+priv struct InterceptedRpc {
+    calls: std.sync.Sink<RpcRequest>
+    replies: std.sync.Channel<Result<grpc.UnaryReply, grpc.Status>>
+}
+
+priv fn intercept_rpc(ch: InterceptedRpc, path: str, payload: [u8], move options: grpc.CallOptions)
+    -> Result<grpc.UnaryReply, grpc.Status> {
+    if ch.calls.send(RpcRequest { path: path.clone(), payload: std.slice.to_vec(payload), options }).is_err() {
+        return .Err(grpc.Status.unavailable("interceptor closed"))
+    }
+    ch.replies.recv() ?? .Err(grpc.Status.unavailable("interceptor closed"))
+}
+
+priv fn invoke_interceptors<I: ClientInterceptor>(hooks: [I], move request: RpcRequest, secure: bool,
+    prior: std.sync.Mutex<Transport>) -> Result<grpc.UnaryReply, grpc.Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let entered: u64 = 0
+    let result = try {
+        let early: Option<grpc.UnaryReply> = .None
+        while entered < hooks.len() && early.is_none() {
+            entered += 1
+            early = ClientInterceptor.before_rpc(hooks[entered - 1], mut request)?
+        }
+        if early is .Some(reply) {
+            reply.clone()
+        } else {
+            if !secure && request.options.metadata.get("authorization").is_some() {
+                fail grpc.Status.invalid_argument("authorization requires TLS")
+            }
+            prior.with({ mut channel => try send_rpc(mut channel, request.path, request.payload, request.options.clone()) })?
+        }
+    }
+    while entered > 0 {
+        entered -= 1
+        result = ClientInterceptor.after_rpc(hooks[entered], request, move result)
+    }
+    move result
+}
+
+pub fn Client.with_interceptor<I: ClientInterceptor + std.Shareable, T>(mut c: Client, move interceptor: I,
+    body: (mut Client) -> Result<T, grpc.Status> from {}) -> T
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    c.with_interceptors<I, T>([interceptor], body)?
+}
+
+pub fn Client.with_interceptors<I: ClientInterceptor + std.Shareable, T>(mut c: Client, hooks: [I],
+    body: (mut Client) -> Result<T, grpc.Status> from {}) -> T
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let calls = std.sync.Channel.new<RpcRequest>(1)
+    defer { calls.release() }
+    let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(1)
+    let sink = replies.sink()
+    defer { sink.release() }
+    let secure = c.secure
+    let installed = InterceptedRpc { calls: calls.sink(), replies }
+    let prior = std.sync.Mutex.new(std.mem.replace(mut c.channel, .Intercepted(move installed)))
+    scope {
+        let worker = fork {
+            defer { sink.close() }
+            while (try calls.recv()) is .Ok(request) {
+                let result = invoke_interceptors<I>(hooks, move request, secure, prior)
+                if sink.send(move result).is_err() { break }
+            }
+        }
+        let result = body(mut c)
+        calls.close()
+        worker.join_ok()
+        close_transport(std.mem.replace(mut c.channel, prior.into_inner()))
+        result?
+    }
+}
+
+pub fn Client.with_plugins<P: ClientPlugin + ClientInterceptor + std.Shareable, T>(options: ConnectionOptions, plugins: [P],
+    body: (mut Client) -> Result<T, grpc.Status> from {}) -> T
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let config = options.clone()
+    for plugin in plugins {
+        let name = ClientPlugin.name(plugin)
+        if name.is_empty() { fail grpc.Status.invalid_argument("expected a client plugin name") }
+        ClientPlugin.configure_connection(plugin, mut config) catch {
+            grpc.Status { code, message, .. } => fail grpc.Status.new(code, "plugin '$name' connection options: $message")
+        }
+    }
+    let client = ClientOptions { namespace_name: config.namespace_name.clone(), identity: config.identity.clone(),
+        converter: config.converter.clone() }
+    for plugin in plugins {
+        let name = ClientPlugin.name(plugin)
+        ClientPlugin.configure_client(plugin, mut client) catch {
+            grpc.Status { code, message, .. } => fail grpc.Status.new(code, "plugin '$name' client options: $message")
+        }
+    }
+    config.namespace_name = move client.namespace_name
+    config.identity = move client.identity
+    config.converter = move client.converter
+    let c = Client.connect(config)?
+    defer { c.close() }
+    c.with_interceptors<P, T>(plugins, body)?
+}

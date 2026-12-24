@@ -125,3 +125,24 @@ test "generated accessors validate positional count before invoking workflow cod
     assert (try wf.argument_at<str>(0, 1)).is_err()
     assert (try wf.argument_at<str>(0, 3)).is_err()
 }
+
+test "failure converters can edit the message without losing the source, retry delay or extensions" {
+    let error = ActivityFailure {
+        message: "rate limited", error_type: "Quota", next_retry_delay_ms: .Some(1500), details: payloads("retry")
+    }
+    let original = proto.Writer.new()
+    original.raw(activity_failure(error)?)
+    original.string(100, "extension")
+    let .Some(decoded) = ApplicationFailure.decode(original.view_of())? else { assert false; return }
+    decoded.message = "try later"
+    let updated = decoded.encode()
+    assert text_field(updated, 1)? == "try later"
+    assert text_field(updated, 2)? == "Blood"
+    assert text_field(updated, 100)? == "extension"
+    let info = bytes_field(updated, 5)?
+    assert text_field(info, 1)? == "Quota"
+    assert std.bytes.eq(bytes_field(info, 3)?, error.details)
+    assert std.bytes.eq(bytes_field(info, 4)?, activity_duration(1500)?)
+    assert ApplicationFailure.decode(b"\x3a\x00")?.is_none()
+    assert (try ApplicationFailure.decode(b"\x2a\x04\xff")).is_err()
+}

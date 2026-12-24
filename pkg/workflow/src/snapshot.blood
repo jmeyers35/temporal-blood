@@ -105,7 +105,7 @@ pub fn Workflow.reduce<T: std.Json + Eq>(wf: Workflow, through: u64, events: Vec
     state
 }
 
-priv fn checkpoint<T, H: WorkflowHandler<T>>(mut state: ExecutionState, handler: H, budget: u64) {
+priv fn checkpoint<T, H: ?Discard + WorkflowHandler<T>>(mut state: ExecutionState, handler: H, budget: u64) {
     let n = state.wf.snapshots.len()
     if n > 0 && state.wf.snapshots[n - 1].through >= state.last { return }
     let .Some(snapshot) = WorkflowHandler.snapshot(handler, state.wf) else { return }
@@ -148,20 +148,26 @@ pub fn Context.store_state<T: std.Json + Eq>(mut ctx: Context, state: T, include
 /// a private copy, discarding commands. A validator sees only prior committed
 /// writes plus the messages already present in the current task.
 pub fn Workflow.project<R: Registry + std.Clone>(wf: Workflow, registry: R) -> Workflow fails { WorkflowError } {
-    let view_state = wf.clone()
+    project_registered(wf, register(registry.clone()))?
+}
+
+priv fn project_registered<R: Registry>(wf: Workflow, handler: Registered<R>) -> Workflow fails { WorkflowError } {
     // Versionless handlers persisted their reducer inputs. A standalone
     // query can include a timer firing awaiting its next workflow task.
     // Re-running such a handler would invent an uncommitted completion.
-    if wf.legacy_handlers && Registry.concurrent(registry, wf.name) { return view_state }
+    if wf.legacy_handlers && Registry.concurrent(handler.registry, wf.name) {
+        return registry_inputs(handler.registry, wf)?
+    }
+    let view_state = wf.clone()
     if !wf.evaluated {
-        if Registry.concurrent(registry, wf.name) && !wf.tasks.is_empty() && wf.tasks[wf.tasks.len() - 1].recorded {
+        if Registry.concurrent(handler.registry, wf.name) && !wf.tasks.is_empty() && wf.tasks[wf.tasks.len() - 1].recorded {
             // Standalone queries see the last committed decision, even if
             // more input is waiting for a worker after a sticky timeout.
             trim_pending_input(mut view_state) catch {
                 grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
             }
         }
-        let _ = decide<std.json.Value, Registered<R>>(mut view_state, register(registry.clone())) catch {
+        let _ = decide<std.json.Value, Registered<R>>(mut view_state, handler) catch {
             grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
         }
         view_state.main_state = std.mem.take(mut view_state.committed_state)

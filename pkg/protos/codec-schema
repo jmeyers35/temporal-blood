@@ -47,8 +47,8 @@ def generate(graph):
     while extra := {name for name, fields in graph.items() if set(fields.values()) & live} - live:
         live.update(extra)
 
-    sdk = pathlib.Path(__file__).resolve().parents[3] / "sdk"
-    methods = {m for f in sdk.glob("*.blood") if f.name != "codec_schema.blood"
+    packages = pathlib.Path(__file__).resolve().parents[1]
+    methods = {m for f in packages.glob("*/src/**/*.blood") if f.name != "codec_schema.blood"
                for m in re.findall(r'"([A-Z]\w+)"', f.read_text())}
     methods.update(m + "ById" for m in list(methods))
     roots = {".temporal.api.workflowservice.v1." + m + suffix for m in methods

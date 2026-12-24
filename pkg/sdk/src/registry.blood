@@ -2,6 +2,9 @@ namespace temporal
 
 /// The generated registry implements these pure operations once per package.
 pub trait Registry {
+    fn intercepted(_r: Self) -> bool { false }
+    fn before_call(_r: Self, _name: str, _call: WorkflowCall, mut _args: Arguments) fails { WorkflowError } {}
+    fn before_send(_r: Self, _name: str, _kind: WorkflowCommand, mut _metadata: CommandMetadata) {}
     fn concurrent(_r: Self, _name: str) -> bool { false }
     fn deferred(_r: Self, _name: str, _m: WorkflowMessage) -> bool { false }
     fn snapshot(_r: Self, _wf: Workflow) -> Option<WorkflowSnapshot> { .None }
@@ -52,7 +55,9 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
     }
 
     fn snapshot(h: Registered<R>, wf: Workflow) -> Option<WorkflowSnapshot> {
-        Registry.snapshot(h.registry, wf)
+        if !Registry.intercepted(h.registry) { return Registry.snapshot(h.registry, wf) }
+        let working = registry_inputs(h.registry, wf) ?? return .None
+        Registry.snapshot(h.registry, working)
     }
 
     fn on_cancel(h: Registered<R>, mut wf: Workflow) fails { grpc.Status, Suspended, Failure } {
@@ -64,6 +69,7 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
         let ctx = Context { workflow: std.mem.replace(mut wf, empty) }
         defer { wf = move ctx.workflow }
         let outcome: Result<std.json.Value, Cause> = try {
+            if Registry.intercepted(h.registry) { intercept_inputs(h.registry, mut ctx.workflow)? }
             if ctx.workflow.canceled {
                 for i in 0..ctx.workflow.inbox.len() {
                     if completion_time(ctx.workflow, i) == 0 { cancel_handler(mut ctx.workflow, i)? }
@@ -80,6 +86,11 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
             Failure { message } => .Err(.Application(Failure { message }))
             _ => ?
         }
+        if Registry.intercepted(h.registry) {
+            for i in 0..ctx.workflow.commands.len() {
+                intercept_command(h.registry, ctx.workflow.name, mut ctx.workflow.commands[i])?
+            }
+        }
         let cause = match ctx.blocked {
             .Some(reason) => reason.clone()
             .None => match outcome {
@@ -94,7 +105,12 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
                 fail Suspended { pending: command(5, 5, attrs) }
             }
             .Application(error) => fail error
-            .Waiting(pause) => fail pause
+            .Waiting(pause) => {
+                if Registry.intercepted(h.registry) && !pause.pending.is_empty() {
+                    intercept_command(h.registry, ctx.workflow.name, mut pause.pending)?
+                }
+                fail pause
+            }
             .Status(status) => fail status
         }
     }
@@ -102,7 +118,24 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
 
 impl<R: Registry> MessageHandler for Registered<R> {
     fn handle(h: Registered<R>, wf: Workflow, m: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
-        h.registry.dispatch(wf, m) catch {
+        try {
+            if m.kind is .Query && m.name == "__temporal_workflow_metadata" {
+                let details = if wf.evaluated { wf.current_details.clone() } else { project_registered(wf, h)?.current_details }
+                let metadata: Map<str, str> = Map.new()
+                if !details.is_empty() { metadata.insert("currentDetails", move details) }
+                return Answer.json(metadata)
+            }
+            if Registry.intercepted(h.registry) {
+                let request = m.clone()
+                intercept_message(h.registry, wf.name, mut request)?
+                if !wf.evaluated {
+                    let projected = project_registered(wf, h)?
+                    return h.registry.dispatch(projected, request)?
+                }
+                return h.registry.dispatch(wf, request)?
+            }
+            h.registry.dispatch(wf, m)?
+        } catch {
             WorkflowError { cause } => match cause {
                 .Activity(error) => fail Failure { message: error.message }
                 .Application(error) => fail error

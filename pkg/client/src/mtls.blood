@@ -2,33 +2,69 @@ namespace temporal
 
 priv enum Transport {
     Grpc(grpc.Channel)
+    Identity(grpcmtls.IdentityChannel)
     Mutual(grpcmtls.Channel)
+    Intercepted(InterceptedRpc)
 }
 
 priv fn close_transport(move transport: Transport)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match transport {
         .Grpc(ch) => ch.close()
+        .Identity(ch) => ch.close()
         .Mutual(ch) => ch.close()
+        .Intercepted(ch) => {
+            ch.calls.release()
+            ch.replies.release()
+        }
     }
 }
 
 priv fn transport_unary(mut c: Client, path: str, request: [u8], move options: grpc.CallOptions)
     -> grpc.UnaryReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let transport = move c.channel
+    options = options.with_compression(c.grpc_compression)
+    send_rpc(mut c.channel, path, request, move options)?
+}
+
+priv fn send_rpc(mut channel: Transport, path: str, request: [u8], move options: grpc.CallOptions)
+    -> grpc.UnaryReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let transport = move channel
     let result = match transport {
         .Grpc(ch) => {
             let reply = try ch.unary(path, request, move options)
-            c.channel = .Grpc(move ch)
+            channel = .Grpc(move ch)
+            reply
+        }
+        .Identity(ch) => {
+            let reply = try ch.unary(path, request, move options)
+            channel = .Identity(move ch)
             reply
         }
         .Mutual(ch) => {
             let reply = try ch.unary(path, request, move options)
-            c.channel = .Mutual(move ch)
+            channel = .Mutual(move ch)
+            reply
+        }
+        .Intercepted(ch) => {
+            let reply = intercept_rpc(ch, path, request, move options)
+            channel = .Intercepted(move ch)
             reply
         }
     }
     result?
+}
+
+/// Open a scoped client with the transport selected by the resolved profile.
+pub fn Client.with_profile(options: ConnectionOptions, body: (mut Client) -> Result<(), grpc.Status>)
+    needs { grpcmtls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks,
+        std.sys.Random, std.sys.TlsRoots } fails { grpc.Status } {
+    if options.client_tls is .Some(identity) {
+        Client.with_mtls(options, identity, body)?
+        return
+    }
+    let client = Client.connect(options)?
+    defer { client.close() }
+    body(mut client)?
 }
 
 pub fn Client.with_mtls(options: ConnectionOptions, identity: grpcmtls.Identity,
@@ -38,6 +74,7 @@ pub fn Client.with_mtls(options: ConnectionOptions, identity: grpcmtls.Identity,
     let headers = connection_headers(options)?
     let config = grpcmtls.Config {
         host: options.host.clone()
+        server_name: options.tls_server_name.clone()
         port: options.port
         roots: match options.security {
             .Cleartext => fail grpc.Status.invalid_argument("client certificates require TLS")
@@ -47,12 +84,14 @@ pub fn Client.with_mtls(options: ConnectionOptions, identity: grpcmtls.Identity,
         allow_private_ips: options.allow_private_ips
         connect_timeout_ms: options.connect_timeout_ms
         rpc_timeout_ms: options.rpc_timeout_ms
+        tunnel: connection_tunnel(options)?
     }
     grpcmtls.with_channel(config, identity) { move channel =>
         let client = Client {
             ns: options.namespace_name.clone()
             identity: options.identity.clone()
             rpc: RpcOptions { headers: headers.clone() }
+            grpc_compression: options.grpc_compression
             secure: true
             channel: .Mutual(move channel)
         }

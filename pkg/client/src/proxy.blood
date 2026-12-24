@@ -1,0 +1,54 @@
+namespace temporal
+
+/// Basic credentials go only to the HTTP proxy. Use a trusted connection to that proxy.
+pub struct HttpConnectProxyOptions {
+    pub host: str
+    pub port: u16
+    pub basic_auth: Option<(str, str)> = .None
+}
+
+priv fn connection_tunnel(options: ConnectionOptions) -> Option<grpcmtls.Tunnel>
+    needs { std.sys.Dns } fails { grpc.Status } {
+    let .Some(proxy) = options.http_connect_proxy else { return .None }
+    .Some(grpcmtls.Tunnel.new(options.host, options.port, options.allow_private_ips,
+        proxy.host, proxy.port, proxy.basic_auth)?)
+}
+
+priv layer UnixDial(socket: std.sync.Mutex<Option<std.os.Fd>>): std.sys.Net needs { std.sys.Net } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let available = socket.with { mut fd => std.mem.replace(mut fd, .None) }
+        match available {
+            .Some(fd) => move fd
+            .None => fail std.sys.io(.Invalid, "Unix proxy already connected")
+        }
+    }
+    ..
+}
+
+/// Connect through a local Unix socket. The target still obeys allow_private_ips.
+pub fn Client.connect_unix_proxy(options: ConnectionOptions, path: str, basic_auth: Option<(str, str)> = .None)
+    -> Client needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    if !path.starts_with("/") || options.http_connect_proxy.is_some() {
+        fail grpc.Status.invalid_argument("expected one absolute Unix proxy path")
+    }
+    let tunnel = grpcmtls.Tunnel.new(options.host, options.port, options.allow_private_ips,
+        "127.0.0.1", options.port, basic_auth)?
+    let fd = std.sys.Unix.connect(path) ?? fail grpc.Status.unavailable("Unix proxy connection failed")
+    let socket = std.sync.Mutex.new(Option.Some(move fd))
+    defer {
+        match socket.into_inner() {
+            .Some(unused) => std.sys.Net.close_quiet(move unused)
+            .None => {}
+        }
+    }
+    connect_tunnel(options, tunnel, socket)?
+}
+
+priv fn connect_tunnel(options: ConnectionOptions, tunnel: grpcmtls.Tunnel, socket: std.sync.Mutex<Option<std.os.Fd>>)
+    -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    provide { UnixDial(socket) } {
+        connect_client(options, .Some(tunnel.clone()), true)?
+    }
+}

@@ -1,6 +1,7 @@
 mod approval;
 mod codec;
 mod deployment;
+mod interceptor;
 mod lifecycle;
 mod shop;
 use temporalio_client::{
@@ -142,6 +143,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .register_workflow::<shop::Checkout>()?
             .register_workflow::<shop::LocalPrice>()?
             .register_workflow::<lifecycle::Lifecycle>()?
+            .workflow_interceptor(interceptor::stamp('A'))
+            .workflow_interceptor(interceptor::stamp('B'))
             .build();
         let replay = WorkflowReplayer::new(options)?;
         use prost::Message;
@@ -162,6 +165,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .data_converter(converter)
             .build(),
     )?;
+    if args.get(3).is_some_and(|mode| mode == "history") {
+        use std::io::Write;
+        let handle = client.get_workflow_handle::<temporalio_client::UntypedWorkflow>(&args[2]);
+        let history = handle.fetch_history(Default::default()).to_json().await?;
+        std::io::stdout().write_all(&history)?;
+        return Ok(());
+    }
     let queue = args[2].clone();
     if args.get(3).is_some_and(|mode| mode == "deployment") {
         let build = args.get(4).ok_or("missing deployment build")?;
@@ -177,6 +187,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .register_workflow::<shop::Checkout>()?
             .register_workflow::<shop::LocalPrice>()?
             .register_workflow::<lifecycle::Lifecycle>()?
+            .workflow_interceptor(interceptor::stamp('A'))
+            .workflow_interceptor(interceptor::stamp('B'))
             .register_activities(lifecycle::Inventory)
             .register_activities(approval::Reminders)
             .register_activities(shop::Catalog)

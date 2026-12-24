@@ -99,12 +99,13 @@ priv fn visible(mut c: temporal.Client, queue: str) -> bool
 }
 
 priv fn execute(port: u16, queue: str, mode: str) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "blood-client")?
     defer { c.close() }
     match mode {
         "interact" => {
             interact(mut c, queue)?
+            check_hooks(mut c, queue, port)?
             true
         }
         "visible" => visible(mut c, queue)?
@@ -112,19 +113,158 @@ priv fn execute(port: u16, queue: str, mode: str) -> bool
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+priv fn profile_result(args: [str]) -> i64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let queue = args[args.len() - 1]
+    let options = if args[0] == "profile-env" {
+        let env = temporal.ConnectionOptions.from_env()?
+        if env.namespace_name != "default" || env.headers.get("x-tenant") != .Some("green") {
+            fail grpc.Status.internal("wrong environment profile")
+        }
+        env
+    } else {
+        let file = temporal.ConnectionOptions.from_profile(args[1], args[2])?
+        if file.namespace_name != "other" || file.headers.get("x-tenant") != .Some("green") {
+            fail grpc.Status.internal("wrong Temporal profile")
+        }
+        file.namespace_name = "default"
+        file
+    }
+    options.allow_private_ips = true
+    let c = temporal.Client.connect(options)?
+    defer { c.close() }
+    c.result<i64>(temporal.Run.current(queue))?
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio,
+    std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let args = std.os.args()
+    if args.len() == 4 && args[0] == "profile" || args.len() == 2 && args[0] == "profile-env" {
+        let result = profile_result(args) catch {
+            grpc.Status { code, .. } => { std.sys.Stdio.eprintln("gRPC ${code.to_u8()}"); return 1 }
+        }
+        std.sys.Stdio.write_out("$result") ?? return 1
+        return 0
+    }
     if args.len() != 3 {
-        std.sys.Stdio.eprintln("usage: clientdemo PORT QUEUE interact|visible")
+        std.sys.Stdio.eprintln("usage: clientdemo PORT QUEUE interact|visible or clientdemo profile FILE NAME QUEUE or clientdemo profile-env QUEUE")
         return 2
     }
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65_535 || args[1].contains("'") { return 2 }
-    let ready = execute(port.to_u16(), args[1], args[2]) catch {
+    let ready = provide { std.tasks.PoolTasks } { execute(port.to_u16(), args[1], args[2])? } catch {
         grpc.Status { code, message, .. } => {
             std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
             return 1
         }
     }
     if ready { 0 } else { 3 }
+}
+
+priv struct RetryOnce {
+    attempts: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+impl temporal.ClientInterceptor for RetryOnce {
+    fn after_rpc(h: RetryOnce, request: temporal.RpcRequest, move outcome: Result<grpc.UnaryReply, grpc.Status>)
+        -> Result<grpc.UnaryReply, grpc.Status> {
+        if request.path.ends_with("/UpdateWorkflowExecution") && outcome.is_ok() &&
+            h.attempts.fetch_add(1, .SeqCst) == 0 {
+            return .Err(grpc.Status.unavailable("discard the first successful update reply"))
+        }
+        move outcome
+    }
+}
+
+priv struct Rewrite {
+    factor: i64
+    entered: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    returned: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+impl temporal.ClientOperationInterceptor<temporal.UpdateWorkflowInput<i64>, i64> for Rewrite {
+    fn before_operation(h: Rewrite, mut q: temporal.UpdateWorkflowInput<i64>) -> Option<i64> fails { grpc.Status } {
+        let _ = h.entered.fetch_add(1, .SeqCst)
+        if h.factor == 2 && q.name == "cached" { return .Some(40) }
+        if h.factor == 2 && q.name == "denied" { fail grpc.Status.permission_denied("blocked update") }
+        q.input = q.input * h.factor + 1
+        .None
+    }
+
+    fn after_operation(h: Rewrite, _q: temporal.UpdateWorkflowInput<i64>, mut result: Result<i64, grpc.Status>) {
+        let _ = h.returned.fetch_add(1, .SeqCst)
+        if result is .Ok(n) { result = .Ok(n * h.factor + 1) }
+        if result is .Err(e) && e.code is .PermissionDenied {
+            result = .Err(grpc.Status.permission_denied("${e.message} ${h.factor}"))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct QueryFallback {}
+
+impl temporal.ClientOperationInterceptor<temporal.QueryWorkflowInput<i64>, str> for QueryFallback {
+    fn after_operation(_h: QueryFallback, _q: temporal.QueryWorkflowInput<i64>, mut result: Result<str, grpc.Status>) {
+        if result is .Err(error) && error.code is .InvalidArgument { result = .Ok("wrong result type") }
+    }
+}
+
+priv fn check_hooks(mut c: temporal.Client, queue: str, port: u16)
+    needs { std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let start = temporal.Start {
+        workflow_id: "$queue-hooks", task_queue: queue.clone(), workflow_type: "Counter", request_id: "$queue-hooks"
+    }
+    let run = c.start<i64>(start, 0)?
+    let hooks = [Rewrite { factor: 3 }, Rewrite { factor: 2 }]
+    let rpc = [RetryOnce {}]
+    let options = temporal.RpcOptions { retry_options: .Some(temporal.RpcRetryOptions { max_retries: 1 }) }
+    let value = c.with_interceptors<RetryOnce, i64>(rpc) { mut scoped =>
+        try scoped.with_rpc<i64>(options) { mut client =>
+            let request = temporal.UpdateWorkflowInput<i64> {
+                run: run.clone(), name: "set", input: 4, update_id: "rewritten"
+            }
+            client.intercept<temporal.UpdateWorkflowInput<i64>, i64, Rewrite>(hooks, move request) { mut target, q =>
+                try target.update<i64, i64>(q.run, q.name, q.input, q.update_id)
+            }?
+        }
+    }?
+    if value != 166 || c.query<i64, i64>(run, "count", 0)? != 27 {
+        fail grpc.Status.internal("expected request 4 to become 27 and result 27 to become 166")
+    }
+    for i in 0..hooks.len() {
+        if hooks[i].entered.load(.SeqCst) != 1 || hooks[i].returned.load(.SeqCst) != 1 {
+            fail grpc.Status.internal("expected one logical update per hook")
+        }
+    }
+    if rpc[0].attempts.load(.SeqCst) != 2 { fail grpc.Status.internal("expected two RPC attempts") }
+    let reader = temporal.Client.connect_local(port, "default", "registered")?
+    let scoped = reader.intercepted<QueryFallback>([QueryFallback {}])
+    defer { scoped.close() }
+    let query = temporal.QueryWorkflowInput<i64> { run: run.clone(), name: "count", input: 0 }
+    if scoped.query<i64, str, QueryFallback>(move query)? != "wrong result type" {
+        fail grpc.Status.internal("expected hook to recover from decoding a number as text")
+    }
+    let local: Vec<Rewrite> = [Rewrite { factor: 3 }, Rewrite { factor: 2 }, Rewrite { factor: 4 }]
+    let writer = temporal.Client.connect_local(port, "default", "writer")?
+    let updates = writer.intercepted<Rewrite>(move local)
+    defer { updates.close() }
+    let cached = temporal.UpdateWorkflowInput<i64> { run: run.clone(), name: "cached", input: 0, update_id: "cached" }
+    if updates.update<i64, i64, Rewrite>(move cached)? != 244 {
+        fail grpc.Status.internal("expected transformed local result")
+    }
+    let denied = temporal.UpdateWorkflowInput<i64> { run: run.clone(), name: "denied", input: 0, update_id: "denied" }
+    let error = try updates.update<i64, i64, Rewrite>(move denied)
+    if !(error is .Err(status) && status.code is .PermissionDenied && status.message == "blocked update 2 3") {
+        fail grpc.Status.internal("denial did not unwind entered hooks in reverse order")
+    }
+    let real = temporal.UpdateWorkflowInput<i64> { run: run.clone(), name: "set", input: 0, update_id: "bound" }
+    if updates.update<i64, i64, Rewrite>(move real)? != 322 || c.query<i64, i64>(run, "count", 0)? != 13 {
+        fail grpc.Status.internal("registered update hooks did not persist")
+    }
+    if c.update<i64, i64>(run, "set", 12, "plain")? != 12 || rpc[0].attempts.load(.SeqCst) != 2 {
+        fail grpc.Status.internal("RPC interceptor leaked outside the failed scope")
+    }
+    c.signal(run, "finish", "done", "done")?
+    if c.result<i64>(run)? != 12 { fail grpc.Status.internal("unexpected workflow result after hooks") }
 }

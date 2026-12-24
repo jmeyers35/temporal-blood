@@ -83,8 +83,8 @@ pub fn Client.set_converter(mut c: Client, converter: DataConverter) fails { grp
 
 priv fn convert_reply(mut c: Client, method: str, move data: Vec<u8>) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    if !converter_active(c.converter) { return data }
-    convert_fields(c.converter, "${method}Response", data, false, 0)?
+    if !converter_active(c.converter) && c.custom.is_none() { return data }
+    convert_message(c.converter, "${method}Response", data, false, 0, c.custom)?
 }
 
 priv fn update_kind(any: [u8]) -> str fails { grpc.Status } {
@@ -99,15 +99,35 @@ priv fn update_kind(any: [u8]) -> str fails { grpc.Status } {
 // fields pass through unchanged, including future server extensions.
 priv fn convert_fields(c: DataConverter, message: str, data: [u8], encode: bool, depth: u64) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let custom: Option<ConverterChannel> = .None
+    defer { release_converter(move custom) }
+    convert_message(c, message, data, encode, depth, custom)?
+}
+
+priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool, depth: u64,
+    custom: Option<ConverterChannel>, in_failure: bool = false) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if depth > 64 { fail grpc.Status.data_loss("payload nesting limit exceeded") }
-    if message == "common.Payload" { return convert_payload(c, data, encode)? }
+    if message == "common.Payload" {
+        if custom.is_none() { return convert_payload(c, data, encode)? }
+        if encode {
+            c.check_size(data.len())?
+            return convert_payload(c, transform(custom, .EncodePayload, data)?, true)?
+        }
+        let decoded = transform(custom, .DecodePayload, convert_payload(c, data, false)?)?
+        c.check_size(decoded.len())?
+        return decoded
+    }
+    let failure = !in_failure && message == "failure.Failure" && custom.is_some()
+    let input = if failure && encode { transform(custom, .EncodeFailure, data)? } else { Vec.new<u8>() }
+    let source = if failure && encode { input[0..input.len()] } else { data }
     if message == "HistoryBlob" && number_field(data, 1)? != 1 {
         fail grpc.Status.unimplemented("unknown raw history encoding")
     }
     let out = proto.Writer.new()
     try {
-        let reader = proto.Reader.new(data, proto.Options.standard())?
-        while reader.next(data)? is .Some(field) {
+        let reader = proto.Reader.new(source, proto.Options.standard())?
+        while reader.next(source)? is .Some(field) {
             let tag = field.number()
             let child = if message == "UpdateBody" && tag == 2 {
                 update_kind(data)?
@@ -115,15 +135,16 @@ priv fn convert_fields(c: DataConverter, message: str, data: [u8], encode: bool,
                 codec_child(message, tag)
             }
             if child.is_empty() {
-                out.raw(field.raw(data))
+                out.raw(field.raw(source))
             } else if tag >= 1 && tag <= 536_870_911 {
-                let nested = reader.bytes_view(data, field)?
-                out.message(tag, convert_fields(c, child, nested, encode, depth + 1)?)
+                let nested = reader.bytes_view(source, field)?
+                out.message(tag, convert_message(c, child, nested, encode, depth + 1, custom, failure || in_failure)?)
             }
         }
     } catch {
         proto.Error { .. } => fail grpc.Status.data_loss("malformed $message payload field")
         _ => ?
     }
+    if failure && !encode { return transform(custom, .DecodeFailure, out.view_of())? }
     out.finish()
 }

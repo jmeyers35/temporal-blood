@@ -1,7 +1,7 @@
 Workspace {
     members: [
         "pkg", "pkg/sdk/examples/*", "pkg/sdk-core/tests/fixtures/*"
-        "pkg/wellknown", "pkg/protojson", "pkg/grpcmtls"
+        "pkg/wellknown", "pkg/protojson", "pkg/grpcmtls", "pkg/wasmtime"
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

@@ -1,0 +1,43 @@
+namespace profiles
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
+        let args = std.os.args()
+        let result = try {
+            let options = if args.is_empty() { temporal.ConnectionOptions.from_env()? }
+                else { temporal.ConnectionOptions.from_profile(args[0], "secure")? }
+            options.allow_private_ips = true
+            if options.headers.get("x-test-compression") == .Some("identity") { options.grpc_compression = .Identity }
+            options.headers.append("x-test-profile", "yes")?
+            options.connect_timeout_ms = 3000
+            options.rpc_timeout_ms = 5000
+            if options.client_tls.is_some() {
+                let codec = options.codec ?? fail grpc.Status.internal("missing codec")
+                let ext = options.ext.lookup("billing") ?? fail grpc.Status.internal("missing extension")
+                let endpoint = if args.is_empty() { "https://override.test" } else { "https://codec.test" }
+                if codec.endpoint != .Some(endpoint) || codec.auth != .Some("codec-only") ||
+                    ext.get_str("team") != .Some("green") || ext.get_int("retries") != .Some(7) {
+                    fail grpc.Status.internal("unexpected codec or extension settings")
+                }
+            }
+            temporal.Client.with_profile(options) { mut client =>
+                try {
+                    if options.client_tls.is_some() {
+                        let rpc = temporal.RpcOptions { retry_options: .Some(temporal.RpcRetryOptions { max_retries: 1 }) }
+                        rpc.headers.append("x-blood-client", "scoped")?
+                        let _ = client.with_rpc<temporal.WorkflowCount>(rpc) { mut c => c.count("")? }?
+                    }
+                    let n = client.count("")?.count
+                    std.sys.Stdio.write_out("$n\n") ?? fail grpc.Status.internal("stdout")
+                }
+            }?
+        }
+        match result {
+            .Ok(_) => 0
+            .Err(error) => {
+                std.sys.Stdio.eprintln("gRPC ${error.wire_code()}: ${error.message}")
+                1
+            }
+        }
+    }
+}

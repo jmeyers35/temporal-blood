@@ -1,0 +1,59 @@
+namespace temporal
+
+test "empty event group IDs and labels fail before running the body" {
+    let ctx = Context { workflow: Workflow { name: "Groups", queue: "orders", input: [] } }
+    for invalid in [EventGroup { id: "" }, EventGroup { id: "orders", label: .Some("") }] {
+        let result = try ctx.with_event_group<bool>(invalid) { mut group =>
+            let _ = group.timer(1)?
+            true
+        }
+        assert result is .Err(error) && error.failure().is_some()
+    }
+    assert ctx.workflow.commands.is_empty()
+}
+
+test "eager activity requests preserve event groups and user metadata" {
+    let pool = new_eager_pool(1, 1)
+    defer { close_eager_pool(move pool) }
+    pool.slots.with { mut slots => slots[0] = .Available }
+    let task = proto.Writer.new()
+    task.raw(schedule(0, "Run", "orders", payloads(1i32), ActivityOptions { start_to_close_seconds: 10 })?)
+    let summary = proto.Writer.new()
+    summary.message(1, payload("Checkout"))
+    task.message(301, summary.view_of())
+    let labels = group_markers([EventGroup { id: "a" }, EventGroup { id: "b", label: .Some("Orders") }])
+    task.raw(labels)
+    let reserved = Vec.new<u64>()
+    let .Some(sent) = request_eager(task.view_of(), "orders", Set.new<str>(), pool, mut reserved, 0)? else {
+        assert false
+        return
+    }
+    assert number_field(bytes_field(sent, 2)?, 12)? == 1
+    assert fields(sent, 302)? == fields(labels, 302)?
+    assert bytes_field(sent, 301)? == summary.finish()
+    release_eager(pool, reserved, [])
+}
+
+test "a nested group replaces a repeated ID and restores the outer label on return" {
+    let ctx = Context { workflow: Workflow { name: "Groups", queue: "orders", input: [] } }
+    let outer = EventGroup { id: "review", label: .Some("Outer") }
+    let inner = EventGroup { id: "review", label: .Some("Inner") }
+    let _ = ctx.with_event_group<bool>(outer) { mut a =>
+        let _ = a.with_event_group<bool>(inner) { mut b =>
+            let _ = b.timer(1)?
+            true
+        }?
+        let _ = a.timer(2)?
+        true
+    }?
+    let _ = ctx.timer(3)?
+    for i in 0..2 {
+        let .Some(markers) = ctx.workflow.command_groups.lookup(i) else { assert false; return }
+        let labels = fields(markers, 302)?
+        assert labels.len() == 1
+        let marker = bytes_field(labels[0], 1)?
+        assert text_field(marker, 1)? == "review"
+        assert decode_payload<str>(bytes_field(marker, 2)?)? == if i == 0 { "Inner" } else { "Outer" }
+    }
+    assert !ctx.workflow.command_groups.contains(2)
+}

@@ -1,0 +1,139 @@
+namespace temporal
+
+pub enum WorkflowCall {
+    Execute
+    Signal(str)
+    Query(str)
+    Update(str)
+}
+
+/// Keep command identity and scheduling attributes under replay control.
+@derive(Copy, Eq)
+pub enum WorkflowCommand {
+    ScheduleActivity
+    CancelActivity
+    StartTimer
+    CancelTimer
+    CancelExternal
+    ContinueAsNew
+    StartChild
+    SignalExternal
+    ScheduleNexus
+    CancelNexus
+}
+
+pub struct CommandMetadata {
+    pub summary: str = ""
+    pub details: str = ""
+}
+
+/// Pure hooks. Inputs are rebuilt from history on each activation, including replay.
+/// Outbound hooks annotate newly issued commands and cannot enqueue more work.
+pub trait WorkflowInterceptor {
+    fn inbound(_i: Self, _workflow: str, _call: WorkflowCall, mut _args: Arguments)
+        from {} fails { WorkflowError } {}
+    fn outbound(_i: Self, _workflow: str, _command: WorkflowCommand, mut _metadata: CommandMetadata) from {} {}
+}
+
+@derive(Copy)
+pub struct Intercepted<R, I> {
+    priv inner: R
+    priv interceptor: I
+}
+
+/// Register in inbound order. Each outbound command visits the chain in reverse.
+pub fn Registered.intercept<R: Registry, I: WorkflowInterceptor>(move h: Registered<R>, move interceptor: I)
+    -> Registered<Intercepted<R, I>> {
+    register(Intercepted { inner: h.registry, interceptor })
+}
+
+impl<R: Registry, I: WorkflowInterceptor> Registry for Intercepted<R, I> {
+    fn intercepted(_r: Intercepted<R, I>) -> bool { true }
+
+    fn before_call(r: Intercepted<R, I>, name: str, call: WorkflowCall, mut args: Arguments) fails { WorkflowError } {
+        Registry.before_call(r.inner, name, call, mut args)?
+        r.interceptor.inbound(name, call, mut args)?
+    }
+
+    fn before_send(r: Intercepted<R, I>, name: str, kind: WorkflowCommand, mut metadata: CommandMetadata) {
+        r.interceptor.outbound(name, kind, mut metadata)
+        Registry.before_send(r.inner, name, kind, mut metadata)
+    }
+
+    fn concurrent(r: Intercepted<R, I>, name: str) -> bool { Registry.concurrent(r.inner, name) }
+    fn deferred(r: Intercepted<R, I>, name: str, m: WorkflowMessage) -> bool { Registry.deferred(r.inner, name, m) }
+    fn snapshot(r: Intercepted<R, I>, wf: Workflow) -> Option<WorkflowSnapshot> { Registry.snapshot(r.inner, wf) }
+
+    fn resume_handler(r: Intercepted<R, I>, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+        Registry.resume_handler(r.inner, mut ctx, m)?
+    }
+
+    fn on_cancel(r: Intercepted<R, I>, mut ctx: Context) fails { WorkflowError, Failure } {
+        Registry.on_cancel(r.inner, mut ctx)?
+    }
+
+    fn execute(r: Intercepted<R, I>, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+        r.inner.execute(mut ctx)?
+    }
+
+    fn dispatch(r: Intercepted<R, I>, wf: Workflow, request: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+        r.inner.dispatch(wf, request)?
+    }
+}
+
+priv fn intercept_args<R: Registry>(r: R, name: str, call: WorkflowCall, data: [u8])
+    -> Vec<u8> fails { WorkflowError } {
+    let args = Arguments.decode(data) catch {
+        grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+    }
+    Registry.before_call(r, name, call, mut args)?
+    args.encode()
+}
+
+priv fn intercept_message<R: Registry>(r: R, name: str, mut m: WorkflowMessage) fails { WorkflowError } {
+    let call = match m.kind {
+        .Signal => WorkflowCall.Signal(m.name.clone())
+        .Query => WorkflowCall.Query(m.name.clone())
+        .Update => WorkflowCall.Update(m.name.clone())
+    }
+    m.args = intercept_args(r, name, call, m.args)?
+}
+
+priv fn intercept_inputs<R: Registry>(r: R, mut wf: Workflow) fails { WorkflowError } {
+    wf.input = intercept_args(r, wf.name, .Execute, wf.input)?
+    for i in 0..wf.inbox.len() {
+        intercept_message(r, wf.name, mut wf.inbox[i])?
+    }
+}
+
+priv fn registry_inputs<R: Registry>(r: R, wf: Workflow) -> Workflow fails { WorkflowError } {
+    let projection = wf.clone()
+    if Registry.intercepted(r) && !wf.evaluated { intercept_inputs(r, mut projection)? }
+    projection
+}
+
+priv fn intercept_command<R: Registry>(r: R, name: str, mut item: Vec<u8>) fails { grpc.Status } {
+    let kind: WorkflowCommand = match number_field(item, 1)? {
+        1 => .ScheduleActivity
+        2 => .CancelActivity
+        3 => .StartTimer
+        6 => .CancelTimer
+        8 => .CancelExternal
+        10 => .ContinueAsNew
+        11 => .StartChild
+        12 => .SignalExternal
+        17 => .ScheduleNexus
+        18 => .CancelNexus
+        _ => return
+    }
+    let metadata = CommandMetadata {}
+    Registry.before_send(r, name, kind, mut metadata)
+    if metadata.summary.is_empty() && metadata.details.is_empty() { return }
+    let out = proto.Writer.new()
+    out.raw(item)
+    let start = out.begin_message(301)
+    if !metadata.summary.is_empty() { out.message(1, payload(metadata.summary)) }
+    if !metadata.details.is_empty() { out.message(2, payload(metadata.details)) }
+    out.end_message(301, start)
+    item = out.finish()
+}

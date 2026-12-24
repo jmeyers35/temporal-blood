@@ -1,0 +1,54 @@
+namespace temporal
+
+/// Application failure fields exposed to converters. Keep the original source, stack,
+/// retry delay and unknown fields when editing an existing failure.
+pub struct ApplicationFailure {
+    pub message: str
+    pub error_type: str
+    pub non_retryable: bool = false
+    pub details: Vec<u8> = []
+    pub cause: Vec<u8> = []
+    priv extra: Vec<u8> = []
+    priv info_extra: Vec<u8> = []
+}
+
+pub fn ApplicationFailure.new(message: str, error_type: str) -> ApplicationFailure {
+    ApplicationFailure { message: message.clone(), error_type: error_type.clone() }
+}
+
+priv fn failure_extras(data: [u8], known: [u32]) -> Vec<u8> fails { grpc.Status } {
+    let extra = proto.Writer.new()
+    try {
+        let reader = proto.Reader.new(data, proto.Options.standard())?
+        while reader.next(data)? is .Some(field) {
+            let skip = false
+            for tag in known { if tag == field.number() { skip = true } }
+            if !skip { extra.raw(field.raw(data)) }
+        }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("malformed failure metadata") }
+    extra.finish()
+}
+
+pub fn ApplicationFailure.decode(data: [u8]) -> Option<ApplicationFailure> fails { grpc.Status } {
+    let infos = fields(data, 5)?
+    let info = infos.pop() ?? return .None
+    .Some(ApplicationFailure {
+        message: text_field(data, 1)?, cause: bytes_field(data, 4)?
+        error_type: text_field(info, 1)?, non_retryable: number_field(info, 2)? != 0, details: bytes_field(info, 3)?
+        extra: failure_extras(data, [1, 4, 5])?, info_extra: failure_extras(info, [1, 2, 3])?
+    })
+}
+
+pub fn ApplicationFailure.encode(error: ApplicationFailure) -> Vec<u8> {
+    let info = proto.Writer.new()
+    info.raw(error.info_extra)
+    info.string(1, error.error_type)
+    info.bool(2, error.non_retryable)
+    if !error.details.is_empty() { info.message(3, error.details) }
+    let out = proto.Writer.new()
+    out.raw(error.extra)
+    out.string(1, error.message)
+    if !error.cause.is_empty() { out.message(4, error.cause) }
+    out.message(5, info.view_of())
+    out.finish()
+}

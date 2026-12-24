@@ -7,6 +7,14 @@ impl temporal.WorkflowHandler<str> for Greeter {
     fn run(_h: Greeter, mut wf: temporal.Workflow) -> str
         fails { grpc.Status, temporal.Suspended, temporal.Failure } {
         let input = wf.input<str>()?
+        if input == "pair" || input == "opt-out" {
+            let options = temporal.ActivityOptions { start_to_close_seconds: 10, do_not_eagerly_execute: input == "opt-out" }
+            let a = wf.start_activity<str, str>("Greet", "one", options)?
+            let b = wf.start_activity<str, str>("Greet", "two", options)?
+            let first = wf.wait(a)?
+            let second = wf.wait(b)?
+            return "$first and $second"
+        }
         wf.activity<str, str>("Greet", input, 20)?
     }
 }
@@ -16,14 +24,15 @@ priv fn greet(mut _c: temporal.Client, task: temporal.Activity) -> temporal.Acti
     let .Ok(name) = try task.input<str>() else {
         return .Failed(temporal.ActivityFailure { message: "expected a name", non_retryable: true })
     }
-    std.sys.Clock.sleep(std.time.seconds(2))
+    if name == "one" || name == "two" { std.sys.Clock.sleep(std.time.millis(200)) }
+    else { std.sys.Clock.sleep(std.time.seconds(2)) }
     .Complete("Hello, $name")
 }
 
 pub fn main() -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
     let args = std.os.args()
-    if args.len() != 2 { return 2 }
+    if args.len() != 2 && args.len() != 3 { return 2 }
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65535 { return 2 }
     let options = temporal.WorkerOptions {
@@ -37,6 +46,16 @@ pub fn main() -> u8
         workflows: temporal.WorkerLimits { slots: 2, pollers: 1 }
         activities: temporal.WorkerLimits { slots: 2, pollers: 1 }
         poll_timeout_ms: 3000
+    }
+    if args.len() == 3 {
+        match args[2] {
+            "limited" => options.max_task_queue_activities_per_second = .Some(10.0)
+            "worker-limited" => options.max_worker_activities_per_second = .Some(2.0)
+            "spent" => options.max_worker_activities_per_second = .Some(0.5)
+            "disabled" => options.max_eager_activity_reservations_per_workflow_task = 0
+            "pair" | "opt-out" => {}
+            _ => return 2
+        }
     }
     let watcher = std.sys.Signals.open([.Int, .Term]) catch {
         std.sys.IoError { .. } => return 1
@@ -54,6 +73,8 @@ pub fn main() -> u8
                 defer { stop.cancel() }
                 try options.run<str, Greeter, str>(stop, Greeter {}, greet) { event =>
                     match event {
+                        .Polling(.Activity) => std.sys.Stdio.eprintln("polling ${std.sys.Clock.now()}")
+                        .EagerActivity(accepted) => std.sys.Stdio.eprintln(if accepted { "eager ${std.sys.Clock.now()}" } else { "declined" })
                         .Received(.Activity) => std.sys.Stdio.eprintln("activity received")
                         .Finished(.Activity) => std.sys.Stdio.eprintln("activity finished")
                         .Stopped => std.sys.Stdio.eprintln("drained")

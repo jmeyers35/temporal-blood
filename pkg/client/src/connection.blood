@@ -10,9 +10,16 @@ pub struct ConnectionOptions {
     pub host: str
     pub converter: DataConverter = DataConverter {}
     pub port: u16 = 7233
+    pub http_connect_proxy: Option<HttpConnectProxyOptions> = .None
     pub namespace_name: str = "default"
     pub identity: str = "temporal-blood"
     pub security: Security = .SystemRoots
+    pub tls_server_name: Option<str> = .None
+    pub client_tls: Option<grpcmtls.Identity> = .None
+    pub codec: Option<ClientConfigCodec> = .None
+    pub ext: Map<str, toml.Value> = Map.new()
+    /// Use gzip by default. Identity disables compression in both directions.
+    pub grpc_compression: grpc.Compression = .Gzip
     pub allow_private_ips: bool = false
     pub api_key: Option<str> = .None
     pub headers: grpc.Metadata = grpc.Metadata.new()
@@ -24,6 +31,12 @@ priv fn connection_headers(o: ConnectionOptions) -> grpc.Metadata fails { grpc.S
     if o.namespace_name.is_empty() || o.identity.is_empty() || o.port == 0 ||
         o.connect_timeout_ms == 0 || o.rpc_timeout_ms == 0 {
         fail grpc.Status.invalid_argument("expected a namespace, identity, positive port and timeouts")
+    }
+    if o.security is .Cleartext && (o.client_tls.is_some() || o.tls_server_name.is_some()) {
+        fail grpc.Status.invalid_argument("client certificates and server names require TLS")
+    }
+    if o.tls_server_name is .Some(name) && (try tls.ServerName.parse(name)).is_err() {
+        fail grpc.Status.invalid_argument("invalid TLS server name")
     }
     let headers = o.headers.clone()
     if o.security is .Cleartext && (o.api_key.is_some() || headers.get("authorization").is_some()) {
@@ -39,26 +52,80 @@ priv fn connection_headers(o: ConnectionOptions) -> grpc.Metadata fails { grpc.S
     headers
 }
 
+priv layer DialHost(host: str): http.HostLookup needs { http.HostLookup } {
+    fn resolve(_server_name: str) -> Vec<str> fails { http.FetchError } {
+        http.HostLookup.resolve(host)?
+    }
+}
+
+priv layer DialPort(port: u16): std.sys.Net needs { std.sys.Net } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.connect(std.sys.SocketAddr.from_ip(addr.ip(), port), timeout)?
+    }
+    ..
+}
+
 pub fn Client.connect(options: ConnectionOptions) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
+    connect_client(options, connection_tunnel(options)?, options.allow_private_ips)?
+}
+
+priv fn connect_client(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel>, allow_private_dial: bool) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    if options.client_tls.is_some() {
+        fail grpc.Status.invalid_argument("use Client.with_profile for client certificates")
+    }
     let headers = connection_headers(options)?
-    let config = try {
+    let roots = try {
         match options.security {
-            .Cleartext => grpc.ChannelConfig.cleartext(options.host, options.port)?
-            .SystemRoots => grpc.ChannelConfig.tls(options.host, options.port, tls.TrustStore.system()?)?
-            .Pem(roots) => grpc.ChannelConfig.tls(options.host, options.port, tls.TrustStore.from_pem(roots)?)?
+            .Cleartext => tls.TrustStore.new()
+            .SystemRoots => tls.TrustStore.system()?
+            .Pem(roots) => tls.TrustStore.from_pem(roots)?
         }
     } catch {
-        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail grpc.Status.invalid_argument("could not load TLS root certificates")
-        _ => ?
+        _ => fail grpc.Status.invalid_argument("could not load TLS root certificates")
     }
-    if options.allow_private_ips { config = config.with_private_ips() }
-    config = config.with_connect_timeout_ms(options.connect_timeout_ms).with_default_timeout_ms(options.rpc_timeout_ms)
-    let channel = provide { http.DnsLookup } { grpc.Channel.open(move config)? }
+    let channel = if proxy is .Some(tunnel) {
+        let deadline = http.read_deadline(std.sys.Clock.now(), options.connect_timeout_ms)
+        provide { http.DnsLookup, grpcmtls.ProxyLookup(tunnel), grpcmtls.ProxySocket(tunnel, deadline) } {
+            open_transport(options, move roots, allow_private_dial)?
+        }
+    } else if options.tls_server_name.is_some() {
+        provide { http.DnsLookup, DialHost(options.host), DialPort(options.port) } {
+            open_transport(options, move roots, allow_private_dial)?
+        }
+    } else {
+        provide { http.DnsLookup } { open_transport(options, move roots, allow_private_dial)? }
+    }
     let client = Client { ns: options.namespace_name.clone(), identity: options.identity.clone(),
-        rpc: RpcOptions { headers }, secure: !(options.security is .Cleartext), channel: .Grpc(move channel) }
+        grpc_compression: options.grpc_compression, rpc: RpcOptions { headers }, secure: !(options.security is .Cleartext), channel }
     errdefer { client.close() }
     client.set_converter(options.converter)?
     client
+}
+
+priv fn open_transport(options: ConnectionOptions, move roots: tls.TrustStore, allow_private_dial: bool)
+    -> Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { grpc.Status } {
+    let name = options.tls_server_name ?? options.host.clone()
+    let authority_port: u16 = if options.tls_server_name.is_some() { http.default_port(.Https) } else { options.port }
+    let cleartext = options.security is .Cleartext
+    if options.grpc_compression is .Identity {
+        let scheme = if cleartext { "http" } else { "https" }
+        let url = http.parse_url("$scheme://${name}:${authority_port}/") catch {
+            http.BadUrl { .. } => fail grpc.Status.invalid_argument("invalid channel address")
+        }
+        if !url.host.eq_ignore_ascii_case(name) || url.port != authority_port || url.target != "/" {
+            fail grpc.Status.invalid_argument("expected a host without a port or path")
+        }
+        let policy = http.H2Policy { allow_http: cleartext, allow_private_ips: allow_private_dial }
+        return .Identity(grpcmtls.IdentityChannel.open(url, policy, roots, options.connect_timeout_ms, options.rpc_timeout_ms)?)
+    }
+    let config = if cleartext { grpc.ChannelConfig.cleartext(name, authority_port)? }
+        else { grpc.ChannelConfig.tls(name, authority_port, move roots)? }
+    if allow_private_dial { config = config.with_private_ips() }
+    config = config.with_connect_timeout_ms(options.connect_timeout_ms).with_default_timeout_ms(options.rpc_timeout_ms)
+    .Grpc(grpc.Channel.open(move config)?)
 }

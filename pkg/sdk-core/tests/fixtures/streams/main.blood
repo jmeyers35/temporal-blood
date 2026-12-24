@@ -1,0 +1,92 @@
+namespace streams
+
+@derive(Copy)
+priv struct Probe {}
+
+impl temporal.Registry for Probe {
+    fn concurrent(_p: Probe, name: str) -> bool { name == "Interleave" }
+
+    fn deferred(_p: Probe, _name: str, m: temporal.WorkflowMessage) -> bool {
+        m.name == "pause" || m.name == "draw"
+    }
+
+    fn dispatch(_p: Probe, _wf: temporal.Workflow, _m: temporal.WorkflowMessage)
+        -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
+        temporal.Answer.deferred()
+    }
+
+    fn resume_handler(_p: Probe, mut ctx: temporal.Context, m: temporal.WorkflowMessage)
+        -> temporal.Answer fails { temporal.WorkflowError } {
+        let draw = ctx.random_stream_u64("orders")
+        if m.kind is .Signal { return temporal.Answer.json("$draw") }
+        while ctx.history().inbox.len() < 3 || ctx.history_length() < ctx.history().inbox[2].visible_at {
+            ctx.next_task()?
+        }
+        let after = ctx.random_stream_u64("orders")
+        temporal.Answer.json("$draw/$after")
+    }
+
+    fn execute(p: Probe, mut ctx: temporal.Context) -> std.json.Value
+        fails { temporal.WorkflowError, temporal.Failure } {
+        if ctx.history().name == "Reset" {
+            let first = ctx.random_stream_u64("orders")
+            ctx.sleep(1)?
+            let next = ctx.random_stream_u64("orders")
+            return temporal.output("$first/$next")?
+        }
+        if ctx.history().name == "Continue" {
+            let previous = ctx.history().argument<str>()?
+            let first = ctx.random_stream_u64("orders")
+            if previous.is_empty() { ctx.continue_as_new("$first", temporal.ContinueAsNewOptions {})? }
+            return temporal.output("$previous/$first")?
+        }
+        for i in 0..ctx.history().inbox.len() {
+            if ctx.history().inbox[i].name != "finish" { ctx.run_handler(i, p, .Wait)? }
+        }
+        let first = ctx.random_stream_u64("orders")
+        if ctx.history().inbox.is_empty() {
+            let control = ctx.history().to_owned()
+            let values = "$first"
+            for _i in 0..4 {
+                let next = control.random_stream_u64("orders")
+                values.push("/$next")
+            }
+            ctx.set_current_details(move values)
+        }
+        ctx.wait_until(ctx.history().inbox.len() >= 3)?
+        ctx.wait_for_handlers()?
+        let update = ""
+        let signal = ""
+        for event in ctx.history().timeline() {
+            if !event.completed { continue }
+            if event.kind is .Signal { signal = event.argument<str>()? }
+            else { update = event.argument<str>()? }
+        }
+        let last = ctx.random_stream_u64("orders")
+        temporal.output("$first/$update/$signal/$last")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let worker = temporal.register(Probe {})
+        try {
+            if args[0] == "replay" {
+                worker.replay(temporal.history_from_json(std.sys.Fs.read_text(args[1])?)?)?
+            } else {
+                let port = std.num.parse_u64(args[0]) ?? 0
+                if port == 0 || port > 65535 { return 2 }
+                let c = temporal.Client.connect_local(port.to_u16(), "default", "streams")?
+                defer { c.close() }
+                while worker.work_once(mut c, args[1])? {}
+            }
+        } catch {
+            temporal.Failure { message } => { std.sys.Stdio.eprintln(message); return 1 }
+            grpc.Status { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+            std.sys.IoError { .. } | std.Malformed { .. } => return 1
+        }
+        0
+    }
+}

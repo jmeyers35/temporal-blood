@@ -1,0 +1,102 @@
+namespace wasmdemo
+
+priv fn exercise(port: u16, run: temporal.Run)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let client = temporal.Client.connect_local(port, "default", "wasm-requests")?
+    defer { client.close() }
+    let rejected = try client.update<u64, u64>(run, "add", 0, "invalid")
+    if !(rejected is .Err(e) && e.code is .FailedPrecondition) {
+        fail grpc.Status.internal("WASM validator failed to reject zero")
+    }
+    let update = temporal.UpdateOptions { update_id: "up-1" }
+    update.header.put("source", "update")
+    let handle = client.start_update(run, "add", 3u64, update)?
+    if client.update_result<u64>(handle)? != 3 { fail grpc.Status.internal("wrong WASM update") }
+    if client.query<u64, u64>(run, "offset", 0)? != 3 { fail grpc.Status.internal("wrong WASM query") }
+    let metadata = client.query<u64, Map<str, str>>(run, "__temporal_workflow_metadata", 0)?
+    if metadata.lookup("currentDetails") != .Some("waiting for finish") {
+        fail grpc.Status.internal("wrong WASM details")
+    }
+    let header = temporal.PayloadFields {}
+    header.put("source", "signal")
+    client.signal_with_header(run, "finish", 1u64, "finish-1", header)?
+}
+
+priv fn check(port: u16, queue: str, guest: [u8], changed: [u8], different: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, wasmtime.Native }
+    fails { grpc.Status } {
+    let rejected = try temporal.with_wasm_workflows<bool>("default", b"\0asm\x0d\0\x01\0") { _h => .Ok(true) }
+    if !(rejected is .Err(err) && err.code is .InvalidArgument) {
+        fail grpc.Status.internal("accepted empty WASM component")
+    }
+    let client = temporal.Client.connect_local(port, "default", "blood-wasm")?
+    defer { client.close() }
+    let events = temporal.with_wasm_workflows<Vec<Vec<u8>>>("default", guest) { handler =>
+        try {
+            let options = temporal.StartOptions { execution_timeout_seconds: 45 }
+            options.header.put("source", "wasm")
+            let run = client.start_with_options(temporal.Start {
+                workflow_id: queue.clone(), workflow_type: "WasmDouble", task_queue: queue.clone(), request_id: queue.clone()
+            }, 19u64, options)?
+            let _ = client.work_once<temporal.Arguments, temporal.WasmWorkflows>(queue, handler)?
+            let .Some(task) = client.poll_activity(queue)? else { fail grpc.Status.deadline_exceeded("missing activity") }
+            let n = task.input<u64>()?
+            if task.name != "Double" || task.id != "1" || n < 19 || n > 118 || task.start_to_close_ms != 10000 {
+                fail grpc.Status.internal("wrong WASM activity")
+            }
+            client.complete_activity(move task, n * 2)?
+            let _ = client.work_once<temporal.Arguments, temporal.WasmWorkflows>(queue, handler)?
+            scope {
+                let caller = fork { try exercise(port, run) }
+                let served = try {
+                    for _ in 0..6 {
+                        if !client.work_with_messages<temporal.Arguments, temporal.WasmWorkflows, temporal.WasmWorkflows>(queue, handler, handler)? {
+                            fail grpc.Status.deadline_exceeded("missing WASM task")
+                        }
+                    }
+                }
+                let calls = caller.join_ok()
+                served?
+                calls?
+            }
+            if client.result<u64>(run)? != 42 { fail grpc.Status.internal("wrong guest result") }
+            let history = client.history(run)?
+            temporal.replay_history<temporal.Arguments, temporal.WasmWorkflows>(history, handler)?
+            history
+        }
+    }?
+    temporal.with_wasm_workflows<()>("default", different) { handler =>
+        try {
+            let replay = try temporal.replay_history<temporal.Arguments, temporal.WasmWorkflows>(events, handler)
+            if !(replay is .Err(err) && err.code is .FailedPrecondition && err.message == "workflow no longer matches history at step 0") {
+                fail grpc.Status.internal("changed WASM activity did not trigger replay mismatch")
+            }
+        }
+    }?
+    temporal.with_wasm_workflows<()>("default", changed) { handler =>
+        try {
+            let replay = try temporal.replay_history<temporal.Arguments, temporal.WasmWorkflows>(events, handler)
+            if !(replay is .Err(err) && err.code is .FailedPrecondition && err.message == "workflow close decision changed") {
+                fail grpc.Status.internal("changed WASM result did not trigger replay mismatch")
+            }
+        }
+    }?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, wasmtime.Native } {
+        let args = std.os.args()
+        if args.len() != 5 { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? return 2
+        let component = std.sys.Fs.read(args[2]) ?? return 2
+        let changed = std.sys.Fs.read(args[3]) ?? return 2
+        let different = std.sys.Fs.read(args[4]) ?? return 2
+        check(port.to_u16(), args[1], component, changed, different) catch {
+            grpc.Status { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+        }
+        0
+    }
+}
