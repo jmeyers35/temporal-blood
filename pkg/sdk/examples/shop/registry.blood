@@ -3,13 +3,21 @@ namespace shop
 
 pub fn Checkout.start_child(mut wf: temporal.Context, input: str, move id: str)
     -> temporal.Handle<str> fails { temporal.WorkflowError } {
-    let options = temporal.ChildWorkflowOptions { workflow_id: id }
+    Checkout.start_child_with_options(mut wf, input, temporal.ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn Checkout.start_child_with_options(mut wf: temporal.Context, input: str, options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<str> fails { temporal.WorkflowError } {
     wf.start_child<str, str>("Checkout", input, options)?
 }
 
 pub fn Counter.start_child(mut wf: temporal.Context, input: i64, move id: str)
     -> temporal.Handle<i64> fails { temporal.WorkflowError } {
-    let options = temporal.ChildWorkflowOptions { workflow_id: id }
+    Counter.start_child_with_options(mut wf, input, temporal.ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn Counter.start_child_with_options(mut wf: temporal.Context, input: i64, options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<i64> fails { temporal.WorkflowError } {
     wf.start_child<i64, i64>("Counter", input, options)?
 }
 
@@ -62,16 +70,16 @@ priv fn Counter.route(mut state: Counter, m: temporal.WorkflowMessage, validate:
         return temporal.Answer.json(Counter.query_count(state))
     }
     if m.kind is .Signal && m.name == "add" {
-        let input0 = m.argument<i64>()?
+        let input0 = m.signal_argument<i64>(0, 1, "i64")?
         Counter.signal_add(mut state, input0)
         return temporal.Answer.json(true)
     }
     if m.kind is .Signal && m.name == "delayed_add" {
-        let _ = m.argument<i64>()?
+        let _ = m.signal_argument<i64>(0, 1, "i64")?
         return temporal.Answer.deferred()
     }
     if m.kind is .Signal && m.name == "finish" {
-        let input0 = m.argument<str>()?
+        let input0 = m.signal_argument<str>(0, 1, "str")?
         Counter.signal_finish(mut state, input0)
         return temporal.Answer.json(true)
     }
@@ -87,7 +95,7 @@ priv fn Counter.route(mut state: Counter, m: temporal.WorkflowMessage, validate:
     if m.kind is .Update && m.name == "set" {
         let input0 = m.argument<i64>()?
         if validate { Counter.validate_set(state, input0)? }
-        return temporal.Answer.json(Counter.update_set(mut state, input0))
+        return m.sync_reply(Counter.update_set(mut state, input0))?
     }
     if m.kind is .Update && m.name == "wait_for" {
         let _ = m.argument<i64>()?
@@ -126,7 +134,11 @@ pub fn FormatOrder.call(mut wf: temporal.Context, arg0: str, arg1: i64, seconds:
 
 pub fn LocalPrice.start_child(mut wf: temporal.Context, input: str, move id: str)
     -> temporal.Handle<str> fails { temporal.WorkflowError } {
-    let options = temporal.ChildWorkflowOptions { workflow_id: id }
+    LocalPrice.start_child_with_options(mut wf, input, temporal.ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn LocalPrice.start_child_with_options(mut wf: temporal.Context, input: str, options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<str> fails { temporal.WorkflowError } {
     wf.start_child<str, str>("LocalPrice", input, options)?
 }
 
@@ -153,17 +165,36 @@ pub fn LookupPrice.call(mut wf: temporal.Context, input: str, seconds: u64) -> s
 
 pub fn Order.start_child(mut wf: temporal.Context, arg0: str, arg1: i64, move id: str)
     -> temporal.Handle<str> fails { temporal.WorkflowError } {
+    Order.start_child_with_options(mut wf, arg0, arg1, temporal.ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn Order.start_child_with_options(mut wf: temporal.Context, arg0: str, arg1: i64, options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<str> fails { temporal.WorkflowError } {
     let input = temporal.Arguments.new()
     input.push(arg0)
     input.push(arg1)
-    let options = temporal.ChildWorkflowOptions { workflow_id: id }
     wf.start_child<temporal.Arguments, str>("Order", input, options)?
 }
 
 pub fn Quote.start_child(mut wf: temporal.Context, input: str, move id: str)
     -> temporal.Handle<str> fails { temporal.WorkflowError } {
-    let options = temporal.ChildWorkflowOptions { workflow_id: id }
+    Quote.start_child_with_options(mut wf, input, temporal.ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn Quote.start_child_with_options(mut wf: temporal.Context, input: str, options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<str> fails { temporal.WorkflowError } {
     wf.start_child<str, str>("Quote", input, options)?
+}
+
+pub fn Reminder.start_child(mut wf: temporal.Context, move id: str)
+    -> temporal.Handle<u64> fails { temporal.WorkflowError } {
+    Reminder.start_child_with_options(mut wf, temporal.ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn Reminder.start_child_with_options(mut wf: temporal.Context, options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<u64> fails { temporal.WorkflowError } {
+    let input = temporal.Arguments.new()
+    wf.start_child<temporal.Arguments, u64>("Reminder", input, options)?
 }
 
 pub fn Reminder.wait_for(mut wf: temporal.Context, seconds: u64, ready: Reminder -> bool)
@@ -203,7 +234,7 @@ priv fn Reminder.route(mut state: Reminder, m: temporal.WorkflowMessage, _valida
         return temporal.Answer.json(Reminder.query_delay(state))
     }
     if m.kind is .Signal && m.name == "change" {
-        let input0 = m.argument<u64>()?
+        let input0 = m.signal_argument<u64>(0, 1, "u64")?
         Reminder.signal_change(mut state, input0)
         return temporal.Answer.json(true)
     }
@@ -213,7 +244,11 @@ priv fn Reminder.route(mut state: Reminder, m: temporal.WorkflowMessage, _valida
 
 pub fn Review.start_child(mut wf: temporal.Context, input: str, move id: str)
     -> temporal.Handle<str> fails { temporal.WorkflowError } {
-    let options = temporal.ChildWorkflowOptions { workflow_id: id }
+    Review.start_child_with_options(mut wf, input, temporal.ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn Review.start_child_with_options(mut wf: temporal.Context, input: str, options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<str> fails { temporal.WorkflowError } {
     wf.start_child<str, str>("Review", input, options)?
 }
 
@@ -249,7 +284,7 @@ impl temporal.Registry for Workflows {
         -> temporal.Answer fails { temporal.WorkflowError } {
         let workflow = context.history().name.clone()
         if workflow == "Counter" && m.kind is .Signal && m.name == "delayed_add" {
-            return temporal.Answer.json(Counter.signal_delayed_add(mut context, m.argument<i64>()?)?)
+            return temporal.Answer.json(Counter.signal_delayed_add(mut context, m.signal_argument<i64>(0, 1, "i64")?)?)
         }
         if workflow == "Counter" && m.kind is .Update && m.name == "deposit" {
             return temporal.Answer.json(Counter.update_deposit(mut context, m.argument<i64>()?)?)

@@ -23,9 +23,9 @@ priv fn application_failure(message: str) -> Vec<u8> {
     failure.finish()
 }
 
-priv fn complete<T: std.Json>(value: T) -> Vec<u8> {
+priv fn complete<T: std.Json>(value: T, binary: bool) -> Vec<u8> fails { grpc.Status } {
     let attrs = proto.Writer.new()
-    attrs.message(1, payloads(value))
+    attrs.message(1, result_payloads(value, binary)?)
     command(4, 4, attrs)
 }
 
@@ -79,6 +79,8 @@ pub struct ChildWorkflowOptions {
 }
 
 pub struct ContinueAsNewOptions {
+    /// Omit to carry the current memo into the new run. A supplied memo replaces it.
+    pub memo: Option<PayloadFields> = .None
     pub inherit_build_id: Option<bool> = .None
     pub workflow_type: str = ""
     pub task_queue: str = ""
@@ -154,6 +156,8 @@ pub fn Workflow.continue_as_new<T: std.Json>(wf: Workflow, input: T, options: Co
     write_timeout(mut attrs, 5, options.task_timeout_seconds, options.task_timeout)?
     write_timeout(mut attrs, 6, options.backoff_seconds, options.backoff)?
     if options.retry_policy is .Some(policy) { attrs.message(7, retry_policy(policy)?) }
+    if options.memo is .Some(memo) { attrs.message(13, memo.encode()) }
+    else if !wf.info.memo.is_empty() { attrs.message(13, wf.info.memo.encode()) }
     attrs.bool(15, options.inherit_build_id ?? (options.task_queue.is_empty() || options.task_queue == wf.queue))
     fail Suspended { pending: command(10, 11, attrs) }
 }

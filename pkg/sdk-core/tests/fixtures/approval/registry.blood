@@ -6,7 +6,11 @@ pub struct Workflows {}
 
 pub fn Approval.start_child(mut wf: temporal.Context, input: str, move id: str)
     -> temporal.Handle<Approval> fails { temporal.WorkflowError } {
-    let options = temporal.ChildWorkflowOptions { workflow_id: id }
+    Approval.start_child_with_options(mut wf, input, temporal.ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn Approval.start_child_with_options(mut wf: temporal.Context, input: str, options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<Approval> fails { temporal.WorkflowError } {
     wf.start_child<str, Approval>("Approval", input, options)?
 }
 
@@ -118,7 +122,7 @@ priv fn Approval.route(mut state: Approval, m: temporal.WorkflowMessage, validat
     if m.kind is .Update && m.name == "approve" {
         let input0 = m.argument<str>()?
         if validate { Approval.validate_approve(state, input0)? }
-        return temporal.Answer.json(Approval.update_approve(mut state, input0))
+        return m.sync_reply(Approval.update_approve(mut state, input0))?
     }
     if m.kind is .Signal { return temporal.Answer.json(false) }
     fail temporal.Failure { message: "unknown message ${m.name}" }

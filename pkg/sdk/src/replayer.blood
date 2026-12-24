@@ -78,6 +78,14 @@ priv fn offline_workflow(events: Vec<Vec<u8>>) -> Workflow fails { grpc.Status }
     wf
 }
 
+priv fn same_result(recorded: [u8], generated: [u8], binary: bool) -> bool fails { grpc.Status } {
+    if std.bytes.eq(recorded, generated) { return true }
+    if !binary { return false }
+    let legacy_json = Arguments.new()
+    legacy_json.json(decode_payloads<Option<Vec<u8>>>(generated)?)
+    std.bytes.eq(recorded, legacy_json.encode())
+}
+
 /// Check an execution's recorded commands and terminal decision without opening a connection.
 pub fn replay_history<T: std.Json, H: ?Discard + WorkflowHandler<T>>(events: Vec<Vec<u8>>, handler: H)
     fails { grpc.Status } {
@@ -108,7 +116,8 @@ pub fn replay_history<T: std.Json, H: ?Discard + WorkflowHandler<T>>(events: Vec
     if next.len() != 1 { fail grpc.Status.failed_precondition("workflow command count changed") }
     let decision = number_field(next[0], 1)?
     let matches = match kind {
-        2 => decision == 4 && bytes_field(bytes_field(last, 7)?, 1)? == bytes_field(bytes_field(next[0], 4)?, 1)?
+        2 => decision == 4 && same_result(bytes_field(bytes_field(last, 7)?, 1)?,
+            bytes_field(bytes_field(next[0], 4)?, 1)?, WorkflowHandler.binary_result(handler, wf.name, false))?
         3 => decision == 5 && bytes_field(bytes_field(last, 8)?, 1)? ==
             bytes_field(bytes_field(next[0], 5)?, 1)?
         21 => decision == 7

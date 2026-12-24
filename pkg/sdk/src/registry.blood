@@ -2,6 +2,7 @@ namespace temporal
 
 /// The generated registry implements these pure operations once per package.
 pub trait Registry {
+    fn binary_result(_r: Self, _name: str, _activity: bool) -> bool { false }
     fn intercepted(_r: Self) -> bool { false }
     fn before_call(_r: Self, _name: str, _call: WorkflowCall, mut _args: Arguments) fails { WorkflowError } {}
     fn before_send(_r: Self, _name: str, _kind: WorkflowCommand, mut _metadata: CommandMetadata) {}
@@ -48,6 +49,10 @@ pub struct Registered<R> {
 pub fn register<R: Registry>(move registry: R) -> Registered<R> { Registered { registry } }
 
 impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
+    fn binary_result(h: Registered<R>, name: str, activity: bool) -> bool {
+        Registry.binary_result(h.registry, name, activity)
+    }
+
     fn concurrent(h: Registered<R>, name: str) -> bool { Registry.concurrent(h.registry, name) }
 
     fn deferred(h: Registered<R>, name: str, m: WorkflowMessage) -> bool {

@@ -139,12 +139,12 @@ priv fn activity_result_value<T: std.Json>(data: [u8]) -> Option<ActivityResult<
     if !fields(failure, 7)?.is_empty() { return .Some(.Canceled(bytes_field(bytes_field(failure, 7)?, 1)?)) }
     if !fields(failure, 8)?.is_empty() { return .Some(.Terminated) }
     if !fields(failure, 6)?.is_empty() { return .Some(.TimedOut(bytes_field(bytes_field(failure, 6)?, 2)?)) }
-    let app = bytes_field(failure, 5)?
+    let detail = FailureDetail.decode(failure)?
     .Some(.Failed {
-        message: text_field(failure, 1)?
-        error_type: text_field(app, 1)?
-        non_retryable: number_field(app, 2)? != 0
-        details: bytes_field(app, 3)?
+        message: detail.message.clone()
+        error_type: if detail.info is .Application(app) { app.error_type.clone() } else { "" }
+        non_retryable: failure_non_retryable(detail.info)
+        details: if detail.info is .Application(app) { app.details.clone() } else { [] }
         failure: failure.clone()
         retry_state: number_field(data, 3)?
     })

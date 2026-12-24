@@ -127,3 +127,41 @@ test "virtual activity history preserves explicit priority and omits the default
     let priority = activity_priority(bytes_field(scheduled[1], 14)?)?
     assert priority.key == 2 && priority.fairness_key == "orders" && priority.fairness_weight == 1.5
 }
+
+priv fn legacy_activity_task() -> Vec<u8> {
+    let metadata = proto.Writer.new()
+    metadata.string(3, BLOOD_SDK_NAME)
+    let done = proto.Writer.new()
+    done.message(6, metadata.finish())
+    runtime_event(4, 7, 12, done.view_of())
+}
+
+test "workflow sees a server's non-retryable flag independently of retry exhaustion" {
+    for permanent in [true, false] {
+        let attrs = proto.Writer.new()
+        let failure = FailureDetail.new("too large", .Server(ServerFailureInfo { non_retryable: permanent }))
+        let standalone = proto.Writer.new()
+        standalone.message(2, failure.encode())
+        assert activity_result_value<str>(standalone.view_of())? is .Some(.Failed { non_retryable, .. }) && non_retryable == permanent
+        attrs.message(1, failure.encode())
+        attrs.uint64(2, 5)
+        attrs.uint32(5, if permanent { 2 } else { 4 })
+        let events: Vec<Vec<u8>> = [
+            runtime_event(1, 1, 6, b""), recorded_activity(5, "Print", "label"), runtime_event(7, 13, 18, attrs.view_of())
+        ]
+        let ctx = Context { workflow: replay("Fulfill", "batch", events)? }
+        let handle = ctx.start_activity<str, str>("Print", "item", ActivityOptions {
+            activity_id: "label", start_to_close_seconds: 8
+        })?
+        let result = try ctx.wait(handle)
+        assert result is .Err(e) && e.activity() is .Some(a) && a.non_retryable == permanent && a.message == "too large"
+
+        let old = Context { workflow: replay("Fulfill", "batch", [
+            events[0].clone(), runtime_event(3, 6, 11, b""), legacy_activity_task(), events[1].clone(), events[2].clone()
+        ])? }
+        let previous = old.start_activity<str, str>("Print", "item", ActivityOptions {
+            activity_id: "label", start_to_close_seconds: 8
+        })?
+        assert (try old.wait(previous)) is .Err(err) && err.activity() is .Some(detail) && !detail.non_retryable
+    }
+}

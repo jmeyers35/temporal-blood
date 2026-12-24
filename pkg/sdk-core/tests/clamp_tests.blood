@@ -64,3 +64,25 @@ test "replay preserves fractional run limits and rejects unexplained truncation"
         false
     } catch { grpc.Status { code, .. } => code is .FailedPrecondition }
 }
+
+test "child replay compares effective timeouts and still rejects a shorter task" {
+    let attrs = proto.Writer.new()
+    attrs.string(2, "eu")
+    attrs.message(3, named("Export"))
+    attrs.message(4, named("jobs"))
+    attrs.message(5, payloads("region"))
+    for tag in [6u32, 7, 8] { attrs.message(proto.FieldNumber(tag), activity_duration(12500)?) }
+    attrs.enum_i32(9, 1)
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(5, 29, 34, attrs.view_of())]
+    let options = ChildWorkflowOptions {
+        workflow_id: "eu"
+        execution_timeout: .Some(std.time.millis(12500))
+        run_timeout_seconds: 30
+        task_timeout_seconds: 20
+    }
+    let wf = replay("Manifest", "jobs", events)?
+    let _ = wf.start_child<str, str>("Export", "region", options)?
+    let changed = replay("Manifest", "jobs", events)?
+    options.task_timeout_seconds = 12
+    assert (try changed.start_child<str, str>("Export", "region", options)) is .Err(e) && e.code is .FailedPrecondition
+}

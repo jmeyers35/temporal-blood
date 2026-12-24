@@ -79,6 +79,21 @@ For a real server, [LocalWorkflowEnvironment.with_client](pkg/sdk-core/tests/fix
 - **Update handlers** that raise an application error after acceptance now return the same outer failure and cause as Rust. If you branch on `UpdateFailure`, check for an empty type and `non_retryable == false` in this case. [Older histories](HANDLERS.md#upgrade) with a non-retryable `BloodError` still replay.
 - **Workers** can accept eager activities under a per-worker rate limit. Set `max_eager_activity_reservations_per_workflow_task` to zero to require polling. A queue-wide rate limit already requires polling.
 
+### Regenerating workers
+
+Run `pkg/macros/src/temporal-gen --app path/to/app` again, or repeat your original `-o` command if you list source files explicitly. Rebuild the worker and replay representative histories before deploying it.
+
+- Generated workflow and activity results declared as `Vec<u8>` or `Option<Vec<u8>>` now use Temporal's binary encoding. An absent value uses `binary/null`. Update consumers that expect JSON arrays. Replay accepts the old JSON encoding for matching byte results.
+- Generated registries check successful synchronous update replies during replay. Keep handlers compatible with the replies in existing histories, even when the final workflow result stays the same.
+- A malformed signal fails its workflow task. Use the signal name, history event ID, zero-based argument index and expected type in the error to find the incompatible sender. Deploy a handler that accepts both payload shapes, replay the history and route the workflow to the compatible worker. Sending another signal leaves the original event in history.
+- Use `Inspection.start_child_with_options(mut wf, input, options)` to pass [child timeouts](pkg/sdk/examples/timer_examples/workflows.blood). The existing `start_child` helper still takes a workflow ID.
+
+### Replaying existing workflows
+
+Cancellation cleanup has its own deterministic random stream. The first completed cleanup task records which behavior to replay. Older cleanup histories retain their original random sequence.
+
+Continue as new carries the current memo by default. Set `ContinueAsNewOptions.memo` to `.Some(fields)` to replace it or `.Some(temporal.PayloadFields {})` to clear it. Local activity failures now expose `ActivityError` through `WorkflowError.activity()`. A local marker has no server retry state, so `retry_state` is zero. Server failures now populate `non_retryable` too. Runs whose first completed task came from an earlier Blood worker keep the previous failure details so their decisions stay consistent.
+
 ## Activity dispatch
 
 Set both limits on `WorkerOptions` when you need a shared queue limit and a lower limit on one worker.

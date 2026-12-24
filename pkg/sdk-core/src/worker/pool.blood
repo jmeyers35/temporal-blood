@@ -189,7 +189,10 @@ priv fn worker_session<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Share
                         fail grpc.Status.data_loss("missing activity token")
                     }
                     let outcome = activity(mut c, a)
-                    c.finish_activity(move a, move outcome)?
+                    if outcome is .Complete(value) && WorkflowHandler.binary_result(handler, a.name, true) {
+                        let data = result_payloads(value, true)?
+                        let _ = respond_activity(mut c, a.async_handle(), .Complete, data, b"")?
+                    } else { c.finish_activity(move a, move outcome)? }
                 }
             }
             delay_ms = 100

@@ -3,7 +3,11 @@ namespace slots
 
 pub fn Sum.start_child(mut wf: temporal.Context, input: i64, move id: str)
     -> temporal.Handle<i64> fails { temporal.WorkflowError } {
-    let options = temporal.ChildWorkflowOptions { workflow_id: id }
+    Sum.start_child_with_options(mut wf, input, temporal.ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn Sum.start_child_with_options(mut wf: temporal.Context, input: i64, options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<i64> fails { temporal.WorkflowError } {
     wf.start_child<i64, i64>("Sum", input, options)?
 }
 
@@ -44,7 +48,7 @@ priv fn Sum.route(mut state: Sum, m: temporal.WorkflowMessage, _validate: bool)
         return temporal.Answer.json(Sum.query_value(state))
     }
     if m.kind is .Signal && m.name == "add" {
-        let input0 = m.argument<i64>()?
+        let input0 = m.signal_argument<i64>(0, 1, "i64")?
         Sum.signal_add(mut state, input0)
         return temporal.Answer.json(true)
     }

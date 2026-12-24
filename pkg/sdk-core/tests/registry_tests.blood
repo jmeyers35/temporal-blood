@@ -110,3 +110,38 @@ test "the workflow and a handler share a named stream in call order" {
     let draw = details.lookup("currentDetails") ?? ""
     assert draw == "$middle"
 }
+
+@derive(temporal.workflow)
+fn LabelBytes(mut _ctx: Context, exists: bool) -> Option<Vec<u8>> {
+    if exists { .Some([255, 0]) } else { .None }
+}
+
+test "registered bytes preserve encoding and replay legacy JSON without accepting drift" {
+    let handler = register(LabelBytes.Registry {})
+    for exists in [true, false] {
+        let start = proto.Writer.new()
+        start.message(1, named("LabelBytes"))
+        start.message(6, payloads(exists))
+        let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, start.view_of())]
+        let wf = offline_workflow(events)?
+        let commands = decide<std.json.Value, Registered<LabelBytes.Registry>>(mut wf, handler)?
+        let decision = bytes_field(commands[0], 4)?
+        let expected = Arguments.new()
+        if exists { expected.binary(b"\xff\x00") } else { expected.null() }
+        assert bytes_field(decision, 1)? == expected.encode()
+        events.push(runtime_event(2, 2, 7, decision))
+        handler.replay(events)?
+        let previous = Arguments.new()
+        let old: Option<Vec<u8>> = if exists { .Some([255, 0]) } else { .None }
+        previous.json(old)
+        let legacy = proto.Writer.new()
+        legacy.message(1, previous.encode())
+        events[1] = runtime_event(2, 2, 7, legacy.view_of())
+        handler.replay(events)?
+        let changed = proto.Writer.new()
+        let numbers: Vec<u64> = [254, 0]
+        changed.message(1, payloads(numbers))
+        events[1] = runtime_event(2, 2, 7, changed.view_of())
+        assert (try handler.replay(events)) is .Err(_)
+    }
+}

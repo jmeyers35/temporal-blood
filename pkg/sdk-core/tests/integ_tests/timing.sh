@@ -18,6 +18,8 @@ id=$(workflow result | jq -er 'select(.status == "COMPLETED") | .result |
 workflow show | jq -e --arg id "$id" '
     [.events[].timerStartedEventAttributes?.startToFireTimeout // empty] == ["0.075s"] and
     [.events[].startChildWorkflowExecutionInitiatedEventAttributes?.workflowId // empty] == [$id] and
+    any(.events[].startChildWorkflowExecutionInitiatedEventAttributes;
+        .workflowExecutionTimeout == "15s" and .workflowRunTimeout == "15s" and .workflowTaskTimeout == "15s") and
     any(.events[].activityTaskScheduledEventAttributes;
         .priority == {priorityKey: 2, fairnessKey: "orders", fairnessWeight: 1.5} and
         .startToCloseTimeout == "1.750s" and .scheduleToCloseTimeout == "5.500s" and

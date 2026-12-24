@@ -63,11 +63,25 @@ pub fn payloads<T: std.Json>(value: T) -> Vec<u8> {
 
 pub fn payload<T: std.Json>(value: T) -> Vec<u8> {
     let json = std.json.encode(value)
-    if std.mem.same_type<T, Vec<u8>>() || std.mem.same_type<T, Option<Vec<u8>>>() {
+    if byte_result<T>() {
         if json == "null" { return envelope(NULL_ENCODING, b"") }
         if (try std.json.decode<Vec<u8>>(json)) is .Ok(data) { return envelope(BYTES_ENCODING, data) }
     }
     envelope(JSON_ENCODING, json)
+}
+
+priv fn byte_result<T>() -> bool {
+    std.mem.same_type<T, Vec<u8>>() || std.mem.same_type<T, Option<Vec<u8>>>()
+}
+
+priv fn result_payloads<T: std.Json>(value: T, binary: bool) -> Vec<u8> fails { grpc.Status } {
+    if !binary { return payloads(value) }
+    let bytes = std.json.decode<Option<Vec<u8>>>(std.json.encode(value)) catch {
+        std.json.Bad { .. } => fail grpc.Status.invalid_argument("invalid binary result")
+    }
+    let args = Arguments.new()
+    if bytes is .Some(data) { args.binary(data) } else { args.null() }
+    args.encode()
 }
 
 priv fn encoding_entry(entry: [u8]) -> Option<str> fails { proto.Error, grpc.Status } {
@@ -192,6 +206,18 @@ pub fn Workflow.argument_at<T: std.Json>(wf: Workflow, index: u64, expected_coun
 pub fn WorkflowMessage.argument_at<T: std.Json>(m: WorkflowMessage, index: u64, expected_count: u64 = 0) -> T fails { WorkflowError } {
     try { positional<T>(m.arguments()?, index, expected_count)? } catch {
         grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
+    }
+}
+
+pub fn WorkflowMessage.signal_argument<T: std.Json>(m: WorkflowMessage, index: u64, count: u64, expected: str)
+    -> T fails { WorkflowError } {
+    try {
+        if count == 1 { m.input<T>()? } else { positional<T>(m.arguments()?, index, count)? }
+    } catch {
+        grpc.Status { code, message, .. } => {
+            let prefix = "signal ${m.name} at event ${m.visible_at}, argument $index expected $expected"
+            fail status_error(grpc.Status.new(code, "$prefix: $message"))
+        }
     }
 }
 

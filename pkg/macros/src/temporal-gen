@@ -311,12 +311,15 @@ pub fn {owner}.local(mut wf: temporal.Context, {signature}options: temporal.Loca
         if init:
             require(stateful and init.result == owner and all(not a[0] for a in init.args)
                     and not init.fails, f"{owner}.init: expected borrowed inputs and a {owner} result")
-        arg, signature, _, pack = parameters(init.args if init else args)
-        if args or init:
-            write(f"""pub fn {owner}.start_child(mut wf: temporal.Context, {signature}move id: str)
+        arg, signature, refs, pack = parameters(init.args if init else args)
+        write(f"""pub fn {owner}.start_child(mut wf: temporal.Context, {signature}move id: str)
     -> temporal.Handle<{fn.result}> fails {{ temporal.WorkflowError }} {{
-    {pack}let options = temporal.ChildWorkflowOptions {{ workflow_id: id }}
-    wf.start_child<{arg}, {fn.result}>("{owner}", input, options)?
+    {owner}.start_child_with_options(mut wf, {refs}temporal.ChildWorkflowOptions {{ workflow_id: id }})?
+}}
+
+pub fn {owner}.start_child_with_options(mut wf: temporal.Context, {signature}options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<{fn.result}> fails {{ temporal.WorkflowError }} {{
+    {pack}wf.start_child<{arg}, {fn.result}>("{owner}", input, options)?
 }}
 """)
         policy = group.get("unfinished_policy")
@@ -355,7 +358,11 @@ pub fn {owner}.local(mut wf: temporal.Context, {signature}options: temporal.Loca
             messages.append(f'    if m.kind is .{kind.title()} && m.name == "{name}" {{')
             call_args = ["mut state" if mut else "state"]
             v = group.get("validate_" + name) if kind == "update" else None
-            for i, value in enumerate(inputs(method.args[1:], "m")):
+            arguments = inputs(method.args[1:], "m")
+            if kind == "signal":
+                arguments = [f'm.signal_argument<{typ}>({i}, {len(arguments)}, "{typ}")?'
+                             for i, (_, typ) in enumerate(method.args[1:])]
+            for i, value in enumerate(arguments):
                 target = "_" if deferred and not v else f"input{i}"
                 messages.append(f"        let {target} = {value}")
                 call_args.append(target)
@@ -365,7 +372,7 @@ pub fn {owner}.local(mut wf: temporal.Context, {signature}options: temporal.Loca
                 messages.append(f"        if validate {{ {v.call('state', *call_args[1:])} }}")
             if deferred:
                 messages += ["        return temporal.Answer.deferred()", "    }"]
-                invoke = method.call("mut context", *inputs(method.args[1:], "m"))
+                invoke = method.call("mut context", *arguments)
                 match = f'm.kind is .{kind.title()} && m.name == "{name}"'
                 handlers.append(match)
                 resumes.append(f'        if workflow == "{owner}" && {match} {{')
@@ -378,7 +385,8 @@ pub fn {owner}.local(mut wf: temporal.Context, {signature}options: temporal.Loca
             if kind == "signal":
                 messages.append("        " + call)
                 call = "true"
-            messages += [f"        return temporal.Answer.json({call})", "    }"]
+            reply = f"m.sync_reply({call})?" if kind == "update" else f"temporal.Answer.json({call})"
+            messages += [f"        return {reply}", "    }"]
         require(not policy or handlers, f"{owner}: unfinished_policy requires an async handler")
         if handlers:
             concurrent.append(f'        if name == "{owner}" {{ return true }}')
@@ -473,6 +481,14 @@ priv fn {owner}.route(mut state: {owner}, m: temporal.WorkflowMessage, {validate
                    f"                {owner}.route(mut state, request, true)?", "            }"]
     require(runs, "no workflows found")
     write(f"impl temporal.Registry for {registry} {{")
+    binary = [(owner, role) for owner, group in sorted(methods.items()) for role in ("run", "activity")
+              if role in group and group[role].result in ("Vec<u8>", "Option<Vec<u8>>")]
+    if binary:
+        write(f"    fn binary_result(_r: {registry}, name: str, activity: bool) -> bool {{")
+        for owner, role in binary:
+            check = "activity" if role == "activity" else "!activity"
+            write(f'        if {check} && name == "{owner}" {{ return true }}')
+        write("        false\n    }\n")
     if concurrent:
         write(f"    fn concurrent(_r: {registry}, name: str) -> bool {{")
         lines.extend(concurrent)

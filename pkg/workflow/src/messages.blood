@@ -18,6 +18,7 @@ pub struct WorkflowMessage {
     priv consumed: bool = false
     priv instance: str = ""
     priv accepted: u64 = 0
+    priv recorded_reply: Option<Vec<u8>> = .None
     priv meta: Vec<u8> = []
     priv args: Vec<u8>
 }
