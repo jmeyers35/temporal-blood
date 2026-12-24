@@ -1,0 +1,62 @@
+namespace temporal
+
+pub struct LocalWorkflowEnvironment {
+    pub executable: str = "temporal"
+    pub namespace_name: str = "default"
+    pub startup_timeout_ms: u64 = 30_000
+}
+
+priv fn local_server_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move listener) }
+    std.sys.Net.local_port(listener)?
+}
+
+priv fn await_server(mut child: std.sys.IoChild, port: u16, timeout_ns: u64)
+    needs { std.sys.Clock } fails { grpc.Status } {
+    let start = std.sys.Clock.now()
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 16_384 {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= timeout_ns { fail grpc.Status.deadline_exceeded("Temporal server did not start") }
+        let n = child.read_stdout_within(mut bytes, timeout_ns - elapsed) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => fail grpc.Status.deadline_exceeded("Temporal server did not start")
+            std.sys.IoError { .. } => fail grpc.Status.unavailable("cannot read Temporal server address")
+        }
+        if n == 0 { fail grpc.Status.unavailable("Temporal server exited before startup") }
+        let output = bytes.to_str() ?? continue
+        for line in std.text.split(output, "\n") {
+            if line.starts_with("Temporal Server:") &&
+                (line.ends_with("localhost:$port") || line.ends_with("127.0.0.1:$port")) { return }
+        }
+    }
+    fail grpc.Status.data_loss("unexpected Temporal server startup output")
+}
+
+/// Run a test with a fresh in-memory Temporal CLI server bound to loopback.
+/// The callback receives the connected client and the port for additional workers.
+/// Both the client and the child process close when the callback returns or fails.
+pub fn LocalWorkflowEnvironment.with_client<T>(env: LocalWorkflowEnvironment,
+    body: (mut Client, u16) -> Result<T, grpc.Status> from {}) -> T
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { grpc.Status } {
+    if env.executable.is_empty() || env.namespace_name.is_empty() || env.startup_timeout_ms == 0 ||
+        env.startup_timeout_ms > std.i64.MAX.to_u64() / 1_000_000 {
+        fail grpc.Status.invalid_argument("expected a Temporal CLI, namespace and positive startup timeout")
+    }
+    let port = local_server_port() ?? fail grpc.Status.unavailable("cannot reserve a loopback port")
+    let cmd = std.sys.argv_command([
+        env.executable.clone(), "server", "start-dev", "--headless", "--ip", "127.0.0.1", "--port", "$port"
+        "--namespace", env.namespace_name.clone(), "--color", "never", "--output", "text"
+        "--disable-config-env", "--disable-config-file"
+    ])
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Inherit
+    opts.stdin = .Null
+    let child = std.sys.spawn_io(cmd, opts) ?? fail grpc.Status.unavailable("cannot launch Temporal CLI")
+    defer { child.abort() }
+    await_server(mut child, port, env.startup_timeout_ms * 1_000_000)?
+    let c = Client.connect_local(port, env.namespace_name, "temporal-blood-testing")?
+    defer { c.close() }
+    body(mut c, port)?
+}

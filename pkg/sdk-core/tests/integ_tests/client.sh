@@ -22,6 +22,22 @@ temporal workflow show --address "127.0.0.1:$port" --workflow-id "$queue-cron" -
         .cronSchedule == "0 0 * * *" and .firstWorkflowTaskBackoff != null and
         .priority.priorityKey == 3 and .retryPolicy.maximumAttempts == 2' >/dev/null
 echo "PASS  signal and update with start, query, rejection, description, history, termination"
+cat >bin/temporal.toml <<EOF
+[profile.default]
+address = 'localhost:1'
+[profile."dev.test"]
+address = '127.0.0.1:$port'
+namespace = 'other'
+grpc_meta.X_Tenant = 'green'
+EOF
+[[ $(bin/clientdemo profile bin/temporal.toml dev.test "$queue") == 11 ]]
+if err=$(bin/clientdemo profile bin/temporal.toml missing "$queue" 2>&1) || [[ $err != "gRPC 5" ]]; then exit 1; fi
+[[ $(env -i TEMPORAL_CONFIG_FILE=bin/temporal.toml TEMPORAL_PROFILE=dev.test \
+    TEMPORAL_NAMESPACE=default bin/clientdemo profile-env "$queue") == 11 ]]
+echo 'api_key = 42' >>bin/temporal.toml
+if err=$(bin/clientdemo profile bin/temporal.toml dev.test "$queue" 2>&1) || [[ $err != "gRPC 3" ]]; then exit 1; fi
+echo "PASS  named Temporal profile, environment and explicit namespace overrides, missing and malformed profiles"
+
 # Visibility can lag the workflow service.
 for i in {1..40}; do
     if bin/clientdemo "$port" "$queue" visible; then

@@ -87,6 +87,7 @@ test "standalone activity options require a close timeout and encode independent
         error.code is .InvalidArgument
     options.schedule_to_close_ms = 7000
     options.headers.put("source", "timer")
+    options.priority = ActivityPriority { key: 3, fairness_key: "catalog", fairness_weight: 0.5 }
     options.start_delay_ms = 2000
     let request = activity_start_request("ns", "worker", options, payloads("input"))?
     let data = request.view_of()
@@ -94,5 +95,35 @@ test "standalone activity options require a close timeout and encode independent
     assert fields(data, 9)?.is_empty()
     assert number_field(data, 13)? == 3 && number_field(data, 14)? == 2
     assert PayloadFields.decode(bytes_field(data, 16)?)?.get<str>("source")? == "timer"
+    let priority = activity_priority(bytes_field(data, 18)?)?
+    assert priority.key == 3 && priority.fairness_key == "catalog" && priority.fairness_weight == 0.5
     assert number_field(bytes_field(data, 22)?, 1)? == 2
+}
+
+@derive(Copy)
+priv struct PriorityProbe {}
+
+impl Registry for PriorityProbe {
+    fn execute(_r: PriorityProbe, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+        let options = ActivityOptions { start_to_close_seconds: 10 }
+        let first = ctx.start_activity<str, str>("Sync", "first", options)?
+        options.priority = ActivityPriority { key: 2, fairness_key: "orders", fairness_weight: 1.5 }
+        let _ = ctx.start_activity<str, str>("Sync", "second", options)?
+        output(ctx.wait(first)?)?
+    }
+
+    fn dispatch(_r: PriorityProbe, _wf: Workflow, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+        fail Failure { message: "unexpected dispatch" }
+    }
+}
+
+test "virtual activity history preserves explicit priority and omits the default" {
+    let env = test_workflow(PriorityProbe {}, "PriorityProbe", true)?
+    let scheduled: Vec<Vec<u8>> = []
+    for event in env.events {
+        if number_field(event, 3)? == 10 { scheduled.push(bytes_field(event, 15)?) }
+    }
+    assert scheduled.len() == 2 && fields(scheduled[0], 14)?.is_empty()
+    let priority = activity_priority(bytes_field(scheduled[1], 14)?)?
+    assert priority.key == 2 && priority.fairness_key == "orders" && priority.fairness_weight == 1.5
 }

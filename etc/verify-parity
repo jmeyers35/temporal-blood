@@ -3,6 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["testcontainers==4.15.0"]
 # ///
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
@@ -45,25 +46,61 @@ def wait_for_temporal(port):
     raise TimeoutError(f"Temporal on 127.0.0.1:{port} did not become healthy. {health.stdout}")
 
 
+@contextmanager
+def temporal_server(*settings):
+    server = DockerContainer("temporalio/temporal:1.11.0")
+    server.ports["7233/tcp"] = ("127.0.0.1", 0)
+    command = ["server", "start-dev", "--headless", "--ip", "0.0.0.0"]
+    for setting in settings:
+        command.extend(["--dynamic-config-value", setting])
+    server.with_command(command)
+    with server:
+        try:
+            port = server.get_exposed_port(7233)
+            wait_for_temporal(port)
+            yield port
+        except Exception:
+            for stream in server.get_logs():
+                sys.stderr.buffer.write(stream[-8192:])
+            raise
+
+
 subprocess.run([sys.executable, "pkg/sdk-core/tests/check_parity.py"], cwd=ROOT, check=True)
 subprocess.run(["git", "cat-file", "-e", LEGACY], cwd=ROOT, check=True)
-server = DockerContainer("temporalio/temporal:1.11.0")
-server.ports["7233/tcp"] = ("127.0.0.1", 0)
-server.with_command([
-    "server", "start-dev", "--headless", "--ip", "0.0.0.0",
-    "--dynamic-config-value", "history.enableChasm=true",
-    "--dynamic-config-value", "activity.enableStandalone=true",
-])
-with server:
-    try:
-        port = server.get_exposed_port(7233)
-        wait_for_temporal(port)
-        subprocess.run(
-            [ROOT / "etc/verify-live", str(port)],
-            check=True, env=dict(os.environ, MTLS_TEST="1", PYTHONOPTIMIZE="0"),
-        )
-        verify_upgrade(port)
-    except Exception:
-        for stream in server.get_logs():
-            sys.stderr.buffer.write(stream[-8192:])
-        raise
+subprocess.run([ROOT / "pkg/sdk-core/tests/integ_tests/local_env.sh"], cwd=ROOT, check=True)
+with temporal_server(
+    "limit.historyCount.suggestContinueAsNew=5",
+    "matching.numTaskqueueReadPartitions=1",
+    "matching.numTaskqueueWritePartitions=1",
+    "matching.priorityLevels=5",
+    "system.enableActivityEagerExecution=false",
+) as port:
+    subprocess.run(
+        ["temporal", "operator", "search-attribute", "create", "--address", f"127.0.0.1:{port}",
+         "--name", "BloodAuditTenant", "--type", "Keyword"], check=True,
+    )
+    subprocess.run(
+        [ROOT / "pkg/sdk-core/tests/integ_tests/context.sh", str(port)],
+        check=True, env=dict(os.environ, EXPECT_CONTINUE_SUGGESTION="1"),
+    )
+
+    subprocess.run([ROOT / "pkg/sdk-core/tests/integ_tests/priority.sh", str(port)], check=True)
+    subprocess.run([ROOT / "pkg/sdk-core/tests/integ_tests/eager.sh", str(port), "declined"], check=True)
+    subprocess.run(
+        [sys.executable, ROOT / "pkg/sdk-core/tests/integ_tests/rates.py", str(port)],
+        cwd=ROOT, check=True, env=dict(os.environ, PYTHONOPTIMIZE="0"),
+    )
+
+with temporal_server(
+    "history.enableChasm=true", "activity.enableStandalone=true", "nexusoperation.enableStandalone=true",
+) as port:
+    subprocess.run([ROOT / "pkg/sdk-core/tests/integ_tests/standalone_nexus.sh", str(port)], check=True)
+    subprocess.run(
+        [ROOT / "etc/verify-live", str(port)],
+        check=True, env=dict(os.environ, MTLS_TEST="1", PYTHONOPTIMIZE="0"),
+    )
+    subprocess.run(
+        [sys.executable, ROOT / "pkg/sdk-core/tests/integ_tests/lambda_worker.py", str(port)],
+        cwd=ROOT, check=True, env=dict(os.environ, PYTHONOPTIMIZE="0"),
+    )
+    verify_upgrade(port)

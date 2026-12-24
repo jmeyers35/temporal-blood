@@ -33,7 +33,7 @@ test "mutual TLS unary responses require one complete message and a successful f
             }
             .LateError => reply.trailers = grpc.response_trailers(grpc.Status.permission_denied("scope"), grpc.Metadata.new())
         }
-        match (try decode_reply(reply)) {
+        match (try decode_reply(reply, encoding)) {
             .Ok(value) => peer is .Success && value.payload == bytes
             .Err(status) => match peer {
                 .Success => false

@@ -15,6 +15,28 @@ pub fn Lifecycle.run(mut wf: temporal.Context, scenario: str) -> str fails { tem
         "reject" => fail temporal.WorkflowError.application("out of stock")
         "blocked" => { wf.sleep(60)?; "expired" }
         "cancel" => { wf.wait_until(false)?; "unreachable" }
+        "intercept" => {
+            let value = for message in wf.history().inbox {
+                if message.kind == .Signal && message.name == "stamp" { break message.argument<str>()? }
+            } else { "" }
+            wf.wait_until(!value.is_empty())?
+            wf.sleep(1)?
+            value
+        }
+        "groups" => {
+            wf.sleep(1)?
+            let review = temporal.EventGroup { id: "review", label: .Some("Review") }
+            let item = wf.with_event_group<str>(review) { mut outer =>
+                outer.sleep(1)?
+                let value = outer.with_event_group<str>(temporal.EventGroup { id: "check" }) { mut inner =>
+                    Validate.call(mut inner, "tea", 10)?
+                }?
+                outer.sleep(1)?
+                value
+            }?
+            wf.sleep(1)?
+            item
+        }
         "parallel" => {
             let fast = Validate.start_local(mut wf, "fast", temporal.LocalActivityOptions {})?
             let slow = Validate.start_local(mut wf, "slow", temporal.LocalActivityOptions {})?

@@ -1,0 +1,181 @@
+namespace roots
+
+priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: str) -> u64
+    needs { std.sys.Unix, std.sys.Fs, grpcmtls.Native, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { grpc.Status } {
+    let options = temporal.ConnectionOptions {
+        host: host.clone()
+        port
+        allow_private_ips: true
+        connect_timeout_ms: 3000
+        rpc_timeout_ms: 5000
+    }
+    let encoding = match mode {
+        "identity" | "unsolicited" | "unsupported" => mode.clone()
+        "cleartext" => "identity"
+        _ => "gzip"
+    }
+    options.headers.append("x-test-compression", encoding)?
+    if encoding == "identity" || encoding == "unsolicited" { options.grpc_compression = .Identity }
+    if !cert_dir.is_empty() { return mutual(move options, cert_dir)? }
+    if mode == "cleartext" { options.security = .Cleartext }
+    if proxy != 0 {
+        options.allow_private_ips = mode != "restricted"
+        if mode == "stall" { options.connect_timeout_ms = 300 }
+        let password = if mode == "reject" { "wrong" } else { "pass" }
+        options.http_connect_proxy = .Some(temporal.HttpConnectProxyOptions {
+            host: "127.0.0.1", port: proxy, basic_auth: .Some(("user", password.clone()))
+        })
+        options.api_key = .Some("origin-token")
+    }
+    if !path.is_empty() {
+        options.api_key = .Some("origin-token")
+        let c = temporal.Client.connect_unix_proxy(options, path, .Some(("user", "pass")))?
+        defer { c.close() }
+        return c.count("")?.count
+    }
+    if mode == "plugin" {
+        options.headers.append("x-test-plugin", "yes")?
+        return check_plugin(options)?
+    }
+    let c = temporal.Client.connect(options)?
+    defer { c.close() }
+    c.count("")?.count
+}
+
+priv fn mutual(move config: temporal.ConnectionOptions, dir: str) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, grpcmtls.Native }
+    fails { grpc.Status } {
+    config.api_key = .Some("test-token")
+    config.security = .Pem(std.sys.Fs.read("$dir/root.pem") ?? fail grpc.Status.internal("root certificate"))
+    let identity = grpcmtls.Identity {
+        domain: .Some("temporal.test")
+        certificate: std.sys.Fs.read("$dir/client.pem") ?? fail grpc.Status.internal("client certificate")
+        private_key: std.sys.Fs.read("$dir/client.key") ?? fail grpc.Status.internal("client key")
+    }
+    let result: u64 = 0
+    temporal.Client.with_mtls(config, identity) { mut client =>
+        try { result = client.count("")?.count }
+    }?
+    result
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
+        let args = std.os.args()
+        if args.len() < 3 || args.len() > 5 { return 2 }
+        let port = std.num.parse_u64(args[1]) ?? return 2
+        if port == 0 || port > 65535 { return 2 }
+        let mode = if args.len() >= 4 { args[3] } else { "identity" }
+        let mtls = args.len() == 5 && mode == "mtls"
+        let path = if args.len() == 5 && mode == "unix" { args[4].clone() } else { "" }
+        let tcp = !mtls && path.is_empty() && args.len() == 5
+        let proxy: u64 = if tcp { std.num.parse_u64(args[4]) ?? return 2 } else { 0 }
+        if proxy > 65535 || (tcp && proxy == 0) { return 2 }
+        provide { std.sys.TlsRoots.Test } {
+            let dir = if mtls { args[2].clone() } else { "" }
+            if !mtls { std.sys.TlsRoots.Test.set_der([std.sys.Fs.read(args[2]) ?? return 2]) }
+            let n = count(args[0], port.to_u16(), if mtls { args[4] } else { mode }, proxy.to_u16(), path, dir) catch {
+                grpc.Status { code, message, .. } => {
+                    std.sys.Stdio.eprintln("gRPC ${grpc.Status.from_code(code).wire_code()}: $message")
+                    return 1
+                }
+            }
+            std.sys.Stdio.write_out("$n\n") ?? return 2
+        }
+        0
+    }
+}
+
+@derive(Copy)
+priv struct Header {
+    plugin: bool
+    setup: bool = false
+}
+
+impl temporal.ClientPlugin for Header {
+    fn name(h: Header) -> str { if h.setup { "setup" } else { "headers" } }
+    fn configure_connection(h: Header, mut options: temporal.ConnectionOptions) fails { grpc.Status } {
+        if h.setup {
+            options.namespace_name = "connection"
+        } else {
+            if options.namespace_name != "connection" { fail grpc.Status.internal("connection hooks out of order") }
+            options.headers.append("x-initialized", "once")?
+        }
+    }
+
+    fn configure_client(h: Header, mut options: temporal.ClientOptions) fails { grpc.Status } {
+        if h.setup {
+            if options.namespace_name != "connection" { fail grpc.Status.internal("client configured before connection") }
+            options.namespace_name = "client"
+        } else {
+            if options.namespace_name != "client" { fail grpc.Status.internal("client hooks out of order") }
+            options.namespace_name = "default"
+        }
+    }
+}
+
+impl temporal.ClientInterceptor for Header {
+    fn before_rpc(h: Header, mut request: temporal.RpcRequest) -> Option<grpc.UnaryReply> fails { grpc.Status } {
+        if h.setup { return .None }
+        if !request.path.ends_with("/CountWorkflowExecutions") {
+            fail grpc.Status.internal("unexpected method")
+        }
+        if h.plugin {
+            let stage = if request.options.metadata.get("x-first").is_some() { "second" } else { "only" }
+            request.options.metadata.append("x-plugin", stage)?
+        } else {
+            request.options.metadata.append("x-first", "yes")?
+        }
+        .None
+    }
+
+    fn after_rpc(h: Header, _request: temporal.RpcRequest, move outcome: Result<grpc.UnaryReply, grpc.Status>)
+        -> Result<grpc.UnaryReply, grpc.Status> {
+        if h.setup { return move outcome }
+        try {
+            let response = outcome?
+            if h.plugin { response.headers.append("x-returning", "yes")? }
+            else if response.headers.get("x-returning").is_none() {
+                fail grpc.Status.internal("interceptors returned out of order")
+            }
+            response
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LocalCount {}
+
+impl temporal.ClientInterceptor for LocalCount {
+    fn before_rpc(_h: LocalCount, mut _request: temporal.RpcRequest) -> Option<grpc.UnaryReply> fails { grpc.Status } {
+        .Some(grpc.UnaryReply { payload: [8, 42], headers: grpc.Metadata.new(), trailers: grpc.Metadata.new() })
+    }
+}
+
+priv fn check_plugin(options: temporal.ConnectionOptions) -> u64
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let headers = Header { plugin: true }
+    let rejected = try temporal.Client.with_plugins<Header, u64>(options, [headers]) { mut _c => .Ok(0) }
+    let .Err(error) = rejected else { fail grpc.Status.internal("plugin configuration unexpectedly succeeded") }
+    if !error.message.contains("plugin 'headers' connection options") { fail error }
+    let chain = [Header { plugin: true, setup: true }, headers]
+    let result = temporal.Client.with_plugins<Header, u64>(options, chain) { mut c =>
+        try {
+            let count = c.with_interceptor<Header, u64>(Header { plugin: false }) { mut inner =>
+                try {
+                    let retry = temporal.RpcOptions { retry_options: .Some(temporal.RpcRetryOptions { max_retries: 1 }) }
+                    inner.with_rpc<u64>(retry) { mut client => client.count("")?.count }?
+                }
+            }?
+            let local = c.with_interceptor<LocalCount, u64>(LocalCount {}) { mut inner => try { inner.count("")?.count } }?
+            if local != 42 { fail grpc.Status.internal("expected synthetic reply") }
+            if c.count("")?.count != count { fail grpc.Status.internal("inconsistent count") }
+            count
+        }
+    }?
+    let plain = temporal.Client.connect(options)?
+    defer { plain.close() }
+    if plain.count("")?.count != result { fail grpc.Status.internal("inconsistent unconfigured count") }
+    result
+}

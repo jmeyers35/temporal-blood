@@ -1,0 +1,161 @@
+namespace temporal
+
+test "Temporal profiles select one table and keep connection overrides local" {
+    provide { std.sys.MemFs } {
+        let text = "[profile.default]\naddress = 'localhost:8233'\n[profile.'prod.eu']\naddress = 'example.org:7233'\nnamespace = 'team'\napi_key = 'sample'\n[profile.'prod.eu'.grpc_meta]\nX_Tenant = 'green'"
+        let local = ConnectionOptions.from_profile_toml(text)?
+        assert local.host == "localhost" && local.port == 8233 && local.security is .Cleartext
+        let options = ConnectionOptions.from_profile_toml(text, "prod.eu")?
+        assert options.host == "example.org" && options.port == 7233 && options.security is .SystemRoots
+        assert options.namespace_name == "team" && options.api_key == .Some("sample")
+        assert options.headers.get("x-tenant") == .Some("green")
+        assert options.headers.get("authorization").is_none() && !options.allow_private_ips
+        assert (try ConnectionOptions.from_profile_toml(text, "prod")) is .Err(e) && e.code is .NotFound
+    }
+}
+
+test "profile validation rejects malformed fields and contradictory security settings" {
+    provide { std.sys.MemFs } {
+        let invalid: Vec<str> = [
+            "address = 1", "address = 'host:0'", "address = 'example.org:65536'", "address = 'localhost/path'"
+            "namespace = ''", "api_key = 1", "tls = 'off'", "tls.disabled = 1", "grpc_meta.tenant = false"
+            "api_key = 'sample'\ntls.disabled = true", "tls.server_ca_cert_path = 'file'\ntls.server_ca_cert_data = 'cert'"
+            "address = 'https://example.org'\ntls.disabled = true", "tls.disable_host_verification = true"
+            "grpc_meta.X_Tenant = 'a'\ngrpc_meta.x-tenant = 'b'", "address = 'a'\naddress = 'b'"
+        ]
+        for field in invalid {
+            let result = try ConnectionOptions.from_profile_toml("[profile.default]\n$field")
+            assert result is .Err(e) && e.code is .InvalidArgument
+        }
+    }
+}
+
+test "TLS profiles use inline or file roots and preserve HTTPS ports" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("roots.pem", "test roots")?
+        for field in ["server_ca_cert_data = 'test roots'", "server_ca_cert_path = 'roots.pem'"] {
+            let options = ConnectionOptions.from_profile_toml("[profile.default]\naddress = 'https://example.org'\n[profile.default.tls]\n$field")?
+            assert options.host == "example.org" && options.port == 443
+            assert options.security is .Pem(roots) && std.bytes.eq(roots, b"test roots")
+        }
+    }
+}
+
+test "environment overrides the selected profile before reading roots" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text("config.toml", "[profile.default]\naddress = 'localhost:1'\n[profile.team]\naddress = 'host:2'\nnamespace = 'a'\napi_key = 'old'\ntls.server_ca_cert_path = 'absent'\ngrpc_meta.X_Tenant = 'green'\ngrpc_meta.Remove = 'yes'")?
+        std.sys.write_text("ca.pem", "new roots")?
+        std.sys.Env.Test.set("TEMPORAL_CONFIG_FILE", "config.toml")
+        std.sys.Env.Test.set("TEMPORAL_PROFILE", "team")
+        std.sys.Env.Test.set("TEMPORAL_ADDRESS", "example.org:7233")
+        std.sys.Env.Test.set("TEMPORAL_NAMESPACE", "b")
+        std.sys.Env.Test.set("TEMPORAL_API_KEY", "new")
+        std.sys.Env.Test.set("TEMPORAL_TLS_SERVER_CA_CERT_PATH", "ca.pem")
+        std.sys.Env.Test.set("TEMPORAL_GRPC_META_X_TENANT", "blue")
+        std.sys.Env.Test.set("TEMPORAL_GRPC_META_REMOVE", "")
+        let options = ConnectionOptions.from_env()?
+        assert options.host == "example.org" && options.port == 7233
+        assert options.namespace_name == "b" && options.api_key == .Some("new")
+        assert options.security is .Pem(roots) && std.bytes.eq(roots, b"new roots")
+        assert options.headers.get("x-tenant") == .Some("blue") && options.headers.get("remove").is_none()
+        let plain = ConnectionOptions.from_profile("config.toml")?
+        assert plain.host == "localhost" && plain.port == 1 && plain.api_key.is_none()
+        std.sys.Env.Test.set("TEMPORAL_TLS_SERVER_CA_CERT_DATA", "conflict")
+        assert (try ConnectionOptions.from_env()) is .Err(e) && e.code is .InvalidArgument
+    }
+}
+
+test "environment alone defaults to local and rejects cleartext credentials" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let local = ConnectionOptions.from_env()?
+        assert local.host == "localhost" && local.port == 7233 && local.security is .Cleartext
+        std.sys.Env.Test.set("TEMPORAL_API_KEY", "secret")
+        assert ConnectionOptions.from_env()?.security is .SystemRoots
+        for flag in ["0", "false", "invalid"] {
+            std.sys.Env.Test.set("TEMPORAL_TLS", flag)
+            assert (try ConnectionOptions.from_env()) is .Err(e) && e.code is .InvalidArgument
+        }
+        std.sys.Env.Test.set("TEMPORAL_TLS", "TRUE")
+        assert ConnectionOptions.from_env()?.security is .SystemRoots
+        std.sys.Env.Test.set("TEMPORAL_PROFILE", "missing")
+        assert (try ConnectionOptions.from_env()) is .Err(e) && e.code is .NotFound
+    }
+}
+
+test "implicit default profile tolerates an empty file and rejects unsupported TLS options" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text("empty.toml", "")?
+        std.sys.Env.Test.set("TEMPORAL_CONFIG_FILE", "empty.toml")
+        std.sys.Env.Test.set("TEMPORAL_ADDRESS", "example.org:7233")
+        assert ConnectionOptions.from_env()?.host == "example.org"
+        std.sys.Env.Test.set("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "true")
+        assert (try ConnectionOptions.from_env()) is .Err(e) && e.code is .InvalidArgument
+    }
+}
+
+test "default profile discovery respects explicit paths, profile names and loader isolation" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/isolated")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        let directory = if std.os.macos() { "/isolated/Library/Application Support" } else { "/xdg" }
+        std.sys.Fs.make_dir_all("$directory/temporalio")?
+        let file = "$directory/temporalio/temporal.toml"
+        assert ConnectionOptions.from_env()?.host == "localhost"
+        assert (try ConnectionOptions.from_profile(file)) is .Err(e) && e.code is .NotFound
+        std.sys.write_text(file, "[profile.invalid")?
+        assert (try ConnectionOptions.from_env()) is .Err(e) && e.code is .InvalidArgument
+        std.sys.write_text(file, "[profile.default]\naddress='local:7890'\n[profile.named]\naddress='named:9876'")?
+        assert ConnectionOptions.from_env()?.host == "local"
+        std.sys.Env.Test.set("TEMPORAL_PROFILE", "named")
+        assert ConnectionOptions.from_env()?.host == "named"
+        std.sys.write_text("explicit.toml", "[profile.named]\naddress='explicit:4567'")?
+        std.sys.Env.Test.set("TEMPORAL_CONFIG_FILE", "explicit.toml")
+        assert ConnectionOptions.from_env()?.host == "explicit"
+        std.sys.Env.Test.set("TEMPORAL_TLS_DISABLE_HOST_VERIFICATION", "true")
+        assert ConnectionOptions.from_profile(file)?.host == "local"
+        assert ConnectionOptions.from_profile_toml("[profile.default]\naddress='memory:1234'")?.host == "memory"
+    }
+}
+
+test "profile overrides resolve the client pair and retain raw extension tables and codec settings" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let text = "[profile.default]\ncodec.endpoint='https://file'\ncodec.auth='file-auth'\next.billing.team='blue'\next.billing.flags.ready=true\n[profile.default.tls]\nclient_cert_path='missing'\nclient_key_data='file key'\nserver_name='original.test'"
+        std.sys.write_text("profile.toml", text)?
+        std.sys.write_text("client.pem", "new cert")?
+        std.sys.Env.Test.set("TEMPORAL_CONFIG_FILE", "profile.toml")
+        std.sys.Env.Test.set("TEMPORAL_TLS_CLIENT_CERT_PATH", "client.pem")
+        std.sys.Env.Test.set("TEMPORAL_TLS_CLIENT_KEY_DATA", "new key")
+        std.sys.Env.Test.set("TEMPORAL_TLS_SERVER_NAME", "temporal.test")
+        std.sys.Env.Test.set("TEMPORAL_CODEC_ENDPOINT", "https://codec")
+        std.sys.Env.Test.set("TEMPORAL_CODEC_AUTH", "codec-only")
+        std.sys.Env.Test.set("TEMPORAL_EXT_BILLING_TEAM", "red")
+        let config = ConnectionOptions.from_env()?
+        assert config.tls_server_name == .Some("temporal.test")
+        let identity = config.client_tls ?? fail std.NotFound {}
+        assert std.bytes.eq(identity.certificate, b"new cert")
+        assert std.bytes.eq(identity.private_key, b"new key")
+        let codec = config.codec ?? fail std.NotFound {}
+        assert codec.endpoint == .Some("https://codec") && codec.auth == .Some("codec-only")
+        assert config.headers.get("authorization").is_none() && config.api_key.is_none()
+        let ext = config.ext.lookup("billing") ?? fail std.NotFound {}
+        assert ext.get_str("team") == .Some("blue")
+        assert ext.get_table("flags") is .Some(flags) && flags.get_bool("ready") == .Some(true)
+        std.sys.Env.Test.set("TEMPORAL_TLS_CLIENT_CERT_DATA", "conflict")
+        assert (try ConnectionOptions.from_env()) is .Err(e) && e.code is .InvalidArgument
+    }
+}
+
+test "profile rejects unsafe TLS combinations and invalid codec and extension shapes" {
+    provide { std.sys.MemFs } {
+        let invalid: Vec<str> = [
+            "tls.client_cert_path='missing'", "tls.client_key_data='key'", "tls.server_name='bad/test'"
+            "tls.client_key_path='missing'\ntls.client_key_data='key'\ntls.client_cert_data='cert'"
+            "tls.disabled=true\ntls.client_cert_data='cert'\ntls.client_key_data='key'"
+            "tls.disabled=true\ntls.server_name='name.test'", "codec.endpoint=false", "codec.auth=2"
+            "codec='remote'", "ext='invalid'", "ext.billing='invalid'"
+        ]
+        for field in invalid {
+            assert (try ConnectionOptions.from_profile_toml("[profile.default]\n$field")) is .Err(e) && e.code is .InvalidArgument
+        }
+    }
+}

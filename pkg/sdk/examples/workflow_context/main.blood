@@ -22,7 +22,7 @@ priv fn audit_run(port: u16, queue: str)
     options.header.put("tenant", "acme")
     let run = c.start_with_options(temporal.Start {
         workflow_id: queue.clone()
-        workflow_type: "Audit"
+        workflow_type: "InspectContext"
         task_queue: queue.clone()
         request_id: queue.clone()
     }, true, options)?
@@ -30,7 +30,7 @@ priv fn audit_run(port: u16, queue: str)
     for _ in 0..2 {
         if !c.work_once<std.json.Value, temporal.Registered<Workflows>>(queue, worker)? { fail grpc.Status.deadline_exceeded("missing task") }
     }
-    let result = c.result<str>(run)?
+    let result = std.json.encode(c.result<Observations>(run)?)
     let events = c.history(run)?
     temporal.replay_history<std.json.Value, temporal.Registered<Workflows>>(events, worker)?
     temporal.replay_history<str, Changed>(events, Changed {}) catch {

@@ -1,0 +1,109 @@
+namespace temporal
+
+priv enum ActivitySlot {
+    Busy
+    Available
+    Reserved { deadline: u64 }
+    Ready { task: Option<Vec<u8>> }
+}
+
+priv struct EagerPool {
+    slots: std.sync.Mutex<Vec<ActivitySlot>>
+    ready: Vec<std.sync.Semaphore>
+    limit: u64
+    interval_ns: u64
+    next_ns: std.sync.Atomic<u64>
+}
+
+priv fn new_eager_pool(count: u64 = 0, limit: u64 = 0, rate: Option<f64> = .None) -> EagerPool {
+    let ready = Vec.new<std.sync.Semaphore>()
+    let slots = Vec.new<ActivitySlot>()
+    if limit > 0 {
+        for _i in 0..count {
+            ready.push(std.sync.Semaphore.new(0))
+            slots.push(.Busy)
+        }
+    }
+    let interval_ns = match rate {
+        .None => 0u64
+        .Some(r) => std.num.max(1.0, std.num.min(1_000_000_000.0 / r + 0.5, std.i64.MAX.to_f64())).to_u64()
+    }
+    EagerPool { slots: std.sync.Mutex.new(slots), ready, limit, interval_ns, next_ns: std.sync.Atomic.new(0) }
+}
+
+priv fn close_eager_pool(move pool: EagerPool) {
+    let EagerPool { slots, .. } = move pool
+    let _ = slots.into_inner()
+}
+
+priv fn try_activity_grant(pool: EagerPool, now: u64) -> Option<u64> {
+    if pool.interval_ns == 0 { return .Some(0) }
+    let deadline = now + std.num.min(pool.interval_ns, std.u64.MAX - now)
+    let previous = pool.next_ns.load(.Relaxed)
+    while previous <= now {
+        let (actual, granted) = pool.next_ns.compare_exchange(previous, deadline, .Relaxed, .Relaxed)
+        if granted { return .Some(deadline) }
+        previous = actual
+    }
+    .None
+}
+
+priv fn reserve_eager(mut slots: Vec<ActivitySlot>, pool: EagerPool, now: u64) -> Option<u64> {
+    for i in 0..slots.len() {
+        if slots[i] is .Available {
+            let .Some(deadline) = try_activity_grant(pool, now) else { return .None }
+            slots[i] = .Reserved(deadline)
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn release_eager(pool: EagerPool, reserved: [u64], tasks: [Vec<u8>]) {
+    pool.slots.with { mut slots =>
+        for i in 0..reserved.len() {
+            let task: Option<Vec<u8>> = if i < tasks.len() { .Some(tasks[i].clone()) } else { .None }
+            if task.is_none() && slots[reserved[i]] is .Reserved(deadline) && deadline != 0 {
+                let _ = pool.next_ns.compare_exchange(deadline, 0, .Relaxed, .Relaxed)
+            }
+            slots[reserved[i]] = .Ready(task)
+            pool.ready[reserved[i]].release(1)
+        }
+    }
+}
+
+priv fn request_eager(item: [u8], queue: str, skip: Set<str>, pool: EagerPool, mut reserved: Vec<u64>, now: u64)
+    -> Option<Vec<u8>> fails { grpc.Status } {
+    if reserved.len() >= pool.limit { return .None }
+    let attrs = bytes_field(item, 2)?
+    if text_field(bytes_field(attrs, 4)?, 1)? != queue || skip.contains(text_field(attrs, 1)?) { return .None }
+    let .Some(index) = pool.slots.with({ mut slots => reserve_eager(mut slots, pool, now) }) else { return .None }
+    reserved.push(index)
+    let eager = proto.Writer.new()
+    eager.raw(attrs)
+    eager.bool(12, true)
+    let out = proto.Writer.new()
+    try {
+        let reader = proto.Reader.new(item, proto.Options.standard())?
+        while reader.next(item)? is .Some(field) {
+            if field.number() == 2 { out.message(2, eager.view_of()) }
+            else { out.raw(field.raw(item)) }
+        }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid activity command") }
+    .Some(out.finish())
+}
+
+priv fn take_eager(pool: EagerPool, index: u64, observe: (WorkerEvent) -> ()) -> Option<Vec<u8>> {
+    let claimed = pool.slots.with { mut slots =>
+        if slots[index] is .Available {
+            slots[index] = .Busy
+            false
+        } else { true }
+    }
+    if !claimed { return .None }
+    pool.ready[index].acquire(1)
+    let slot = pool.slots.with { mut slots => std.mem.replace(mut slots[index], ActivitySlot.Busy) }
+    let .Ready(task) = slot else { return .None }
+    observe(.EagerActivity(task.is_some()))
+    task.clone()
+}

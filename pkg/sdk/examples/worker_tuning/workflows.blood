@@ -13,6 +13,8 @@ pub fn Sum.signal_finish(mut state: Sum) { state.done = true }
 pub fn Sum.query_value(state: Sum) -> i64 { state.value }
 
 pub fn Sum.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
+    wf.set_current_details("Waiting for finish")
     let state = Sum.wait_until(mut wf) { s => s.done }?
+    wf.set_current_details("")
     state.value
 }

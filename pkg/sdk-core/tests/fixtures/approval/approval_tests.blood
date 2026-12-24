@@ -48,3 +48,57 @@ test "a terminal reminder failure closes the workflow" {
     let result: Option<Approval> = try env.result()
     assert result.is_none()
 }
+
+test "virtual activity retries respect backoff and stop at the attempt limit" {
+    let env = Approval.test_start("urgent")?
+    env.advance(std.time.millis(3000))?
+    let busy = temporal.ActivityFailure.retryable("Unavailable", "mailbox busy")
+    let attempt: u64 = 1
+    for delay in [500i64, 1000, 2000] {
+        let info = env.activity_info(0)?
+        assert info.attempt == attempt && info.name == "Remind" && !info.local
+        env.fail_activity_attempt(0, busy)?
+        env.advance(std.time.millis(delay - 1))?
+        assert (try env.activity_info(0)) is .Err(e) && e.code is .FailedPrecondition
+        assert (try env.complete_activity(0, "early")) is .Err(e) && e.code is .FailedPrecondition
+        assert (try env.fail_activity_attempt(0, busy)) is .Err(e) && e.code is .FailedPrecondition
+        assert env.activity_count("Remind") == 1 && env.timer_count() == 0
+        env.advance(std.time.millis(1))?
+        attempt += 1
+    }
+    assert env.activity_info(0)?.attempt == 4
+    env.fail_activity_attempt(0, busy)?
+    assert env.is_closed()
+    let result: Option<Approval> = try env.result()
+    assert result.is_none()
+}
+
+test "virtual retry delay overrides the policy and a permanent failure ends retries" {
+    let env = Approval.test_start("urgent")?
+    env.advance(std.time.millis(3000))?
+    let busy = temporal.ActivityFailure.retryable("Unavailable", "mailbox busy")
+    busy.next_retry_delay_ms = .Some(42)
+    env.fail_activity_attempt(0, busy)?
+    env.advance(std.time.millis(41))?
+    assert (try env.activity_info(0)) is .Err(e) && e.code is .FailedPrecondition
+    env.advance(std.time.millis(1))?
+    assert env.activity_info(0)?.attempt == 2
+    env.fail_activity_attempt(0, temporal.ActivityFailure.permanent("invalid request"))?
+    assert env.is_closed()
+}
+
+test "virtual backoff consumes the schedule to close budget" {
+    let env = Approval.test_start("urgent", "deadline")?
+    env.advance(std.time.millis(3000))?
+    assert env.activity_info(0)?.workflow_id == "deadline"
+    let busy = temporal.ActivityFailure.retryable("Unavailable", "mailbox busy")
+    busy.next_retry_delay_ms = .Some(29_500)
+    env.fail_activity_attempt(0, busy)?
+    env.advance(std.time.millis(29_500))?
+    assert env.activity_info(0)?.attempt == 2
+    busy.next_retry_delay_ms = .Some(501)
+    env.fail_activity_attempt(0, busy)?
+    assert env.is_closed()
+    let result: Option<Approval> = try env.result()
+    assert result.is_none()
+}

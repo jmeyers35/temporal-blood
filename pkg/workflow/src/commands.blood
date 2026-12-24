@@ -36,6 +36,8 @@ priv fn failed(message: str) -> Vec<u8> {
 }
 
 pub struct ActivityOptions {
+    pub do_not_eagerly_execute: bool = false
+    pub priority: ActivityPriority = ActivityPriority {}
     pub headers: PayloadFields = PayloadFields {}
     pub use_workflow_build_id: Option<bool> = .None
     pub activity_id: str = ""
@@ -111,6 +113,7 @@ priv fn schedule(index: u64, name: str, queue: str, input: [u8], options: Activi
     write_timeout(mut attrs, 10, options.heartbeat_seconds, options.heartbeat)?
     if options.retry_policy is .Some(policy) { attrs.message(11, retry_policy(policy)?) }
     attrs.bool(13, options.use_workflow_build_id ?? (options.task_queue.is_empty() || options.task_queue == queue))
+    write_activity_priority(mut attrs, 14, options.priority)
     command(1, 2, attrs)
 }
 

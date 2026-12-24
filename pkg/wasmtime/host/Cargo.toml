@@ -1,0 +1,19 @@
+[package]
+name = "temporal-wasmtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[lib]
+crate-type = ["cdylib"]
+[dependencies]
+prost = "0.14"
+siphasher = "1"
+wasmtime = { version = "=50.0.2", default-features = false, features = ["cranelift", "runtime", "component-model", "std", "anyhow"] }
+wit-component = { version = "=0.259.0", optional = true }
+[profile.dev]
+debug = 0
+
+[[bin]]
+name = "componentize"
+path = "src/componentize.rs"
+required-features = ["wit-component"]

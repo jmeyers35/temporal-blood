@@ -1,0 +1,252 @@
+namespace temporal
+
+/// Load a named [profile.NAME] table from a Temporal TOML file. Override fields on
+/// the returned options before opening a client. No environment is read.
+pub fn ConnectionOptions.from_profile(path: str, name: str = "default") -> ConnectionOptions
+    needs { std.sys.Fs } fails { grpc.Status } {
+    ConnectionOptions.from_profile_toml(profile_text(path)?, name)?
+}
+
+priv fn profile_text(path: str, optional: bool = false) -> str needs { std.sys.Fs } fails { grpc.Status } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if optional && kind is .NotFound { return "" }
+            fail grpc.Status.not_found("cannot read Temporal profile file")
+        }
+        std.Malformed { .. } => fail grpc.Status.invalid_argument("Temporal profile file must be UTF-8")
+    }
+}
+
+/// Parse a Temporal profile supplied in memory. Certificate and key paths are relative to the working directory.
+pub fn ConnectionOptions.from_profile_toml(text: str, name: str = "default") -> ConnectionOptions
+    needs { std.sys.Fs } fails { grpc.Status } {
+    parse_profile(text, name)?.resolve()?
+}
+
+/// Settings for an application-provided remote codec. Never sent as RPC metadata.
+pub struct ClientConfigCodec {
+    pub endpoint: Option<str> = .None
+    pub auth: Option<str> = .None
+}
+
+priv enum PemSource {
+    Path(str)
+    Data(str)
+}
+
+priv fn PemSource.read(source: PemSource) -> Vec<u8> needs { std.sys.Fs } fails { grpc.Status } {
+    match source {
+        .Data(text) => std.slice.to_vec(text)
+        .Path(file) => std.sys.Fs.read(file) catch {
+            std.sys.IoError { .. } => fail grpc.Status.not_found("cannot read TLS certificate or key")
+        }
+    }
+}
+
+priv struct ClientProfile {
+    address: str = "localhost:7233"
+    namespace_name: str = "default"
+    api_key: Option<str> = .None
+    headers: Map<str, str> = Map.new()
+    tls: Option<bool> = .None
+    ca: Option<PemSource> = .None
+    cert: Option<PemSource> = .None
+    key: Option<PemSource> = .None
+    server_name: Option<str> = .None
+    codec: Option<ClientConfigCodec> = .None
+    ext: Map<str, toml.Value> = Map.new()
+}
+
+priv fn parse_profile(text: str, name: str, optional: bool = false) -> ClientProfile fails { grpc.Status } {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, .. } => fail grpc.Status.invalid_argument("invalid Temporal TOML at line $line, column $col")
+    }
+    if doc.get("profile").is_none() {
+        if optional { return ClientProfile {} }
+        fail grpc.Status.not_found("Temporal profile not found")
+    }
+    let .Some(profiles) = doc.get_table("profile") else {
+        fail grpc.Status.invalid_argument("expected a Temporal profile table")
+    }
+    let .Some(profile) = profiles.get(name) else {
+        if optional { return ClientProfile {} }
+        fail grpc.Status.not_found("Temporal profile not found")
+    }
+    let .Table(entries) = profile else { fail grpc.Status.invalid_argument("expected a profile table") }
+    let options = ClientProfile {}
+    for entry in entries {
+        match entry.key {
+            "address" => options.address = profile_string(entry.value)?
+            "namespace" => options.namespace_name = profile_string(entry.value)?
+            "api_key" => options.api_key = .Some(profile_string(entry.value)?)
+            "grpc_meta" => {
+                let .Table(headers) = entry.value else { fail grpc.Status.invalid_argument("expected a grpc_meta table") }
+                for header in headers {
+                    let key = std.text.lower(header.key).replace("_", "-")
+                    if options.headers.contains(key) {
+                        fail grpc.Status.invalid_argument("duplicate Temporal profile metadata")
+                    }
+                    options.headers.insert(key, profile_string(header.value)?)
+                }
+            }
+            "tls" => profile_tls(mut options, entry.value)?
+            "codec" => {
+                let .Table(fields) = entry.value else { fail grpc.Status.invalid_argument("expected a codec table") }
+                let codec = ClientConfigCodec {}
+                for field in fields {
+                    match field.key {
+                        "endpoint" => codec.endpoint = .Some(profile_string(field.value)?)
+                        "auth" => codec.auth = .Some(profile_string(field.value)?)
+                        _ => fail grpc.Status.invalid_argument("unsupported Temporal codec field")
+                    }
+                }
+                options.codec = .Some(codec)
+            }
+            "ext" => {
+                let .Table(extensions) = entry.value else { fail grpc.Status.invalid_argument("expected an ext table") }
+                for extension in extensions {
+                    if !(extension.value is .Table(_)) { fail grpc.Status.invalid_argument("expected an extension table") }
+                    options.ext.insert(extension.key.clone(), extension.value.clone())
+                }
+            }
+            _ => fail grpc.Status.invalid_argument("unsupported Temporal profile field")
+        }
+    }
+    options
+}
+
+priv fn ClientProfile.resolve(p: ClientProfile) -> ConnectionOptions needs { std.sys.Fs } fails { grpc.Status } {
+    let address = p.address
+    let options = ConnectionOptions {
+        host: "localhost", namespace_name: p.namespace_name.clone(), api_key: p.api_key.clone()
+        tls_server_name: p.server_name.clone(), codec: p.codec.clone(), ext: p.ext.clone()
+    }
+    for key in p.headers.keys() {
+        if key == "temporal-namespace" { fail grpc.Status.invalid_argument("duplicate Temporal profile metadata") }
+        options.headers.append(key, p.headers.lookup(key) ?? "")?
+    }
+    if p.cert.is_some() != p.key.is_some() {
+        fail grpc.Status.invalid_argument("provide both a TLS client certificate and key")
+    }
+    let has_tls = p.ca.is_some() || p.cert.is_some() || p.server_name.is_some()
+    let secure = p.tls ?? (p.api_key.is_some() || has_tls || address.starts_with("https://"))
+    if !secure && has_tls { fail grpc.Status.invalid_argument("conflicting TLS profile fields") }
+    if !secure { options.security = .Cleartext }
+    let target = if address.contains("://") { address.clone() }
+        else if secure { "https://$address" } else { "http://$address" }
+    let url = http.parse_url(target) catch { http.BadUrl { .. } => fail grpc.Status.invalid_argument("invalid Temporal address") }
+    if url.target != "/" || target.contains("#") || (url.scheme is .Https) != secure {
+        fail grpc.Status.invalid_argument("expected a Temporal host and port matching the TLS setting")
+    }
+    options.host = url.host.clone()
+    options.port = url.port
+    let _ = connection_headers(options)?
+    if p.ca is .Some(ca) { options.security = .Pem(ca.read()?) }
+    if p.cert is .Some(cert) && p.key is .Some(key) {
+        options.client_tls = .Some(grpcmtls.Identity {
+            certificate: cert.read()?, private_key: key.read()?
+        })
+    }
+    options
+}
+
+priv fn profile_string(value: toml.Value) -> str fails { grpc.Status } {
+    let .Str(s) = value else { fail grpc.Status.invalid_argument("expected a string in the Temporal profile") }
+    s.clone()
+}
+
+priv fn profile_tls(mut p: ClientProfile, value: toml.Value) fails { grpc.Status } {
+    let .Table(entries) = value else { fail grpc.Status.invalid_argument("expected a tls table") }
+    p.tls = .Some(true)
+    for entry in entries {
+        match entry.key {
+            "disabled" => {
+                let .Bool(flag) = entry.value else { fail grpc.Status.invalid_argument("expected a TLS boolean") }
+                p.tls = .Some(!flag)
+            }
+            "disable_host_verification" => {
+                if !(entry.value is .Bool(false)) { fail grpc.Status.invalid_argument("TLS verification is required") }
+            }
+            _ => p.set_tls_field(entry.key, profile_string(entry.value)?)?
+        }
+    }
+}
+
+priv fn set_pem_source(mut source: Option<PemSource>, field: str, value: str) fails { grpc.Status } {
+    let path = field.ends_with("_path")
+    if source is .Some(previous) && (previous is .Path(_)) != path {
+        fail grpc.Status.invalid_argument("cannot combine a TLS path and inline data")
+    }
+    source = if path { .Some(.Path(value.clone())) } else { .Some(.Data(value.clone())) }
+}
+
+priv fn ClientProfile.set_tls_field(mut p: ClientProfile, field: str, value: str) fails { grpc.Status } {
+    match field {
+        "server_ca_cert_data" | "server_ca_cert_path" => set_pem_source(mut p.ca, field, value)?
+        "client_cert_data" | "client_cert_path" => set_pem_source(mut p.cert, field, value)?
+        "client_key_data" | "client_key_path" => set_pem_source(mut p.key, field, value)?
+        "server_name" => p.server_name = .Some(value.clone())
+        _ => fail grpc.Status.invalid_argument("unsupported Temporal TLS field")
+    }
+}
+
+priv fn default_profile_path() -> Option<str> needs { std.sys.Env } {
+    if std.os.linux() && std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") {
+        return .Some("$dir/temporalio/temporal.toml")
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? return .None
+    if !home.starts_with("/") { return .None }
+    let dir = if std.os.macos() { "Library/Application Support" } else { ".config" }
+    .Some("$home/$dir/temporalio/temporal.toml")
+}
+
+/// Apply environment settings over TEMPORAL_CONFIG_FILE or the user's default Temporal file.
+pub fn ConnectionOptions.from_env() -> ConnectionOptions needs { std.sys.Fs, std.sys.Env } fails { grpc.Status } {
+    let env: Map<str, str> = Map.new()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = std.bytes.to_str(entry.key.view_of()) ?? continue
+        if !key.starts_with("TEMPORAL_") { continue }
+        let value = std.bytes.to_str(entry.value.view_of()) ?? fail grpc.Status.invalid_argument("expected UTF-8 Temporal settings")
+        env.insert(key.clone(), value.clone())
+    }
+    let path = env.lookup("TEMPORAL_CONFIG_FILE") ?? ""
+    let name = env.lookup("TEMPORAL_PROFILE") ?? ""
+    let text = if !path.is_empty() { profile_text(path)? }
+        else if default_profile_path() is .Some(file) { profile_text(file, true)? }
+        else { "" }
+    let p = parse_profile(text, if name.is_empty() { "default" } else { name }, name.is_empty())?
+    if env.lookup("TEMPORAL_ADDRESS") is .Some(address) { p.address = address.clone() }
+    if env.lookup("TEMPORAL_NAMESPACE") is .Some(ns) { p.namespace_name = ns.clone() }
+    if env.lookup("TEMPORAL_API_KEY") is .Some(key) { p.api_key = .Some(key.clone()) }
+    if env.lookup("TEMPORAL_TLS") is .Some(flag) {
+        p.tls = match std.text.lower(flag) {
+            "1" | "true" => .Some(true)
+            "0" | "false" => .Some(false)
+            _ => fail grpc.Status.invalid_argument("invalid TEMPORAL_TLS")
+        }
+    }
+    if env.contains("TEMPORAL_CODEC_ENDPOINT") || env.contains("TEMPORAL_CODEC_AUTH") {
+        let codec = p.codec ?? ClientConfigCodec {}
+        if env.lookup("TEMPORAL_CODEC_ENDPOINT") is .Some(endpoint) { codec.endpoint = .Some(endpoint.clone()) }
+        if env.lookup("TEMPORAL_CODEC_AUTH") is .Some(auth) { codec.auth = .Some(auth.clone()) }
+        p.codec = .Some(codec)
+    }
+    let prefix = "TEMPORAL_GRPC_META_"
+    let tls_prefix = "TEMPORAL_TLS_"
+    for name in env.keys() {
+        let value = env.lookup(name) ?? ""
+        if name == "TEMPORAL_TLS_DISABLE_HOST_VERIFICATION" {
+            if std.text.lower(value) != "false" && value != "0" {
+                fail grpc.Status.invalid_argument("TLS verification is required")
+            }
+            if p.tls.is_none() { p.tls = .Some(true) }
+        } else if name.starts_with(tls_prefix) {
+            p.set_tls_field(std.text.lower(name[tls_prefix.len()..]), value)?
+        }
+        if !name.starts_with(prefix) { continue }
+        let key = std.text.lower(name[prefix.len()..]).replace("_", "-")
+        if value.is_empty() { let _ = p.headers.remove(key) }
+        else { p.headers.insert(key, value.clone()) }
+    }
+    p.resolve()?
+}

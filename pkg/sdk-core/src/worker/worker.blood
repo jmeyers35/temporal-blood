@@ -42,12 +42,12 @@ priv fn task_history(mut c: Client, task: [u8]) -> Vec<Vec<u8>>
 }
 
 /// Poll and answer one workflow task. A long poll with no task returns false.
-pub fn Client.work_once<T: std.Json, H: WorkflowHandler<T>>(mut c: Client, queue: str, handler: H) -> bool
+pub fn Client.work_once<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut c: Client, queue: str, handler: H) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.work_with_messages<T, H, NoMessages>(queue, handler, NoMessages {})?
 }
 
-pub fn Client.work_with_messages<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
+pub fn Client.work_with_messages<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: ?Discard + MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
@@ -57,17 +57,21 @@ pub fn Client.work_with_messages<T: std.Json, H: WorkflowHandler<T>, M: MessageH
     let jobs = std.sync.Channel.unbounded<LocalJob>()
     jobs.close()
     defer { close_jobs(move jobs) }
-    let _ = respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token, jobs, TaskHistory { events }, proto.Writer.new())?
+    let eager = new_eager_pool()
+    defer { close_eager_pool(move eager) }
+    let _ = respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token, jobs, eager, TaskHistory { events }, proto.Writer.new())?
     true
 }
 
-priv fn respond_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
+priv fn respond_with_local_activities<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
     local: (LocalActivity) -> LocalActivityOutcome<U>
 ) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let events = task_history(mut c, task)?
+    let eager = new_eager_pool()
+    defer { close_eager_pool(move eager) }
     let _ = with_local_workers<U, Option<ExecutionState>>(local) { jobs =>
-        try respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token, jobs, TaskHistory { events: events.clone() }, proto.Writer.new())
+        try respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token, jobs, eager, TaskHistory { events: events.clone() }, proto.Writer.new())
     }?
 }
 
@@ -97,10 +101,14 @@ priv fn first_workflow_task(wf: Workflow) -> bool {
     wf.tasks.len() == 1 && !wf.tasks[0].recorded
 }
 
-priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
+priv fn respond_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: ?Discard + MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
-    jobs: std.sync.Channel<LocalJob>, move history: TaskHistory, move reply: proto.Writer
+    jobs: std.sync.Channel<LocalJob>, eager: EagerPool, move history: TaskHistory, move reply: proto.Writer
 ) -> Option<ExecutionState> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let reserved = Vec.new<u64>()
+    defer {
+        if !reserved.is_empty() { release_eager(eager, reserved, []) }
+    }
     let saved: Option<ExecutionState> = .None
     let name = text_field(bytes_field(task, 3)?, 1)?
     let concurrent = WorkflowHandler.concurrent(handler, name)
@@ -130,7 +138,9 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
         for result in wf.completions {
-            if result.send { complete_update(mut reply, wf.inbox[result.index], result.value) }
+            if result.send {
+                complete_update(mut reply, wf.inbox[result.index], result.value, result.wrap_application_error)
+            }
         }
         answer_queries(mut reply, messages, wf, task)?
         if !wf.locals.is_empty() {
@@ -140,8 +150,19 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
             }?
             if wake { reply.bool(6, true) }
         }
+        for index in wf.command_groups.keys_view() {
+            if index < next.len() && wf.command_groups.lookup(index) is .Some(markers) {
+                next[index].append_move(markers)
+            }
+        }
         for item in next {
             match number_field(item, 1)? {
+                1 => {
+                    if request_eager(item, queue, wf.skip_eager, eager, mut reserved, std.sys.Clock.now())? is .Some(request) {
+                        reply.message(2, request)
+                        continue
+                    }
+                }
                 4 | 5 | 7 | 10 => closed = true
                 _ => {}
             }
@@ -162,10 +183,16 @@ priv fn respond_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
         }
     }
     let response = complete_workflow_task(mut c, current, move reply)?
+    if !reserved.is_empty() {
+        let tasks = fields(response, 2)?
+        if tasks.len() > reserved.len() { fail grpc.Status.data_loss("too many eager activity tasks") }
+        release_eager(eager, reserved, tasks)
+        reserved.clear()
+    }
     if !closed && current == token && number_field(response, 3)? == 0 { saved } else { .None }
 }
 
-priv fn renew_workflow_task<M: MessageHandler>(mut c: Client, mut token: Vec<u8>, mut reply: proto.Writer,
+priv fn renew_workflow_task<M: ?Discard + MessageHandler>(mut c: Client, mut token: Vec<u8>, mut reply: proto.Writer,
     wf: Workflow, messages: M, previous: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let heartbeat = std.mem.replace(mut reply, proto.Writer.new())
     let sticky = bytes_field(heartbeat.view_of(), 4)?

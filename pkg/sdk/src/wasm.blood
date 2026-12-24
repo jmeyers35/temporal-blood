@@ -1,0 +1,395 @@
+namespace temporal
+
+pub struct WasmWorkflows {
+    priv tasks: std.sync.Sink<WasmTask>
+}
+
+priv struct WasmTask {
+    wf: Workflow
+    reply: std.sync.Sink<WasmResult>
+    request: Option<WorkflowMessage>
+}
+
+priv struct WasmResult {
+    wf: Workflow
+    decision: WasmDecision
+}
+
+priv enum WasmDecision {
+    Completed(Arguments)
+    Pending(Suspended)
+    Rejected(grpc.Status)
+}
+
+/// Compile a Temporal component once. Each workflow task gets a fresh guest and replays its recorded activations.
+pub fn with_wasm_workflows<T>(ns: str, component: [u8], body: (WasmWorkflows) -> Result<T, grpc.Status> from {})
+    -> T needs { std.tasks.Tasks, wasmtime.Native } fails { grpc.Status } {
+    let id = wasmtime.Native.compile(component)
+    if id == 0 { fail grpc.Status.invalid_argument("invalid or unsupported Temporal workflow component") }
+    defer wasmtime.Native.release(id)
+    let tasks = std.sync.Channel.new<WasmTask>(1)
+    defer { close_wasm_tasks(move tasks) }
+    let handler = WasmWorkflows { tasks: tasks.sink() }
+    defer { discard_handler(move handler) }
+    scope {
+        let worker = fork {
+            defer { tasks.close() }
+            while (try tasks.recv()) is .Ok(task) {
+                let WasmTask { wf, reply, request } = move task
+                defer { reply.release() }
+                let decision: WasmDecision = try {
+                    .Completed(run_wasm(id, ns, mut wf, request)?)
+                } catch {
+                    Suspended { pending } => .Pending(Suspended { pending })
+                    grpc.Status { code, message, .. } => .Rejected(grpc.Status.new(code, message))
+                }
+                let _ = reply.send(WasmResult { wf, decision })
+            }
+        }
+        let result = body(handler)
+        tasks.close()
+        worker.join_ok()
+        result?
+    }
+}
+
+priv fn close_wasm_tasks(move tasks: std.sync.Channel<WasmTask>) {
+    tasks.close_drain { move task => discard_wasm(move task) }
+}
+
+priv fn discard_handler(move handler: WasmWorkflows) {
+    let WasmWorkflows { tasks } = move handler
+    tasks.release()
+}
+
+priv fn discard_wasm(move task: WasmTask) {
+    let WasmTask { reply, .. } = move task
+    reply.release()
+}
+
+impl WorkflowHandler<Arguments> for WasmWorkflows {
+    fn run(h: WasmWorkflows, mut wf: Workflow) -> Arguments fails { grpc.Status, Suspended, Failure } {
+        let response = dispatch_wasm(h, mut wf, .None)?
+        wf = move response.wf
+        match response.decision {
+            .Completed(output) => output
+            .Pending(wait) => fail wait
+            .Rejected(status) => fail status
+        }
+    }
+}
+
+priv fn dispatch_wasm(h: WasmWorkflows, mut wf: Workflow, move request: Option<WorkflowMessage>)
+    -> WasmResult fails { grpc.Status } {
+    let replies = std.sync.Channel.new<WasmResult>(1)
+    defer { replies.release() }
+    let empty = Workflow { name: "", queue: "", input: [] }
+    let task = WasmTask { wf: std.mem.replace(mut wf, empty), reply: replies.sink(), request }
+    if h.tasks.send(move task) is .Err(error) {
+        match error {
+            .Closed(item) | .Full(item) => discard_wasm(move item)
+        }
+        fail grpc.Status.unavailable("component closed")
+    }
+    replies.recv() ?? fail grpc.Status.unavailable("component closed")
+}
+
+priv fn committed_replay_copy(wf: Workflow) -> Workflow {
+    let copy = wf.clone()
+    copy.cursor = 0
+    copy.epoch = 0
+    copy.mutation_index = 0
+    while !copy.records.is_empty() && copy.records[copy.records.len() - 1].event_id == 0 {
+        copy.records.truncate(copy.records.len() - 1)
+    }
+    copy
+}
+
+impl MessageHandler for WasmWorkflows {
+    fn handle(h: WasmWorkflows, wf: Workflow, m: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
+        let copy = committed_replay_copy(wf)
+        let response = dispatch_wasm(h, mut copy, .Some(m.clone()))?
+        match response.decision {
+            .Completed(args) => Answer { data: args.encode() }
+            .Pending(_) => Answer.deferred()
+            .Rejected(status) => fail status
+        }
+    }
+}
+
+priv fn wasm_init(wf: Workflow) -> Vec<u8> needs { wasmtime.Native } fails { grpc.Status } {
+    let init = proto.Writer.new()
+    init.string(1, wf.name)
+    init.string(2, wf.info.workflow_id)
+    for input in fields(wf.input, 1)? { init.message(3, input) }
+    init.uint64(4, wasmtime.Native.seed(wf.info.original_run_id))
+    for header in fields(wf.info.header.encode(), 1)? { init.message(5, header) }
+    init.string(6, wf.info.identity)
+    if wf.info.parent is .Some(parent) {
+        let attrs = proto.Writer.new()
+        attrs.string(1, wf.info.parent_namespace)
+        attrs.string(2, parent.workflow_id)
+        attrs.string(3, parent.run_id)
+        init.message(7, attrs.view_of())
+    }
+    let execution = encode_timeout(wf.execution_timeout)
+    if !execution.is_empty() { init.message(8, execution) }
+    let run = encode_timeout(wf.run_timeout)
+    if !run.is_empty() { init.message(9, run) }
+    let task = encode_timeout(wf.task_timeout)
+    if !task.is_empty() { init.message(10, task) }
+    if !wf.info.last_completion_result.is_empty() { init.message(14, wf.info.last_completion_result) }
+    if !wf.info.memo.is_empty() { init.message(21, wf.info.memo.encode()) }
+    if !wf.info.search_attributes.is_empty() { init.message(22, wf.info.search_attributes.encode()) }
+    init.string(11, wf.info.continued_from)
+    init.string(15, wf.info.first_run_id)
+    init.uint64(17, wf.info.attempt)
+    init.string(18, wf.info.cron_schedule)
+    init.message(23, wasm_timestamp(wf.info.start_time))
+    init.string(26, wf.info.original_run_id)
+    init.finish()
+}
+
+priv fn wasm_timestamp(now: WorkflowTime) -> Vec<u8> {
+    let stamp = proto.Writer.new()
+    stamp.uint64(1, now.seconds)
+    stamp.uint64(2, now.nanos)
+    stamp.finish()
+}
+
+priv fn wasm_activation(wf: Workflow) -> proto.Writer {
+    let activation = proto.Writer.new()
+    activation.string(1, wf.info.original_run_id)
+    activation.message(2, wasm_timestamp(wf.now()))
+    activation.bool(3, wf.is_replaying())
+    activation.uint64(4, wf.history_length())
+    activation.uint64(7, wf.history_size_bytes())
+    activation.bool(8, wf.continue_as_new_suggested())
+    activation
+}
+
+priv fn wasm_job(mut activation: proto.Writer, tag: proto.FieldNumber, data: [u8]) {
+    let job = activation.begin_message(5)
+    activation.message(tag, data)
+    activation.end_message(5, job)
+}
+
+priv fn wasm_message(mut activation: proto.Writer, m: WorkflowMessage, validate: bool) fails { grpc.Status } {
+    let job = proto.Writer.new()
+    let args = fields(m.args, 1)?
+    for entry in fields(m.header.encode(), 1)? { job.message(5, entry) }
+    match m.kind {
+        .Signal => {
+            job.string(1, m.name)
+            for arg in args { job.message(2, arg) }
+            job.string(3, m.identity)
+            job.uint64(6, m.visible_at)
+            wasm_job(mut activation, 7, job.view_of())
+        }
+        .Query => {
+            job.string(1, "query")
+            job.string(2, m.name)
+            for arg in args { job.message(3, arg) }
+            wasm_job(mut activation, 5, job.view_of())
+        }
+        .Update => {
+            job.string(1, m.id)
+            job.string(2, if validate { m.id } else { m.instance })
+            job.string(3, m.name)
+            for arg in args { job.message(4, arg) }
+            job.message(6, m.meta)
+            job.bool(7, validate)
+            wasm_job(mut activation, 14, job.view_of())
+        }
+    }
+}
+
+priv fn wasm_resolution(mut activation: proto.Writer, r: Record, seq: u64) fails { grpc.Status } {
+    let job = proto.Writer.new()
+    job.uint64(1, seq)
+    if r.kind == .Timer {
+        wasm_job(mut activation, 2, job.view_of())
+        return
+    }
+    let result = proto.Writer.new()
+    let value = proto.Writer.new()
+    match r.outcome {
+        .Returned(data) => {
+            for payload in fields(data, 1)? { value.message(1, payload) }
+            result.message(1, value.view_of())
+        }
+        .Failed(_) => {
+            let .Some(err) = r.error else { fail grpc.Status.data_loss("missing activity failure") }
+            value.message(1, err.wire)
+            result.message(if err.kind == .Canceled { 3 } else { 2 }, value.view_of())
+        }
+        .Pending => fail grpc.Status.data_loss("missing activity resolution")
+    }
+    job.message(2, result.view_of())
+    wasm_job(mut activation, 8, job.view_of())
+}
+
+priv fn wasm_activity(mut wf: Workflow, data: [u8]) fails { grpc.Status } {
+    let attrs = proto.Writer.new()
+    let id = text_field(data, 2)?
+    let queue = text_field(data, 5)?
+    attrs.string(1, id)
+    attrs.message(2, named(text_field(data, 3)?))
+    attrs.message(4, named(if queue.is_empty() { wf.queue } else { queue }))
+    let headers = proto.Writer.new()
+    for entry in fields(data, 6)? { headers.message(1, entry) }
+    attrs.message(5, headers.view_of())
+    let input = proto.Writer.new()
+    for arg in fields(data, 7)? { input.message(1, arg) }
+    attrs.message(6, input.view_of())
+    for tag in 8..13 {
+        let field = bytes_field(data, tag.to_u32())?
+        if !field.is_empty() { attrs.message(proto.FieldNumber(tag.to_u32() - 1), field) }
+    }
+    if number_field(data, 14)? != 0 { let _ = wf.skip_eager.insert(id.clone()) }
+    let intent = number_field(data, 15)?
+    attrs.bool(13, intent == 1 || (intent == 0 && (queue.is_empty() || queue == wf.queue)))
+    let priority = bytes_field(data, 16)?
+    if !priority.is_empty() { attrs.message(14, priority) }
+    let _ = start_operation<bool>(mut wf, .Activity, command(1, 2, attrs))?
+}
+
+priv fn wasm_commands(mut wf: Workflow, mut sequences: Vec<u64>, reply: [u8]) fails { grpc.Status } {
+    for data in fields(reply, 1)? {
+        let patch = bytes_field(data, 10)?
+        if !patch.is_empty() {
+            if !patch_version(mut wf, text_field(patch, 1)?, number_field(patch, 2)? != 0)? {
+                fail grpc.Status.failed_precondition("WASM patch changed")
+            }
+            continue
+        }
+        if wf.is_replaying() && (wf.cursor >= wf.records.len() || wf.records[wf.cursor].scheduled_at != wf.history_length()) {
+            fail mismatch(wf.cursor)
+        }
+        let timer = bytes_field(data, 1)?
+        let activity = bytes_field(data, 2)?
+        if !timer.is_empty() {
+            sequences.push(number_field(timer, 1)?)
+            let _ = schedule_timer(mut wf, replay_timeout(timer, 2)?)?
+        } else if !activity.is_empty() {
+            sequences.push(number_field(activity, 1)?)
+            wasm_activity(mut wf, activity)?
+        } else { fail grpc.Status.unimplemented("unsupported WASM workflow command") }
+    }
+    if wf.cursor < wf.records.len() && wf.records[wf.cursor].scheduled_at == wf.history_length() {
+        fail mismatch(wf.cursor)
+    }
+}
+
+priv fn wasm_update(mut wf: Workflow, result: [u8]) fails { grpc.Status } {
+    let instance = text_field(result, 1)?
+    let index = for i in 0..wf.inbox.len() {
+        if wf.inbox[i].kind is .Update && wf.inbox[i].instance == instance { break i }
+    } else { fail grpc.Status.data_loss("unknown WASM update") }
+    let failure = bytes_field(result, 3)?
+    let data = proto.Writer.new()
+    data.message(1, bytes_field(result, 2)?)
+    let value: Result<Vec<u8>, str> = if failure.is_empty() { .Ok(data.finish()) } else { .Err(text_field(failure, 1)?) }
+    for c in wf.completions {
+        if c.index != index { continue }
+        if c.visible_at != wf.history_length() || c.value != value {
+            fail grpc.Status.failed_precondition("WASM update result changed")
+        }
+        return
+    }
+    if wf.is_replaying() { fail grpc.Status.failed_precondition("missing WASM update completion") }
+    wf.completions.push(Completion { index, after: wf.inbox.len(), visible_at: wf.history_length(), value, send: true })
+}
+
+priv fn wasm_call(id: u64, activation: proto.Writer, mut output: std.bytes.Bytes) -> Vec<u8>
+    needs { wasmtime.Native } fails { grpc.Status } {
+    let n: u64 = 0
+    let tag = wasmtime.Native.activate(id, activation.view_of(), mut output.slice_mut(0, output.len()), mut n)
+    if tag == -1 { fail grpc.Status.resource_exhausted("WASM result exceeds 2 MiB") }
+    if tag != 1 { fail grpc.Status.failed_precondition("failed or unsupported WASM activation") }
+    let data = output.view_range(0, n)
+    let error = bytes_field(data, 6)?
+    if !error.is_empty() { fail grpc.Status.invalid_argument(text_field(error, 1)?) }
+    std.slice.to_vec(data)
+}
+
+priv fn run_wasm(id: u64, ns: str, mut wf: Workflow, request: Option<WorkflowMessage>) -> Arguments
+    needs { wasmtime.Native } fails { grpc.Status, Suspended } {
+    let init = wasm_init(wf)?
+    if !wasmtime.Native.start(id, wf.name, ns, wf.info.task_queue, wf.info.original_run_id, init) {
+        fail grpc.Status.failed_precondition("cannot instantiate workflow ${wf.name}")
+    }
+    let output = std.bytes.Bytes.new()
+    output.resize(2_097_152, 0)
+    let sequences: Vec<u64> = []
+    let previous: u64 = 0
+    let reply: Vec<u8> = []
+    for epoch in 0..wf.tasks.len() {
+        wf.epoch = epoch
+        let activation = wasm_activation(wf)
+        if epoch == 0 {
+            wasm_job(mut activation, 1, init)
+            for patch in patch_ids(wf) { wasm_job(mut activation, 9, named(patch)) }
+        }
+        for reset in wf.random_resets {
+            if reset.event_id <= previous || reset.event_id > wf.history_length() { continue }
+            let seed = proto.Writer.new()
+            seed.uint64(1, wasmtime.Native.seed(reset.run_id))
+            wasm_job(mut activation, 4, seed.view_of())
+        }
+        for m in wf.inbox {
+            if m.visible_at > previous && m.visible_at <= wf.history_length() { wasm_message(mut activation, m, false)? }
+        }
+        let validating_update = epoch + 1 == wf.tasks.len() && request is .Some(m) && m.kind is .Update
+        if validating_update && request is .Some(m) { wasm_message(mut activation, m, true)? }
+        let after = previous
+        loop {
+            let index = sequences.len()
+            let first = wf.history_length() + 1
+            for i in 0..sequences.len() {
+                let event = wf.records[i].completion_id
+                if event > after && event < first { index = i; first = event }
+            }
+            if index == sequences.len() { break }
+            wasm_resolution(mut activation, wf.records[index], sequences[index])?
+            after = first
+        }
+        reply = wasm_call(id, activation, mut output)?
+        // Validation must have no side effects.
+        if validating_update {
+            fail Suspended { pending: [] }
+        }
+        wasm_commands(mut wf, mut sequences, reply)?
+        let updates = fields(reply, 4)?
+        let seen: Set<str> = Set.new()
+        for result in updates {
+            if !seen.insert(text_field(result, 1)?) { fail grpc.Status.failed_precondition("duplicate WASM update completion") }
+            wasm_update(mut wf, result)?
+        }
+        for c in wf.completions {
+            if c.visible_at == wf.history_length() && !seen.contains(wf.inbox[c.index].instance) {
+                fail grpc.Status.failed_precondition("missing WASM update result")
+            }
+        }
+        if !fields(reply, 7)?.is_empty() { wf.current_details = text_field(reply, 7)? }
+        previous = wf.history_length()
+        if epoch + 1 < wf.tasks.len() && (!fields(reply, 2)?.is_empty() || !fields(reply, 3)?.is_empty()) {
+            fail grpc.Status.failed_precondition("WASM workflow closed early")
+        }
+    }
+    if request is .Some(m) && m.kind is .Query {
+        let activation = wasm_activation(wf)
+        wasm_message(mut activation, m, false)?
+        let answer = wasm_call(id, activation, mut output)?
+        return Arguments { entries: fields(answer, 5)? }
+    }
+    let completed = fields(reply, 2)?
+    if !completed.is_empty() { return Arguments { entries: completed } }
+    let failure = bytes_field(reply, 3)?
+    if !failure.is_empty() {
+        let attrs = proto.Writer.new()
+        attrs.message(1, failure)
+        fail Suspended { pending: command(5, 5, attrs) }
+    }
+    fail Suspended { pending: [] }
+}

@@ -98,3 +98,52 @@ test "start delay and child timeout keep fractions and reject illegal combinatio
     let duration_wire = bytes_field(bytes_field(wf.commands[0], 12)?, 7)?
     assert number_field(duration_wire, 1)? == 1 && number_field(duration_wire, 2)? == 100_000_000
 }
+
+test "named random streams survive interleaved draws and replay independently" {
+    let start = proto.Writer.new()
+    start.string(14, "original-run")
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, start.view_of())]
+    let wf = replay("Timing", "q", events)?
+    let first = wf.random_stream_u64("orders")
+    let other = wf.random_stream_u64("inventory")
+    let default_draw = wf.random_u64()
+    let second = wf.random_stream_u64("orders")
+    assert first != second && first != other && first != default_draw
+
+    let again = replay("Timing", "q", events)?
+    assert again.random_u64() == default_draw
+    assert again.random_stream_u64("orders") == first
+    assert again.random_stream_u64("orders") == second
+    assert again.random_stream_u64("inventory") == other
+
+    let next = proto.Writer.new()
+    next.string(14, "next-run")
+    let fresh = replay("Timing", "q", [runtime_event(1, 1, 6, next.view_of())])?
+    assert fresh.random_stream_u64("orders") != first
+}
+
+test "a workflow reset leaves old draws intact and starts fresh named streams" {
+    let start = proto.Writer.new()
+    start.string(14, "before")
+    let reset = proto.Writer.new()
+    reset.uint64(3, 20)
+    reset.string(7, "after")
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, start.view_of())
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, b"")
+        runtime_event(6, 6, 11, b"")
+        runtime_event(7, 9, 14, reset.view_of())
+        runtime_event(9, 6, 11, b"")
+    ]
+    let before = replay("Order", "q", events.slice(0, 3))?
+    let wf = replay("Order", "q", events)?
+    assert wf.random_stream_u64("orders") == before.random_stream_u64("orders")
+    assert wf.random_stream_u64("routing") == before.random_stream_u64("routing")
+    advance(mut wf, 7)
+    let fresh = proto.Writer.new()
+    fresh.string(14, "after")
+    let after = replay("Order", "q", [runtime_event(1, 1, 6, fresh.view_of())])?
+    assert wf.random_stream_u64("orders") == after.random_stream_u64("orders")
+    assert wf.random_stream_u64("routing") == after.random_stream_u64("routing")
+}

@@ -130,6 +130,7 @@ priv struct WorkerInstance {
     workflows: std.sync.Atomic<u64>
     activities: std.sync.Atomic<u64>
     sticky_poll: std.sync.Semaphore
+    eager: EagerPool
 }
 
 priv fn workflow_floor(w: WorkerOptions, tuner: ResourceTuner) -> u64 {
@@ -145,8 +146,17 @@ priv fn new_worker_instance(w: WorkerOptions, tuner: ResourceTuner) -> WorkerIns
         sticky_name: if w.sticky.is_some() { "blood-${key.text()}" } else { "" }
         workflows: std.sync.Atomic.new(workflows)
         activities: std.sync.Atomic.new(activities)
+        eager: new_eager_pool(w.activities.slots, if w.workflows.slots == 0 ||
+            w.max_task_queue_activities_per_second.is_some() {
+            0
+        } else { w.max_eager_activity_reservations_per_workflow_task }, w.max_worker_activities_per_second)
         sticky_poll: std.sync.Semaphore.new(if w.sticky.is_some() { 1 } else { 0 })
     }
+}
+
+priv fn release_instance(move instance: WorkerInstance) {
+    let WorkerInstance { eager, .. } = move instance
+    close_eager_pool(move eager)
 }
 
 priv fn tune_slots(i: WorkerInstance, w: WorkerOptions, tuner: ResourceTuner, observe: (WorkerEvent) -> ()) {
@@ -238,15 +248,15 @@ priv fn sticky_history(move cached: Option<ExecutionState>, move delta: Vec<Vec<
     history
 }
 
-priv fn pooled_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
+priv fn pooled_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: MessageHandler>(
     mut c: Client, w: WorkerOptions, instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, handler: H, messages: M, task: [u8],
     token: Vec<u8>, jobs: std.sync.Channel<LocalJob>, observe: (WorkerEvent) -> ())
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let reply = proto.Writer.new()
     reply.string(19, instance.key)
     let .Some(limits) = w.sticky else {
         let events = task_history(mut c, task)?
-        let _ = respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs, TaskHistory { events }, move reply)?
+        let _ = respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs, instance.eager, TaskHistory { events }, move reply)?
         return
     }
     let execution = bytes_field(task, 2)?
@@ -257,7 +267,14 @@ priv fn pooled_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
     defer { histories.with { mut cache => release_checkout(mut cache, run.run_id, ticket) } }
     let delta = task_history(mut c, task)?
     let history = sticky_history(move claimed.1, move delta, number_field(task, 4)?, number_field(task, 5)?,
-        text_field(bytes_field(task, 3)?, 1)?, { => try c.history(run) }, observe)?
+        text_field(bytes_field(task, 3)?, 1)?, { =>
+            let fetch = std.Log.span_at(.Info, "temporal", .None, "temporal.get_workflow_execution_history", [
+                .Str("temporal.workflow_id", run.workflow_id), .Str("temporal.run_id", run.run_id)
+            ])
+            let result = try c.history(run)
+            fetch.end_with(if result is .Ok(_) { .Ok } else { .Error }, [])
+            move result
+        }, observe)?
     if history.bytes <= limits.max_history_bytes {
         history.budget = limits.max_history_bytes
         let attrs = proto.Writer.new()
@@ -265,7 +282,7 @@ priv fn pooled_workflow<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler>(
         attrs.message(2, activity_duration(limits.schedule_to_start_ms)?)
         reply.message(4, attrs.view_of())
     }
-    if respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs, move history, move reply)? is .Some(state) {
+    if respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs, instance.eager, move history, move reply)? is .Some(state) {
         let evictions = histories.with { mut cache => save_history(mut cache, limits, run.run_id, ticket, move state) }
         if evictions != 0 { observe(.HistoryEvicted(evictions)) }
     }

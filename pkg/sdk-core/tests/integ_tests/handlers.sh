@@ -69,6 +69,8 @@ for i in {1..60}; do
 done
 jq -e '.events[-1].workflowExecutionCanceledEventAttributes and
        any(.events[]; .timerCanceledEventAttributes) and
+       any(.events[]; .workflowExecutionUpdateCompletedEventAttributes.outcome.failure ==
+           {message: "handler canceled", applicationFailureInfo: {type: "BloodError", nonRetryable: true}}) and
        all(.events[]; .eventType != "EVENT_TYPE_WORKFLOW_TASK_FAILED")' bin/handler-cancel.history.json >/dev/null
 bin/shop replay bin/handler-cancel.history.json
 echo 'PASS  workflow cancellation cancels the handler timer and fails the accepted update'

@@ -14,10 +14,14 @@ FIXTURES = {
     "client": TESTS / "fixtures/clientdemo/main.blood",
     "calls": Path("pkg/sdk/examples/eager_start/main.blood"),
     "codec": Path("pkg/sdk/examples/data_converter/main.blood"),
+    "conversion": TESTS / "fixtures/conversion/main.blood",
     "context": Path("pkg/sdk/examples/workflow_context/workflows.blood"),
     "deployment": Path("pkg/sdk/examples/deployment/main.blood"),
     "runtime": TESTS / "fixtures/runtime/main.blood",
+    "slots": TESTS / "otlp.py",
+    "standalone_nexus": Path("pkg/sdk/examples/hello_nexus/standalone.blood"),
     "schedule": Path("pkg/sdk/examples/schedules/main.blood"),
+    "wasm": TESTS / "fixtures/wasmdemo/main.blood",
     "mtls": TESTS / "mtls.mjs",
     "rust": SUITE / "rust/src/main.rs",
 }
@@ -27,7 +31,10 @@ def check(matrix):
     live = Path("etc/verify-live")
     commands = "\n".join(line.partition("#")[0] for line in (ROOT / live).read_text().splitlines())
     scripts = re.findall(r'"\$suite"/(\w+)\.sh "\$port"', commands)
+    parity = (ROOT / "etc/verify-parity").read_text()
+    scripts += re.findall(r'ROOT / "pkg/sdk-core/tests/integ_tests/(\w+)\.sh"', parity)
     sources = {live, TESTS / "upgrade_handlers.py"}
+    sources.update(SUITE / name for name in re.findall(r'ROOT / "pkg/sdk-core/tests/integ_tests/(\w+\.py)"', parity))
     for script in scripts:
         sources.add(SUITE / f"{script}.sh")
         if script in FIXTURES:

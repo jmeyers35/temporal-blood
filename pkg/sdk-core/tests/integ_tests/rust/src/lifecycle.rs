@@ -68,10 +68,17 @@ impl Inventory {
 
 #[workflow]
 #[derive(Default)]
-pub struct Lifecycle;
+pub struct Lifecycle {
+    stamped: String,
+}
 
 #[workflow_methods]
 impl Lifecycle {
+    #[signal]
+    pub fn stamp(&mut self, _ctx: &mut temporalio_sdk::SyncWorkflowContext<Self>, value: String) {
+        self.stamped = value;
+    }
+
     #[run]
     pub async fn run(ctx: &mut WorkflowContext<Self>, scenario: String) -> WorkflowResult<String> {
         match scenario.as_str() {
@@ -87,6 +94,29 @@ impl Lifecycle {
             "cancel" => {
                 ctx.cancelled().await;
                 Err(WorkflowTermination::cancelled())
+            }
+            "intercept" => {
+                ctx.wait_condition(|s| !s.stamped.is_empty()).await?;
+                ctx.timer(Duration::from_secs(1)).await;
+                Ok(ctx.state(|s| s.stamped.clone()))
+            }
+            "groups" => {
+                use temporalio_workflow::EventGroup;
+                let tick = Duration::from_secs(1);
+                ctx.timer(tick).await;
+                let review = ctx.with_event_group(EventGroup::new("review").with_label("Review"));
+                review.timer(tick).await;
+                let nested = review.with_event_group(EventGroup::new("check"));
+                let item = nested
+                    .execute_activity(
+                        Inventory::validate,
+                        "tea".to_string(),
+                        ActivityOptions::start_to_close_timeout(Duration::from_secs(10)),
+                    )
+                    .await?;
+                review.timer(tick).await;
+                ctx.timer(tick).await;
+                Ok(item)
             }
             "parallel" => {
                 let validate = |item: &str| {

@@ -10,9 +10,12 @@ pub enum MessageKind {
 pub struct WorkflowMessage {
     pub kind: MessageKind
     pub name: str
+    pub header: PayloadFields = PayloadFields {}
+    pub identity: str = ""
     pub id: str = ""
     pub visible_at: u64 = 0
     pub completed: bool = false
+    priv consumed: bool = false
     priv instance: str = ""
     priv accepted: u64 = 0
     priv meta: Vec<u8> = []
@@ -49,14 +52,19 @@ impl MessageHandler for NoMessages {
 }
 
 priv fn incoming_update(request: [u8]) -> WorkflowMessage fails { grpc.Status } {
-    let id = text_field(bytes_field(request, 1)?, 1)?
+    let meta = bytes_field(request, 1)?
+    let id = text_field(meta, 1)?
     let input = bytes_field(request, 2)?
     let name = text_field(input, 2)?
     if id.is_empty() || name.is_empty() { fail grpc.Status.data_loss("missing update ID or name") }
-    WorkflowMessage { kind: .Update, name, id, meta: bytes_field(request, 1)?, args: bytes_field(input, 3)? }
+    WorkflowMessage {
+        kind: .Update, name, id, meta, args: bytes_field(input, 3)?
+        header: PayloadFields.decode(bytes_field(input, 1)?)?
+        identity: text_field(meta, 2)?
+    }
 }
 
-priv fn handle_message<M: MessageHandler>(handler: M, wf: Workflow, m: WorkflowMessage) -> Result<Answer, str> {
+priv fn handle_message<M: ?Discard + MessageHandler>(handler: M, wf: Workflow, m: WorkflowMessage) -> Result<Answer, str> {
     try {
         .Ok(handler.handle(wf, m)?)
     } catch {
@@ -64,13 +72,16 @@ priv fn handle_message<M: MessageHandler>(handler: M, wf: Workflow, m: WorkflowM
     }
 }
 
-priv fn answer_query<M: MessageHandler>(handler: M, wf: Workflow, query: [u8]) -> Result<Answer, str>
+priv fn answer_query<M: ?Discard + MessageHandler>(handler: M, wf: Workflow, query: [u8]) -> Result<Answer, str>
     fails { grpc.Status } {
-    let message = WorkflowMessage { kind: .Query, name: text_field(query, 1)?, args: bytes_field(query, 2)? }
+    let message = WorkflowMessage {
+        kind: .Query, name: text_field(query, 1)?, args: bytes_field(query, 2)?
+        header: PayloadFields.decode(bytes_field(query, 3)?)?
+    }
     handle_message(handler, wf, message)
 }
 
-priv fn legacy_query<M: MessageHandler>(mut c: Client, token: [u8], handler: M, wf: Workflow, query: [u8])
+priv fn legacy_query<M: ?Discard + MessageHandler>(mut c: Client, token: [u8], handler: M, wf: Workflow, query: [u8])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let response = proto.Writer.new()
     response.bytes(1, token)
@@ -88,7 +99,7 @@ priv fn legacy_query<M: MessageHandler>(mut c: Client, token: [u8], handler: M, 
     let _ = call(mut c, "RespondQueryTaskCompleted", response)?
 }
 
-priv fn answer_queries<M: MessageHandler>(mut response: proto.Writer, handler: M, wf: Workflow, task: [u8])
+priv fn answer_queries<M: ?Discard + MessageHandler>(mut response: proto.Writer, handler: M, wf: Workflow, task: [u8])
     fails { grpc.Status } {
     for entry in fields(task, 14)? {
         let pair = response.begin_message(8)
@@ -121,7 +132,7 @@ priv fn send_update(mut reply: proto.Writer, instance: str, id: str, kind: str, 
     reply.end_message(11, message)
 }
 
-priv fn handle_updates<M: MessageHandler>(mut reply: proto.Writer, handler: M, mut wf: Workflow, task: [u8])
+priv fn handle_updates<M: ?Discard + MessageHandler>(mut reply: proto.Writer, handler: M, mut wf: Workflow, task: [u8])
     fails { grpc.Status } {
     for message in fields(task, 15)? {
         let request_id = text_field(message, 1)?

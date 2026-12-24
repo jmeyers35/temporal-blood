@@ -1,0 +1,45 @@
+namespace localenv
+
+@derive(Copy)
+priv struct Double {}
+
+impl temporal.WorkflowHandler<i64> for Double {
+    fn run(_h: Double, mut wf: temporal.Workflow) -> i64 fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        wf.input<i64>()? * 2
+    }
+}
+
+priv fn exercise(mut c: temporal.Client) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let run = c.start(temporal.Start {
+        workflow_type: "Double", workflow_id: "double", task_queue: "local", request_id: "first"
+    }, 21i64)?
+    if !c.work_once<i64, Double>("local", Double {})? { fail grpc.Status.not_found("missing workflow task") }
+    c.result<i64>(run)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let missing = temporal.LocalWorkflowEnvironment { executable: "./bin/no-such-temporal-cli" }
+        let failed = try missing.with_client<i64> { mut _c, _port => .Ok(0) }
+        if !(failed is .Err(err) && err.code is .Unavailable) { return 1 }
+        let settings = temporal.LocalWorkflowEnvironment { namespace_name: "test-local" }
+        let value = settings.with_client<i64> { mut c, port =>
+            std.sys.Stdio.eprintln("$port")
+            try exercise(mut c)
+        } catch {
+            grpc.Status { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        if value != 42 { return 1 }
+        let result = try settings.with_client<i64> { mut c, port =>
+            std.sys.Stdio.eprintln("$port")
+            try {
+                if c.count("")?.count != 0 { fail grpc.Status.internal("workflow leaked across environments") }
+                fail grpc.Status.aborted("callback stopped")
+            }
+        }
+        if !(result is .Err(e) && e.code is .Aborted && e.message == "callback stopped") { return 1 }
+        std.sys.Stdio.write_out("$value\n") ?? return 1
+        0
+    }
+}

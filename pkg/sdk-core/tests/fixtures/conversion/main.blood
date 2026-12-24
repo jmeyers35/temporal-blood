@@ -1,0 +1,91 @@
+namespace conversion
+
+@derive(Copy)
+priv struct Echo {}
+
+impl temporal.WorkflowHandler<str> for Echo {
+    fn run(_h: Echo, mut wf: temporal.Workflow) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let input = wf.input<str>()?
+        wf.activity<str, str>("Echo", input, 10)? catch {
+            temporal.Failure { message } => message
+            _ => ?
+        }
+    }
+}
+
+priv fn convert(op: temporal.Conversion, bytes: [u8]) -> Vec<u8> fails { grpc.Status } {
+    match op {
+        .EncodePayload => temporal.payload(std.slice.to_vec(bytes))
+        .DecodePayload => temporal.decode_payload<Vec<u8>>(bytes)?
+        .EncodeFailure => {
+            let .Some(error) = temporal.ApplicationFailure.decode(bytes)? else { return std.slice.to_vec(bytes) }
+            let wrapper = temporal.ApplicationFailure.new("wrapped failure", "Wrapped")
+            wrapper.non_retryable = error.non_retryable
+            wrapper.cause = error.encode()
+            wrapper.encode()
+        }
+        .DecodeFailure => {
+            let .Some(error) = temporal.ApplicationFailure.decode(bytes)? else { return std.slice.to_vec(bytes) }
+            if error.error_type != "Wrapped" { return std.slice.to_vec(bytes) }
+            let .Some(cause) = temporal.ApplicationFailure.decode(error.cause)? else {
+                fail grpc.Status.data_loss("missing application cause")
+            }
+            if cause.error_type != "Inventory" || !cause.non_retryable || !std.bytes.eq(cause.details, temporal.payloads("empty")) {
+                fail grpc.Status.data_loss("lost application details")
+            }
+            cause.encode()
+        }
+    }
+}
+
+priv fn drive(mut c: temporal.Client, id: str, reject: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let run = c.start(temporal.Start {
+        workflow_type: "Echo", workflow_id: id.clone(), task_queue: id.clone(), request_id: id.clone()
+    }, "tea")?
+    if !c.work_once<str, Echo>(id, Echo {})? { fail grpc.Status.not_found("missing workflow task") }
+    let .Some(task) = c.poll_activity(id)? else { fail grpc.Status.not_found("missing activity task") }
+    if task.input<str>()? != "tea" { fail grpc.Status.data_loss("invalid input") }
+    if reject {
+        c.fail_activity_with(move task, temporal.ActivityFailure {
+            message: "declined", error_type: "Inventory", non_retryable: true, details: temporal.payloads("empty")
+        })?
+    } else { c.complete_activity(move task, "ready")? }
+    if !c.work_once<str, Echo>(id, Echo {})? { fail grpc.Status.not_found("missing completion") }
+    let expected = if reject { "declined" } else { "ready" }
+    if c.result<str>(run)? != expected { fail grpc.Status.data_loss("unexpected result") }
+    temporal.replay_history<str, Echo>(c.history(run)?, Echo {})?
+}
+
+priv fn run(port: u16, queue: str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let client = temporal.Client.connect_local(port, "default", "converter")?
+    defer { client.close() }
+    let err = try client.with_conversion<bool>({ _op, _bytes => .Err(grpc.Status.invalid_argument("rejected")) }) { mut c =>
+        try { drive(mut c, queue, false)?; true }
+    }
+    if !(err is .Err(e) && e.code is .InvalidArgument) { fail grpc.Status.internal("missing codec failure") }
+    let _ = client.with_conversion<bool>({ op, data => try convert(op, data) }) { mut c =>
+        try {
+            drive(mut c, queue, false)?
+            drive(mut c, "$queue-error", true)?
+            true
+        }
+    }?
+    drive(mut client, "$queue-plain", true)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 2 && !(args.len() == 3 && args[2] == "typed") { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? return 2
+        try {
+            if args.len() == 3 { verify_typed(port.to_u16(), args[1])? }
+            else { run(port.to_u16(), args[1])? }
+        } catch {
+            grpc.Status { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        0
+    }
+}

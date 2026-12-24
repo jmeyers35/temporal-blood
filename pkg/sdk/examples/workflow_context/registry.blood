@@ -9,6 +9,9 @@ impl temporal.Registry for Workflows {
             "Audit" => {
                 temporal.output(Audit.run(mut ctx)?)?
             }
+            "InspectContext" => {
+                temporal.output(InspectContext.run(mut ctx)?)?
+            }
             _ => fail temporal.Failure { message: "unknown workflow $name" }
         }
     }

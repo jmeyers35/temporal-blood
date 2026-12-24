@@ -27,3 +27,20 @@ priv fn retry_policy(policy: RetryPolicy) -> Vec<u8> fails { grpc.Status } {
     for name in policy.non_retryable_error_types { out.string(5, name) }
     out.finish()
 }
+
+priv fn retry_interval_ns(seconds: u64, precise: Option<std.time.Duration>) -> u64 {
+    if precise is .Some(d) { return d.ns.to_u64() }
+    if seconds > std.i64.MAX.to_u64() / 1_000_000_000 { return std.i64.MAX.to_u64() }
+    seconds * 1_000_000_000
+}
+
+priv fn retry_backoff(policy: RetryPolicy, attempt: u64) -> (u64, u64) {
+    let interval = retry_interval_ns(policy.initial_interval_seconds, policy.initial_interval)
+    let maximum = retry_interval_ns(policy.maximum_interval_seconds, policy.maximum_interval)
+    if maximum == 0 { maximum = std.num.min(interval, std.i64.MAX.to_u64() / 100) * 100 }
+    if attempt > 1 {
+        let scale = std.f64.pow(policy.backoff_coefficient, (attempt - 1).to_f64())
+        interval = std.num.min(maximum.to_f64(), interval.to_f64() * scale).to_u64()
+    }
+    (interval, maximum)
+}

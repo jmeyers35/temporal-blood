@@ -1,0 +1,65 @@
+namespace temporal
+
+@derive(Copy, Eq)
+pub enum Conversion {
+    EncodePayload
+    DecodePayload
+    EncodeFailure
+    DecodeFailure
+}
+
+priv struct ConvertRequest {
+    operation: Conversion
+    message: Vec<u8>
+}
+
+priv struct ConverterChannel {
+    requests: std.sync.Sink<ConvertRequest>
+    replies: std.sync.Channel<Result<Vec<u8>, grpc.Status>>
+}
+
+priv fn release_converter(move active: Option<ConverterChannel>) {
+    match active {
+        .Some(channel) => {
+            let ConverterChannel { requests, replies } = move channel
+            requests.release()
+            replies.release()
+        }
+        .None => {}
+    }
+}
+
+priv fn transform(active: Option<ConverterChannel>, op: Conversion, data: [u8]) -> Vec<u8> fails { grpc.Status } {
+    let .Some(channel) = active else { return std.slice.to_vec(data) }
+    if channel.requests.send(ConvertRequest { operation: op, message: std.slice.to_vec(data) }).is_err() {
+        fail grpc.Status.unavailable("converter closed")
+    }
+    let reply = channel.replies.recv() ?? fail grpc.Status.unavailable("converter closed")
+    reply?
+}
+
+/// Convert complete Payload and Failure protobufs at the client boundary for the duration of body.
+pub fn Client.with_conversion<T>(mut c: Client,
+    convert: (Conversion, [u8]) -> Result<Vec<u8>, grpc.Status>,
+    body: (mut Client) -> Result<T, grpc.Status> from {})
+    -> T needs { std.tasks.Tasks } fails { grpc.Status } {
+    let requests = std.sync.Channel.new<ConvertRequest>(1)
+    defer { requests.release() }
+    let replies = std.sync.Channel.new<Result<Vec<u8>, grpc.Status>>(1)
+    let sink = replies.sink()
+    defer { sink.release() }
+    let previous = std.mem.replace(mut c.custom, .Some(ConverterChannel { requests: requests.sink(), replies }))
+    defer { release_converter(std.mem.replace(mut c.custom, move previous)) }
+    scope {
+        let worker = fork {
+            defer { sink.close() }
+            while (try requests.recv()) is .Ok(req) {
+                if sink.send(convert(req.operation, req.message)).is_err() { break }
+            }
+        }
+        let result = body(mut c)
+        requests.close()
+        worker.join_ok()
+        result?
+    }
+}

@@ -1,15 +1,25 @@
 namespace audit
 
 @derive(Copy)
-pub struct Audit {}
+pub struct InspectContext {}
 
-pub fn Audit.run(mut wf: temporal.Context) -> str fails { temporal.WorkflowError } {
+@derive(std.Json)
+pub struct Observations {
+    pub memo: str
+    pub draws: Vec<str>
+    pub suggestions: Vec<bool>
+}
+
+pub fn InspectContext.run(mut wf: temporal.Context) -> Observations fails { temporal.WorkflowError } {
     if wf.info().task_queue != wf.id() || wf.info().attempt != 1 {
         fail temporal.WorkflowError.application("unexpected workflow identity or attempt")
     }
+    let suggested = wf.continue_as_new_suggested()
     let first = wf.history_length()
     let before = wf.now()
+    let draw = wf.random_stream_u64("audit")
     let sample = wf.random_u64()
+    let other = wf.random_stream_u64("routing")
     let tenant = wf.header<str>("tenant")?
     let revision = if wf.patched("audit-v2")? { "v2" } else { "v1" }
     wf.deprecate_patch("audit-v1")?
@@ -22,5 +32,18 @@ pub fn Audit.run(mut wf: temporal.Context) -> str fails { temporal.WorkflowError
     wf.sleep(1)?
     if wf.history_length() <= first { fail temporal.WorkflowError.application("history did not advance") }
     if before.seconds >= wf.now().seconds { fail temporal.WorkflowError.application("clock did not advance") }
-    wf.memo<str>("audit")?
+    let next = wf.random_stream_u64("audit")
+    Observations {
+        memo: wf.memo<str>("audit")?
+        draws: ["$draw", "$other", "$next"]
+        suggestions: [suggested, wf.continue_as_new_suggested()]
+    }
+}
+
+@derive(Copy)
+pub struct Audit {}
+
+pub fn Audit.run(mut wf: temporal.Context) -> str fails { temporal.WorkflowError } {
+    let observations = InspectContext.run(mut wf)?
+    observations.memo
 }

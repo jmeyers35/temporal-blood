@@ -1,0 +1,468 @@
+namespace temporal
+
+@derive(Copy, Eq)
+pub enum ApplicationErrorCategory { Unspecified, Benign, Unknown(u64) }
+
+priv fn ApplicationErrorCategory.decode(value: u64) -> ApplicationErrorCategory {
+    match value {
+        0 => .Unspecified
+        1 => .Benign
+        _ => .Unknown(value)
+    }
+}
+
+priv fn ApplicationErrorCategory.code(value: ApplicationErrorCategory) -> u64 {
+    match value {
+        .Unspecified => 0
+        .Benign => 1
+        .Unknown(n) => n
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NexusHandlerErrorRetryBehavior { Unspecified, Retryable, NonRetryable, Unknown(u64) }
+
+priv fn NexusHandlerErrorRetryBehavior.decode(value: u64) -> NexusHandlerErrorRetryBehavior {
+    match value {
+        0 => .Unspecified
+        1 => .Retryable
+        2 => .NonRetryable
+        _ => .Unknown(value)
+    }
+}
+
+priv fn NexusHandlerErrorRetryBehavior.code(value: NexusHandlerErrorRetryBehavior) -> u64 {
+    match value {
+        .Unspecified => 0
+        .Retryable => 1
+        .NonRetryable => 2
+        .Unknown(n) => n
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RetryState {
+    Unspecified
+    InProgress
+    NonRetryableFailure
+    Timeout
+    MaximumAttemptsReached
+    RetryPolicyNotSet
+    InternalServerError
+    CancelRequested
+    Unknown(u64)
+}
+
+priv fn RetryState.decode(value: u64) -> RetryState {
+    match value {
+        0 => .Unspecified
+        1 => .InProgress
+        2 => .NonRetryableFailure
+        3 => .Timeout
+        4 => .MaximumAttemptsReached
+        5 => .RetryPolicyNotSet
+        6 => .InternalServerError
+        7 => .CancelRequested
+        _ => .Unknown(value)
+    }
+}
+
+priv fn RetryState.code(value: RetryState) -> u64 {
+    match value {
+        .Unspecified => 0
+        .InProgress => 1
+        .NonRetryableFailure => 2
+        .Timeout => 3
+        .MaximumAttemptsReached => 4
+        .RetryPolicyNotSet => 5
+        .InternalServerError => 6
+        .CancelRequested => 7
+        .Unknown(n) => n
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TimeoutType { Unspecified, StartToClose, ScheduleToStart, ScheduleToClose, Heartbeat, Unknown(u64) }
+
+priv fn TimeoutType.decode(value: u64) -> TimeoutType {
+    match value {
+        0 => .Unspecified
+        1 => .StartToClose
+        2 => .ScheduleToStart
+        3 => .ScheduleToClose
+        4 => .Heartbeat
+        _ => .Unknown(value)
+    }
+}
+
+priv fn TimeoutType.code(value: TimeoutType) -> u64 {
+    match value {
+        .Unspecified => 0
+        .StartToClose => 1
+        .ScheduleToStart => 2
+        .ScheduleToClose => 3
+        .Heartbeat => 4
+        .Unknown(n) => n
+    }
+}
+
+/// Opaque protobuf extensions retained when editing decoded metadata.
+pub struct FailureExtensions {
+    priv wire: Vec<u8> = []
+}
+
+pub struct RetryDelay {
+    pub seconds: u64 = 0
+    pub nanos: u64 = 0
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub struct ApplicationFailureInfo {
+    pub error_type: str = ""
+    pub non_retryable: bool = false
+    pub details: Vec<u8> = []
+    pub next_retry_delay: Option<RetryDelay> = .None
+    pub category: ApplicationErrorCategory = .Unspecified
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub struct TimeoutFailureInfo {
+    pub timeout_type: TimeoutType = .Unspecified
+    pub last_heartbeat_details: Vec<u8> = []
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub struct CanceledFailureInfo {
+    pub details: Vec<u8> = []
+    pub identity: str = ""
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub struct TerminatedFailureInfo {
+    pub identity: str = ""
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub struct ServerFailureInfo {
+    pub non_retryable: bool = false
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub struct ResetWorkflowFailureInfo {
+    pub last_heartbeat_details: Vec<u8> = []
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub struct ActivityFailureInfo {
+    pub scheduled_event_id: u64 = 0
+    pub started_event_id: u64 = 0
+    pub identity: str = ""
+    pub activity_type: str = ""
+    pub activity_type_extra: FailureExtensions = FailureExtensions {}
+    pub activity_id: str = ""
+    pub retry_state: RetryState = .Unspecified
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub struct ChildWorkflowExecutionFailureInfo {
+    pub namespace_name: str = ""
+    pub workflow_id: str = ""
+    pub run_id: str = ""
+    pub workflow_execution_extra: FailureExtensions = FailureExtensions {}
+    pub workflow_type: str = ""
+    pub workflow_type_extra: FailureExtensions = FailureExtensions {}
+    pub initiated_event_id: u64 = 0
+    pub started_event_id: u64 = 0
+    pub retry_state: RetryState = .Unspecified
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub struct NexusOperationFailureInfo {
+    pub scheduled_event_id: u64 = 0
+    pub endpoint: str = ""
+    pub service: str = ""
+    pub operation: str = ""
+    pub operation_id: str = ""
+    pub operation_token: str = ""
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub struct NexusHandlerFailureInfo {
+    pub error_type: str = ""
+    pub retry_behavior: NexusHandlerErrorRetryBehavior = .Unspecified
+    pub extra: FailureExtensions = FailureExtensions {}
+}
+
+pub enum FailureInfo {
+    Unknown
+    Application(ApplicationFailureInfo)
+    Timeout(TimeoutFailureInfo)
+    Canceled(CanceledFailureInfo)
+    Terminated(TerminatedFailureInfo)
+    Server(ServerFailureInfo)
+    ResetWorkflow(ResetWorkflowFailureInfo)
+    Activity(ActivityFailureInfo)
+    ChildWorkflow(ChildWorkflowExecutionFailureInfo)
+    NexusOperation(NexusOperationFailureInfo)
+    NexusHandler(NexusHandlerFailureInfo)
+}
+
+/// A single failure in a cause chain. Details contain serialized Payloads.
+/// Each call to cause decodes one level, so unknown nested failures can pass through unchanged.
+pub struct FailureDetail {
+    pub message: str
+    pub source: str = ""
+    pub stack_trace: str = ""
+    pub info: FailureInfo
+    priv cause_bytes: Option<Vec<u8>> = .None
+    priv extra: Vec<u8> = []
+}
+
+pub fn FailureDetail.new(message: str, info: FailureInfo) -> FailureDetail {
+    FailureDetail { message: message.clone(), info: info.clone() }
+}
+
+pub fn FailureDetail.cause(error: FailureDetail) -> Option<FailureDetail> fails { grpc.Status } {
+    let .Some(data) = error.cause_bytes else { return .None }
+    .Some(FailureDetail.decode(data)?)
+}
+
+pub fn FailureDetail.set_cause(mut error: FailureDetail, cause: FailureDetail) {
+    error.cause_bytes = .Some(cause.encode())
+}
+
+pub fn FailureDetail.clear_cause(mut error: FailureDetail) {
+    error.cause_bytes = .None
+}
+
+pub fn FailureDetail.decode(data: [u8]) -> FailureDetail fails { grpc.Status } {
+    let info: FailureInfo = .Unknown
+    let cause_bytes: Option<Vec<u8>> = .None
+    let extra = proto.Writer.new()
+    try {
+        let reader = proto.Reader.new(data, proto.Options.standard())?
+        while reader.next(data)? is .Some(field) {
+            let tag = field.number()
+            if tag == 4 {
+                cause_bytes = .Some(reader.bytes(data, field)?)
+            } else if tag >= 5 && tag <= 14 {
+                info = decode_failure_info(tag, reader.bytes_view(data, field)?)?
+            } else if tag > 14 {
+                extra.raw(field.raw(data))
+            }
+        }
+    } catch {
+        proto.Error { .. } => fail grpc.Status.data_loss("malformed failure")
+        _ => ?
+    }
+    FailureDetail {
+        message: text_field(data, 1)?, source: text_field(data, 2)?, stack_trace: text_field(data, 3)?
+        cause_bytes, info, extra: extra.finish()
+    }
+}
+
+priv fn retry_delay(data: [u8]) -> Option<RetryDelay> fails { grpc.Status } {
+    let delays = fields(data, 4)?
+    let delay = delays.pop() ?? return .None
+    .Some(RetryDelay {
+        seconds: number_field(delay, 1)?, nanos: number_field(delay, 2)?
+        extra: FailureExtensions { wire: failure_extras(delay, [1, 2])? }
+    })
+}
+
+priv fn decode_failure_info(tag: u32, data: [u8]) -> FailureInfo fails { grpc.Status } {
+    match tag {
+        5 => .Application(ApplicationFailureInfo {
+            error_type: text_field(data, 1)?
+            non_retryable: number_field(data, 2)? != 0
+            details: bytes_field(data, 3)?
+            next_retry_delay: retry_delay(data)?
+            category: ApplicationErrorCategory.decode(number_field(data, 5)?)
+            extra: FailureExtensions { wire: failure_extras(data, [1, 2, 3, 4, 5])? }
+        })
+        6 => .Timeout(TimeoutFailureInfo {
+            timeout_type: TimeoutType.decode(number_field(data, 1)?)
+            last_heartbeat_details: bytes_field(data, 2)?
+            extra: FailureExtensions { wire: failure_extras(data, [1, 2])? }
+        })
+        7 => .Canceled(CanceledFailureInfo {
+            details: bytes_field(data, 1)?
+            identity: text_field(data, 2)?
+            extra: FailureExtensions { wire: failure_extras(data, [1, 2])? }
+        })
+        8 => .Terminated(TerminatedFailureInfo {
+            identity: text_field(data, 1)?
+            extra: FailureExtensions { wire: failure_extras(data, [1])? }
+        })
+        9 => .Server(ServerFailureInfo {
+            non_retryable: number_field(data, 1)? != 0
+            extra: FailureExtensions { wire: failure_extras(data, [1])? }
+        })
+        10 => .ResetWorkflow(ResetWorkflowFailureInfo {
+            last_heartbeat_details: bytes_field(data, 1)?
+            extra: FailureExtensions { wire: failure_extras(data, [1])? }
+        })
+        11 => {
+            let activity_type = bytes_field(data, 4)?
+            .Activity(ActivityFailureInfo {
+                scheduled_event_id: number_field(data, 1)?
+                started_event_id: number_field(data, 2)?
+                identity: text_field(data, 3)?
+                activity_type: text_field(activity_type, 1)?
+                activity_type_extra: FailureExtensions { wire: failure_extras(activity_type, [1])? }
+                activity_id: text_field(data, 5)?
+                retry_state: RetryState.decode(number_field(data, 6)?)
+                extra: FailureExtensions { wire: failure_extras(data, [1, 2, 3, 4, 5, 6])? }
+            })
+        }
+        12 => {
+            let workflow_execution = bytes_field(data, 2)?
+            let workflow_type = bytes_field(data, 3)?
+            .ChildWorkflow(ChildWorkflowExecutionFailureInfo {
+                namespace_name: text_field(data, 1)?
+                workflow_id: text_field(workflow_execution, 1)?
+                run_id: text_field(workflow_execution, 2)?
+                workflow_execution_extra: FailureExtensions { wire: failure_extras(workflow_execution, [1, 2])? }
+                workflow_type: text_field(workflow_type, 1)?
+                workflow_type_extra: FailureExtensions { wire: failure_extras(workflow_type, [1])? }
+                initiated_event_id: number_field(data, 4)?
+                started_event_id: number_field(data, 5)?
+                retry_state: RetryState.decode(number_field(data, 6)?)
+                extra: FailureExtensions { wire: failure_extras(data, [1, 2, 3, 4, 5, 6])? }
+            })
+        }
+        13 => .NexusOperation(NexusOperationFailureInfo {
+            scheduled_event_id: number_field(data, 1)?
+            endpoint: text_field(data, 2)?
+            service: text_field(data, 3)?
+            operation: text_field(data, 4)?
+            operation_id: text_field(data, 5)?
+            operation_token: text_field(data, 6)?
+            extra: FailureExtensions { wire: failure_extras(data, [1, 2, 3, 4, 5, 6])? }
+        })
+        14 => .NexusHandler(NexusHandlerFailureInfo {
+            error_type: text_field(data, 1)?
+            retry_behavior: NexusHandlerErrorRetryBehavior.decode(number_field(data, 2)?)
+            extra: FailureExtensions { wire: failure_extras(data, [1, 2])? }
+        })
+        _ => .Unknown
+    }
+}
+
+pub fn FailureDetail.encode(error: FailureDetail) -> Vec<u8> {
+    let out = proto.Writer.new()
+    out.string(1, error.message)
+    out.string(2, error.source)
+    out.string(3, error.stack_trace)
+    if error.cause_bytes is .Some(bytes) { out.message(4, bytes) }
+    out.raw(error.extra)
+    let info = proto.Writer.new()
+    match error.info {
+        .Unknown => {}
+        .Application(value) => {
+            info.raw(value.extra.wire)
+            info.string(1, value.error_type)
+            info.bool(2, value.non_retryable)
+            if !value.details.is_empty() { info.message(3, value.details) }
+            if value.next_retry_delay is .Some(delay) {
+                let retry = proto.Writer.new()
+                retry.raw(delay.extra.wire)
+                retry.uint64(1, delay.seconds)
+                retry.uint64(2, delay.nanos)
+                info.message(4, retry.view_of())
+            }
+            info.uint64(5, value.category.code())
+            out.message(5, info.view_of())
+        }
+        .Timeout(value) => {
+            info.raw(value.extra.wire)
+            info.uint64(1, value.timeout_type.code())
+            if !value.last_heartbeat_details.is_empty() { info.message(2, value.last_heartbeat_details) }
+            out.message(6, info.view_of())
+        }
+        .Canceled(value) => {
+            info.raw(value.extra.wire)
+            if !value.details.is_empty() { info.message(1, value.details) }
+            info.string(2, value.identity)
+            out.message(7, info.view_of())
+        }
+        .Terminated(value) => {
+            info.raw(value.extra.wire)
+            info.string(1, value.identity)
+            out.message(8, info.view_of())
+        }
+        .Server(value) => {
+            info.raw(value.extra.wire)
+            info.bool(1, value.non_retryable)
+            out.message(9, info.view_of())
+        }
+        .ResetWorkflow(value) => {
+            info.raw(value.extra.wire)
+            if !value.last_heartbeat_details.is_empty() { info.message(1, value.last_heartbeat_details) }
+            out.message(10, info.view_of())
+        }
+        .Activity(value) => {
+            info.raw(value.extra.wire)
+            info.uint64(1, value.scheduled_event_id)
+            info.uint64(2, value.started_event_id)
+            info.string(3, value.identity)
+            let activity_type = proto.Writer.new()
+            activity_type.raw(value.activity_type_extra.wire)
+            activity_type.string(1, value.activity_type)
+            if !activity_type.view_of().is_empty() { info.message(4, activity_type.view_of()) }
+            info.string(5, value.activity_id)
+            info.uint64(6, value.retry_state.code())
+            out.message(11, info.view_of())
+        }
+        .ChildWorkflow(value) => {
+            info.raw(value.extra.wire)
+            info.string(1, value.namespace_name)
+            let workflow_execution = proto.Writer.new()
+            workflow_execution.raw(value.workflow_execution_extra.wire)
+            workflow_execution.string(1, value.workflow_id)
+            workflow_execution.string(2, value.run_id)
+            if !workflow_execution.view_of().is_empty() { info.message(2, workflow_execution.view_of()) }
+            let workflow_type = proto.Writer.new()
+            workflow_type.raw(value.workflow_type_extra.wire)
+            workflow_type.string(1, value.workflow_type)
+            if !workflow_type.view_of().is_empty() { info.message(3, workflow_type.view_of()) }
+            info.uint64(4, value.initiated_event_id)
+            info.uint64(5, value.started_event_id)
+            info.uint64(6, value.retry_state.code())
+            out.message(12, info.view_of())
+        }
+        .NexusOperation(value) => {
+            info.raw(value.extra.wire)
+            info.uint64(1, value.scheduled_event_id)
+            info.string(2, value.endpoint)
+            info.string(3, value.service)
+            info.string(4, value.operation)
+            info.string(5, value.operation_id)
+            info.string(6, value.operation_token)
+            out.message(13, info.view_of())
+        }
+        .NexusHandler(value) => {
+            info.raw(value.extra.wire)
+            info.string(1, value.error_type)
+            info.uint64(2, value.retry_behavior.code())
+            out.message(14, info.view_of())
+        }
+    }
+    out.finish()
+}
+
+@derive(Copy, Eq)
+pub enum FailureConversion { Encode, Decode }
+
+/// Adapter for Client.with_conversion. Payloads pass through unchanged.
+pub fn Conversion.convert_failure(op: Conversion, data: [u8],
+    convert: (FailureConversion, FailureDetail) -> Result<FailureDetail, grpc.Status>)
+    -> Vec<u8> fails { grpc.Status } {
+    let direction: FailureConversion = match op {
+        .EncodePayload | .DecodePayload => return std.slice.to_vec(data)
+        .EncodeFailure => .Encode
+        .DecodeFailure => .Decode
+    }
+    let error = FailureDetail.decode(data)?
+    convert(direction, error)?.encode()
+}

@@ -1,6 +1,6 @@
 namespace temporal
 
-pub fn Client.work_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
+pub fn Client.work_with_local_activities<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
     mut c: Client, queue: str, handler: H, messages: M, local: (LocalActivity) -> LocalActivityOutcome<U>
 ) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
@@ -10,7 +10,7 @@ pub fn Client.work_with_local_activities<T: std.Json, H: WorkflowHandler<T>, M: 
     true
 }
 
-pub fn Client.work_with_local<T: std.Json, H: WorkflowHandler<T>, U: std.Json>(
+pub fn Client.work_with_local<T: std.Json, H: ?Discard + WorkflowHandler<T>, U: std.Json>(
     mut c: Client, queue: str, handler: H, local: (LocalActivity) -> LocalActivityOutcome<U>
 ) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.work_with_local_activities<T, H, NoMessages, U>(queue, handler, NoMessages {}, local)?
@@ -38,12 +38,6 @@ priv fn local_timeout(kind: LocalTimeout) -> Vec<u8> {
     failure.finish()
 }
 
-priv fn local_interval(seconds: u64, precise: Option<std.time.Duration>) -> u64 {
-    if precise is .Some(d) { return d.ns.to_u64() }
-    if seconds > std.i64.MAX.to_u64() / 1_000_000_000 { return std.i64.MAX.to_u64() }
-    seconds * 1_000_000_000
-}
-
 priv enum LocalResult {
     Complete { value: Vec<u8> }
     Failed { failure: Vec<u8> }
@@ -54,13 +48,7 @@ priv fn execute_local<U: std.Json>(mut task: LocalActivity, options: LocalActivi
     local: (LocalActivity) -> LocalActivityOutcome<U>
 ) -> LocalResult needs { std.sys.Clock, std.tasks.Tasks } fails { grpc.Status } {
     let policy = options.retry_policy
-    let interval = local_interval(policy.initial_interval_seconds, policy.initial_interval)
-    let maximum = local_interval(policy.maximum_interval_seconds, policy.maximum_interval)
-    if maximum == 0 { maximum = std.num.min(interval, std.i64.MAX.to_u64() / 100) * 100 }
-    if task.attempt > 1 {
-        let scale = std.f64.pow(policy.backoff_coefficient, (task.attempt - 1).to_u64().to_f64())
-        interval = std.num.min(maximum.to_f64(), interval.to_f64() * scale).to_u64()
-    }
+    let (interval, maximum) = retry_backoff(policy, task.attempt.to_u64())
     let budget = options.schedule_to_close_ms * 1_000_000
     if prior >= budget { return .Failed(local_timeout(.ScheduleToClose)) }
     let remaining = budget - prior

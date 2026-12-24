@@ -209,3 +209,35 @@ test "Nexus context preserves suspension and exposes the completion" {
     assert ctx.nexus_token(handle)?.is_none()
     assert ctx.nexus_result(handle)? is .Completed(value) && value == "reserved"
 }
+
+test "standalone Nexus retains a typed handler cause and decodes its nested application details" {
+    provide { std.sys.Host } {
+        let root = activity_failure(ActivityFailure {
+            message: "declined", error_type: "Expired", non_retryable: true, details: payloads("coupon")
+        })?
+        let handler = proto.Writer.new()
+        handler.message(4, root)
+        handler.message(14, named("BAD_REQUEST"))
+        let failure = proto.Writer.new()
+        failure.message(4, handler.view_of())
+        failure.message(13, b"")
+        let response = proto.Writer.new()
+        response.message(5, failure.view_of())
+        let codec = DataConverter {}.then(.Gzip)
+        let wire = convert_fields(codec, "PollNexusOperationExecutionResponse", response.view_of(), true, 0)?
+        assert !std.bytes.eq(wire, response.view_of())
+        let plain = convert_fields(codec, "PollNexusOperationExecutionResponse", wire, false, 0)?
+        let err = nexus_operation_error(bytes_field(plain, 5)?)?
+        assert err.kind is .Failed && err.message == "declined" && err.handler_type == "BAD_REQUEST"
+        assert err.error_type == "Expired" && err.non_retryable
+        assert decode_payloads<str>(err.details)? == "coupon"
+        assert std.bytes.eq(err.failure, failure.view_of())
+    }
+}
+
+test "standalone Nexus rejects a different run or an empty operation ID" {
+    let handle = NexusOperationHandle { id: "id", run_id: "run" }
+    assert (try check_nexus_run(handle, "other")) is .Err(e) && e.code is .DataLoss
+    assert (try check_nexus_run(handle, "")) is .Err(e) && e.code is .DataLoss
+    assert (try nexus_operation_request("default", NexusOperationHandle { id: "" })) is .Err(e) && e.code is .InvalidArgument
+}

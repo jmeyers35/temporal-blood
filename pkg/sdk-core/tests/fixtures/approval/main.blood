@@ -17,10 +17,15 @@ priv fn drive(mut client: temporal.Client, args: Vec<str>) -> str
     }
 }
 
-// Compare the virtual runner's decisions with the two live implementations.
-// Only the terminal activity result is supplied here. Retries happen on the server.
-priv fn simulate(item: str) -> Approval fails { grpc.Status } {
+@derive(std.Json)
+priv struct Simulation {
+    result: Approval
+    attempt: u64
+}
+
+priv fn simulate(item: str) -> Simulation needs { std.sys.Clock } fails { grpc.Status } {
     let env = Approval.test_start(item)?
+    let attempt: u64 = 0
     if item == "release" {
         let _ = env.update<Workflows, str, str>("approve", "ada")?
     } else {
@@ -28,10 +33,26 @@ priv fn simulate(item: str) -> Approval fails { grpc.Status } {
         let input: str = env.activity_input(0)?
         if input != item { fail grpc.Status.failed_precondition("wrong reminder input") }
         if item == "slow" { let _ = env.update<Workflows, str, str>("approve", "ada")? }
-        env.complete_activity(0, "sent")?
+        if item == "urgent" {
+            let .Err(error) = try Remind.activity(env.activity_info(0)?, input) else {
+                fail grpc.Status.failed_precondition("first reminder succeeded")
+            }
+            env.fail_activity_attempt(0, error)?
+            env.advance(std.time.millis(499))?
+            if (try env.activity_info(0)).is_ok() { fail grpc.Status.failed_precondition("early reminder") }
+            env.advance(std.time.millis(1))?
+        }
+        let info = env.activity_info(0)?
+        attempt = info.attempt
+        let reply = if item == "urgent" {
+            Remind.activity(info, input) catch {
+                temporal.ActivityFailure { message, .. } => fail grpc.Status.failed_precondition(message)
+            }
+        } else { "sent" }
+        env.complete_activity(0, reply)?
         if item == "urgent" { env.signal("withdraw", temporal.Arguments.new())? }
     }
-    env.result()?
+    Simulation { result: env.result()?, attempt }
 }
 
 pub fn main() -> u8 {

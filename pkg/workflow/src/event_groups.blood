@@ -1,0 +1,48 @@
+namespace temporal
+
+/// Experimental history grouping. IDs are public. Display labels use the workflow's payload codec.
+pub struct EventGroup {
+    pub id: str
+    pub label: Option<str> = .None
+}
+
+priv fn group_markers(groups: [EventGroup]) -> Vec<u8> {
+    let out = proto.Writer.new()
+    for group in groups {
+        let marker = out.begin_message(302)
+        let label = out.begin_message(1)
+        out.string(1, group.id)
+        if group.label is .Some(text) { out.message(2, payload(text)) }
+        out.end_message(1, label)
+        out.end_message(302, marker)
+    }
+    out.finish()
+}
+
+/// Group the commands issued by the body, including commands before a suspension.
+pub fn Context.with_event_group<T>(mut ctx: Context, group: EventGroup, body: (mut Context) -> T from {} fails E)
+    -> T fails { WorkflowError, E } {
+    active(ctx)?
+    if group.id.is_empty() || group.label is .Some(label) && label.is_empty() {
+        fail WorkflowError.application("event group IDs and labels must not be empty")
+    }
+    let previous = ctx.event_groups.clone()
+    let index = for i in 0..previous.len() {
+        if previous[i].id == group.id { break i }
+    } else { previous.len() }
+    if index == previous.len() { ctx.event_groups.push(group.clone()) }
+    else { ctx.event_groups[index] = group.clone() }
+    let first = ctx.workflow.commands.len()
+    defer {
+        if first < ctx.workflow.commands.len() {
+            let markers = group_markers(ctx.event_groups)
+            for i in first..ctx.workflow.commands.len() {
+                if !ctx.workflow.command_groups.contains(i) {
+                    ctx.workflow.command_groups.insert(i, markers.clone())
+                }
+            }
+        }
+        ctx.event_groups = move previous
+    }
+    body(mut ctx)?
+}

@@ -71,14 +71,7 @@ priv fn activity_start_request(ns: str, identity: str, options: StandaloneActivi
         if !options.static_details.is_empty() { request.message(2, payload(options.static_details)) }
         request.end_message(17, metadata)
     }
-    let priority = options.priority
-    if priority.key != 0 || !priority.fairness_key.is_empty() || priority.fairness_weight != 0.0 {
-        let field = request.begin_message(18)
-        request.int32(1, priority.key)
-        request.string(2, priority.fairness_key)
-        request.float(3, priority.fairness_weight)
-        request.end_message(18, field)
-    }
+    write_activity_priority(mut request, 18, options.priority)
     if options.start_delay_ms != 0 { request.message(22, activity_duration(options.start_delay_ms)?) }
     request
 }

@@ -1,0 +1,55 @@
+namespace priority
+
+@derive(Copy)
+priv struct Order {}
+
+impl temporal.WorkflowHandler<str> for Order {
+    fn run(_w: Order, mut wf: temporal.Workflow) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+        let key = wf.input<i32>()?
+        let task = wf.start_activity<i32, str>("Pick", key, temporal.ActivityOptions {
+            start_to_close_seconds: 15
+            priority: temporal.ActivityPriority { key }
+        })?
+        wf.wait(task)?
+    }
+}
+
+priv fn step(port: u16, queue: str, action: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
+    let c = temporal.Client.connect_local(port, "default", "priority-test")?
+    defer { c.close() }
+    match action {
+        "1" | "4" => {
+            let key: i32 = if action == "1" { 1 } else { 4 }
+            let id = "$queue-$key"
+            let _ = c.start_with_options(temporal.Start {
+                workflow_id: id.clone(), workflow_type: "Order", task_queue: queue.clone(), request_id: id.clone()
+            }, 5 - key, temporal.StartOptions {
+                priority: .Some(temporal.WorkflowPriority { key })
+                execution_timeout_seconds: 45
+            })?
+        }
+        "workflow" => {
+            if !c.work_once<str, Order>(queue, Order {})? { fail grpc.Status.not_found("missing workflow task") }
+        }
+        "activity" => {
+            let .Some(task) = c.poll_activity(queue)? else { fail grpc.Status.not_found("missing activity task") }
+            let key = task.priority.key
+            if task.input<i32>()? != key { fail grpc.Status.data_loss("wrong activity priority") }
+            c.complete_activity(move task, "$key")?
+            std.sys.Stdio.write_out("$key") catch { std.sys.IoError { .. } => fail grpc.Status.internal("write failed") }
+        }
+        _ => fail grpc.Status.invalid_argument("expected a priority key or task type")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 3 { return 2 }
+    let port = std.num.parse_u64(args[0]) ?? 0
+    if port == 0 || port > 65535 { return 2 }
+    step(port.to_u16(), args[1], args[2]) catch {
+        grpc.Status { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+    }
+    0
+}

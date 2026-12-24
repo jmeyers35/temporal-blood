@@ -18,6 +18,7 @@ pub fn Inspection.run(mut wf: temporal.Context, item: str) -> str fails { tempor
 
 pub fn Timing.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     let options = temporal.ActivityOptions {
+        priority: temporal.ActivityPriority { key: 2, fairness_key: "orders", fairness_weight: 1.5 }
         start_to_close: .Some(std.time.millis(1750))
         schedule_to_close: .Some(std.time.millis(5500))
         schedule_to_start: .Some(std.time.millis(2250))

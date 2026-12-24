@@ -173,6 +173,7 @@ test "CPU quotas, memory pressure and idle samples move both limits without losi
     w.activities.slots = 6
     let tuner = ResourceTuner {}
     let instance = provide { std.sys.Random.Live } { new_worker_instance(w, tuner)? }
+    defer { release_instance(move instance) }
     let before = std.sys.TelemetrySnapshot { now_ns: 100, proc_cpu_ns: 30 }
     let after = std.sys.TelemetrySnapshot { now_ns: 200, proc_cpu_ns: 75, logical_cpus: 4, quota_us: 50_000 }
     tuner.sample(before, after)

@@ -3,6 +3,7 @@ namespace temporal
 /// The deterministic capabilities available to workflow code.
 pub struct Context {
     priv workflow: Workflow
+    priv event_groups: Vec<EventGroup> = []
     priv handlers: Vec<u64> = []
     priv response_cursor: u64 = 0
     priv has_state_waiter: bool = false
@@ -47,6 +48,14 @@ priv fn active(ctx: Context) fails { WorkflowError } {
 pub fn Context.id(ctx: Context) -> str { ctx.workflow.info.workflow_id.clone() }
 pub fn Context.now(ctx: Context) -> WorkflowTime { ctx.workflow.now() }
 pub fn Context.random_u64(mut ctx: Context) -> u64 { ctx.workflow.random_u64() }
+
+/// The workflow and its handlers draw from the same named stream. Other names advance independently.
+pub fn Context.random_stream_u64(mut ctx: Context, name: str) -> u64 { ctx.workflow.random_stream_u64(name) }
+
+/// Set the details returned by __temporal_workflow_metadata. An empty string clears them.
+pub fn Context.set_current_details(mut ctx: Context, move details: str) {
+    ctx.workflow.current_details = move details
+}
 
 pub fn Context.wait_until(mut ctx: Context, ready: bool) fails { WorkflowError } {
     if !ready {

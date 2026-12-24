@@ -1,0 +1,202 @@
+namespace temporal
+
+priv const LAMBDA_RESPONSE_MS: u64 = 100
+priv const LAMBDA_MIN_WORK_MS: u64 = 1000
+
+pub struct LambdaWorker {
+    pub options: WorkerOptions
+    pub version: WorkerDeploymentVersion
+    pub behavior: VersioningBehavior = .Pinned
+    pub drain_ms: u64 = 6000
+    pub hook_budget_ms: u64 = 500
+}
+
+pub struct LambdaInvocation {
+    pub request_id: str
+    pub function_arn: str
+    pub deadline_ms: u64
+}
+
+priv struct InvocationPlan {
+    options: WorkerOptions
+    stop_at: u64
+    drain_at: u64
+    respond_at: u64
+}
+
+priv fn prepare_invocation(worker: LambdaWorker, invocation: LambdaInvocation, reserve_ms: u64)
+    -> InvocationPlan needs { std.sys.Clock } fails { grpc.Status } {
+    let start = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    let remaining = invocation.deadline_ms - std.num.min(wall, invocation.deadline_ms)
+    let minimum = LAMBDA_RESPONSE_MS + LAMBDA_MIN_WORK_MS
+    if remaining <= minimum || remaining - minimum <= reserve_ms || remaining - minimum - reserve_ms <= worker.drain_ms {
+        fail grpc.Status.deadline_exceeded("insufficient Lambda invocation time")
+    }
+    if worker.drain_ms == 0 || remaining > std.i64.MAX.to_u64() / 1_000_000 {
+        fail grpc.Status.invalid_argument("invalid Lambda shutdown budget or deadline")
+    }
+    let options = worker.options.clone()
+    if options.task_queue.trim().is_empty() { fail grpc.Status.invalid_argument("missing Lambda task queue") }
+    options.deployment_options = .Versioned { version: worker.version.clone(), behavior: worker.behavior }
+    options.max_eager_activity_reservations_per_workflow_task = 0
+    if options.connection.identity.is_empty() || options.connection.identity == BLOOD_SDK_NAME {
+        options.connection.identity = "${invocation.request_id}@${invocation.function_arn}"
+    }
+    options.poll_timeout_ms = std.num.min(options.poll_timeout_ms, worker.drain_ms)
+    options.connection.connect_timeout_ms = std.num.min(options.connection.connect_timeout_ms, worker.drain_ms)
+    options.validate()?
+    let respond_at = start + (remaining - LAMBDA_RESPONSE_MS) * 1_000_000
+    let drain_at = respond_at - reserve_ms * 1_000_000
+    InvocationPlan { options, respond_at, drain_at, stop_at: drain_at - worker.drain_ms * 1_000_000 }
+}
+
+/// Serve one invocation using a fresh worker. The callback must drain when stop is cancelled.
+pub fn LambdaWorker.handle(worker: LambdaWorker, invocation: LambdaInvocation,
+    serve: (WorkerOptions, std.tasks.CancelSource) -> Result<(), Failure>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { grpc.Status } {
+    let plan = prepare_invocation(worker, invocation, 0)?
+    serve_invocation(plan, serve)?
+}
+
+priv fn serve_invocation(plan: InvocationPlan, serve: (WorkerOptions, std.tasks.CancelSource) -> Result<(), Failure>)
+    needs { std.tasks.Tasks, std.sys.Clock } fails { grpc.Status } {
+    let stop = std.tasks.CancelSource.new()
+    defer { stop.close() }
+    scope {
+        let timer = fork {
+            let _ = stop.token().wait_timeout(lambda_remaining_ns(plan.stop_at))
+            stop.cancel()
+        }
+        let result = serve(plan.options, stop)
+        stop.cancel()
+        timer.join_ok()
+        if result is .Err(error) { fail grpc.Status.internal(error.message) }
+    }
+    if std.sys.Clock.now() >= plan.drain_at {
+        fail grpc.Status.aborted("Lambda worker drain timed out")
+    }
+}
+
+priv fn lambda_request(request: http.ClientRequest) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(config) } {
+        let .Ok(response) = try http.Client.execute(request) else {
+            fail grpc.Status.unavailable("Lambda Runtime API request failed")
+        }
+        if !response.is_ok() { fail grpc.Status.unavailable("Lambda Runtime API returned HTTP ${response.status}") }
+        response
+    }
+}
+
+priv fn lambda_remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } {
+    deadline - std.num.min(deadline, std.sys.Clock.now())
+}
+
+priv fn lambda_error(url: str, kind: str, message: str) -> http.ClientRequest {
+    let detail = Map.new<str, str>()
+    detail.insert("errorType", kind.clone())
+    detail.insert("errorMessage", message.clone())
+    http.ClientRequest.post(url).with_json(detail)
+}
+
+priv fn supervise_invocation<H: std.Shareable>(worker: LambdaWorker, invocation: LambdaInvocation,
+    error_url: str, hooks: [H], shutdown: (H, u64) -> Result<(), Failure>,
+    serve: (WorkerOptions, std.tasks.CancelSource) -> Result<(), Failure>)
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
+    fails { grpc.Status } {
+    let reserve = if hooks.is_empty() { 0u64 } else { worker.hook_budget_ms }
+    let plan = prepare_invocation(worker, invocation, reserve)?
+    let finished = std.tasks.CancelSource.new()
+    let cleaned = std.tasks.CancelSource.new()
+    defer { finished.close(); cleaned.close() }
+    scope {
+        let watchdog = fork {
+            if !cleaned.token().wait_timeout(lambda_remaining_ns(plan.respond_at)) {
+                let timeout = http.ClientTimeout { total_ms: LAMBDA_RESPONSE_MS }
+                let request = lambda_error(error_url, "DrainTimeout", "Lambda worker or cleanup exceeded its deadline")
+                if (try lambda_request(request.with_timeout(timeout))) is .Err(error) {
+                    std.Log.error("Could not report Lambda timeout", [.Str("error", error.message)])
+                }
+                std.sys.Process.exit(1)
+            }
+        }
+        let cleanup = fork {
+            let _ = finished.token().wait_timeout(lambda_remaining_ns(plan.drain_at))
+            let until = std.num.min(plan.respond_at, std.sys.Clock.now() + reserve * 1_000_000)
+            for hook in hooks {
+                let left = lambda_remaining_ns(until) / 1_000_000
+                if left == 0 { break }
+                if shutdown(hook, left) is .Err(error) {
+                    std.Log.error("Lambda shutdown hook failed", [.Str("error", error.message)])
+                }
+            }
+        }
+        let outcome = try serve_invocation(plan, serve)
+        finished.cancel()
+        cleanup.join_ok()
+        cleaned.cancel()
+        watchdog.join_ok()
+        outcome?
+    }
+}
+
+priv fn LambdaWorker.invoke_next<H: std.Shareable>(worker: LambdaWorker, base: str, hooks: [H],
+    shutdown: (H, u64) -> Result<(), Failure>,
+    serve: (WorkerOptions, std.tasks.CancelSource) -> Result<(), Failure>)
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
+    fails { grpc.Status } {
+    let timeout = http.ClientTimeout { headers_ms: 0, total_ms: 0 }
+    let event = lambda_request(http.ClientRequest.get("$base/next").with_timeout(timeout))?
+    let id = event.header("Lambda-Runtime-Aws-Request-Id") ?? ""
+    if id.is_empty() { fail grpc.Status.data_loss("missing Lambda request ID") }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' {
+            fail grpc.Status.data_loss("invalid Lambda request ID")
+        }
+    }
+    let deadline = std.num.parse_u64(event.header("Lambda-Runtime-Deadline-Ms") ?? "") ?? 0
+    let invocation = LambdaInvocation {
+        request_id: id.clone()
+        function_arn: event.header("Lambda-Runtime-Invoked-Function-Arn") ?? "unknown"
+        deadline_ms: deadline
+    }
+    let error_url = "$base/$id/error"
+    let result = try supervise_invocation(worker, invocation, error_url, hooks, shutdown, serve)
+    match result {
+        .Ok(_) => {
+            let _ = lambda_request(http.ClientRequest.post("$base/$id/response").with_json_body("null"))?
+        }
+        .Err(error) => {
+            let kind = if error.code is .DeadlineExceeded { "InsufficientTime" } else { "WorkerError" }
+            let _ = lambda_request(lambda_error(error_url, kind, error.message))?
+            if !(error.code is .DeadlineExceeded) { fail error }
+        }
+    }
+}
+
+/// Run in a dedicated Lambda process. The watchdog exits if polling or cleanup outlives the response deadline.
+pub fn LambdaWorker.run_with_hooks<H: std.Shareable>(worker: LambdaWorker, runtime: str, hooks: [H],
+    shutdown: (H, u64) -> Result<(), Failure>,
+    serve: (WorkerOptions, std.tasks.CancelSource) -> Result<(), Failure>)
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
+    fails { grpc.Status } {
+    if !hooks.is_empty() && (worker.hook_budget_ms == 0 || worker.hook_budget_ms > std.i64.MAX.to_u64() / 1_000_000) {
+        fail grpc.Status.invalid_argument("invalid Lambda cleanup budget")
+    }
+    let base = "http://$runtime/2018-06-01/runtime/invocation"
+    while true { worker.invoke_next(base, hooks, shutdown, serve)? }
+}
+
+/// Pass AWS_LAMBDA_RUNTIME_API as runtime. The watchdog retires an unresponsive process.
+pub fn LambdaWorker.run(worker: LambdaWorker, runtime: str,
+    serve: (WorkerOptions, std.tasks.CancelSource) -> Result<(), Failure>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Process }
+    fails { grpc.Status } {
+    provide { std.Log.Null } {
+        worker.run_with_hooks<u64>(runtime, [], { _, _ => .Ok(()) }, serve)?
+    }
+}
