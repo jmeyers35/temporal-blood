@@ -266,3 +266,64 @@ test "patch indexes appear on their first call and never reveal a later patch" {
     assert legacy.patched("z")?
     assert legacy.info.search_attributes.is_empty()
 }
+
+test "remote activity cancellation distinguishes request, immediate resolution and late outcomes" {
+    let attrs = proto.Writer.new()
+    attrs.string(1, "a")
+    attrs.message(2, named("Transfer"))
+    for mode in [ActivityCancellationType.Abandon, .TryCancel, .WaitCancellationCompleted] {
+        for late in [false, true] {
+            let wf = Workflow { name: "Transfer", queue: "q", input: [], tasks: [Activation { id: 8 }, Activation { id: 12 }] }
+            let record = Record { kind: .Activity, attrs: std.slice.to_vec(attrs.view_of()), event_id: 5, cancellation_type: mode }
+            if late {
+                record.completion_id = 10
+                record.outcome = .Returned(payloads("late"))
+                record.cancel_requested = mode != .Abandon
+            }
+            wf.records.push(record)
+            let handle = Handle<str> { index: 0 }
+            wf.cancel(handle)?
+            wf.cancel(handle)?
+            assert wf.commands.len() == (if mode == .Abandon || late { 0 } else { 1 })
+            if mode == .WaitCancellationCompleted {
+                if late { assert wf.wait(handle)? == "late" }
+                else { assert wf.records[0].outcome is .Pending }
+            } else {
+                assert wf.records[0].error is .Some(error) && error.kind == .Canceled
+                assert wf.records[0].outcome is .Failed(_)
+                assert wf.history_length() == 8
+            }
+        }
+    }
+}
+
+test "an interrupted workflow task validates only committed decisions and still rejects drift" {
+    for kind in [8u64, 9] {
+        let events = timer_prefix(3)
+        let fire = proto.Writer.new()
+        fire.string(1, "timer-0")
+        fire.uint64(2, 5)
+        events.push(runtime_event(6, 18, 21, fire.view_of()))
+        events.push(runtime_event(7, 5, 10, b""))
+        events.push(runtime_event(8, 6, 11, b""))
+        events.push(runtime_event(9, kind, if kind == 8 { 13 } else { 14 }, b""))
+        replay_history<str, PendingTimer>(events, PendingTimer { seconds: 3 })?
+        assert (try replay_history<str, PendingTimer>(events, PendingTimer { seconds: 4 })).is_err()
+    }
+}
+
+test "immediate activity cancellation before dispatch stays typed through marker replay" {
+    let opts = ActivityOptions { activity_id: "segment", start_to_close_seconds: 7, cancellation_type: .TryCancel }
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(3, 6, 11, b"")]
+    for i in 0..2 {
+        let ctx = Context { workflow: replay("Transfer", "q", events)? }
+        let handle = ctx.start_activity<str, str>("Copy", "x", opts)?
+        ctx.cancel(handle)?
+        assert (try ctx.wait(handle)) is .Err(e) && e.activity() is .Some(a) &&
+            a.kind == .Canceled && a.id == "segment" && a.name == "Copy"
+        if i == 0 {
+            events.push(runtime_event(4, 7, 12, b""))
+            events.push(runtime_event(5, 25, 25, bytes_field(ctx.workflow.commands[0], 10)?))
+        } else { assert ctx.workflow.commands.is_empty() }
+    }
+}

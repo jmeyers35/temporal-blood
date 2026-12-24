@@ -209,8 +209,9 @@ priv fn TestEnvironment.step<R: Registry + std.Clone>(mut env: TestEnvironment<R
     let wf = offline_workflow(env.events)?
     let completion = proto.Writer.new()
     let cleanup = wf.canceled && wf.cleanup is .Unrecorded
-    if first_workflow_task(wf) || cleanup {
-        completion.message(6, task_metadata(Registry.concurrent(env.registry, wf.name), cleanup))
+    let concurrent = Registry.concurrent(env.registry, wf.name)
+    if needs_task_metadata(wf, concurrent, cleanup) {
+        completion.message(6, task_metadata(concurrent, cleanup, !wf.failed_child_starts.is_empty()))
     }
     env.record(7, 12, completion.view_of())
     if update is .Some(pair) {

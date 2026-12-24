@@ -74,7 +74,9 @@ priv fn same_policy(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
 priv fn matches_command(record: Record, kind: Operation, data: [u8], run: ReplayTimeout) -> bool
     fails { grpc.Status } {
     let a = record.attrs
-    if record.kind == .CanceledBeforeStart { return std.bytes.eq(a, data) }
+    if record.kind == .CanceledBeforeStart {
+        return (!record.canceled_local || kind == .LocalActivity) && std.bytes.eq(a, data)
+    }
     if record.kind != kind { return false }
     match kind {
         .Timer => {
@@ -87,7 +89,7 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
                 text_field(bytes_field(a, 2)?, 1)? == text_field(bytes_field(b, 2)?, 1)? &&
                 text_field(bytes_field(a, 4)?, 1)? == text_field(bytes_field(b, 4)?, 1)? &&
                 std.bytes.eq(bytes_field(a, 6)?, bytes_field(b, 6)?) &&
-                same_encoded_fields(bytes_field(a, 5)?, bytes_field(b, 5)?)? &&
+                same_encoded_fields(bytes_field(a, 5)?, bytes_field(b, 5)?, false)? &&
                 same_activity_timeouts(a, b, run)? &&
                 same_policy(bytes_field(a, 12)?, bytes_field(b, 11)?)?
         }
@@ -100,9 +102,9 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
                 same_child_timeouts(a, b)? &&
                 number_field(a, 9)? == number_field(b, 9)? &&
                 same_policy(bytes_field(a, 13)?, bytes_field(b, 12)?)? &&
-                same_encoded_fields(bytes_field(a, 15)?, bytes_field(b, 14)?)? &&
-                same_encoded_fields(bytes_field(a, 16)?, bytes_field(b, 15)?)? &&
-                same_encoded_fields(bytes_field(a, 17)?, bytes_field(b, 16)?)? &&
+                same_encoded_fields(bytes_field(a, 15)?, bytes_field(b, 14)?, false)? &&
+                same_encoded_fields(bytes_field(a, 16)?, bytes_field(b, 15)?, false)? &&
+                same_encoded_fields(bytes_field(a, 17)?, bytes_field(b, 16)?, true)? &&
                 text_field(a, 14)? == text_field(b, 13)?
         }
         .SignalExternal => {
@@ -216,6 +218,10 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
             if ids.lookup(id) is .Some(i) {
                 if records[i].kind == .Child { return }
             }
+            if kind == 23 {
+                let i = pending_index(records, ids, id, .CancelExternal)?
+                records[i].operation_failure = .Some(external_failure(.Cancel, number_field(attrs, 1)?))
+            }
             let result: Outcome = if kind == 24 { .Returned(payloads(true)) } else { .Failed("external cancellation failed") }
             resolve(mut records, ids, id, .CancelExternal, event_id, result)?
         }
@@ -228,15 +234,11 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
                 let details = bytes_field(attrs, 2)?
                 let data = decode_payloads<Vec<u8>>(bytes_field(details, 2)?)?
                 remember(mut records, mut ids, event_id, .CanceledBeforeStart, data)
+                records[records.len() - 1].canceled_local = text_field(details, 1)? == "local_activity"
                 records[records.len() - 1].cancel_requested = true
             }
         }
         29 => remember(mut records, mut ids, event_id, .Child, bytes_field(event, 34)?)
-        30 => {
-            let attrs = bytes_field(event, 35)?
-            let cause = number_field(attrs, 4)?
-            resolve(mut records, ids, number_field(attrs, 6)?, .Child, event_id, .Failed("child start failed ($cause)"))?
-        }
         31 => {
             let attrs = bytes_field(event, 36)?
             let i = pending_index(records, ids, number_field(attrs, 2)?, .Child)?
@@ -248,12 +250,12 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
         32 | 33 | 34 | 35 | 36 => {
             let attrs = bytes_field(event, kind.to_u32() + 5)?
             let id = number_field(attrs, if kind < 35 { 5 } else { 4 })?
-            let outcome: Outcome = match kind {
-                32 => .Returned(bytes_field(attrs, 1)?)
-                33 => .Failed(text_field(bytes_field(attrs, 1)?, 1)?)
-                34 => .Failed("child canceled")
-                35 => .Failed("child timed out")
-                _ => .Failed("child terminated")
+            let outcome: Outcome = if kind == 32 { .Returned(bytes_field(attrs, 1)?) } else {
+                let i = pending_index(records, ids, id, .Child)?
+                let error = child_execution_error(records[i], attrs, kind)?
+                let message = error.message.clone()
+                records[i].operation_failure = .Some(.Child(error))
+                .Failed(message)
             }
             resolve(mut records, ids, id, .Child, event_id, outcome)?
         }
@@ -261,6 +263,10 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
         38 | 39 => {
             let attrs = bytes_field(event, if kind == 38 { 43 } else { 44 })?
             let id = number_field(attrs, if kind == 38 { 5 } else { 1 })?
+            if kind == 38 {
+                let i = pending_index(records, ids, id, .SignalExternal)?
+                records[i].operation_failure = .Some(external_failure(.Signal, number_field(attrs, 1)?))
+            }
             let result: Outcome = if kind == 39 { .Returned(payloads(true)) } else { .Failed("external signal failed") }
             resolve(mut records, ids, id, .SignalExternal, event_id, result)?
         }
@@ -268,7 +274,7 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
     }
 }
 
-priv fn same_encoded_fields(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
+priv fn same_encoded_fields(saved: [u8], wanted: [u8], search: bool) -> bool fails { grpc.Status } {
     if std.bytes.eq(saved, wanted) { return true }
-    same_fields(PayloadFields.decode(saved)?, PayloadFields.decode(wanted)?)?
+    same_fields(PayloadFields.decode(saved)?, PayloadFields.decode(wanted)?, search)?
 }

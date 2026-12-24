@@ -1,0 +1,110 @@
+namespace temporal
+
+@derive(Copy, Eq)
+pub enum ChildStartCause {
+    Unspecified
+    WorkflowAlreadyExists
+    NamespaceNotFound
+    InvalidVersioningOverride
+    Unknown(u64)
+}
+
+priv fn child_start_cause(code: u64) -> ChildStartCause {
+    match code {
+        0 => .Unspecified
+        1 => .WorkflowAlreadyExists
+        2 => .NamespaceNotFound
+        3 => .InvalidVersioningOverride
+        _ => .Unknown(code)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ChildExit { StartFailed(ChildStartCause), Failed, TimedOut, Canceled, Terminated }
+
+pub struct ChildError {
+    pub kind: ChildExit
+    pub workflow_id: str
+    pub workflow_type: str
+    pub run_id: str
+    pub message: str
+    pub retry_state: RetryState = .Unspecified
+    /// The child's original failure for a failed execution, including any nested causes.
+    pub cause: Option<FailureDetail> = .None
+    pub cancellation_details: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+pub enum ExternalOperation { Signal, Cancel }
+
+@derive(Copy, Eq)
+pub enum ExternalCause { Unspecified, NotFound, NamespaceNotFound, SignalCountLimitExceeded, Unknown(u64) }
+
+@derive(Copy)
+pub struct ExternalError {
+    pub kind: ExternalOperation
+    pub cause: ExternalCause
+}
+
+// Retain the operation detail alongside the existing application error. Uncaught
+// failures and callers of failure() keep the same messages as earlier releases.
+priv enum OperationFailure { Child(ChildError), External(ExternalError) }
+
+pub fn WorkflowError.child(error: WorkflowError) -> Option<ChildError> {
+    if error.operation_failure is .Some(.Child(child)) { .Some(child.clone()) } else { .None }
+}
+
+pub fn WorkflowError.external(error: WorkflowError) -> Option<ExternalError> {
+    if error.operation_failure is .Some(.External(external)) { .Some(external) } else { .None }
+}
+
+priv fn operation_error(record: Record, move message: str) -> WorkflowError {
+    let error = WorkflowError.application(message)
+    error.operation_failure = record.operation_failure.clone()
+    error
+}
+
+priv fn external_failure(kind: ExternalOperation, code: u64) -> OperationFailure {
+    let cause: ExternalCause = match code {
+        0 => .Unspecified
+        1 => .NotFound
+        2 => .NamespaceNotFound
+        3 => if kind == .Signal { .SignalCountLimitExceeded } else { .Unknown(code) }
+        _ => .Unknown(code)
+    }
+    .External(ExternalError { kind, cause })
+}
+
+priv fn child_error(start: [u8], run: str, kind: ChildExit, move message: str) -> ChildError fails { grpc.Status } {
+    ChildError {
+        kind, message
+        workflow_id: text_field(start, 2)?
+        workflow_type: text_field(bytes_field(start, 3)?, 1)?
+        run_id: run.clone()
+    }
+}
+
+priv fn child_execution_error(record: Record, attrs: [u8], event: u64) -> ChildError fails { grpc.Status } {
+    let start = record.attrs
+    let run = record.child_run_id
+    match event {
+        33 => {
+            let cause = FailureDetail.decode(bytes_field(attrs, 1)?)?
+            let error = child_error(start, run, .Failed, cause.message.clone())?
+            error.cause = .Some(cause)
+            error.retry_state = decode_retry_state(number_field(attrs, 7)?)
+            error
+        }
+        34 => {
+            let error = child_error(start, run, .Canceled, "child canceled")?
+            error.cancellation_details = bytes_field(attrs, 1)?
+            error
+        }
+        35 => {
+            let error = child_error(start, run, .TimedOut, "child timed out")?
+            error.retry_state = decode_retry_state(number_field(attrs, 6)?)
+            error
+        }
+        _ => child_error(start, run, .Terminated, "child terminated")?
+    }
+}

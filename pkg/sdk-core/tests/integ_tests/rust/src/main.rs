@@ -1,6 +1,7 @@
 mod approval;
 mod codec;
 mod deployment;
+mod ids;
 mod interceptor;
 mod lifecycle;
 mod shop;
@@ -137,6 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .data_converter(converter)
             .register_workflow::<deployment::Route>()?
             .register_workflow::<Counter>()?
+            .register_workflow::<ids::Ids>()?
             .register_workflow::<approval::Approval>()?
             .register_workflow::<shop::Quote>()?
             .register_workflow::<shop::Review>()?
@@ -181,6 +183,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cold_restart = queue.starts_with("parity-tie-") || queue.starts_with("parity-reserve-");
         let mut options = WorkerOptions::new(queue)
             .register_workflow::<Counter>()?
+            .register_workflow::<ids::Ids>()?
             .register_workflow::<approval::Approval>()?
             .register_workflow::<shop::Quote>()?
             .register_workflow::<shop::Review>()?

@@ -83,6 +83,35 @@ test "a canceled local activity invokes no handler and replays its cancellation"
     }
 }
 
+test "canceled local sequence three never allocates a timer ID and reads old cancellation markers" {
+    for legacy in [true, false] {
+        let wf = Workflow { name: "Quote", queue: "q", input: [], activity_sequence: 2 }
+        let h = wf.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+        if legacy { wf.commands[0] = canceled_marker(wf.commands[0], false) }
+        else { wf.cancel(h)? }
+        let _ = wf.timer(1)?
+        let events: Vec<Vec<u8>> = [
+            runtime_event(1, 1, 6, b"")
+            local_marker_event(5, wf.commands[0])?
+            runtime_event(6, 17, 20, bytes_field(wf.commands[1], 3)?)
+        ]
+        let next = replay("Quote", "q", events)?
+        next.activity_sequence = 2
+        let recorded = next.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+        next.cancel(recorded)?
+        let _ = next.timer(1)?
+        assert next.timer_sequence == 1
+        if legacy {
+            // An older worker could have counted the cancellation on a later task.
+            let timer = proto.Writer.new()
+            timer.string(1, "2")
+            timer.message(2, duration(1))
+            events[2] = runtime_event(6, 17, 20, timer.view_of())
+            assert replay("Quote", "q", events)?.records[1].timer_ordinal == 2
+        }
+    }
+}
+
 test "local handlers can retry a timeout and ignore a late success" {
     let wf = Workflow { name: "Quote", queue: "batch", input: [] }
     let options = LocalActivityOptions {
@@ -150,7 +179,9 @@ test "a local batch keeps timer order and uses the shared activity sequence" {
     let a = next.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
     let _ = next.timer(1)?
     let b = next.start_local_activity<str, str>("discount", "tea", LocalActivityOptions {})?
-    assert next.race(a, b)? is .First
+    let winner = next.race(a, b)?
+    if next.records[a.index].completion_id == 6 { assert winner is .First }
+    else { assert winner is .Second }
     assert next.wait(a)? == "2"
     assert next.wait(b)? == "3"
 }
@@ -296,7 +327,7 @@ test "attempt deadline interrupts local work and rejects late output" {
     }
 }
 
-test "local handlers run concurrently before emitting markers in command order" {
+test "local handlers run concurrently and resolve the right handles" {
     let wf = Workflow { name: "Quote", queue: "q", input: [] }
     let _ = wf.start_local_activity<str, str>("first", "tea", LocalActivityOptions {})?
     let _ = wf.start_local_activity<str, str>("second", "tea", LocalActivityOptions {})?
@@ -320,6 +351,44 @@ test "local handlers run concurrently before emitting markers in command order" 
     for name in ["first", "second"] {
         assert next.local_activity<str, str>(name, "tea", LocalActivityOptions {})? == name
     }
+}
+
+priv fn send_local_result(move job: LocalJob) needs { std.sys.Clock, std.tasks.Tasks } {
+    let outcome = try local_commands<str>(job, { task => .Complete(task.name.clone()) })
+    let _ = job.reply.send(LocalCompletion { index: job.index, outcome })
+    discard_local_job(move job)
+}
+
+test "local marker order follows resolutions while replay binds the scheduled sequence" {
+    let wf = Workflow { name: "Quote", queue: "q", input: [] }
+    let _ = wf.start_local_activity<str, str>("first", "tea", LocalActivityOptions {})?
+    let _ = wf.start_local_activity<str, str>("second", "tea", LocalActivityOptions {})?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let jobs = std.sync.Channel.unbounded<LocalJob>()
+        defer { close_jobs(move jobs) }
+        scope {
+            let worker = fork {
+                if (try jobs.recv()) is .Ok(first) {
+                    if (try jobs.recv()) is .Ok(second) { send_local_result(move second) }
+                    send_local_result(move first)
+                }
+            }
+            let result = try run_local_batch(wf, mut commands, jobs, std.sys.Clock.now(), { => .Ok(true) })
+            jobs.close()
+            worker.join_ok()
+            assert result?
+        }
+    }
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), local_marker_event(5, commands[0])?, local_marker_event(6, commands[1])?]
+    let next = replay("Quote", "q", events)?
+    let a = next.start_local_activity<str, str>("first", "tea", LocalActivityOptions {})?
+    let b = next.start_local_activity<str, str>("second", "tea", LocalActivityOptions {})?
+    assert next.race(a, b)? is .Second
+    assert next.wait(a)? == "first"
+    assert next.wait(b)? == "second"
+    let changed = replay("Quote", "q", events)?
+    assert (try changed.start_local_activity<str, str>("second", "tea", LocalActivityOptions {})) is .Err(_)
 }
 
 test "workflow task heartbeats leave at least a fifth of each task for the completion RPC" {

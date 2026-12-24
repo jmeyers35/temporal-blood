@@ -4,10 +4,10 @@ namespace streams
 priv struct Probe {}
 
 impl temporal.Registry for Probe {
-    fn concurrent(_p: Probe, name: str) -> bool { name == "Interleave" }
+    fn concurrent(_p: Probe, name: str) -> bool { name == "Interleave" || name == "Ids" }
 
     fn deferred(_p: Probe, _name: str, m: temporal.WorkflowMessage) -> bool {
-        m.name == "pause" || m.name == "draw"
+        m.name == "issue" || m.name == "pause" || m.name == "draw"
     }
 
     fn dispatch(_p: Probe, _wf: temporal.Workflow, _m: temporal.WorkflowMessage)
@@ -17,6 +17,19 @@ impl temporal.Registry for Probe {
 
     fn resume_handler(_p: Probe, mut ctx: temporal.Context, m: temporal.WorkflowMessage)
         -> temporal.Answer fails { temporal.WorkflowError } {
+        if ctx.history().name == "Ids" {
+            let count = m.argument<u64>()?
+            for _i in 0..count { let _ = ctx.uuid4() }
+            let id = ctx.uuid4()
+            if m.kind is .Signal { return temporal.Answer.json(id) }
+            // Update results are replayed across SDKs, so expose the invariant.
+            for event in ctx.history().timeline() {
+                if event.completed && event.kind is .Signal && event.argument<str>()? == id {
+                    return temporal.Answer.json(false)
+                }
+            }
+            return temporal.Answer.json(true)
+        }
         let draw = ctx.random_stream_u64("orders")
         if m.kind is .Signal { return temporal.Answer.json("$draw") }
         while ctx.history().inbox.len() < 3 || ctx.history_length() < ctx.history().inbox[2].visible_at {
@@ -28,15 +41,33 @@ impl temporal.Registry for Probe {
 
     fn execute(p: Probe, mut ctx: temporal.Context) -> std.json.Value
         fails { temporal.WorkflowError, temporal.Failure } {
+        if ctx.history().name == "Ids" {
+            let values: Set<str> = Set.new()
+            let _ = values.insert(ctx.uuid4())
+            let done = false
+            for i in 0..ctx.history().inbox.len() {
+                if ctx.history().inbox[i].name == "finish" { done = true }
+                else { ctx.run_handler(i, p, .Wait)? }
+            }
+            ctx.wait_until(done)?
+            let issued: u64 = 0
+            for event in ctx.history().timeline() {
+                if !event.completed { continue }
+                if event.kind is .Signal { let _ = values.insert(event.argument<str>()?) }
+                else if event.argument<bool>()? { issued += 1 }
+            }
+            let _ = values.insert(ctx.uuid4())
+            return temporal.output(values.len() + issued)?
+        }
         if ctx.history().name == "Reset" {
-            let first = ctx.random_stream_u64("orders")
+            let first = "${ctx.random_stream_u64("orders")}:${ctx.uuid4()}"
             ctx.sleep(1)?
-            let next = ctx.random_stream_u64("orders")
+            let next = "${ctx.random_stream_u64("orders")}:${ctx.uuid4()}"
             return temporal.output("$first/$next")?
         }
         if ctx.history().name == "Continue" {
             let previous = ctx.history().argument<str>()?
-            let first = ctx.random_stream_u64("orders")
+            let first = "${ctx.random_stream_u64("orders")}:${ctx.uuid4()}"
             if previous.is_empty() { ctx.continue_as_new("$first", temporal.ContinueAsNewOptions {})? }
             return temporal.output("$previous/$first")?
         }

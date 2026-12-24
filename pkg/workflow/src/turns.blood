@@ -25,6 +25,10 @@ priv fn reconstruct<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: Workf
         if !pending.is_empty() { fail grpc.Status.failed_precondition("unrecorded command in completed handler task") }
         for n in 0..past.records.len() {
             prefix.wf.records[n].owner = past.records[n].owner.clone()
+            prefix.wf.records[n].cancellation_type = past.records[n].cancellation_type
+        }
+        for n in 0..past.mutations.len() {
+            prefix.wf.mutations[n].turn = past.mutations[n].turn
         }
         prefix.wf.streams = move past.streams
         prefix.wf.writes = move past.writes
@@ -33,6 +37,10 @@ priv fn reconstruct<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: Workf
     }
     for i in 0..prefix.wf.records.len() {
         wf.records[i].owner = prefix.wf.records[i].owner.clone()
+        wf.records[i].cancellation_type = prefix.wf.records[i].cancellation_type
+    }
+    for i in 0..prefix.wf.mutations.len() {
+        wf.mutations[i].turn = prefix.wf.mutations[i].turn
     }
     wf.streams = move prefix.wf.streams
     wf.writes = move prefix.wf.writes

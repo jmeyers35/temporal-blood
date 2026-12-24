@@ -42,14 +42,15 @@ replay
 workflow reset --type LastWorkflowTask --reason streams >/dev/null
 workflow result | jq -e --arg old "$old" '
     (.result | split("/")) as $new | ($old | split("/")) as $before |
-    $new[0] == $before[0] and $new[1] != $before[1]
+    $new[0] == $before[0] and ( ($new[1] | split(":")) as $n | ($before[1] | split(":")) as $b |
+       $n[0] != $b[0] and $n[1] != $b[1] )
 ' >/dev/null
 replay
 echo 'PASS  reset preserves earlier draws and reseeds the next task'
 
 kind=Continue
 first=$(start)
-workflow result | jq -e '(.result | split("/") | unique | length) == 2' >/dev/null
+workflow result | jq -e '(.result | split("/") | map(split(":"))) as $d | $d[0][0] != $d[1][0] and $d[0][1] != $d[1][1]' >/dev/null
 replay --run-id "$first"
 replay
-echo 'PASS  a continued run has a new named stream'
+echo 'PASS  a continued run has fresh named and UUID streams'

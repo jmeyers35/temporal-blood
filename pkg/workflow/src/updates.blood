@@ -132,7 +132,6 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
     ctx.policy = policy
     let m = ctx.workflow.inbox[index].clone()
     let epoch = ctx.workflow.epoch
-    let rng = ctx.workflow.rng.clone()
     let positions = std.mem.replace(mut ctx.workflow.stream_positions, Map.new())
     let sequence = ctx.workflow.activity_sequence
     ctx.workflow.owner = owner_key(m)
@@ -140,8 +139,6 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
     ctx.workflow.cursor = 0
     ctx.workflow.epoch = 0
     ctx.workflow.activity_sequence = 0
-    let seed = if m.kind is .Signal { ctx.workflow.owner.clone() } else { m.id.clone() }
-    ctx.workflow.rng = std.rand.seeded(std.hash.fnv1a("${ctx.workflow.info.original_run_id}/$seed"))
     advance(mut ctx.workflow, m.visible_at - 1)
     seek_operation(mut ctx.workflow)
     let resumed = try registry.resume_handler(mut ctx, m)
@@ -157,8 +154,8 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
     if ctx.workflow.staged { ctx.workflow.main_state = .None }
     ctx.workflow.cursor = 0
     ctx.workflow.epoch = epoch
+    restore_metadata(mut ctx.workflow)
     ctx.workflow.activity_sequence = sequence
-    ctx.workflow.rng = rng
     ctx.workflow.stream_positions = move positions
     seek_operation(mut ctx.workflow)
     if leftover { fail block(mut ctx, .Status(mismatch(cursor))) }
@@ -167,12 +164,16 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
         .None => result
         .Some(reason) => .Err(reason)
     }
-    let wrap_application_error = checked is .Err(.Application(_))
+    let wrap_application_error = checked is .Err(.Application(_)) || checked is .Err(.Retryable(_))
     let value: Result<Vec<u8>, str> = match checked {
         .Ok(answer) => .Ok(answer.data)
         .Err(.Status(error)) => fail block(mut ctx, .Status(error))
         .Err(.Activity(error)) => {
             if m.kind is .Signal { fail block(mut ctx, .Activity(error)) }
+            .Err(error.message)
+        }
+        .Err(.Retryable(error)) => {
+            if m.kind is .Signal { fail block(mut ctx, .Retryable(error)) }
             .Err(error.message)
         }
         .Err(.Application(error)) => {

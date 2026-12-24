@@ -76,6 +76,7 @@ priv fn advance(mut wf: Workflow, event_id: u64) {
     while wf.epoch + 1 < wf.tasks.len() && wf.tasks[wf.epoch].id <= event_id {
         wf.epoch += 1
     }
+    restore_metadata(mut wf)
 }
 
 priv fn current_task(wf: Workflow) -> Activation {
@@ -87,26 +88,53 @@ pub fn Workflow.history_length(wf: Workflow) -> u64 { current_task(wf).id }
 pub fn Workflow.history_size_bytes(wf: Workflow) -> u64 { current_task(wf).size }
 pub fn Workflow.continue_as_new_suggested(wf: Workflow) -> bool { current_task(wf).suggest }
 pub fn Workflow.is_replaying(wf: Workflow) -> bool { current_task(wf).recorded }
-pub fn Workflow.random_u64(mut wf: Workflow) -> u64 { wf.rng.next() }
+/// UUIDs, implicit child IDs and scalar draws advance one workflow-wide stream.
+pub fn Workflow.random_u64(mut wf: Workflow) -> u64 { draw_random(mut wf, .None) }
 
 priv struct RandomReset {
     event_id: u64
     run_id: str
 }
 
-priv struct NamedStream {
+priv struct RandomStream {
     rng: std.rand.Rng
     draws: Map<str, Vec<u64>> = Map.new()
 }
 
 pub fn Workflow.random_stream_u64(mut wf: Workflow, name: str) -> u64 {
+    draw_random(mut wf, .Some(name.clone()))
+}
+
+priv fn draw_random(mut wf: Workflow, name: Option<str>) -> u64 {
+    let legacy = name is .None && wf.is_replaying() && wf.history_length() < wf.shared_random_from
     let run = wf.info.original_run_id.clone()
     for reset in wf.random_resets {
+        if legacy { break }
         if reset.event_id >= wf.history_length() { break }
         run = reset.run_id.clone()
     }
-    let key = if wf.canceled && !(wf.cleanup is .Legacy) { "cleanup-stream/$run/$name" } else { "stream/$run/0//$name" }
-    let stream = wf.streams.remove(key) ?? NamedStream { rng: std.rand.seeded(std.hash.fnv1a(key)) }
+    // Cleanup replaces the body on replay, so it cannot resume the body's cursor.
+    let cleanup = wf.canceled && !(wf.cleanup is .Legacy)
+    let seed = match name {
+        .Some(label) => if cleanup { "cleanup-stream/$run/$label" } else { "stream/$run/0//$label" }
+        .None => if cleanup { "cleanup/$run" } else { run.clone() }
+    }
+    let key = seed.clone()
+    if legacy && !wf.owner.is_empty() {
+        // Old Blood runs seeded handlers individually. Preserve even aliased
+        // seeds on replay, but never share a cursor between those handlers.
+        let suffix = if wf.owner.starts_with("s") { wf.owner.clone() } else { wf.owner[1..].clone() }
+        seed = "$run/$suffix"
+        key = "legacy/$run/${wf.owner}"
+    } else if name is .None && !wf.owner.is_empty() && wf.legacy_handlers && wf.shared_random_from > wf.tasks[0].id {
+        // Pre-staging runs cannot reconstruct interleaving. Keep new handler
+        // draws away from already committed body draws, with the typed owner.
+        seed = "handler/$run/${wf.owner}"
+        key = seed.clone()
+    }
+    let stream = wf.streams.remove(key) ?? RandomStream { rng: std.rand.seeded(std.hash.fnv1a(seed)) }
+    // Staged execution re-enters the handler from its beginning. Return its
+    // previous draws by position and advance the shared generator only for new calls.
     let value = if wf.staged {
         let index = wf.stream_positions.lookup(key) ?? 0
         wf.stream_positions.insert(key.clone(), index + 1)
@@ -173,7 +201,8 @@ priv fn replay_mutation(mut wf: Workflow, search: bool, move values: PayloadFiel
         wf.patches[wf.patches.len() - 1].index = values.values.remove("TemporalChangeVersion")
         return
     }
-    wf.mutations.push(Mutation { search, values })
+    let task = if wf.tasks.is_empty() { 0 } else { wf.tasks[wf.tasks.len() - 1].id }
+    wf.mutations.push(Mutation { search, values, task })
 }
 
 priv fn patch_version(mut wf: Workflow, id: str, deprecated: bool) -> bool fails { grpc.Status } {
@@ -211,11 +240,14 @@ pub fn Workflow.deprecate_patch(mut wf: Workflow, id: str) fails { grpc.Status }
 }
 
 priv struct Mutation {
+    task: u64
+    turn: u64 = 0
+    visited: bool = false
     search: bool
     values: PayloadFields
 }
 
-priv fn same_fields(a: PayloadFields, b: PayloadFields) -> bool fails { grpc.Status } {
+priv fn same_fields(a: PayloadFields, b: PayloadFields, search: bool) -> bool fails { grpc.Status } {
     if a.values.len() != b.values.len() { return false }
     for key in a.values.keys_view() {
         let .Some(x) = a.values.lookup(key) else { return false }
@@ -223,23 +255,67 @@ priv fn same_fields(a: PayloadFields, b: PayloadFields) -> bool fails { grpc.Sta
         if bytes_field(x, 2)? != bytes_field(y, 2)? { return false }
         let left = PayloadFields.decode(x)?
         let right = PayloadFields.decode(y)?
-        if left.values.len() != right.values.len() { return false }
-        for k in left.values.keys_view() {
+        // Temporal stamps registered search types onto untyped payloads in history.
+        // Every requested metadata entry (including an explicit type) must still match.
+        let stamped = search && !left.values.lookup("type").is_none() && right.values.lookup("type").is_none()
+        if left.values.len() != right.values.len() + (if stamped { 1 } else { 0 }) { return false }
+        for k in right.values.keys_view() {
             if left.values.lookup(k) != right.values.lookup(k) { return false }
         }
     }
     true
 }
 
+// Each handler runs from its beginning. Restore the state visible at this
+// task and turn, even when a later handler finished on an earlier task.
+priv fn restore_metadata(mut wf: Workflow) {
+    let .Some(initial) = wf.initial_metadata else { return }
+    wf.info.memo = initial.0.clone()
+    wf.info.search_attributes = initial.1.clone()
+    let through = if wf.turn == std.u64.MAX { std.u64.MAX } else { wf.history_length() }
+    for change in wf.mutations {
+        if change.task > through { break }
+        if change.turn == 0 || (change.task == through && change.turn > wf.turn) { continue }
+        if change.task == through && change.turn == wf.turn && !change.visited { continue }
+        apply_metadata(mut wf.info, change.values, change.search)
+    }
+    for patch in wf.patches {
+        if patch.used && patch.task <= through && patch.index is .Some(value) {
+            wf.info.search_attributes.values.insert("TemporalChangeVersion", value.clone())
+        }
+    }
+}
+
+// Claim command events in task order. Reconstructed turns can be visited
+// out of order on the next pass, but values never select their own match.
+priv fn next_mutation(wf: Workflow) -> u64 {
+    if wf.initial_metadata.is_none() { return wf.mutation_index }
+    let task = wf.history_length()
+    for i in 0..wf.mutations.len() {
+        let change = wf.mutations[i]
+        if change.task == task && !change.visited && (change.turn == 0 || change.turn == wf.turn) { return i }
+    }
+    wf.mutations.len()
+}
+
 priv fn upsert(mut wf: Workflow, values: PayloadFields, search: bool) fails { grpc.Status } {
     if values.is_empty() { fail grpc.Status.invalid_argument("empty workflow upsert") }
-    let i = wf.mutation_index
+    let i = next_mutation(wf)
     if i < wf.mutations.len() {
-        if wf.mutations[i].search != search || !same_fields(wf.mutations[i].values, values)? {
+        if wf.mutations[i].search != search || !same_fields(wf.mutations[i].values, values, search)? {
             fail grpc.Status.failed_precondition("workflow metadata changed at upsert $i")
         }
+        wf.mutations[i].visited = true
+        wf.mutations[i].turn = wf.turn
         wf.mutation_index += 1
     } else {
+        if !wf.initial_metadata.is_none() {
+            if wf.is_replaying() { fail grpc.Status.failed_precondition("unrecorded workflow upsert") }
+            wf.mutations.push(Mutation {
+                search, values: values.clone(), task: wf.history_length(), turn: wf.turn, visited: true
+            })
+            wf.mutation_index += 1
+        }
         let attrs = proto.Writer.new()
         attrs.message(1, values.encode())
         wf.commands.push(if search { command(13, 14, attrs) } else { command(16, 17, attrs) })
