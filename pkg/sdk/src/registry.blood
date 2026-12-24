@@ -87,7 +87,7 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
                 .Ok(result)
             }
         } catch {
-            WorkflowError { cause } => .Err(cause)
+            WorkflowError { cause, .. } => .Err(cause)
             Failure { message } => .Err(.Application(Failure { message }))
             _ => ?
         }
@@ -110,6 +110,7 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
                 fail Suspended { pending: command(5, 5, attrs) }
             }
             .Application(error) => fail error
+            .Retryable(error) => fail Suspended { pending: failed(error.message, true) }
             .Waiting(pause) => {
                 if Registry.intercepted(h.registry) && !pause.pending.is_empty() {
                     intercept_command(h.registry, ctx.workflow.name, mut pause.pending)?
@@ -141,9 +142,9 @@ impl<R: Registry> MessageHandler for Registered<R> {
             }
             h.registry.dispatch(wf, m)?
         } catch {
-            WorkflowError { cause } => match cause {
+            WorkflowError { cause, .. } => match cause {
                 .Activity(error) => fail Failure { message: error.message }
-                .Application(error) => fail error
+                .Application(error) | .Retryable(error) => fail error
                 .Waiting(_) => fail grpc.Status.invalid_argument("message handler cannot block")
                 .Status(status) => fail status
             }

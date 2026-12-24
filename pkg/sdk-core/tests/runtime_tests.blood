@@ -132,18 +132,50 @@ test "retry policy and timeouts encode the server contract and reject invalid co
     assert wf.commands.len() == 1
 }
 
-test "a child start failure resumes both start and result waiters" {
+priv fn review_initiated() -> Vec<u8> {
     let a = proto.Writer.new()
     a.string(2, "child")
     a.message(3, named("Review"))
     a.message(4, named("batch"))
     a.message(5, payloads("item"))
     a.enum_i32(9, 1)
+    runtime_event(5, 29, 34, a.view_of())
+}
+
+test "a child start failure resumes both start and result waiters" {
     let events: Vec<Vec<u8>> = [
         runtime_event(1, 1, 6, b"")
-        runtime_event(5, 29, 34, a.view_of())
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, b"")
+        review_initiated()
         runtime_event(6, 30, 35, b"\x20\x01\x30\x05")
+        runtime_event(8, 6, 11, b"")
     ]
+    let ctx = Context { workflow: replay("Batch", "batch", events)? }
+    let handle = ctx.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+    assert ctx.history_length() == 3
+    let result = try ctx.child_run(handle)
+    assert result is .Err(e) && e.child() is .Some(c) && c.kind == .StartFailed(.WorkflowAlreadyExists) &&
+        c.workflow_id == "child" && c.workflow_type == "Review"
+    assert ctx.history_length() == 8
+    for flagged in [false, true] {
+        let completed = proto.Writer.new()
+        if flagged { completed.message(6, task_metadata(false, false, true)) }
+        let history = events.clone()
+        history.push(runtime_event(9, 7, 12, completed.view_of()))
+        let old = Context { workflow: replay("Batch", "batch", history)? }
+        let h = old.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+        assert (try old.child_run(h)).is_err()
+        let expected: u64 = if flagged { 8 } else { 3 }
+        assert old.history_length() == expected
+        assert (try old.wait(h)).is_err() && old.history_length() == 8
+        // Rust histories never carry Blood's SDK language flags.
+        let rust = Context { workflow: replay("Batch", "batch", history)? }
+        rust.workflow.rust_replay = true
+        let child = rust.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+        assert (try rust.child_run(child)).is_err() && rust.history_length() == 8
+    }
+    assert (try ctx.wait(handle)) is .Err(err) && err.failure() is .Some(f) && f.message == "child start failed (1)"
     let wf = replay("Batch", "batch", events)?
     let child = wf.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
     assert try {
@@ -223,5 +255,120 @@ test "continue as new inherits the current memo or replaces it explicitly" {
         let memo = PayloadFields.decode(bytes_field(attrs, 13)?)?
         let expected = if replace { "new" } else { "acme" }
         assert memo.get<str>("tenant")? == expected
+    }
+}
+
+test "only search replay accepts a server-added type, preserving explicit type and value checks" {
+    let saved = PayloadFields {}
+    saved.put_search("Receipt", .Keyword("A93"))
+    let requested = PayloadFields {}
+    requested.put("Receipt", "A93")
+    assert same_fields(saved, requested, true)?
+    assert !same_fields(saved, requested, false)?
+    assert !same_fields(requested, saved, true)?
+    requested.put_search("Receipt", .Text("A93"))
+    assert !same_fields(saved, requested, true)?
+    requested.put("Receipt", "A94")
+    assert !same_fields(saved, requested, true)?
+}
+
+test "rollover carries retry policy and latest search values, headers require opt-in" {
+    let start = proto.Writer.new()
+    let fields = PayloadFields {}
+    fields.put("tenant", "original")
+    start.message(17, retry_policy(RetryPolicy { maximum_attempts: 3 })?)
+    start.message(23, fields.encode())
+    start.message(25, fields.encode())
+    let wf = replay("Batch", "batch", [runtime_event(1, 1, 6, start.view_of())])?
+    fields.put("tenant", "updated")
+    wf.upsert_search_attributes(fields)?
+    for replace in [false, true] {
+        let options = ContinueAsNewOptions {}
+        if replace {
+            options.retry_policy = .Some(RetryPolicy { maximum_attempts: 1 })
+            options.search_attributes = .Some(PayloadFields {})
+            options.headers = wf.info.header.clone()
+        }
+        let attrs: Vec<u8> = try {
+            wf.continue_as_new(2u64, options)?
+            []
+        } catch {
+            Suspended { pending } => bytes_field(pending, 11)?
+            _ => ?
+        }
+        let search = PayloadFields.decode(bytes_field(attrs, 14)?)?
+        let headers = PayloadFields.decode(bytes_field(attrs, 12)?)?
+        let attempts = number_field(bytes_field(attrs, 7)?, 4)?
+        if replace {
+            assert attempts == 1 && search.is_empty() && headers.get<str>("tenant")? == "original"
+        } else {
+            assert attempts == 3 && search.get<str>("tenant")? == "updated" && headers.is_empty()
+        }
+    }
+}
+
+test "child failure and timeout with identical messages retain distinct kinds and retry states" {
+    let execution = proto.Writer.new()
+    execution.string(1, "child")
+    execution.string(2, "run")
+    let started = proto.Writer.new()
+    started.uint64(2, 5)
+    started.message(3, execution.view_of())
+    for timed_out in [true, false] {
+        let failed = proto.Writer.new()
+        failed.message(1, application_failure("child timed out"))
+        failed.uint64(5, 5)
+        failed.uint64(7, 2)
+        let last = if timed_out { runtime_event(7, 35, 40, b"\x20\x05\x30\x03") }
+            else { runtime_event(7, 33, 38, failed.view_of()) }
+        let ctx = Context { workflow: replay("Batch", "batch", [
+            runtime_event(1, 1, 6, b"")
+            review_initiated()
+            runtime_event(6, 31, 36, started.view_of())
+            last
+        ])? }
+        let handle = ctx.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+        let result = try ctx.wait(handle)
+        assert result is .Err(e) && e.failure() is .Some(f) && f.message == "child timed out"
+        if timed_out {
+            assert result is .Err(err) && err.child() is .Some(c) && c.kind == .TimedOut &&
+                c.retry_state == .Timeout && c.run_id == "run"
+        } else {
+            assert result is .Err(err) && err.child() is .Some(c) && c.kind == .Failed &&
+                c.retry_state == .NonRetryableFailure && c.cause is .Some(detail) && detail.info is .Application(_)
+        }
+    }
+}
+
+test "external signal and cancellation failures retain the missing target cause" {
+    let attrs = proto.Writer.new()
+    attrs.message(3, named("recipient"))
+    attrs.string(4, "notify")
+    attrs.message(5, payloads("done"))
+    let cancel = proto.Writer.new()
+    cancel.message(3, named("recipient"))
+    let ctx = Context { workflow: replay("Batch", "batch", [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(5, 37, 42, attrs.view_of())
+        runtime_event(6, 22, 30, cancel.view_of())
+        runtime_event(7, 38, 43, b"\x08\x01\x28\x05")
+        runtime_event(8, 23, 31, b"\x08\x01\x28\x06")
+    ])? }
+    let target = Run.current("recipient")
+    let signal = ctx.signal_external(target, "notify", "done")?
+    let request = ctx.cancel_external(target, "")?
+    assert (try ctx.wait(signal)) is .Err(e) && e.external() is .Some(s) && s.kind == .Signal && s.cause == .NotFound
+    assert (try ctx.wait(request)) is .Err(err) && err.external() is .Some(c) && c.kind == .Cancel && c.cause == .NotFound
+}
+
+test "a child canceled before dispatch carries its identity on live execution and replay" {
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+    for live in [true, false] {
+        let ctx = Context { workflow: replay("Batch", "batch", events)? }
+        let handle = ctx.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+        ctx.cancel(handle)?
+        assert (try ctx.child_run(handle)) is .Err(e) && e.child() is .Some(c) &&
+            c.kind == .Canceled && c.workflow_id == "child" && c.run_id.is_empty()
+        if live { events.push(runtime_event(5, 25, 25, bytes_field(ctx.workflow.commands[0], 10)?)) }
     }
 }

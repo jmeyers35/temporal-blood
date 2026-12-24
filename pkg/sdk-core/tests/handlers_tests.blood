@@ -196,3 +196,99 @@ test "first task metadata distinguishes versionless runs from concurrent workers
         assert wf.legacy_handlers != versioned && !wf.legacy_timer_ids
     }
 }
+
+@derive(Copy)
+priv struct Promotion {}
+
+impl Registry for Promotion {
+    fn concurrent(_p: Promotion, _name: str) -> bool { true }
+    fn deferred(_p: Promotion, _name: str, _m: WorkflowMessage) -> bool { true }
+    fn dispatch(_p: Promotion, _wf: Workflow, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+        Answer.deferred()
+    }
+
+    fn resume_handler(_p: Promotion, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+        if m.name == "task" { fail WorkflowError.task("task") }
+        if m.name == "retry" { fail WorkflowError.retryable("retry") }
+        if m.name == "stop" { fail WorkflowError.application("stop") }
+        let delayed = m.name == "delayed"
+        if delayed {
+            ctx.next_task()?
+            ctx.next_task()?
+            if ctx.memo<u64>("stage")? != 10 { fail WorkflowError.task("wrong prior stage") }
+        }
+        let fields = PayloadFields {}
+        fields.put("stage", if delayed { 50u64 } else { 10u64 })
+        ctx.upsert_memo(fields)?
+        ctx.upsert_search_attributes(fields)?
+        Answer.json(true)
+    }
+
+    fn execute(p: Promotion, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+        for i in 0..ctx.history().inbox.len() { ctx.run_handler(i, p, .Wait)? }
+        ctx.wait_for_handlers()?
+        output(ctx.memo<u64>("stage")?)?
+    }
+}
+
+test "overlapping signal metadata follows task order on activation and cold replay" {
+    let done = proto.Writer.new()
+    let previous = proto.Writer.new()
+    previous.string(3, BLOOD_SDK_NAME)
+    previous.string(4, BLOOD_SDK_VERSION)
+    done.message(6, previous.view_of())
+    let attrs = proto.Writer.new()
+    let fields = PayloadFields {}
+    fields.put("stage", 10u64)
+    attrs.message(2, fields.encode())
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(2, 26, 26, named("delayed"))
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, done.view_of())
+        runtime_event(5, 26, 26, named("immediate"))
+        runtime_event(6, 6, 11, b"")
+        runtime_event(7, 7, 12, b"")
+        runtime_event(8, 46, 51, attrs.view_of())
+        runtime_event(9, 40, 45, attrs.view_of())
+        runtime_event(10, 6, 11, b"")
+    ]
+    let worker = register(Promotion {})
+    let wf = offline_workflow(events)?
+    assert wf.legacy_metadata
+    let commands = decide<std.json.Value, Registered<Promotion>>(mut wf, worker)?
+    assert commands.len() == 3 && number_field(commands[2], 1)? == 4
+    assert wf.info.memo.get<u64>("stage")? == 50
+    assert wf.info.search_attributes.get<u64>("stage")? == 50
+    let later = proto.Writer.new()
+    later.message(2, bytes_field(bytes_field(commands[0], 17)?, 1)?)
+    let upgraded = proto.Writer.new()
+    upgraded.message(6, task_metadata(true))
+    events.push(runtime_event(11, 7, 12, upgraded.view_of()))
+    events.push(runtime_event(12, 46, 51, later.view_of()))
+    events.push(runtime_event(13, 40, 45, later.view_of()))
+    events.push(runtime_event(14, 2, 7, bytes_field(commands[2], 4)?))
+    worker.replay(events)?
+    events[8] = runtime_event(9, 40, 45, later.view_of())
+    assert (try worker.replay(events)) is .Err(_)
+}
+
+test "signal errors distinguish task retry, execution retry and permanent failure" {
+    for name in ["task", "retry", "stop"] {
+        let wf = offline_workflow([
+            runtime_event(1, 1, 6, b"")
+            runtime_event(2, 26, 26, named(name))
+            runtime_event(3, 6, 11, b"")
+        ])?
+        let result = try decide<std.json.Value, Registered<Promotion>>(mut wf, register(Promotion {}))
+        if name == "task" {
+            assert result is .Err(e) && e.message == name
+            continue
+        }
+        let .Ok(commands) = result else { assert false; continue }
+        assert commands.len() == 1 && number_field(commands[0], 1)? == 5
+        let failure = bytes_field(bytes_field(commands[0], 5)?, 1)?
+        assert text_field(failure, 1)? == name
+        assert (number_field(bytes_field(failure, 5)?, 2)? != 0) == (name == "stop")
+    }
+}

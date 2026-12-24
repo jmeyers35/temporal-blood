@@ -93,7 +93,10 @@ pub fn replay_history<T: std.Json, H: ?Discard + WorkflowHandler<T>>(events: Vec
     let wf = offline_workflow(events)?
     let last = events[events.len() - 1]
     let kind = number_field(last, 3)?
-    if kind == 4 || kind == 27 {
+    // A failed or timed-out workflow task committed no decisions. Validate
+    // everything the server accepted before that attempt, just as for a
+    // termination that interrupted workflow execution.
+    if kind == 4 || kind == 27 || kind == 8 || kind == 9 {
         replay_committed<T, H>(events, events.len() - 1, handler)?
         return
     }

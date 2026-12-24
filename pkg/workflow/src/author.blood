@@ -13,21 +13,36 @@ pub struct Context {
 
 pub struct WorkflowError {
     priv cause: Cause
+    priv operation_failure: Option<OperationFailure> = .None
 }
 
 priv enum Cause {
     Status(grpc.Status)
     Waiting(Suspended)
     Application(Failure)
+    Retryable(Failure)
     Activity(ActivityError)
 }
 
+/// Fail the execution without retry, even from a signal handler. An update fails only its request.
 pub fn WorkflowError.application(move message: str) -> WorkflowError {
     WorkflowError { cause: .Application(Failure { message }) }
 }
 
+/// Fail the execution and let its workflow retry policy decide whether to start a new run.
+pub fn WorkflowError.retryable(move message: str) -> WorkflowError {
+    WorkflowError { cause: .Retryable(Failure { message }) }
+}
+
+/// Fail this workflow task. Temporal can replay the same input on a replacement worker.
+/// Handle invalid business data in the signal handler to avoid retrying it indefinitely.
+pub fn WorkflowError.task(move message: str) -> WorkflowError {
+    status_error(grpc.Status.internal(message))
+}
+
 pub fn WorkflowError.failure(e: WorkflowError) -> Option<Failure> {
     if e.cause is .Activity(a) { return .Some(Failure { message: a.message.clone() }) }
+    if e.cause is .Retryable(f) { return .Some(f.clone()) }
     if e.cause is .Application(f) { .Some(f.clone()) } else { .None }
 }
 
@@ -94,7 +109,7 @@ pub fn Context.wait<T: std.Json>(mut ctx: Context, handle: Handle<T>) -> T fails
             if ctx.workflow.records[handle.index].error is .Some(error) {
                 fail WorkflowError { cause: .Activity(error.clone()) }
             }
-            fail WorkflowError.application(message)
+            fail operation_error(ctx.workflow.records[handle.index], message)
         }
     }
 }
@@ -155,6 +170,7 @@ pub fn Context.next_task(mut ctx: Context) fails { WorkflowError } {
         fail block(mut ctx, .Waiting(Suspended { pending: [] }))
     }
     ctx.workflow.epoch += 1
+    restore_metadata(mut ctx.workflow)
 }
 
 pub fn Context.start_local_activity<I: std.Json, O: std.Json>(
@@ -226,7 +242,7 @@ pub fn Context.child_run<T>(mut ctx: Context, handle: Handle<T>) -> Run fails { 
     ctx.workflow.child_run(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
         Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
-        Failure { message } => fail WorkflowError.application(message)
+        Failure { message } => fail operation_error(ctx.workflow.records[handle.index], message)
     }
 }
 

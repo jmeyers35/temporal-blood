@@ -13,10 +13,10 @@ priv fn command(kind: u32, tag: proto.FieldNumber, attributes: proto.Writer) -> 
     w.finish()
 }
 
-priv fn application_failure(message: str) -> Vec<u8> {
+priv fn application_failure(message: str, retryable: bool = false) -> Vec<u8> {
     let info = proto.Writer.new()
     info.string(1, "BloodError")
-    info.bool(2, true)
+    info.bool(2, !retryable)
     let failure = proto.Writer.new()
     failure.string(1, message)
     failure.message(5, info.view_of())
@@ -29,13 +29,25 @@ priv fn complete<T: std.Json>(value: T, binary: bool) -> Vec<u8> fails { grpc.St
     command(4, 4, attrs)
 }
 
-priv fn failed(message: str) -> Vec<u8> {
+priv fn failed(message: str, retryable: bool = false) -> Vec<u8> {
     let attrs = proto.Writer.new()
-    attrs.message(1, application_failure(message))
+    attrs.message(1, application_failure(message, retryable))
     command(5, 5, attrs)
 }
 
+/// What an explicit cancellation does after the server schedules a remote activity.
+@derive(Copy, Eq)
+pub enum ActivityCancellationType {
+    /// Request cancellation and resolve the handle immediately.
+    TryCancel
+    /// Request cancellation and await the final server outcome (Blood default).
+    WaitCancellationCompleted
+    /// Resolve the handle immediately without sending a request to the activity.
+    Abandon
+}
+
 pub struct ActivityOptions {
+    pub cancellation_type: ActivityCancellationType = .WaitCancellationCompleted
     pub do_not_eagerly_execute: bool = false
     pub priority: ActivityPriority = ActivityPriority {}
     pub headers: PayloadFields = PayloadFields {}
@@ -79,6 +91,10 @@ pub struct ChildWorkflowOptions {
 }
 
 pub struct ContinueAsNewOptions {
+    /// Headers are opt-in. Pass ctx.info().header.clone() to forward incoming headers.
+    pub headers: PayloadFields = PayloadFields {}
+    /// Omit to carry current search attributes, including upserts. A supplied map replaces them.
+    pub search_attributes: Option<PayloadFields> = .None
     /// Omit to carry the current memo into the new run. A supplied memo replaces it.
     pub memo: Option<PayloadFields> = .None
     pub inherit_build_id: Option<bool> = .None
@@ -90,6 +106,7 @@ pub struct ContinueAsNewOptions {
     pub task_timeout: Option<std.time.Duration> = .None
     pub backoff_seconds: u64 = 0
     pub backoff: Option<std.time.Duration> = .None
+    /// Omit to carry the retry policy from workflow start.
     pub retry_policy: Option<RetryPolicy> = .None
 }
 
@@ -156,8 +173,12 @@ pub fn Workflow.continue_as_new<T: std.Json>(wf: Workflow, input: T, options: Co
     write_timeout(mut attrs, 5, options.task_timeout_seconds, options.task_timeout)?
     write_timeout(mut attrs, 6, options.backoff_seconds, options.backoff)?
     if options.retry_policy is .Some(policy) { attrs.message(7, retry_policy(policy)?) }
+    else if !wf.start_retry_policy.is_empty() { attrs.message(7, wf.start_retry_policy) }
+    if !options.headers.is_empty() { attrs.message(12, options.headers.encode()) }
     if options.memo is .Some(memo) { attrs.message(13, memo.encode()) }
     else if !wf.info.memo.is_empty() { attrs.message(13, wf.info.memo.encode()) }
+    if options.search_attributes is .Some(fields) { attrs.message(14, fields.encode()) }
+    else if !wf.info.search_attributes.is_empty() { attrs.message(14, wf.info.search_attributes.encode()) }
     attrs.bool(15, options.inherit_build_id ?? (options.task_queue.is_empty() || options.task_queue == wf.queue))
     fail Suspended { pending: command(10, 11, attrs) }
 }
@@ -171,11 +192,11 @@ priv fn external_cancel(target: Run, reason: str, child_only: bool) -> Vec<u8> {
     command(8, 9, attrs)
 }
 
-priv fn canceled_marker(data: [u8]) -> Vec<u8> {
+priv fn canceled_marker(data: [u8], local: bool) -> Vec<u8> {
     let attrs = proto.Writer.new()
     attrs.string(1, "blood-canceled-before-start")
     let entry = proto.Writer.new()
-    entry.string(1, "command")
+    entry.string(1, if local { "local_activity" } else { "command" })
     entry.message(2, payloads(std.slice.to_vec(data)))
     attrs.message(2, entry.view_of())
     command(9, 10, attrs)

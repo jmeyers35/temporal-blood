@@ -53,7 +53,7 @@ pub enum RetryState {
     Unknown(u64)
 }
 
-priv fn RetryState.decode(value: u64) -> RetryState {
+priv fn decode_retry_state(value: u64) -> RetryState {
     match value {
         0 => .Unspecified
         1 => .InProgress
@@ -319,7 +319,7 @@ priv fn decode_failure_info(tag: u32, data: [u8]) -> FailureInfo fails { grpc.St
                 activity_type: text_field(activity_type, 1)?
                 activity_type_extra: FailureExtensions { wire: failure_extras(activity_type, [1])? }
                 activity_id: text_field(data, 5)?
-                retry_state: RetryState.decode(number_field(data, 6)?)
+                retry_state: decode_retry_state(number_field(data, 6)?)
                 extra: FailureExtensions { wire: failure_extras(data, [1, 2, 3, 4, 5, 6])? }
             })
         }
@@ -335,7 +335,7 @@ priv fn decode_failure_info(tag: u32, data: [u8]) -> FailureInfo fails { grpc.St
                 workflow_type_extra: FailureExtensions { wire: failure_extras(workflow_type, [1])? }
                 initiated_event_id: number_field(data, 4)?
                 started_event_id: number_field(data, 5)?
-                retry_state: RetryState.decode(number_field(data, 6)?)
+                retry_state: decode_retry_state(number_field(data, 6)?)
                 extra: FailureExtensions { wire: failure_extras(data, [1, 2, 3, 4, 5, 6])? }
             })
         }

@@ -147,3 +147,90 @@ test "a workflow reset leaves old draws intact and starts fresh named streams" {
     assert wf.random_stream_u64("orders") == after.random_stream_u64("orders")
     assert wf.random_stream_u64("routing") == after.random_stream_u64("routing")
 }
+
+test "signals, updates and implicit child IDs share a sequence even with aliasing IDs" {
+    let start = proto.Writer.new()
+    start.string(14, "original-run")
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, start.view_of()), runtime_event(3, 6, 11, b"")]
+    let control = replay("Claims", "q", events)?
+    let wf = replay("Claims", "q", events)?
+    wf.staged = true
+    let first = wf.uuid4()
+    assert first == control.uuid4()
+    wf.owner = "s3"
+    wf.stream_positions = Map.new()
+    let signal = wf.uuid4()
+    assert signal == control.uuid4() && signal != first
+    wf.owner = "us3"
+    wf.stream_positions = Map.new()
+    let update = wf.uuid4()
+    assert update != signal && update == control.uuid4()
+    wf.owner = "s3"
+    wf.stream_positions = Map.new()
+    assert wf.uuid4() == signal
+    let _ = wf.start_child<str, str>("Pay", "claim", ChildWorkflowOptions {})?
+    assert text_field(bytes_field(wf.commands[0], 12)?, 2)? == control.uuid4()
+}
+
+test "the upgrade preserves committed handler draws but retires handler seeds for new tasks" {
+    let start = proto.Writer.new()
+    start.string(14, "run")
+    let old = proto.Writer.new()
+    old.string(3, BLOOD_SDK_NAME)
+    old.string(4, BLOOD_SDK_VERSION)
+    let done = proto.Writer.new()
+    done.message(6, old.view_of())
+    let upgraded = proto.Writer.new()
+    upgraded.message(6, task_metadata(true))
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, start.view_of())
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, done.view_of())
+        runtime_event(7, 6, 11, b"")
+        runtime_event(8, 7, 12, upgraded.view_of())
+    ]
+    for length in [4u64, 5] {
+        let wf = replay("Claims", "q", events.slice(0, length))?
+        let old_rng = std.rand.seeded(std.hash.fnv1a("run/s3"))
+        wf.owner = "s3"
+        let value = wf.random_u64()
+        assert value == old_rng.next()
+        advance(mut wf, 4)
+        wf.owner = "us3"
+        let shared = std.rand.seeded(std.hash.fnv1a("run"))
+        let fresh = wf.random_u64()
+        assert fresh == shared.next() && fresh != value
+    }
+}
+
+test "a versionless run can add handlers before replaying a committed body UUID" {
+    let start = proto.Writer.new()
+    start.string(14, "seed")
+    let old = proto.Writer.new()
+    old.string(3, BLOOD_SDK_NAME)
+    let done = proto.Writer.new()
+    done.message(6, old.view_of())
+    let upgraded = proto.Writer.new()
+    upgraded.message(6, task_metadata(true))
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, start.view_of())
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, done.view_of())
+        runtime_event(7, 6, 11, b"")
+        runtime_event(8, 7, 12, upgraded.view_of())
+    ]
+    let body = replay("Claims", "q", events.slice(0, 3))?
+    let original = body.uuid4()
+    for n in [4u64, 5] {
+        let wf = replay("Claims", "q", events.slice(0, n))?
+        advance(mut wf, 4)
+        wf.owner = "s5"
+        let signal = wf.uuid4()
+        wf.owner = "us5"
+        let update = wf.uuid4()
+        wf.owner = ""
+        wf.epoch = 0
+        assert wf.uuid4() == original
+        assert signal != update && signal != original && update != original
+    }
+}

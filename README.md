@@ -90,11 +90,21 @@ Run `pkg/macros/src/temporal-gen --app path/to/app` again, or repeat your origin
 
 ### Replaying existing workflows
 
-Cancellation cleanup has its own deterministic random stream. The first completed cleanup task records which behavior to replay. Older cleanup histories retain their original random sequence.
+Workflow code and concurrent handlers share the default random stream. Each call to `uuid4()`, `random_u64()` or a child start with an implicit ID advances that stream. A handler that resumes after a wait sees its earlier draws again. User-supplied update IDs do not seed new generators. Named streams advance independently and cleanup has a separate stream. A reset preserves earlier draws and reseeds future ones. Continue-as-new starts fresh.
 
-Continue as new carries the current memo by default. Set `ContinueAsNewOptions.memo` to `.Some(fields)` to replace it or `.Some(temporal.PayloadFields {})` to clear it. Local activity failures now expose `ActivityError` through `WorkflowError.activity()`. A local marker has no server retry state, so `retry_state` is zero. Server failures now populate `non_retryable` too. Runs whose first completed task came from an earlier Blood worker keep the previous failure details so their decisions stay consistent.
+The worker records the switch on its first successful upgraded task. Already recorded UUIDs, including duplicates, stay unchanged on replay. Runs using the older handler marker format keep separate, typed handler streams because their histories lack the scheduling information needed to share one. Blood and Rust produce different random bytes. Use a durable business key if a repeated operation must be deduplicated across resets or runs.
+
+Overlapping handlers replay memo and search attribute writes in task order. Use `put_search` to specify a search attribute type. Replay also accepts the type the server adds to an untyped value and still checks explicit types and payload bytes.
+
+`WorkflowError.child()` distinguishes a rejected start, application failure, timeout, cancellation and termination. Inspect `kind`, `cause` and `retry_state` before deciding whether to retry. `WorkflowError.external()` identifies failed signals and cancellation requests. A rejected child start advances the workflow clock to the task that delivered the rejection. Already committed decisions retain their original timing.
+
+Continue-as-new inherits the current memo, search attributes and workflow retry policy. Set `ContinueAsNewOptions.memo` or `.search_attributes` to `.Some(fields)` to replace the map. Set `.retry_policy` to override the inherited policy. Headers are opt-in. Pass `headers: ctx.info().header.clone()` to forward them.
+
+Local races follow marker completion order. The worker still waits for its local batch before replying. Local activity failures now expose `ActivityError` through `WorkflowError.activity()`. A local marker has no server retry state, so `retry_state` is zero. Server failures now populate `non_retryable` too. Runs whose first completed task came from an earlier Blood worker keep the previous failure details so their decisions stay consistent.
 
 ## Activity dispatch
+
+For a scheduled remote activity, choose `ActivityOptions.cancellation_type` before starting it. `.WaitCancellationCompleted` keeps Blood's default and waits for the server outcome. `.TryCancel` requests cancellation and immediately resolves the handle as canceled. `.Abandon` resolves it as canceled without sending a request. The activity can continue working in either immediate mode. [Rust defaults to TryCancel](https://github.com/temporalio/sdk-rust/blob/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6/crates/workflow/src/workflow_context/options.rs#L54-L62). Cancellation before dispatch suppresses the start.
 
 Set both limits on `WorkerOptions` when you need a shared queue limit and a lower limit on one worker.
 
@@ -181,5 +191,7 @@ Browse [all examples](pkg/sdk/examples) or read about [message handlers and repl
 The [tea shop worker](pkg/sdk/examples/teashop/main.blood) registers one stateless workflow with `temporal.register(Quote.Registry {})`. For multiple workflows or message handlers, see the [shop example](pkg/sdk/examples/shop) and its [registry generator](pkg/macros/src/temporal-gen).
 
 Run [`etc/verify`](etc/verify) for type checking, lint, tests, code generation and [workflow history comparisons with the Rust SDK](pkg/sdk-core/tests/parity.py) on a local Temporal server.
+
+Run [generated parity checks](docs/parity.md#generated-parity-checks) to explore signal and update ID collisions against real Blood and Rust workers.
 
 Run [`etc/verify-parity`](etc/verify-parity) for the [Testcontainers suite](docs/parity.md#run-the-tests), including rate limits, server-declined eager dispatch, mutual TLS, the local Lambda Runtime API and an old-worker upgrade. Set `WASM_TEST=1` to include the optional WebAssembly guest.

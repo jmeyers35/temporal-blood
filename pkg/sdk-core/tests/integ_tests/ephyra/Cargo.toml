@@ -1,0 +1,8 @@
+[package]
+name = "temporal-parity-properties"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ephyra = { version = "=0.0.1", default-features = false, features = ["json"] }

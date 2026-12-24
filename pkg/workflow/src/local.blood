@@ -60,6 +60,23 @@ priv fn local_key(seq: u64, id: str, name: str, input: [u8]) -> Vec<u8> {
     w.finish()
 }
 
+// A marker resolves the activity with its sequence number. Keep the event
+// and completion IDs with that result, and the owner with its command slot.
+// Only the decision copy is rearranged, never the cached event-to-ID index.
+priv fn match_local_slot(mut wf: Workflow, seq: u64) fails { grpc.Status } {
+    let i = wf.cursor
+    if i == wf.records.len() || wf.records[i].kind != .LocalActivity { return }
+    let .Some(j) = wf.local_history.activities.lookup(seq) else { fail mismatch(i) }
+    if i == j { return }
+    if wf.records[j].visited || wf.records[i].scheduled_at != wf.records[j].scheduled_at { fail mismatch(i) }
+    let other = number_field(wf.records[i].attrs, 1)?
+    wf.records.swap(i, j)
+    let owner = std.mem.take(mut wf.records[i].owner)
+    wf.records[i].owner = std.mem.replace(mut wf.records[j].owner, move owner)
+    wf.local_history.activities.insert(seq, i)
+    wf.local_history.activities.insert(other, j)
+}
+
 pub fn Workflow.start_local_activity<I: std.Json, O: std.Json>(
     mut wf: Workflow, name: str, input: I, options: LocalActivityOptions
 ) -> Handle<O> fails { grpc.Status } {
@@ -73,6 +90,7 @@ pub fn Workflow.start_local_activity<I: std.Json, O: std.Json>(
     let id = if options.activity_id.is_empty() { "$seq" } else { options.activity_id.clone() }
     let args = payloads(input)
     let key = local_key(seq, id, name, if options.include_arguments_in_marker { args.view_of() } else { args[0..0] })
+    match_local_slot(mut wf, seq)?
     let handle = start_operation<O>(mut wf, .LocalActivity, key)?
     let record = wf.records[handle.index]
     if record.event_id == 0 || record.retry is .Ready { .. } {

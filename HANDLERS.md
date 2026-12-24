@@ -6,6 +6,12 @@ An update can publish a change, wait, observe another handler’s change and the
 
 The original Blood generator treated a suspended handler as a computation whose only state change was the successful result reducer. Each invocation restarted from its entry point. The runtime needed private markers to identify its commands and to persist a signal result. This hid intermediate state from the caller and made otherwise matching histories incompatible. Both problems require knowing which turn ran, what it saw and what it scheduled.
 
+## Handling errors inside a signal
+
+A signal has no response channel. For an expected business rejection, record the reason in workflow state and return normally. Use an update with a validator when the caller needs a rejection.
+
+An uncaught `WorkflowError.application(message)` in a signal fails the entire execution without retry. `WorkflowError.retryable(message)` allows the workflow retry policy to start another run. An accepted update that returns either error fails its own request. `WorkflowError.task(message)` fails the current workflow task, so Temporal can retry it against the same input. Reserve that for a worker problem that a retry or deployment can resolve.
+
 ## Application change
 
 Both examples start with the shop’s `@derive(Copy, Eq, std.Json)` Counter. Before, a direct call to `Counter.modify` failed with `no trait impl providing modify for shop.Counter`. The closest one-timer implementation used two methods.
