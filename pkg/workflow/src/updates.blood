@@ -25,6 +25,13 @@ priv struct Completion {
 
 pub fn Answer.deferred() -> Answer { Answer { data: [], deferred: true } }
 
+pub fn WorkflowMessage.sync_reply<T: std.Json>(m: WorkflowMessage, value: T) -> Answer fails { WorkflowError } {
+    let reply = Answer.json(value)
+    if m.accepted == 0 { return reply }
+    if m.recorded_reply is .Some(expected) && expected == reply.data { return reply }
+    fail status_error(grpc.Status.failed_precondition("synchronous update ${m.name} result changed at event ${m.accepted}"))
+}
+
 priv fn boxed_update_failure(message: str) -> Vec<u8> {
     let cause = proto.Writer.new()
     cause.string(1, message)
@@ -73,6 +80,9 @@ priv fn restore_completion(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } 
             .Ok(bytes_field(outcome, 1)?)
         } else {
             .Err(text_field(failure, 1)?)
+        }
+        if wf.inbox[i].visible_at == wf.tasks[wf.tasks.len() - 1].id && value is .Ok(data) {
+            wf.inbox[i].recorded_reply = .Some(data.clone())
         }
         wf.completions.push(Completion {
             index: i, after: wf.inbox.len(), visible_at: wf.tasks[wf.tasks.len() - 1].id, value

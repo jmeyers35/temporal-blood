@@ -3,7 +3,7 @@ namespace temporal
 @derive(Copy, Eq)
 pub enum ActivityExit { Failed, TimedOut, Canceled }
 
-/// A failed remote attempt with the original service cause for propagation.
+/// Local markers have no server retry state and report zero for that field.
 pub struct ActivityError {
     pub kind: ActivityExit
     pub message: str
@@ -19,7 +19,8 @@ pub fn WorkflowError.activity(error: WorkflowError) -> Option<ActivityError> {
     if error.cause is .Activity(detail) { .Some(detail.clone()) } else { .None }
 }
 
-priv fn activity_error(record: Record, attrs: [u8], kind: ActivityExit) -> ActivityError fails { grpc.Status } {
+priv fn activity_error(record: Record, attrs: [u8], kind: ActivityExit, legacy_errors: bool)
+    -> ActivityError fails { grpc.Status } {
     let canceled = kind == .Canceled
     let id = text_field(record.attrs, 1)?
     let name = bytes_field(record.attrs, 2)?
@@ -52,11 +53,29 @@ priv fn activity_error(record: Record, attrs: [u8], kind: ActivityExit) -> Activ
     }
     if !cause.is_empty() { failure.message(4, cause) }
     failure.message(11, info.view_of())
-    let application = bytes_field(cause, 5)?
+    let detail = FailureDetail.decode(cause)?
     ActivityError {
         kind, id, name: text_field(name, 1)?, retry_state: retry
-        message: if canceled { "activity canceled" } else { text_field(cause, 1)? }
-        error_type: text_field(application, 1)?, non_retryable: number_field(application, 2)? != 0
+        message: if canceled { "activity canceled" } else { detail.message.clone() }
+        error_type: if detail.info is .Application(app) { app.error_type.clone() } else { "" }
+        non_retryable: !(legacy_errors && detail.info is .Server(_)) && failure_non_retryable(detail.info)
         wire: failure.finish()
+    }
+}
+
+priv fn local_activity_error(meta: LocalMarker, data: [u8]) -> ActivityError fails { grpc.Status } {
+    let failure = FailureDetail.decode(data)?
+    let kind: ActivityExit = match failure.info {
+        .Timeout(_) => .TimedOut
+        .Canceled(_) => .Canceled
+        _ => .Failed
+    }
+    let workflow_failure = application_failure(failure.message)
+    ActivityError {
+        kind, name: meta.activity_type.clone(), id: meta.activity_id.clone(), retry_state: 0
+        message: failure.message.clone()
+        error_type: if failure.info is .Application(app) { app.error_type.clone() } else { "" }
+        non_retryable: failure_non_retryable(failure.info)
+        wire: workflow_failure
     }
 }

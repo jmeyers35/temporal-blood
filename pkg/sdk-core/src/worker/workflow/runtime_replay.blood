@@ -40,6 +40,17 @@ priv fn same_activity_timeouts(saved: [u8], wanted: [u8], run: ReplayTimeout) ->
         (heartbeat == unset || replay_timeout(saved, 10)? == cap_timeout(heartbeat, attempt_limit))
 }
 
+priv fn same_child_timeouts(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
+    let execution = replay_timeout(wanted, 6)?
+    let run = replay_timeout(wanted, 7)?
+    let task = replay_timeout(wanted, 8)?
+    let run_limit = cap_timeout(run, execution)
+    let unset = ReplayTimeout {}
+    (execution == unset || replay_timeout(saved, 6)? == execution) &&
+        (run == unset || replay_timeout(saved, 7)? == run_limit) &&
+        (task == unset || replay_timeout(saved, 8)? == cap_timeout(task, run_limit))
+}
+
 priv fn same_policy(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
     if wanted.is_empty() { return true }
     if !same_duration(saved, wanted, 1)? || !same_duration(saved, wanted, 3)? ||
@@ -86,7 +97,7 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
                 text_field(bytes_field(a, 3)?, 1)? == text_field(bytes_field(b, 3)?, 1)? &&
                 text_field(bytes_field(a, 4)?, 1)? == text_field(bytes_field(b, 4)?, 1)? &&
                 std.bytes.eq(bytes_field(a, 5)?, bytes_field(b, 5)?) &&
-                same_duration(a, b, 6)? && same_duration(a, b, 7)? && same_duration(a, b, 8)? &&
+                same_child_timeouts(a, b)? &&
                 number_field(a, 9)? == number_field(b, 9)? &&
                 same_policy(bytes_field(a, 13)?, bytes_field(b, 12)?)? &&
                 same_encoded_fields(bytes_field(a, 15)?, bytes_field(b, 14)?)? &&
@@ -134,7 +145,7 @@ priv fn resolve(mut records: Vec<Record>, ids: Map<u64, u64>, id: u64, expected:
 }
 
 priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local: LocalHistory,
-    kind: u64, event_id: u64, event: [u8])
+    kind: u64, event_id: u64, event: [u8], legacy_errors: bool)
     fails { grpc.Status } {
     match kind {
         10 => remember(mut records, mut ids, event_id, .Activity, bytes_field(event, 15)?)
@@ -144,7 +155,7 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
             let id = number_field(attrs, 2)?
             let outcome: Outcome = if kind == 12 { .Returned(result) } else {
                 let i = pending_index(records, ids, id, .Activity)?
-                let error = activity_error(records[i], attrs, if kind == 13 { .Failed } else { .TimedOut })?
+                let error = activity_error(records[i], attrs, if kind == 13 { .Failed } else { .TimedOut }, legacy_errors)?
                 records[i].error = .Some(error)
                 .Failed(text_field(result, 1)?)
             }
@@ -159,7 +170,7 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
             let attrs = bytes_field(event, 23)?
             let id = number_field(attrs, 3)?
             let i = pending_index(records, ids, id, .Activity)?
-            let error = activity_error(records[i], attrs, .Canceled)?
+            let error = activity_error(records[i], attrs, .Canceled, legacy_errors)?
             records[i].error = .Some(error)
             resolve(mut records, ids, id, .Activity, event_id, .Failed("activity canceled"))?
         }
@@ -212,7 +223,7 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
             let attrs = bytes_field(event, 25)?
             let marker = text_field(attrs, 1)?
             if marker == "core_local_activity" {
-                read_local_marker(mut local, mut records, event_id, attrs)?
+                read_local_marker(mut local, mut records, event_id, attrs, legacy_errors)?
             } else if marker == "blood-canceled-before-start" {
                 let details = bytes_field(attrs, 2)?
                 let data = decode_payloads<Vec<u8>>(bytes_field(details, 2)?)?

@@ -11,6 +11,10 @@ pub trait WorkflowImplementation<I, O> {
 pub struct SingleWorkflow<W, I, O> { pub definition: W }
 
 impl<W: WorkflowImplementation<I, O>, I: std.Json, O: std.Json> Registry for SingleWorkflow<W, I, O> {
+    fn binary_result(_r: SingleWorkflow<W, I, O>, _name: str, activity: bool) -> bool {
+        !activity && byte_result<O>()
+    }
+
     fn execute(r: SingleWorkflow<W, I, O>, mut ctx: Context) -> std.json.Value
         fails { WorkflowError, Failure } {
         let input = temporal.internal.workflow_input<I>(WorkflowImplementation.name(r.definition), ctx)?
@@ -53,7 +57,8 @@ pub trait activity {}
 /// Derives a single-workflow Registry from a function with a mutable Context and one borrowed JSON input.
 /// The function name is the workflow type on the wire. Keep it stable across worker releases and replay.
 @deriver(temporal.internal.derive_workflow, outputs: ["struct {T}.Registry", "impl temporal.Registry for {T}.Registry"],
-    uses: [Context, WorkflowError, Registry, temporal.internal.workflow_input, output, temporal.internal.unknown_message])
+    uses: [Context, WorkflowError, Registry, temporal.internal.workflow_input, output, temporal.internal.unknown_message,
+        temporal.internal.workflow_bytes])
 pub trait workflow {}
 
 priv fn param(name: str, ty: std.meta.Ty, mode: std.meta.Convention) -> std.meta.ParamSig {
@@ -64,6 +69,10 @@ priv fn forward(mut b: std.meta.Builder, callee: std.meta.Def,
     move type_args: Vec<std.meta.Ty>, move args: Vec<std.meta.CallArg>, propagate: bool = true) -> std.meta.Expr {
     let value = std.meta.push_expr(mut b, .Call { callee, type_args, args, has_member: false, member: "" })
     if propagate { std.meta.push_expr(mut b, .Propagate { value }) } else { value }
+}
+
+pub fn temporal.internal.workflow_bytes<T>(activity: bool) -> bool {
+    !activity && byte_result<T>()
 }
 
 pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan {
@@ -96,10 +105,12 @@ pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DeriveP
     ], sig.fails.len() != 0)
     let body = forward(mut b, s.uses[4], [sig.return_type], [std.meta.read_arg(result)])
     let execute = std.meta.push_expr(mut b, .Let { name: "input", ty: input, value: payload, body })
+    let binary = forward(mut b, s.uses[6], [sig.return_type], [std.meta.read_arg(std.meta.param(mut b, 2))], false)
     let dispatch = forward(mut b, s.uses[5], [], [std.meta.read_arg(std.meta.param(mut b, 2))])
     std.meta.items(b, [
         .Struct { name: "${d.name}.Registry", fields: [] }
         .Impl { trait_def: s.uses[2], self_type: registry, fns: [
+            std.meta.ImplFn { name: "binary_result", overflow: .Default, body: binary }
             std.meta.ImplFn { name: "execute", overflow: .Default, body: execute }
             std.meta.ImplFn { name: "dispatch", overflow: .Default, body: dispatch }
         ] }

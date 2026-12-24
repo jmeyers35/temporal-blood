@@ -364,3 +364,27 @@ test "a queued local activity expires without calling its handler" {
     let failure = bytes_field(bytes_field(commands[0], 10)?, 4)?
     assert number_field(bytes_field(failure, 6)?, 1)? == 2
 }
+
+test "a local activity marker exposes typed failure details to the workflow" {
+    let attrs = proto.Writer.new()
+    attrs.string(1, "core_local_activity")
+    local_detail(mut attrs, "data", payloads(LocalMarker {
+        seq: 1, attempt: 1, activity_id: "hold", activity_type: "Charge",
+        complete_time: .None, original_schedule_time: .None
+    }))
+    attrs.message(5, activity_failure(ActivityFailure {
+        message: "declined", error_type: "CardDeclined", non_retryable: true
+    })?)
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(5, 25, 25, attrs.view_of())]
+    let ctx = Context { workflow: replay("Checkout", "batch", events)? }
+    let h = ctx.start_local_activity<str, str>("Charge", "order", LocalActivityOptions { activity_id: "hold" })?
+    let result = try ctx.wait(h)
+    assert result is .Err(e) && e.activity() is .Some(a) && a.kind == .Failed && a.non_retryable &&
+        a.error_type == "CardDeclined" && a.id == "hold" && a.name == "Charge" && a.message == "declined"
+
+    let old = Context { workflow: replay("Checkout", "batch", [
+        events[0].clone(), runtime_event(3, 6, 11, b""), legacy_activity_task(), events[1].clone()
+    ])? }
+    let previous = old.start_local_activity<str, str>("Charge", "order", LocalActivityOptions { activity_id: "hold" })?
+    assert (try old.wait(previous)) is .Err(err) && err.activity().is_none() && err.failure() is .Some(f) && f.message == "declined"
+}

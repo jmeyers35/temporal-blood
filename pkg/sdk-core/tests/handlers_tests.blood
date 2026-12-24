@@ -189,7 +189,7 @@ test "a standalone query cannot consume a firing before its worker gets a task" 
 test "first task metadata distinguishes versionless runs from concurrent workers" {
     for versioned in [false, true] {
         let done = proto.Writer.new()
-        done.message(6, first_task_metadata(versioned))
+        done.message(6, task_metadata(versioned))
         let events = timer_prefix(3)
         events[3] = runtime_event(4, 7, 12, done.view_of())
         let wf = offline_workflow(events)?

@@ -18,6 +18,7 @@ pub struct LocalActivity {
     pub workflow: WorkflowInfo
     pub input_payloads: Vec<u8>
     priv seq: u64
+    priv binary_result: bool = false
 }
 
 pub fn LocalActivity.input<T: std.Json>(task: LocalActivity) -> T fails { grpc.Status } {
@@ -119,7 +120,7 @@ priv fn local_detail(mut w: proto.Writer, key: str, data: [u8]) {
     w.end_message(2, entry)
 }
 
-priv fn read_local_marker(mut history: LocalHistory, mut records: Vec<Record>, event_id: u64, attrs: [u8])
+priv fn read_local_marker(mut history: LocalHistory, mut records: Vec<Record>, event_id: u64, attrs: [u8], legacy_errors: bool)
     fails { grpc.Status } {
     let data: Vec<u8> = []
     let result: Vec<u8> = []
@@ -162,7 +163,15 @@ priv fn read_local_marker(mut history: LocalHistory, mut records: Vec<Record>, e
     } else {
         records[index].retry = .None
         records[index].completion_id = event_id
-        records[index].outcome = if error.is_empty() { .Returned(result) } else { .Failed(text_field(error, 1)?) }
+        if error.is_empty() {
+            records[index].outcome = .Returned(result)
+        } else if legacy_errors {
+            records[index].outcome = .Failed(text_field(error, 1)?)
+        } else {
+            let failure = local_activity_error(meta, error)?
+            records[index].outcome = .Failed(failure.message.clone())
+            records[index].error = .Some(failure)
+        }
     }
 }
 

@@ -7,13 +7,14 @@ port=${1:?expected Temporal server port}
 address=127.0.0.1:$port
 queue=blood-batch-$(uuidgen)
 workflow() { temporal workflow "$@" --address "$address" --workflow-id "$queue" -o json; }
-run=$(workflow start --task-queue "$queue" --type Batch --input "\"$queue\"" --execution-timeout 60s | jq -er '.runId')
+run=$(workflow start --task-queue "$queue" --type Batch --memo 'tenant="acme"' --input "\"$queue\"" --execution-timeout 60s | jq -er '.runId')
 bin/runtime "$port" work "$queue" &
 worker=$!
 trap 'kill "$worker" 2>/dev/null || true; wait "$worker" 2>/dev/null || true' EXIT
 bin/runtime "$port" activity "$queue-second"
 bin/runtime "$port" activity "$queue-first"
 workflow result | jq -e '.status == "COMPLETED" and .result == "approved first second, winner second"' >/dev/null
+workflow show | jq -e '.events[0].workflowExecutionStartedEventAttributes.memo.fields.tenant.data | @base64d | fromjson == "acme"' >/dev/null
 workflow show --run-id "$run" | jq -e '
     [.events[].eventType] as $types |
     ([$types[] | select(endswith("ACTIVITY_TASK_SCHEDULED"))] | length) == 2 and

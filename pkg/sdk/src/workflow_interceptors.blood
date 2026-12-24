@@ -49,6 +49,9 @@ pub fn Registered.intercept<R: Registry, I: WorkflowInterceptor>(move h: Registe
 
 impl<R: Registry, I: WorkflowInterceptor> Registry for Intercepted<R, I> {
     fn intercepted(_r: Intercepted<R, I>) -> bool { true }
+    fn binary_result(r: Intercepted<R, I>, name: str, activity: bool) -> bool {
+        Registry.binary_result(r.inner, name, activity)
+    }
 
     fn before_call(r: Intercepted<R, I>, name: str, call: WorkflowCall, mut args: Arguments) fails { WorkflowError } {
         Registry.before_call(r.inner, name, call, mut args)?

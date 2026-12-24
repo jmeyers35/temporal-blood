@@ -114,7 +114,7 @@ test "patch visibility is sorted, idempotent and bounded" {
 
 test "numeric timers ignore activity slots and continue across sticky replay" {
     let completed = proto.Writer.new()
-    completed.message(6, first_task_metadata())
+    completed.message(6, task_metadata())
     let prefix: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(3, 6, 11, b"")]
     let warm = replay_state("Timers", "batch", prefix)?
     assert first_workflow_task(warm.wf)
@@ -150,7 +150,7 @@ test "a canceled timer consumes an ordinal even before submission" {
     let _ = first.timer(3)?
     assert text_field(bytes_field(first.commands[1], 3)?, 1)? == "2"
     let completed = proto.Writer.new()
-    completed.message(6, first_task_metadata())
+    completed.message(6, task_metadata())
     let wf = replay("Timers", "batch", [
         runtime_event(1, 1, 6, b"")
         runtime_event(3, 6, 11, b"")
@@ -166,7 +166,7 @@ test "a canceled timer consumes an ordinal even before submission" {
 
 test "the first completed task pins timer IDs for upgraded runs" {
     let completed = proto.Writer.new()
-    completed.message(6, first_task_metadata())
+    completed.message(6, task_metadata())
     let events = timer_prefix(3)
     events.push(runtime_event(7, 6, 11, b""))
     events.push(runtime_event(8, 7, 12, completed.view_of()))
@@ -177,4 +177,92 @@ test "the first completed task pins timer IDs for upgraded runs" {
     events[3] = runtime_event(4, 7, 12, completed.view_of())
     let numeric = replay("Timers", "batch", events)?
     assert (try numeric.timer(3)) is .Err(e) && e.code is .FailedPrecondition
+}
+
+@derive(Copy)
+priv struct CancelProbe {}
+
+impl WorkflowHandler<str> for CancelProbe {
+    fn run(_h: CancelProbe, mut wf: Workflow) -> str fails { grpc.Status, Suspended, Failure } {
+        wf.sleep(60)?
+        "done"
+    }
+    fn on_cancel(_h: CancelProbe, mut wf: Workflow) fails { grpc.Status, Suspended, Failure } {
+        let changes = PayloadFields {}
+        changes.put("before", wf.info.memo.get<str>("phase")?)
+        changes.put("phase", "withdrawn")
+        changes.put("request", wf.uuid4())
+        changes.put("draw", wf.random_stream_u64("ledger"))
+        wf.upsert_memo(changes)?
+    }
+}
+
+test "cleanup reads earlier memo writes and has distinct replayable random draws" {
+    let phase = PayloadFields {}
+    phase.put("phase", "trial")
+    let previous = proto.Writer.new()
+    previous.message(2, phase.encode())
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, b"")
+        runtime_event(5, 46, 51, previous.view_of())
+        runtime_event(6, 20, 28, b"")
+        runtime_event(8, 6, 11, b"")
+    ]
+    let body = replay("Trial", "q", events.slice(0, 2))?
+    let cleanup = replay("Trial", "q", events)?
+    let commands = decide<str, CancelProbe>(mut cleanup, CancelProbe {})?
+    assert commands.len() == 2
+    let payload = bytes_field(bytes_field(commands[0], 17)?, 1)?
+    let changes = PayloadFields.decode(payload)?
+    assert changes.get<str>("before")? == "trial"
+    let original_request = body.uuid4()
+    let original_draw = body.random_stream_u64("ledger")
+    assert changes.get<str>("request")? != original_request
+    assert changes.get<u64>("draw")? != original_draw
+    let done = proto.Writer.new()
+    done.message(6, task_metadata(false, true))
+    let recorded = proto.Writer.new()
+    recorded.message(2, payload)
+    events.push(runtime_event(9, 7, 12, done.view_of()))
+    events.push(runtime_event(10, 46, 51, recorded.view_of()))
+    let again = replay("Trial", "q", events)?
+    let close = decide<str, CancelProbe>(mut again, CancelProbe {})?
+    assert close.len() == 1 && number_field(close[0], 1)? == 7
+
+    events[6] = runtime_event(9, 7, 12, b"")
+    let legacy = replay("Trial", "q", events.slice(0, 7))?
+    let old = decide<str, CancelProbe>(mut legacy, CancelProbe {})?
+    let prior = PayloadFields.decode(bytes_field(bytes_field(old[0], 17)?, 1)?)?
+    assert prior.get<str>("request")? == original_request
+    assert prior.get<u64>("draw")? == original_draw
+}
+
+test "patch indexes appear on their first call and never reveal a later patch" {
+    let original = Workflow { name: "Price", queue: "q", input: [] }
+    assert original.patched("z")?
+    assert original.patched("a")?
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+    for i in [0u64, 2] {
+        events.push(runtime_event(events.len() + 1, 6, 11, b""))
+        events.push(runtime_event(events.len() + 1, 7, 12, b""))
+        let search = proto.Writer.new()
+        search.message(2, bytes_field(bytes_field(original.commands[i + 1], 14)?, 1)?)
+        events.push(runtime_event(events.len() + 1, 25, 25, bytes_field(original.commands[i], 10)?))
+        events.push(runtime_event(events.len() + 1, 40, 45, search.view_of()))
+    }
+    let wf = replay("Price", "q", events)?
+    assert !wf.patched("a")?
+    assert wf.info.search_attributes.is_empty()
+    assert wf.patched("z")?
+    assert wf.info.search_attributes.get<Vec<str>>("TemporalChangeVersion")? == ["z"]
+    advance(mut wf, 5)
+    assert wf.patched("a")?
+    assert wf.patched("z")?
+    assert wf.info.search_attributes.get<Vec<str>>("TemporalChangeVersion")? == ["a", "z"]
+    assert wf.commands.is_empty()
+    let legacy = replay("Price", "q", events.slice(0, 4))?
+    assert legacy.patched("z")?
+    assert legacy.info.search_attributes.is_empty()
 }

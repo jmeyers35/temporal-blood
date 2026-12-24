@@ -33,6 +33,10 @@ pub fn Timing.run(mut wf: temporal.Context, item: str) -> str fails { temporal.W
     let task = Confirm.start(mut wf, item, options)?
     let result = wf.wait(task)?
     let _ = wf.wait(timer)?
-    let child = Inspection.start_child(mut wf, result, "")?
+    let child = Inspection.start_child_with_options(mut wf, result, temporal.ChildWorkflowOptions {
+        execution_timeout_seconds: 15
+        run_timeout_seconds: 30
+        task_timeout_seconds: 20
+    })?
     wf.wait(child)?
 }

@@ -207,6 +207,14 @@ pub enum FailureInfo {
     NexusHandler(NexusHandlerFailureInfo)
 }
 
+priv fn failure_non_retryable(info: FailureInfo) -> bool {
+    match info {
+        .Application(a) => a.non_retryable
+        .Server(s) => s.non_retryable
+        _ => false
+    }
+}
+
 /// A single failure in a cause chain. Details contain serialized Payloads.
 /// Each call to cause decodes one level, so unknown nested failures can pass through unchanged.
 pub struct FailureDetail {

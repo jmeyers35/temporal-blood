@@ -89,7 +89,7 @@ priv fn execute_local<U: std.Json>(mut task: LocalActivity, options: LocalActivi
             local_timeout(.StartToClose)
         } else {
             match response {
-                .Complete(value) => return .Complete(payloads(value))
+                .Complete(value) => return .Complete(result_payloads(value, task.binary_result)?)
                 .Unregistered => fail grpc.Status.not_found("unregistered local activity ${task.name}")
                 .Failed(error) => {
                     let encoded = activity_failure(error)?

@@ -202,3 +202,26 @@ test "an external cancellation waits for the acknowledgment and matches its targ
     let changed = replay("Stop", "batch", events)?
     assert (try changed.cancel_external(target, "other")).is_err()
 }
+
+test "continue as new inherits the current memo or replaces it explicitly" {
+    let wf = Workflow { name: "Backfill", queue: "jobs", input: [] }
+    let changed = PayloadFields {}
+    changed.put("tenant", "acme")
+    wf.upsert_memo(changed)?
+    let replacement = PayloadFields {}
+    replacement.put("tenant", "new")
+    for replace in [false, true] {
+        let options = ContinueAsNewOptions {}
+        if replace { options.memo = .Some(replacement.clone()) }
+        let attrs: Vec<u8> = try {
+            wf.continue_as_new(2u64, options)?
+            []
+        } catch {
+            Suspended { pending } => bytes_field(pending, 11)?
+            _ => ?
+        }
+        let memo = PayloadFields.decode(bytes_field(attrs, 13)?)?
+        let expected = if replace { "new" } else { "acme" }
+        assert memo.get<str>("tenant")? == expected
+    }
+}

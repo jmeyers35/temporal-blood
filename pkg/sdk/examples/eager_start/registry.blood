@@ -3,7 +3,11 @@ namespace calls
 
 pub fn Receipt.start_child(mut wf: temporal.Context, input: str, move id: str)
     -> temporal.Handle<str> fails { temporal.WorkflowError } {
-    let options = temporal.ChildWorkflowOptions { workflow_id: id }
+    Receipt.start_child_with_options(mut wf, input, temporal.ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn Receipt.start_child_with_options(mut wf: temporal.Context, input: str, options: temporal.ChildWorkflowOptions)
+    -> temporal.Handle<str> fails { temporal.WorkflowError } {
     wf.start_child<str, str>("Receipt", input, options)?
 }
 

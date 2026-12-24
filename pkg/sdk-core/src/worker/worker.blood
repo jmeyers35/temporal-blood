@@ -88,10 +88,28 @@ priv const UPSERT_SEARCH_ATTRIBUTE_ON_PATCH: u32 = 2
 // can truncate the cancellation when replaying a task that also closes the run.
 priv const MOVE_TERMINAL_COMMANDS: u32 = 3
 
-priv fn first_task_metadata(concurrent: bool = false) -> Vec<u8> {
+priv const ISOLATED_CLEANUP_RANDOM: u32 = 1
+
+priv const TYPED_ACTIVITY_ERRORS: u32 = 2
+
+priv fn blood_flag(metadata: [u8], flag: u32) -> bool fails { grpc.Status } {
+    if text_field(metadata, 3)? != BLOOD_SDK_NAME { return false }
+    let flags: Vec<u32> = []
+    try {
+        let reader = proto.Reader.new(metadata, proto.Options.standard())?
+        while reader.next(metadata)? is .Some(field) {
+            if field.number() == 2 { reader.read_repeated_uint32(metadata, field, mut flags)? }
+        }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid SDK language flags") }
+    flags.contains(flag)
+}
+
+priv fn task_metadata(concurrent: bool = false, cleanup: bool = false) -> Vec<u8> {
     let metadata = proto.Writer.new()
     metadata.uint32(1, UPSERT_SEARCH_ATTRIBUTE_ON_PATCH)
     metadata.uint32(1, MOVE_TERMINAL_COMMANDS)
+    metadata.uint32(2, TYPED_ACTIVITY_ERRORS)
+    if cleanup { metadata.uint32(2, ISOLATED_CLEANUP_RANDOM) }
     metadata.string(3, BLOOD_SDK_NAME)
     if concurrent { metadata.string(4, BLOOD_SDK_VERSION) }
     metadata.finish()
@@ -134,7 +152,8 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: ?Disc
             saved = .Some(state)
             working
         }
-        if first_workflow_task(wf) { reply.message(12, first_task_metadata(concurrent)) }
+        let cleanup = wf.canceled && wf.cleanup is .Unrecorded
+        if first_workflow_task(wf) || cleanup { reply.message(12, task_metadata(concurrent, cleanup)) }
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
         for result in wf.completions {
@@ -144,6 +163,9 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: ?Disc
         }
         answer_queries(mut reply, messages, wf, task)?
         if !wf.locals.is_empty() {
+            for pending in mut wf.locals {
+                pending.task.binary_result = WorkflowHandler.binary_result(handler, pending.task.name, true)
+            }
             let initial = number_field(task, 5)?
             let wake = run_local_batch(wf, mut next, jobs, started) {
                 try renew_workflow_task(mut c, mut current, mut reply, wf, messages, initial)
