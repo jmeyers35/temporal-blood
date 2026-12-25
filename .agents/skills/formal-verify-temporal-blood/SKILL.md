@@ -15,7 +15,7 @@ pkg/sdk-core/tests/integ_tests/properties.sh
 blood test pkg/sdk-core/tests/event_groups_tests.blood --engine native
 ```
 
-Use Java 21 and a `tlc` command that runs `tlc2.TLC`. The tested TLA+ tools jar reports TLC `2026.12.24.201134` at `cc8aa01`. Its SHA-256 is `9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1`. With the local wrapper, set `TLA2TOOLS_JAR` to select that jar. Use Blood 0.0.19 and native Clang for the nine native test files, VM fuzz cases, and saved witness.
+Use Java 21 and a `tlc` command that runs `tlc2.TLC`. The tested TLA+ tools jar reports TLC `2026.12.24.201134` at `cc8aa01`. Its SHA-256 is `9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1`. With the local wrapper, set `TLA2TOOLS_JAR` to select that jar. Use Blood 0.0.22 and native Clang for the nine native test files, VM fuzz cases, and saved witness.
 
 [The runner](../../../etc/verify-formal) copies the specs and configs to a fresh directory under `/tmp`. It uses one worker, seed 1, fingerprint polynomial 0, and default deadlock checking. It stops on the first failure. Require three completed searches with no error and empty queues. Only intentional terminal states have a `Done` self-loop.
 
