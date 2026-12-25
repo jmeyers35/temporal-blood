@@ -3,7 +3,7 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
     entry: "streams.main"
     deps: [
-        Dep { name: "temporal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "temporal", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

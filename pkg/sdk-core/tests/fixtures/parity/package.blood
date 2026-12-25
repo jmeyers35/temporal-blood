@@ -4,6 +4,6 @@ Package {
     entry: "parity.main"
     deps: [
         Dep { name: "proto", source: .Blood }
-        Dep { name: "temporal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "temporal", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

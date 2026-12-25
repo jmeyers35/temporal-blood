@@ -4,6 +4,6 @@ Package {
     entry: "shop.main"
     test_deps: [Dep { name: "verify", source: .Blood }]
     deps: [
-        Dep { name: "temporal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "temporal", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }
