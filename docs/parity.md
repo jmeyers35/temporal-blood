@@ -20,14 +20,14 @@ Blood is experimental. Compare the behavior you need with [Rust SDK 1.4.0](https
 
 ## Run the tests
 
-Use a full Git clone with Blood 0.0.19, Clang, a local Docker daemon, uv, the Temporal CLI, Rust and Cargo, protoc, jq, Bash, uuidgen, nc, Node.js, and OpenSSL 3. On macOS the mTLS test uses Homebrew's `openssl@3`. Run one suite at a time per checkout because the tests share `bin/`. Set `TEMPORAL_CODEC_PORT` if port 19443 is busy.
+Use a full Git clone with Blood 0.0.22, Clang, a local Docker daemon, uv, the Temporal CLI, Rust and Cargo, protoc, jq, Bash, uuidgen, nc, Node.js, and OpenSSL 3. On macOS the mTLS test uses Homebrew's `openssl@3`. Run one suite at a time per checkout because the tests share `bin/`. Set `TEMPORAL_CODEC_PORT` if port 19443 is busy.
 
 ```sh
 blood pkg fetch
 etc/verify-parity
 ```
 
-The local environment test runs the installed Temporal CLI twice and checks that both ports close. [Testcontainers](../etc/verify-parity) then starts `temporalio/temporal:1.11.0` on a random loopback port and waits for cluster health. The [live suite](../etc/verify-live) builds the clients and workers on the host. It includes a local mTLS proxy and an HTTP payload store. The upgrade test builds the old shop worker from [18b11d3](https://github.com/jmeyers35/temporal-blood/commit/18b11d305461a2fd81b0a0e9353be53ce04eb66d). The continue-as-new, priority, eager decline and rate checks run first on a separate server with a single matching partition. Its low history threshold can interrupt schedule backfills. The second server enables standalone activities and Nexus operations. The Lambda test drives a local Runtime API. Both servers stop after their checks. Paired histories and worker logs remain under `bin/parity/`.
+The local environment test runs the installed Temporal CLI twice and checks that both ports close. [Testcontainers](../etc/verify-parity) then starts `temporalio/temporal:1.11.0` on a random loopback port and waits for cluster health. The [live suite](../etc/verify-live) builds the clients and workers on the host. It includes a local mTLS proxy and an HTTP payload store. The upgrade test uses Blood 0.0.19 to build the archived shop worker from [18b11d3](https://github.com/jmeyers35/temporal-blood/commit/18b11d305461a2fd81b0a0e9353be53ce04eb66d). The continue-as-new, priority, eager decline and rate checks run first on a separate server with a single matching partition. Its low history threshold can interrupt schedule backfills. The second server enables standalone activities and Nexus operations. The Lambda test drives a local Runtime API. Both servers stop after their checks. Paired histories and worker logs remain under `bin/parity/`.
 
 With the Rust `wasm32-unknown-unknown` target installed, run `WASM_TEST=1 etc/verify-parity` to include the optional [Wasmtime host](../pkg/wasmtime/README.md).
 

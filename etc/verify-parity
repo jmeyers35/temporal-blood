@@ -22,9 +22,11 @@ def verify_upgrade(port):
     with TemporaryDirectory() as old:
         archive = subprocess.check_output(["git", "archive", LEGACY], cwd=ROOT)
         subprocess.run(["tar", "-x"], input=archive, cwd=old, check=True)
-        subprocess.run(["blood", "pkg", "fetch"], cwd=old, check=True)
+        old_env = dict(os.environ, BLOOD_TOOLCHAIN="0.0.19")
+        subprocess.run(["blood", "pkg", "fetch"], cwd=old, check=True, env=old_env)
         worker = Path(old) / "shop"
-        subprocess.run(["blood", "build", "--dev", "shop.main", "-o", worker], cwd=old, check=True)
+        subprocess.run(["blood", "build", "--dev", "shop.main", "-o", worker],
+                       cwd=old, check=True, env=old_env)
         subprocess.run(
             [sys.executable, "pkg/sdk-core/tests/upgrade_handlers.py", worker,
              "--use-running-server", "--port", str(port)],

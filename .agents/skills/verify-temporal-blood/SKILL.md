@@ -7,7 +7,7 @@ description: "Verify the temporal-blood SDK after changes to Blood packages, wor
 
 ## Launch
 
-Use Bash at the repository root with Blood 0.0.19, native Clang, Python 3, and Git. On a cold machine run `blood pkg fetch` first. The SDK is a library. It needs no credentials, database, or server for the offline drives.
+Use Bash at the repository root with Blood 0.0.22, native Clang, Python 3, and Git. On a cold machine run `blood pkg fetch` first. The SDK is a library. It needs no credentials, database, or server for the offline drives.
 
 ```bash
 set -eo pipefail
