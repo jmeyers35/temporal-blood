@@ -57,3 +57,40 @@ test "a nested group replaces a repeated ID and restores the outer label on retu
     }
     assert !ctx.workflow.command_groups.contains(2)
 }
+
+@derive(temporal.workflow)
+fn GroupedContinue(mut ctx: Context, nested: bool) -> bool fails { WorkflowError } {
+    let outer = EventGroup { id: "review", label: .Some("Outer") }
+    ctx.with_event_group<bool>(outer) { mut group =>
+        if nested {
+            let inner = EventGroup { id: "review", label: .Some("Inner") }
+            return group.with_event_group<bool>(inner) { mut child =>
+                child.continue_as_new(false, ContinueAsNewOptions {})?
+                false
+            }?
+        }
+        group.continue_as_new(false, ContinueAsNewOptions {})?
+        false
+    }?
+}
+
+priv fn check_continue_group(nested: bool, expected: str) fails { grpc.Status } {
+    let wf = Workflow { name: "GroupedContinue", queue: "orders", input: payloads(nested) }
+    let handler = register(GroupedContinue.Registry {})
+    let commands = decide<std.json.Value, Registered<GroupedContinue.Registry>>(mut wf, handler)?
+    assert commands.len() == 1
+    assert number_field(commands[0], 1)? == 10
+    let markers = fields(commands[0], 302)?
+    assert markers.len() == 1
+    let marker = bytes_field(markers[0], 1)?
+    assert text_field(marker, 1)? == "review"
+    assert decode_payload<str>(bytes_field(marker, 2)?)? == expected
+}
+
+test "continue-as-new carries its event group" {
+    check_continue_group(false, "Outer")?
+}
+
+test "continue-as-new uses the innermost label for a repeated group ID" {
+    check_continue_group(true, "Inner")?
+}
