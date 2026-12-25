@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scratch=$(mktemp -d /tmp/temporal-blood-tlc.XXXXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+cp formal/tla/*.{tla,cfg} "$scratch/"
+cd "$scratch"
+for spec in Replay Handlers StickyWorker; do
+    echo "Checking $spec"
+    tlc -workers 1 -seed 1 -fp 0 -metadir "$scratch/$spec-states" -config "$spec.cfg" "$spec.tla"
+done
