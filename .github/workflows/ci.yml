@@ -69,3 +69,34 @@ jobs:
 
       - run: blood pkg fetch
       - run: ./etc/verify
+
+  verify-formal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install TLC
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          sha256sum -c <<'EOF'
+          9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1  tla2tools.jar
+          EOF
+          mkdir -p tools
+          cat > tools/tlc <<'EOF'
+          #!/bin/sh
+          exec java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC "$@"
+          EOF
+          chmod +x tools/tlc
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+
+      - run: ./etc/verify-formal
