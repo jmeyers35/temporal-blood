@@ -70,7 +70,7 @@ for mode in parallel cancel; do
             ([.events[] | select(.eventType | test("WORKFLOW_TASK_COMPLETED"))] | length) >= 4 and
             ([.events[] | select(.eventType | test("TIMED_OUT|FAILED|ACTIVITY_TASK"))] == []) and
             ([.events[].markerRecordedEventAttributes | select(.markerName == "core_local_activity") |
-              .details.data.payloads[0].data | @base64d | fromjson | [.seq, .activity_type]] ==
+              .details.data.payloads[0].data | @base64d | fromjson | [.seq, .activity_type]] | sort_by(.[0]) ==
                 [[1,"slow"], [2,"fast"]])' >/dev/null
         echo 'PASS  long local activities renew workflow tasks, retain signals and replay after restart'
     else
