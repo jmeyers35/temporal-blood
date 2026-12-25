@@ -89,7 +89,8 @@ test "a nested scope preserves outer operations and leaves suspension pending" {
     assert !ctx.workflow.records[0].canceled_by_handler
     assert ctx.workflow.records[1].canceled_by_handler
     let blocked = try ctx.scoped<bool> { mut group =>
-        group.sleep(3)?
+        let timer = group.timer(3)?
+        let _ = group.wait(timer)?
         true
     }
     assert blocked is .Err(_)

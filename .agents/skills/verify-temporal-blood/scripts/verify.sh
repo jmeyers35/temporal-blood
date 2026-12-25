@@ -84,7 +84,7 @@ case $1 in
         test "$(cat "$work/revision")" = "$(git rev-parse HEAD)"
         test -x "$work/sdk/$tests/integ_tests/properties.sh"
         test -x "$work/sdk/$tests/workflows_trybuild/check"
-        blood --version | grep -F 'blood 0.0.19 '
+        blood --version | grep -F 'blood 0.0.22 '
         "${BLOOD_CC:-clang}" --version
         python3 --version
         command -v temporal || echo 'Live and parity blocked. Missing Temporal CLI.'

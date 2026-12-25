@@ -37,7 +37,7 @@ If the worker restarts during the wait, the workflow uses the recorded price eve
 
 ### Try the typed worker
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang, and the [Temporal CLI](https://github.com/temporalio/cli/releases). Run the commands from the repository root.
+Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang, and the [Temporal CLI](https://github.com/temporalio/cli/releases). Run the commands from the repository root.
 
 Start a local Temporal server in one terminal.
 
