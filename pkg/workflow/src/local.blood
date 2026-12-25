@@ -92,6 +92,11 @@ pub fn Workflow.start_local_activity<I: std.Json, O: std.Json>(
     let key = local_key(seq, id, name, if options.include_arguments_in_marker { args.view_of() } else { args[0..0] })
     match_local_slot(mut wf, seq)?
     let handle = start_operation<O>(mut wf, .LocalActivity, key)?
+    // The task that writes the marker cannot observe its result until the next activation.
+    if wf.staged && wf.records[handle.index].completion_id > wf.tasks[wf.tasks.len() - 1].id {
+        wf.records[handle.index].outcome = .Pending
+        wf.records[handle.index].completion_id = 0
+    }
     let record = wf.records[handle.index]
     if record.event_id == 0 || record.retry is .Ready { .. } {
         let task = LocalActivity {
@@ -166,7 +171,10 @@ priv fn read_local_marker(mut history: LocalHistory, mut records: Vec<Record>, e
         index = i
     } else {
         history.activities.insert(meta.seq, index)
-        records.push(Record { event_id, kind: .LocalActivity, attrs: key })
+        // Activation zero records a batch started before workflow task renewal.
+        records.push(Record {
+            event_id, kind: .LocalActivity, attrs: key, renewed_local: meta.activation_index == .Some(0)
+        })
     }
     if meta.backoff is .Some(delay) {
         let .Some(origin) = meta.original_schedule_time else { fail grpc.Status.data_loss("missing local schedule time") }
