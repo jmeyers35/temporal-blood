@@ -20,7 +20,7 @@ Init ==
     /\ stop = FALSE /\ joined = 0 /\ jobsClosed = FALSE
 
 \* Each checkout, save and release is a separate histories.with critical section.
-Events(n) == [i \in 1..n |-> [id |-> i, source |-> "server"]]
+Events(r, n) == [i \in 1..n |-> [run |-> r, id |-> i, source |-> "server"]]
 Checkout(s) ==
     LET r == run[s]
         n == 1 + Cardinality({i \in Slots : ticket[i] # 0})
@@ -29,18 +29,20 @@ Checkout(s) ==
        /\ ticket' = [ticket EXCEPT ![s] = n]
        /\ active' = [active EXCEPT ![r] = n]
        /\ entries' = IF hit THEN Tail(entries) ELSE entries
-       /\ history' = [history EXCEPT ![s] = IF hit THEN Events(entries[1].last) ELSE <<>>]
+       /\ history' = [history EXCEPT ![s] =
+            IF hit THEN Events(entries[1].id, entries[1].last) ELSE <<>>]
        /\ stage' = [stage EXCEPT ![s] = "claimed"]
        /\ UNCHANGED <<run, reply, stop, joined, jobsClosed>>
 
 \* A speculative task and the loaded history can disagree at the same ID.
-Cold == [Events(6) EXCEPT ![6].source = "task"]
-Load == Events(7)
+Cold(r) == [Events(r, 6) EXCEPT ![6].source = "task"]
+Load(r) == Events(r, 7)
 ResumeTask(s) ==
-    LET delta == IF s = 1 THEN Cold ELSE SubSeq(Cold, 4, 6)
+    LET r == run[s]
+        delta == IF s = 1 THEN Cold(r) ELSE SubSeq(Cold(r), 4, 6)
         prefix == IF Head(delta).id = 1 THEN <<>>
                   ELSE IF Len(history[s]) = 3 THEN history[s]
-                  ELSE SubSeq(Load, 1, Head(delta).id - 1)
+                  ELSE SubSeq(Load(r), 1, Head(delta).id - 1)
         events == prefix \o delta
     IN /\ stage[s] = "claimed"
        /\ Len(events) = 6 /\ \A i \in DOMAIN events : events[i].id = i
@@ -91,7 +93,7 @@ Next == (\E s \in Slots : Checkout(s) \/ ResumeTask(s) \/ RespondWorkflow(s)
                           \/ SaveHistory(s) \/ ReleaseCheckout(s))
         \/ RequestShutdown \/ JoinSlot \/ CloseJobs \/ Done
 
-Rehydrated == \A s \in Slots : stage[s] \notin {"poll","claimed"} => history[s] = Cold
+Rehydrated == \A s \in Slots : stage[s] \notin {"poll","claimed"} => history[s] = Cold(run[s])
 BoundedCache == Len(entries) <= Capacity
 PublishedSafely ==
     \A k \in DOMAIN entries :

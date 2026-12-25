@@ -5,10 +5,11 @@ root=$PWD
 run=${RUN:?Set RUN to a fresh directory as shown in SKILL.md}
 [[ $run =~ ^/tmp/temporal-blood-verify\.[[:alnum:]]{8}$ && -d $run && -O $run && ! -L $run ]] || exit 2
 case ${1:-} in
-    launch|doctor|offline|consumer|replay|cleanup) ;;
-    *) echo "Expected launch, doctor, offline, consumer, replay or cleanup" >&2; exit 2 ;;
+    launch|doctor|integration|offline|consumer|replay|cleanup) ;;
+    *) echo "Expected launch, doctor, integration, offline, consumer, replay or cleanup" >&2; exit 2 ;;
 esac
 work=$run/work
+sources=(pkg etc docs workspace.blood package.lock)
 tests=pkg/sdk-core/tests
 export PYTHONDONTWRITEBYTECODE=1 BLOOD_NO_VERDICT_CACHE=1 PYTHONOPTIMIZE=0
 
@@ -72,7 +73,7 @@ case $1 in
         git rev-parse HEAD | tee "$work/revision"
         git status --short
         mkdir "$work/sdk"
-        cp -R pkg etc docs workspace.blood package.lock "$work/sdk/"
+        cp -R "${sources[@]}" "$work/sdk/"
         cd "$work/sdk"
         mkdir bin
         blood check
@@ -87,6 +88,16 @@ case $1 in
         "${BLOOD_CC:-clang}" --version
         python3 --version
         command -v temporal || echo 'Live and parity blocked. Missing Temporal CLI.'
+        ;;
+    integration)
+        test -f "$work/ready"
+        git clone --no-hardlinks --no-checkout . "$work/integration"
+        cd "$work/integration"
+        git checkout --detach "$(cat "$work/revision")"
+        # Replace entire paths so files deleted before launch stay deleted.
+        rm -rf -- "${sources[@]}"
+        cd "$work/sdk"
+        cp -R "${sources[@]}" "$work/integration/"
         ;;
     offline)
         cd "$work/sdk"
@@ -110,10 +121,17 @@ case $1 in
     cleanup)
         if [[ -d $work ]]; then
             test -f "$work/revision"
+            bin=$work/integration/bin
             for name in parity upgrade; do
-                exports=$work/integration/bin/$name
+                exports=$bin/$name
                 if [[ -d $exports ]]; then cp -R "$exports" "$run/"; fi
             done
+            shopt -s nullglob
+            diagnostics=("$bin"/*.{log,json,history,error,traces})
+            if (( ${#diagnostics[@]} )); then
+                mkdir -p "$run/live"
+                cp "${diagnostics[@]}" "$run/live/"
+            fi
             rm -rf -- "$work"
         fi
         ;;

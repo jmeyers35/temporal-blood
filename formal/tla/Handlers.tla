@@ -13,7 +13,7 @@ Init ==
     /\ firedAt \in {<<2,2>>, <<2,3>>, <<3,2>>}
     /\ task = 1 /\ turn = 1
     /\ writes = <<>> /\ completions = <<>>
-    /\ query = 5 /\ pc = "dispatch"
+    /\ query = [view |-> <<>>, balance |-> 5] /\ pc = "dispatch"
 
 \* Workflow.saved_state after run_handler has cleared the previous local copy.
 SavedState(t, i) ==
@@ -46,13 +46,15 @@ TrimPendingInput(events) ==
         through == CHOOSE k \in commands : \A j \in commands : j <= k
     IN SubSeq(events, 1, through)
 
+Recorded == IF task = 1 THEN <<7,41,41,17,17>>
+            ELSE IF firedAt = <<2,2>> THEN <<7,43,43>> ELSE <<7,43>>
+
 Project ==
     /\ pc = "recorded"
     /\ \E suffix \in (IF task = LastTask THEN {<<>>, <<26>>} ELSE {<<>>}) :
-        LET recorded == IF task = 1 THEN <<7,41,41,17,17>>
-                        ELSE IF firedAt = <<2,2>> THEN <<7,43,43>> ELSE <<7,43>>
-            view == TrimPendingInput(recorded \o suffix)
-        IN query' = SavedState(task, 3) + IF view[Len(view)] = 26 THEN 2 ELSE 0
+        LET view == TrimPendingInput(Recorded \o suffix)
+            signal == \E k \in DOMAIN view : view[k] = 26
+        IN query' = [view |-> view, balance |-> SavedState(task, 3) + IF signal THEN 2 ELSE 0]
     /\ pc' = "queried"
     /\ UNCHANGED <<amount, firedAt, task, turn, writes, completions>>
 
@@ -83,5 +85,7 @@ OrderedReplies == pc = "queried" =>
         IN /\ k = Cardinality(earlier) + 1 /\ c.visibleAt = firedAt[i]
            /\ c.value = IF amount[i] < 0 THEN "declined" ELSE Balance(firedAt[i], i+1)
 
-CommittedProjection == pc = "queried" => query = Balance(task, 3)
+CommittedProjection == pc = "queried" =>
+    /\ query.view = Recorded
+    /\ query.balance = Balance(task, 3)
 =======================================================================
