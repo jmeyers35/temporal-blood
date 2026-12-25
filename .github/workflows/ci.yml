@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang jq libprotobuf-dev libssl-dev netcat-openbsd protobuf-compiler python3 uuid-runtime
+
+      - name: Install stable Rust
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git
+            bin/rust
+            bin/ephyra
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('pkg/sdk-core/tests/integ_tests/*/Cargo.lock') }}
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.9.18'
+          enable-cache: false
+
+      - name: Install Blood and Temporal CLI
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
+          curl -fsSL --retry 3 -o temporal.tar.gz \
+            https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_amd64.tar.gz
+          # Pin the release checksums, including Blood's SHA256SUMS.txt entry.
+          sha256sum -c <<'EOF'
+          f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  blood.tar.gz
+          aa4f18975ef08c367052549568e06f94038a6c3755c4581fa1556f5eb62fa24f  temporal.tar.gz
+          EOF
+          mkdir -p tools
+          tar -xzf blood.tar.gz -C tools
+          tar -xzf temporal.tar.gz -C tools temporal
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+
+      - run: blood pkg fetch
+      - run: ./etc/verify
+
+  verify-formal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install TLC
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          sha256sum -c <<'EOF'
+          9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1  tla2tools.jar
+          EOF
+          mkdir -p tools
+          cat > tools/tlc <<'EOF'
+          #!/bin/sh
+          exec java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC "$@"
+          EOF
+          chmod +x tools/tlc
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+
+      - run: ./etc/verify-formal
