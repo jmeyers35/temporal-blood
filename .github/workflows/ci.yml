@@ -54,12 +54,12 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o blood.tar.gz \
-            https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+            https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
           curl -fsSL --retry 3 -o temporal.tar.gz \
             https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_amd64.tar.gz
           # Pin the release checksums, including Blood's SHA256SUMS.txt entry.
           sha256sum -c <<'EOF'
-          1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood.tar.gz
+          f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  blood.tar.gz
           aa4f18975ef08c367052549568e06f94038a6c3755c4581fa1556f5eb62fa24f  temporal.tar.gz
           EOF
           mkdir -p tools
