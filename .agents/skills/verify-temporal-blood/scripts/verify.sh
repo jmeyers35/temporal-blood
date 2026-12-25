@@ -83,7 +83,7 @@ case $1 in
         test -f "$work/ready"
         test "$(cat "$work/revision")" = "$(git rev-parse HEAD)"
         test -x "$work/sdk/$tests/integ_tests/properties.sh"
-        test -x "$work/sdk/pkg/macros/src/temporal-gen"
+        test -x "$work/sdk/$tests/workflows_trybuild/check"
         blood --version | grep -F 'blood 0.0.19 '
         "${BLOOD_CC:-clang}" --version
         python3 --version
@@ -107,7 +107,7 @@ case $1 in
         blood test
         "$tests/integ_tests/properties.sh"
         python3 "$tests/test_history.py"
-        "$tests/integ_tests/generation.sh"
+        "$tests/workflows_trybuild/check"
         ;;
     replay)
         cd "$work/sdk"

@@ -26,13 +26,21 @@ priv fn registry_method(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec
         "dispatch" => forward(mut b, binding(s, "internal.unknown_message")?, [], [std.meta.read_arg(second)])
         "snapshot" => forward(mut b, binding(s, "internal.empty_snapshot")?, [], [], false)
         "resume_handler" => forward(mut b, binding(s, "internal.unknown_handler")?, [], [])
-        "on_cancel" => std.meta.unit(mut b)
+        "on_cancel" | "before_call" | "before_send" => std.meta.unit(mut b)
         _ => std.meta.bool_lit(mut b, false)
     }
     let context = op == "execute" || op == "on_cancel" || op == "resume_handler"
     for field in fields {
         let activity = field.attrs[0].key == "activity"
         if activity && op != "binary_result" { continue }
+        let receiver = std.meta.field_expr(mut b, std.meta.param(mut b, 0), field.name)
+        let args: Vec<std.meta.CallArg> = [std.meta.read_arg(receiver)]
+        let target = if activity { binding(s, "ActivityMetadata")? } else { binding(s, "Registry")? }
+        if op == "intercepted" {
+            let call = std.meta.trait_call(mut b, target, op, args)
+            body = std.meta.bin(mut b, .Or, body, call)
+            continue
+        }
         let .Str { value } = field.attrs[0].value else { continue }
         let wire = std.meta.str_lit(mut b, value)
         let cond = match op {
@@ -46,19 +54,21 @@ priv fn registry_method(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec
             let kind = std.meta.bin(mut b, .Eq, second, std.meta.bool_lit(mut b, activity))
             cond = std.meta.bin(mut b, .And, kind, cond)
         }
-        let receiver = std.meta.field_expr(mut b, std.meta.param(mut b, 0), field.name)
-        let args: Vec<std.meta.CallArg> = [std.meta.read_arg(receiver)]
         if !activity {
             if context {
                 args.push(std.meta.inout_arg(first))
             } else { args.push(std.meta.read_arg(first)) }
-            if op == "binary_result" || op == "dispatch" || op == "deferred" || op == "resume_handler" {
-                args.push(std.meta.read_arg(second))
+            match op {
+                "binary_result" | "dispatch" | "deferred" | "resume_handler" => args.push(std.meta.read_arg(second))
+                "before_call" | "before_send" => {
+                    args.push(std.meta.read_arg(second))
+                    args.push(std.meta.inout_arg(std.meta.param(mut b, 3)))
+                }
+                _ => {}
             }
         }
-        let target = if activity { binding(s, "ActivityMetadata")? } else { binding(s, "Registry")? }
         let call = std.meta.trait_call(mut b, target, op, args)
-        if context || op == "dispatch" {
+        if context || op == "dispatch" || op == "before_call" {
             call = std.meta.push_expr(mut b, .Propagate { value: call })
         }
         body = std.meta.if_expr(mut b, cond, call, body)
@@ -84,12 +94,8 @@ pub fn temporal.internal.derive_registry(s: std.meta.Schema) -> std.meta.DeriveP
     }
     let b = std.meta.builder(s)
     let self_type = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
-    let fns: Vec<std.meta.ImplFn> = [
-        binding_method("intercepted", std.meta.bool_lit(mut b, false))
-        binding_method("before_call", std.meta.unit(mut b))
-        binding_method("before_send", std.meta.unit(mut b))
-    ]
-    for op in ["binary_result", "concurrent", "deferred",
+    let fns: Vec<std.meta.ImplFn> = []
+    for op in ["intercepted", "before_call", "before_send", "binary_result", "concurrent", "deferred",
         "snapshot", "resume_handler", "on_cancel", "execute", "dispatch"] {
         fns.push(registry_method(mut b, s, fields, op)?)
     }

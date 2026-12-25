@@ -95,6 +95,14 @@ priv fn execute_definition<D: WorkflowDefinition<S, O>, S, O: std.Json, R: Regis
     output(WorkflowDefinition.run(definition, mut ctx)?)?
 }
 
+priv fn admit_answer<R: Registry>(r: R, name: str, request: WorkflowMessage, move answer: Answer)
+    -> Answer fails { Failure } {
+    if answer.deferred && !Registry.deferred(r, name, request) {
+        fail Failure { message: "no deferred handler for ${request.name}" }
+    }
+    answer
+}
+
 impl<D: WorkflowDefinition<S, O> + std.Clone, S: std.Json + Eq, O: std.Json> Registry for Stateful<D, S, O> {
     fn binary_result(r: Stateful<D, S, O>, name: str, activity: bool) -> bool {
         !activity && name == WorkflowDefinition.name(r.definition) && byte_result<O>()
@@ -135,7 +143,8 @@ impl<D: WorkflowDefinition<S, O> + std.Clone, S: std.Json + Eq, O: std.Json> Reg
         } else {
             r.restore(wf.project(r)?, std.u64.MAX)?
         }
-        WorkflowDefinition.route(r.definition, mut state, request, true)?
+        let answer = WorkflowDefinition.route(r.definition, mut state, request, true)?
+        admit_answer(r, wf.name, request, move answer)?
     }
 }
 
@@ -216,6 +225,7 @@ impl<D: WorkflowDefinition<S, O> + std.Clone, S, O: std.Json> Registry for Uncac
         } else {
             r.restore(wf.project(r)?, std.u64.MAX)?
         }
-        WorkflowDefinition.route(r.definition, mut state, request, true)?
+        let answer = WorkflowDefinition.route(r.definition, mut state, request, true)?
+        admit_answer(r, wf.name, request, move answer)?
     }
 }
