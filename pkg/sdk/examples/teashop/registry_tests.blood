@@ -1,0 +1,77 @@
+namespace teashop
+
+@derive(temporal.activity)
+fn Pack(item: str, count: i64) -> Vec<u8> { [item.len().to_u8(), count.to_u8(), 255] }
+
+@derive(temporal.workflow)
+fn Bundle(mut wf: temporal.Context, item: str, count: i64)
+    -> Vec<u8> fails { temporal.WorkflowError } {
+    Pack.call(mut wf, item, count, 5)?
+}
+
+@derive(temporal.activity)
+fn EmptyBox() -> Option<Vec<u8>> { .None }
+
+@derive(temporal.workflow)
+fn EmptyOrder(mut wf: temporal.Context) -> Option<Vec<u8>> fails { temporal.WorkflowError } {
+    EmptyBox.call(mut wf, 5)?
+}
+
+@derive(temporal.heartbeat_activity)
+fn Ship(ctx: temporal.ActivityContext, item: str) -> str {
+    ctx.record_heartbeat(item)
+    item.clone()
+}
+
+@derive(temporal.registry)
+struct Orders {
+    @temporal.registry(workflow: "Quote")
+    pricing: Quote.Registry = Quote.Registry {}
+    @temporal.registry(workflow: "Bundle")
+    bundle: Bundle.Registry = Bundle.Registry {}
+    @temporal.registry(workflow: "EmptyOrder")
+    empty: EmptyOrder.Registry = EmptyOrder.Registry {}
+    @temporal.registry(activity: "LookupPrice")
+    lookup: LookupPrice.Metadata = LookupPrice.Metadata {}
+    @temporal.registry(activity: "Pack")
+    pack: Pack.Metadata = Pack.Metadata {}
+    @temporal.registry(activity: "EmptyBox")
+    box: EmptyBox.Metadata = EmptyBox.Metadata {}
+    @temporal.registry(activity: "Ship")
+    ship: Ship.Metadata = Ship.Metadata {}
+}
+
+test "aggregate routes cross-file companions and distinguishes activity results" {
+    let orders = Orders {}
+    assert temporal.Registry.binary_result(orders, "Pack", true)
+    assert !temporal.Registry.binary_result(orders, "Pack", false)
+    assert temporal.Registry.binary_result(orders, "EmptyOrder", false)
+    assert !temporal.Registry.binary_result(orders, "EmptyOrder", true)
+    assert !temporal.Registry.binary_result(orders, "LookupPrice", true)
+    assert !temporal.Registry.binary_result(orders, "Ship", true)
+    assert !temporal.Registry.concurrent(orders, "Quote")
+    let env = temporal.test_workflow(orders, "Quote", "tea")?
+    assert env.activity_count("LookupPrice") == 1
+}
+
+test "workflow and activity keep positional arguments separate and preserve binary results" {
+    let args = temporal.Arguments.new()
+    args.push("tea")
+    args.push(3i64)
+    let env = temporal.test_workflow(Orders {}, "Bundle", args)?
+    let input: temporal.Arguments = env.activity_input(0)?
+    assert input.encode() == args.encode()
+    let packed = Pack(input.get<str>(0)?, input.get<i64>(1)?)
+    env.complete_activity(0, packed)?
+    let result: Vec<u8> = env.result()?
+    assert result == [3u8, 3, 255]
+}
+
+test "zero arguments stay empty and absent bytes round trip as null" {
+    let env = temporal.test_workflow(Orders {}, "EmptyOrder", temporal.Arguments.new())?
+    let input: temporal.Arguments = env.activity_input(0)?
+    assert input.is_empty()
+    env.complete_activity(0, EmptyBox())?
+    let result: Option<Vec<u8>> = env.result()?
+    assert result.is_none()
+}

@@ -3,7 +3,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 port=${1:?expected Temporal server port}
 mkdir -p bin
-pkg/macros/src/temporal-gen --check -o pkg/sdk/examples/worker_tuning/registry.blood pkg/sdk/examples/worker_tuning/workflows.blood
 blood build --dev slots.main -o bin/slots
 queue=blood-slots-$(uuidgen)
 log=bin/slots.log
@@ -73,4 +72,4 @@ grep -Eq '^temporal_history_hits_total [1-9][0-9]*$' "$log"
 grep -Eq '^temporal_history_misses_total [1-9][0-9]*$' "$log"
 grep -qx 'temporal_workflow_task_errors_total 0' "$log"
 if grep -q 'shutdown RPC failed' "$log"; then exit 1; fi
-echo 'PASS  generated workflows, sticky hits, eviction, history recovery, slot limits, shutdown and OTLP trace export'
+echo 'PASS  stateful workflows, sticky hits, eviction, history recovery, slot limits, shutdown and OTLP trace export'

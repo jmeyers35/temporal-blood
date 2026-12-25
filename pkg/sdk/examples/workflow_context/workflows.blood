@@ -1,8 +1,5 @@
 namespace audit
 
-@derive(Copy)
-pub struct InspectContext {}
-
 @derive(std.Json)
 pub struct Observations {
     pub memo: str
@@ -10,7 +7,8 @@ pub struct Observations {
     pub suggestions: Vec<bool>
 }
 
-pub fn InspectContext.run(mut wf: temporal.Context) -> Observations fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn InspectContext(mut wf: temporal.Context) -> Observations fails { temporal.WorkflowError } {
     if wf.info().task_queue != wf.id() || wf.info().attempt != 1 {
         fail temporal.WorkflowError.application("unexpected workflow identity or attempt")
     }
@@ -40,10 +38,8 @@ pub fn InspectContext.run(mut wf: temporal.Context) -> Observations fails { temp
     }
 }
 
-@derive(Copy)
-pub struct Audit {}
-
-pub fn Audit.run(mut wf: temporal.Context) -> str fails { temporal.WorkflowError } {
-    let observations = InspectContext.run(mut wf)?
+@derive(temporal.workflow)
+pub fn Audit(mut wf: temporal.Context) -> str fails { temporal.WorkflowError } {
+    let observations = InspectContext(mut wf)?
     observations.memo
 }

@@ -1,6 +1,13 @@
 namespace approvals
 
-// Exercise the same generated client against both SDK workers.
+@derive(temporal.registry)
+pub struct Workflows {
+    @temporal.registry(workflow: "Approval")
+    approval: temporal.Stateful<ApprovalDef, Approval, Approval> = temporal.Stateful { definition: ApprovalDef {} }
+    @temporal.registry(activity: "Remind")
+    remind: Remind.Metadata = Remind.Metadata {}
+}
+
 priv fn drive(mut client: temporal.Client, args: Vec<str>) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { grpc.Status } {
     let review = Approval.handle(args[3])
@@ -34,7 +41,7 @@ priv fn simulate(item: str) -> Simulation needs { std.sys.Clock } fails { grpc.S
         if input != item { fail grpc.Status.failed_precondition("wrong reminder input") }
         if item == "slow" { let _ = env.update<Workflows, str, str>("approve", "ada")? }
         if item == "urgent" {
-            let .Err(error) = try Remind.activity(env.activity_info(0)?, input) else {
+            let .Err(error) = try Remind(env.activity_info(0)?, input) else {
                 fail grpc.Status.failed_precondition("first reminder succeeded")
             }
             env.fail_activity_attempt(0, error)?
@@ -45,7 +52,7 @@ priv fn simulate(item: str) -> Simulation needs { std.sys.Clock } fails { grpc.S
         let info = env.activity_info(0)?
         attempt = info.attempt
         let reply = if item == "urgent" {
-            Remind.activity(info, input) catch {
+            Remind(info, input) catch {
                 temporal.ActivityFailure { message, .. } => fail grpc.Status.failed_precondition(message)
             }
         } else { "sent" }
@@ -61,7 +68,7 @@ pub fn main() -> u8 {
         if args.len() < 2 { return 2 }
         if args[0] == "replay" {
             try {
-                Workflows.replay(temporal.history_from_json(std.sys.Fs.read_text(args[1])?)?)?
+                temporal.register(Workflows {}).replay(temporal.history_from_json(std.sys.Fs.read_text(args[1])?)?)?
                 return 0
             } catch {
                 temporal.Failure { message } => { std.sys.Stdio.eprintln(message); return 1 }
@@ -82,7 +89,10 @@ pub fn main() -> u8 {
         try {
             if args[1] == "worker" {
                 let queue = if args.len() == 3 { args[2].clone() } else { "approvals" }
-                Workflows.worker(temporal.WorkerOptions.local(port.to_u16(), queue))?
+                let options = temporal.WorkerOptions.local(port.to_u16(), queue)
+                temporal.register(Workflows {}).worker_with_observer(options, Remind.remote, Remind.local_outcome) { event =>
+                    if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
+                }?
             } else {
                 let client = temporal.Client.connect_local(port.to_u16(), "default", "approvals")?
                 defer { client.close() }

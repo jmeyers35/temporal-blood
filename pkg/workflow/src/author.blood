@@ -169,7 +169,7 @@ pub fn Context.continue_as_new<T: std.Json>(mut ctx: Context, input: T, options:
     }
 }
 
-/// Advance a generated wait predicate to the next recorded workflow task.
+/// Advance a wait predicate to the next recorded workflow task.
 pub fn Context.next_task(mut ctx: Context) fails { WorkflowError } {
     active(ctx)?
     if ctx.workflow.epoch + 1 == ctx.workflow.tasks.len() || ctx.workflow.tasks.is_empty() {

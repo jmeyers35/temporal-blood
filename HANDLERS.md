@@ -4,7 +4,7 @@
 
 An update can publish a change, wait, observe another handler’s change and then succeed or fail. A validator rejects before acceptance. A failed accepted update has an outcome in history and does **not** undo its earlier writes. Re-read state after every wait if the result depends on the latest value. For exclusive access, enforce a reservation or a queue in workflow code. Overlap alone gives no FIFO completion guarantee.
 
-The original Blood generator treated a suspended handler as a computation whose only state change was the successful result reducer. Each invocation restarted from its entry point. The runtime needed private markers to identify its commands and to persist a signal result. This hid intermediate state from the caller and made otherwise matching histories incompatible. Both problems require knowing which turn ran, what it saw and what it scheduled.
+The original Blood SDK treated a suspended handler as a computation whose only state change was the successful result reducer. Each invocation restarted from its entry point. The runtime needed private markers to identify its commands and to persist a signal result. This hid intermediate state from the caller and made otherwise matching histories incompatible. Both problems require knowing which turn ran, what it saw and what it scheduled.
 
 ## Handling errors inside a signal
 
@@ -26,21 +26,25 @@ pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fail
 pub fn Counter.apply_reserve(mut counter: Counter, balance: i64) { counter.value = balance }
 ```
 
-The generator now emits the same synchronous mutation API for a workflow with suspending handlers in either application or explicit registry mode.
+The shop registers `temporal.Stateful<CounterDef, Counter, i64>` under the wire name `Counter`. Its `WorkflowDefinition` selects `.Concurrent` so handlers can suspend. Use `.Inbox` for message-only changes such as `Reminder`. Use `.Projected` for main-workflow writes with synchronous handlers such as `Approval`.
+
+`Counter.registry()` returns the state adapter. Call `modify` before a wait to make a change visible to other handlers.
 
 ```rust
 pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
-    Counter.modify(mut wf) { mut state => state.value += amount }?
+    Counter.registry().modify(mut wf) { mut state => state.value += amount }?
     wf.sleep(if amount == 10 { 4 } else { 1 })?
     if amount < 0 { fail temporal.WorkflowError.application("reservation declined") }
-    Counter.modify(mut wf) { mut state => state.value += 1 }?
-    Counter.state(wf)?.value
+    Counter.registry().modify(mut wf) { mut state => state.value += 1 }?
+    Counter.registry().state(wf)?.value
 }
 ```
 
-These are the minimal comparison programs. The [checked-in version](pkg/sdk/examples/shop/workflows.blood) adds a second one-second wait for amount 10 to distinguish interleavings. The mutation closure has a short mutable borrow, no service capabilities and no suspension point. Generated glue reads the latest typed state, applies the closure and checkpoints it with the current timeline position in memory. State must round-trip through JSON and compare equal. A query borrows immutable state. Compile-fail tests reject query mutation and environment access inside the closure.
+These are the minimal comparison programs. The [checked-in version](pkg/sdk/examples/shop/workflows.blood) adds a second one-second wait for amount 10 to distinguish interleavings. The mutation closure has a short mutable borrow, no service capabilities and no suspension point. The adapter reads the latest typed state, applies the closure and checkpoints it with the current timeline position in memory. State must round-trip through JSON and compare equal. A query borrows immutable state. Compile-fail tests reject query mutation and environment access inside the closure.
 
-Keep `apply_*` for success-only changes, as in `apply_deposit`. Adding both a pre-wait increment and a reducer for that increment will double it. I recommend keeping both APIs and documenting this distinction. The generated registry identifies suspending workflow types and individual messages, dispatches in deterministic order, and projects committed writes for queries and validators. No per-handler owner tags or serialized continuations are application responsibilities.
+Keep `apply_*` for success-only changes, as in `apply_deposit`. Adding both a pre-wait increment and a reducer for that increment will double it.
+
+In `CounterDef.route`, decode inputs and run validators only when admitting a request. During restoration, decode recorded messages again without revalidating them. Use `sync_reply` to check synchronous update results against history. Mark suspending calls in `deferred` and dispatch their bodies in `resume`. The SDK resumes them in inbox order and folds successful completions into the timeline. Queries and validators see committed writes.
 
 ## Experiments
 
@@ -67,7 +71,7 @@ This trades CPU and memory for replayability. The worker retains event bytes for
 
 ## Upgrade
 
-Regenerate the registry and keep existing handler definitions when upgrading workers. A generated concurrent workflow stamps its first successful task with SDK name `temporal-blood` and internal version `0.0.0+handlers.1`. Versionless Blood runs stay on the marker path even if their first deferred message comes later. Runs without SDK metadata retain legacy timer naming. Rust and Python histories use Core’s numeric timer IDs. Do not edit history to manufacture these distinctions.
+Keep the wire names, modes and handler definitions stable when upgrading workers. Rebuild and replay saved histories. A concurrent workflow stamps its first successful task with SDK name `temporal-blood` and internal version `0.0.0+handlers.1`. Versionless Blood runs stay on the marker path even if their first deferred message comes later. Runs without SDK metadata retain legacy timer naming. Rust and Python histories use Core’s numeric timer IDs. Do not edit history to manufacture these distinctions.
 
 The upgrade test stops an old worker after `delayed_add(3)` has scheduled its timer with balance 5. The new worker replays that open prefix, answers 8, processes `deposit(10)` and closes at 18. The export must contain exactly `blood-signal-owner`, `blood-signal`, `blood-update` in that order and replay on both workers. Keep old definitions for these runs. Introduce pre-wait mutations on new executions or a separately versioned workflow type. Avoid routing new histories back to old workers. Older private markers and missing Core flags can still block Rust replay.
 

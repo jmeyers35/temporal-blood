@@ -1,0 +1,59 @@
+namespace approvals
+
+pub struct ApprovalHandle {
+    pub run: temporal.Run
+}
+
+pub fn Approval.test_start(input: str, id: str = "test") -> temporal.TestEnvironment<Workflows>
+    fails { grpc.Status } {
+    temporal.test_workflow(Workflows {}, "Approval", input, id)?
+}
+
+pub fn Approval.handle(id: str) -> ApprovalHandle {
+    ApprovalHandle { run: temporal.Run.current(id) }
+}
+
+pub fn Approval.start(mut client: temporal.Client, id: str, queue: str, input: str, options: temporal.StartOptions = temporal.StartOptions {})
+    -> ApprovalHandle needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    Approval.start_with_id(mut client, id, queue, input, options, temporal.request_id()?)?
+}
+
+pub fn Approval.start_with_id(mut client: temporal.Client, id: str, queue: str, input: str, options: temporal.StartOptions, request_id: str)
+    -> ApprovalHandle needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let start = temporal.Start {
+        workflow_type: "Approval", workflow_id: id.clone(), task_queue: queue.clone(), request_id: request_id.clone()
+    }
+    ApprovalHandle { run: client.start_with_options(start, input, options)? }
+}
+
+pub fn ApprovalHandle.result(h: ApprovalHandle, mut client: temporal.Client)
+    -> Approval needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    client.result<Approval>(h.run)?
+}
+
+pub fn ApprovalHandle.status(h: ApprovalHandle, mut client: temporal.Client) -> Approval
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let input = temporal.Arguments.new()
+    client.query<temporal.Arguments, Approval>(h.run, "status", input)?
+}
+
+pub fn ApprovalHandle.withdraw(h: ApprovalHandle, mut client: temporal.Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    h.withdraw_with_id(mut client, temporal.request_id()?)?
+}
+
+pub fn ApprovalHandle.withdraw_with_id(h: ApprovalHandle, mut client: temporal.Client, request_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let input = temporal.Arguments.new()
+    client.signal(h.run, "withdraw", input, request_id)?
+}
+
+pub fn ApprovalHandle.approve(h: ApprovalHandle, mut client: temporal.Client, input: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    h.approve_with_id(mut client, input, temporal.request_id()?)?
+}
+
+pub fn ApprovalHandle.approve_with_id(h: ApprovalHandle, mut client: temporal.Client, input: str, request_id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    client.update<str, str>(h.run, "approve", input, request_id)?
+}

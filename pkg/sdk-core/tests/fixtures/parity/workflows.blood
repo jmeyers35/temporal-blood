@@ -1,9 +1,7 @@
 namespace parity
 
-@derive(Copy)
-pub struct Lifecycle {}
-
-pub fn Lifecycle.run(mut wf: temporal.Context, scenario: str) -> str fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn Lifecycle(mut wf: temporal.Context, scenario: str) -> str fails { temporal.WorkflowError } {
     match scenario {
         _ if scenario.starts_with("nexus-") => order(mut wf, scenario)?
         "continue" => {
@@ -62,10 +60,8 @@ pub fn Lifecycle.run(mut wf: temporal.Context, scenario: str) -> str fails { tem
     }
 }
 
-@derive(Copy)
-pub struct Validate {}
-
-pub fn Validate.activity(item: str) -> str needs { std.sys.Clock } fails { temporal.ActivityFailure } {
+@derive(temporal.activity)
+pub fn Validate(item: str) -> str needs { std.sys.Clock } fails { temporal.ActivityFailure } {
     if item == "fast" || item == "slow" {
         std.time.sleep(std.time.millis(if item == "fast" { 1600 } else { 1900 }))
     }
@@ -73,10 +69,8 @@ pub fn Validate.activity(item: str) -> str needs { std.sys.Clock } fails { tempo
     item.clone()
 }
 
-@derive(Copy)
-pub struct Transfer {}
-
-pub fn Transfer.activity(ctx: temporal.ActivityContext, scenario: str) -> str
+@derive(temporal.heartbeat_activity)
+pub fn Transfer(ctx: temporal.ActivityContext, scenario: str) -> str
     needs { std.tasks.Tasks } fails { temporal.ActivityFailure } {
     if ctx.info().attempt == 1 {
         if scenario == "heartbeat" || scenario == "heartbeat-retry" { ctx.record_heartbeat("page-7") }

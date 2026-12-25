@@ -28,7 +28,7 @@ impl<W: WorkflowImplementation<I, O>, I: std.Json, O: std.Json> Registry for Sin
 }
 
 pub fn temporal.internal.workflow_input<I: std.Json>(name: str, ctx: Context) -> I fails { WorkflowError, Failure } {
-    if name != ctx.history().name { fail Failure { message: "unknown workflow ${ctx.history().name}" } }
+    temporal.internal.check_workflow(name, ctx)?
     ctx.history().argument<I>()?
 }
 
@@ -36,30 +36,76 @@ pub fn temporal.internal.unknown_message(m: WorkflowMessage) -> Answer fails { F
     fail Failure { message: "unknown message ${m.name}" }
 }
 
-pub fn temporal.internal.call_activity<I: std.Json, O: std.Json>(name: str, mut wf: Context, input: I, seconds: u64)
+pub fn temporal.internal.call_activity<I: std.Json, O: std.Json>(mut wf: Context, name: str, input: I, seconds: u64)
     -> O fails { WorkflowError } {
     let handle = wf.start_activity<I, O>(name, input, ActivityOptions { start_to_close_seconds: seconds })?
     wf.wait(handle)?
 }
 
-pub fn temporal.internal.activity_input<I: std.Json>(name: str, task: Activity) -> I fails { Failure } {
-    if name != task.name { fail Failure { message: "unknown activity ${task.name}" } }
-    task.argument<I>()?
+pub fn temporal.internal.call_local<I: std.Json, O: std.Json>(mut wf: Context, name: str, input: I, options: LocalActivityOptions)
+    -> O fails { WorkflowError } {
+    let handle = wf.start_local_activity<I, O>(name, input, options)?
+    wf.wait(handle)?
 }
 
-/// Derives a workflow call and a worker invocation from a function with one borrowed JSON input.
-/// The function name is the activity type on the wire. Only invoke requires the function's services.
-@deriver(temporal.internal.derive_activity, outputs: ["fn {T}.call", "fn {T}.invoke"],
-    uses: [Context, temporal.internal.call_activity, Activity, temporal.internal.activity_input,
-        std.json.Value, output, Failure])
+pub fn temporal.internal.start_child<I: std.Json, O: std.Json>(mut wf: Context, name: str, input: I, move id: str)
+    -> Handle<O> fails { WorkflowError } {
+    wf.start_child<I, O>(name, input, ChildWorkflowOptions { workflow_id: id })?
+}
+
+pub fn temporal.internal.empty_snapshot() -> Option<WorkflowSnapshot> { .None }
+
+pub fn temporal.internal.unknown_handler() -> Answer fails { WorkflowError } {
+    fail WorkflowError.application("unknown deferred handler")
+}
+
+pub fn temporal.internal.check_workflow(name: str, ctx: Context) fails { Failure } {
+    if ctx.history().name != name { fail Failure { message: "unknown workflow ${ctx.history().name}" } }
+}
+
+pub fn temporal.internal.check_activity(name: str, actual: str) fails { Failure } {
+    if name != actual { fail Failure { message: "unknown activity $actual" } }
+}
+
+pub fn temporal.internal.activity_bytes<T>() -> bool { byte_result<T>() }
+
+pub trait ActivityMetadata {
+    fn binary_result(_m: Self) -> bool
+}
+
+/// The function name is the workflow type on the wire. Keep it stable across releases and replay.
+@deriver(temporal.internal.derive_workflow,
+    outputs: ["struct {T}.Registry", "impl temporal.Registry for {T}.Registry", "fn {T}.start_child", "fn {T}.start_child_with_options"],
+    uses: [Context, Handle, Arguments, Arguments.new, Arguments.push, output,
+        WorkflowError, Registry, temporal.internal.check_workflow, temporal.internal.unknown_message,
+        temporal.internal.workflow_bytes, temporal.internal.empty_snapshot, temporal.internal.unknown_handler,
+        Context.history, Workflow.argument, Workflow.argument_at, ChildWorkflowOptions,
+        temporal.internal.start_child, Context.start_child])
+pub trait workflow {}
+
+/// Generates typed remote and local calls. Only the worker callbacks require the function's services.
+@deriver(temporal.internal.derive_activity,
+    outputs: ["struct {T}.Metadata", "impl temporal.ActivityMetadata for {T}.Metadata", "fn {T}.start", "fn {T}.call",
+        "fn {T}.start_local", "fn {T}.local", "fn {T}.invoke", "fn {T}.invoke_local", "fn {T}.remote", "fn {T}.local_outcome"],
+    uses: [Context, Handle, Arguments, Arguments.new, Arguments.push, output,
+        ActivityOptions, Context.start_activity, temporal.internal.call_activity,
+        ActivityMetadata, temporal.internal.activity_bytes, Failure, ActivityFailure, ActivityInfo, ActivityContext,
+        Client, Activity, Activity.argument, Activity.argument_at, std.json.Value, ActivityOutcome,
+        temporal.internal.check_activity, ActivityFailure.permanent,
+        LocalActivityOptions, Context.start_local_activity, temporal.internal.call_local,
+        LocalActivity, LocalActivity.argument, LocalActivity.argument_at, LocalActivityOutcome, Activity.info, LocalActivity.info])
 pub trait activity {}
 
-/// Derives a single-workflow Registry from a function with a mutable Context and one borrowed JSON input.
-/// The function name is the workflow type on the wire. Keep it stable across worker releases and replay.
-@deriver(temporal.internal.derive_workflow, outputs: ["struct {T}.Registry", "impl temporal.Registry for {T}.Registry"],
-    uses: [Context, WorkflowError, Registry, temporal.internal.workflow_input, output, temporal.internal.unknown_message,
-        temporal.internal.workflow_bytes])
-pub trait workflow {}
+/// Generates remote calls for a function whose first parameter borrows an ActivityContext.
+@deriver(temporal.internal.derive_heartbeat_activity,
+    outputs: ["struct {T}.Metadata", "impl temporal.ActivityMetadata for {T}.Metadata", "fn {T}.start", "fn {T}.call", "fn {T}.invoke_heartbeat", "fn {T}.remote"],
+    uses: [Context, Handle, Arguments, Arguments.new, Arguments.push, output,
+        ActivityOptions, Context.start_activity, temporal.internal.call_activity,
+        ActivityMetadata, temporal.internal.activity_bytes, Failure, ActivityFailure, ActivityInfo, ActivityContext,
+        Client, Activity, Activity.argument, Activity.argument_at, std.json.Value, ActivityOutcome,
+        temporal.internal.check_activity, ActivityFailure.permanent,
+        std.Result, Client.with_heartbeat_failure, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, ActivityContext.info])
+pub trait heartbeat_activity {}
 
 priv fn param(name: str, ty: std.meta.Ty, mode: std.meta.Convention) -> std.meta.ParamSig {
     std.meta.ParamSig { name: name.clone(), ty, convention: mode, attrs: [], refined: .None }
@@ -75,81 +121,259 @@ pub fn temporal.internal.workflow_bytes<T>(activity: bool) -> bool {
     !activity && byte_result<T>()
 }
 
-pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan {
-    let d = s.defs[s.target.id]
-    let .Fn { sig, .. } = d.shape else { return .Refuse { field: "", reason: "expected a workflow function" } }
-    let valid_context = sig.params.len() == 2 && sig.params[0].convention is .Inout && match s.types[sig.params[0].ty.id] {
-        .Named { def, .. } => def.id == s.uses[0].id
+priv fn binding(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } {
+    let path = if name.starts_with("std.") { name.clone() } else { "temporal.$name" }
+    for def in s.uses {
+        if s.defs[def.id].path == path { return def }
+    }
+    fail std.meta.Refused { field: "", reason: "missing deriver dependency $path" }
+}
+
+priv fn binding_ty(mut b: std.meta.Builder, s: std.meta.Schema, name: str, move args: Vec<std.meta.Ty> = [])
+    -> std.meta.Ty fails { std.meta.Refused } {
+    std.meta.push_ty(mut b, .Named { def: binding(s, name)?, args })
+}
+
+priv fn binding_call(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.FnSig, offset: u64,
+    suffix: str, callee: std.meta.Def, option_name: str, option_type: std.meta.Ty, wait: bool = false)
+    -> std.meta.Item fails { std.meta.Refused } {
+    let params: Vec<std.meta.ParamSig> = [param("wf", binding_ty(mut b, s, "Context")?, .Inout)]
+    let count = sig.params.len() - offset
+    for i in 0..count {
+        params.push(param("arg$i", sig.params[offset + i].ty, .Read))
+    }
+    let id = option_name == "id"
+    params.push(param(option_name, option_type, if id { .Move } else { .Read }))
+    let input = if count == 1 { sig.params[offset].ty } else { binding_ty(mut b, s, "Arguments")? }
+    let options = std.meta.param(mut b, (count + 1).to_u32())
+    let name = s.defs[s.target.id].name
+    let body = forward(mut b, callee, [input, sig.return_type], [
+        std.meta.inout_arg(std.meta.param(mut b, 0))
+        std.meta.read_arg(std.meta.str_lit(mut b, name))
+        std.meta.read_arg(if count == 1 { std.meta.param(mut b, 1) } else { std.meta.local(mut b, "input") })
+        std.meta.CallArg { convention: if id { .Move } else { .Read }, value: options }
+    ])
+    if count != 1 {
+        let stmts: Vec<std.meta.Expr> = []
+        for i in 0..count {
+            stmts.push(forward(mut b, binding(s, "Arguments.push")?, [sig.params[offset + i].ty], [
+                std.meta.inout_arg(std.meta.local(mut b, "input"))
+                std.meta.read_arg(std.meta.param(mut b, (i + 1).to_u32()))
+            ], false))
+        }
+        let init = forward(mut b, binding(s, "Arguments.new")?, [], [], false)
+        body = std.meta.let_expr(mut b, "input", input, init, std.meta.block_tail(mut b, stmts, body))
+    }
+    let result = if wait { sig.return_type } else { binding_ty(mut b, s, "Handle", [sig.return_type])? }
+    .Fn { name: "$name.$suffix", params, return_type: result, needs: [], overflow: .Default, body }
+}
+
+priv fn invoke_binding(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.FnSig, task: std.meta.Expr,
+    source: str, move args: Vec<std.meta.CallArg>) -> std.meta.Expr fails { std.meta.Refused } {
+    let offset = args.len()
+    let count = sig.params.len() - offset
+    for i in 0..count { args.push(std.meta.read_arg(std.meta.local(mut b, "arg$i"))) }
+    let result = forward(mut b, s.target, [], move args, sig.fails.len() != 0)
+    let body = forward(mut b, binding(s, "output")?, [sig.return_type], [std.meta.read_arg(result)])
+    let decoder = binding(s, if count == 1 { "$source.argument" } else { "$source.argument_at" })?
+    for k in 0..count {
+        let i = count - k - 1
+        let ty = sig.params[offset + i].ty
+        let value = if count == 1 {
+            forward(mut b, decoder, [ty], [std.meta.read_arg(task)])
+        } else {
+            forward(mut b, decoder, [ty], [std.meta.read_arg(task), std.meta.read_arg(std.meta.u64_lit(mut b, i)),
+                std.meta.read_arg(std.meta.u64_lit(mut b, count))])
+        }
+        body = std.meta.let_expr(mut b, "arg$i", ty, value, body)
+    }
+    body
+}
+
+priv fn binding_method(name: str, body: std.meta.Expr) -> std.meta.ImplFn {
+    std.meta.ImplFn { name: name.clone(), overflow: .Default, body }
+}
+
+priv fn first_is(s: std.meta.Schema, sig: std.meta.FnSig, ty: std.meta.Def) -> bool {
+    sig.params.len() > 0 && match s.types[sig.params[0].ty.id] {
+        .Named { def, .. } => def.id == ty.id
         _ => false
     }
-    if !valid_context || !(sig.params[1].convention is .Read) {
-        return .Refuse { field: "", reason: "expected mut temporal.Context and one borrowed JSON argument" }
+}
+
+pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let d = s.defs[s.target.id]
+    let .Fn { sig, .. } = d.shape else { return .Refuse { field: "", reason: "expected a workflow function" } }
+    let valid = first_is(s, sig, binding(s, "Context")?) && sig.params[0].convention is .Inout
+    for i in 1..sig.params.len() {
+        if !(sig.params[i].convention is .Read) { valid = false }
     }
+    if !valid { return .Refuse { field: "", reason: "expected mut temporal.Context and borrowed JSON arguments" } }
     if sig.needs.len() != 0 {
         return .Refuse { field: "", reason: "a workflow cannot require services" }
     }
     for error in sig.fails {
-        if error.id != s.uses[1].id {
+        if error.id != binding(s, "WorkflowError")?.id {
             return .Refuse { field: "", reason: "a workflow can only fail with temporal.WorkflowError" }
         }
     }
     let b = std.meta.builder(s)
     let registry = std.meta.push_ty(mut b, .Emitted { item: 0 })
-    let name = std.meta.push_expr(mut b, .Lit { lit: .Str { value: d.name.clone() } })
-    let input = sig.params[1].ty
-    let payload = forward(mut b, s.uses[3], [input], [
-        std.meta.read_arg(name), std.meta.read_arg(std.meta.param(mut b, 1))
+    let ctx = std.meta.param(mut b, 1)
+    let check = forward(mut b, binding(s, "internal.check_workflow")?, [], [
+        std.meta.read_arg(std.meta.str_lit(mut b, d.name)), std.meta.read_arg(ctx)
     ])
-    let result = forward(mut b, s.target, [], [
-        std.meta.inout_arg(std.meta.param(mut b, 1)), std.meta.read_arg(std.meta.local(mut b, "input"))
-    ], sig.fails.len() != 0)
-    let body = forward(mut b, s.uses[4], [sig.return_type], [std.meta.read_arg(result)])
-    let execute = std.meta.push_expr(mut b, .Let { name: "input", ty: input, value: payload, body })
-    let binary = forward(mut b, s.uses[6], [sig.return_type], [std.meta.read_arg(std.meta.param(mut b, 2))], false)
-    let dispatch = forward(mut b, s.uses[5], [], [std.meta.read_arg(std.meta.param(mut b, 2))])
-    std.meta.items(b, [
+    let history = forward(mut b, binding(s, "Context.history")?, [], [std.meta.read_arg(ctx)], false)
+    let execute = invoke_binding(mut b, s, sig, history, "Workflow", [std.meta.inout_arg(ctx)])?
+    let binary = forward(mut b, binding(s, "internal.workflow_bytes")?, [sig.return_type],
+        [std.meta.read_arg(std.meta.param(mut b, 2))], false)
+    let dispatch = forward(mut b, binding(s, "internal.unknown_message")?, [], [std.meta.read_arg(std.meta.param(mut b, 2))])
+    let no = std.meta.bool_lit(mut b, false)
+    let unit = std.meta.unit(mut b)
+    let id = std.meta.push_ty(mut b, .Str)
+    let options = binding_ty(mut b, s, "ChildWorkflowOptions")?
+    let items: Vec<std.meta.Item> = [
         .Struct { name: "${d.name}.Registry", fields: [] }
-        .Impl { trait_def: s.uses[2], self_type: registry, fns: [
-            std.meta.ImplFn { name: "binary_result", overflow: .Default, body: binary }
-            std.meta.ImplFn { name: "execute", overflow: .Default, body: execute }
-            std.meta.ImplFn { name: "dispatch", overflow: .Default, body: dispatch }
+        .Impl { trait_def: binding(s, "Registry")?, self_type: registry, fns: [
+            binding_method("binary_result", binary)
+            binding_method("intercepted", no)
+            binding_method("before_call", unit)
+            binding_method("before_send", unit)
+            binding_method("concurrent", no)
+            binding_method("deferred", no)
+            binding_method("snapshot", forward(mut b, binding(s, "internal.empty_snapshot")?, [], [], false))
+            binding_method("resume_handler", forward(mut b, binding(s, "internal.unknown_handler")?, [], []))
+            binding_method("on_cancel", unit)
+            binding_method("execute", std.meta.block_tail(mut b, [check], execute))
+            binding_method("dispatch", dispatch)
         ] }
-    ])
+        binding_call(mut b, s, sig, 1, "start_child", binding(s, "internal.start_child")?, "id", id)?
+        binding_call(mut b, s, sig, 1, "start_child_with_options", binding(s, "Context.start_child")?, "options", options)?
+    ]
+    std.meta.items(b, items)
 }
 
-pub fn temporal.internal.derive_activity(s: std.meta.Schema) -> std.meta.DerivePlan {
+pub fn temporal.internal.derive_activity(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    activity_plan(s, false)?
+}
+
+pub fn temporal.internal.derive_heartbeat_activity(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    activity_plan(s, true)?
+}
+
+priv fn activity_plan(s: std.meta.Schema, heartbeat: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let d = s.defs[s.target.id]
     let .Fn { sig, .. } = d.shape else { return .Refuse { field: "", reason: "expected an activity function" } }
-    if sig.params.len() != 1 || !(sig.params[0].convention is .Read) {
-        return .Refuse { field: "", reason: "expected one borrowed JSON argument without move or mut" }
+    let context = first_is(s, sig, binding(s, "ActivityContext")?)
+    if heartbeat != context {
+        return .Refuse { field: "", reason: if heartbeat { "expected a leading temporal.ActivityContext" }
+            else { "use temporal.heartbeat_activity for temporal.ActivityContext" } }
     }
+    for p in sig.params {
+        if !(p.convention is .Read) { return .Refuse { field: "", reason: "expected borrowed JSON arguments without move or mut" } }
+    }
+    let typed = false
     for error in sig.fails {
-        if error.id != s.uses[6].id {
-            return .Refuse { field: "", reason: "an activity can only fail with temporal.Failure" }
+        if error.id == binding(s, "ActivityFailure")?.id { typed = true }
+        else if error.id != binding(s, "Failure")?.id {
+            return .Refuse { field: "", reason: "an activity can only fail with temporal.Failure or temporal.ActivityFailure" }
         }
     }
     let b = std.meta.builder(s)
-    let name = std.meta.push_expr(mut b, .Lit { lit: .Str { value: d.name.clone() } })
-    let ctx = std.meta.push_ty(mut b, .Named { def: s.uses[0], args: [] })
+    let offset: u64 = if heartbeat || first_is(s, sig, binding(s, "ActivityInfo")?) { 1 } else { 0 }
+    let metadata = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let binary = forward(mut b, binding(s, "internal.activity_bytes")?, [sig.return_type], [], false)
+    let options = binding_ty(mut b, s, "ActivityOptions")?
     let seconds = std.meta.u64_ty(mut b)
-    let input = sig.params[0].ty
-    let call = forward(mut b, s.uses[1], [input, sig.return_type], [
-        std.meta.read_arg(name), std.meta.inout_arg(std.meta.param(mut b, 0)),
-        std.meta.read_arg(std.meta.param(mut b, 1)), std.meta.read_arg(std.meta.param(mut b, 2))
-    ])
-    let task = std.meta.push_ty(mut b, .Named { def: s.uses[2], args: [] })
-    let payload = forward(mut b, s.uses[3], [input], [
-        std.meta.read_arg(name), std.meta.read_arg(std.meta.param(mut b, 0))
-    ])
-    let result = forward(mut b, s.target, [], [std.meta.read_arg(payload)], sig.fails.len() != 0)
-    let json = std.meta.push_ty(mut b, .Named { def: s.uses[4], args: [] })
-    let invoke = forward(mut b, s.uses[5], [sig.return_type], [std.meta.read_arg(result)])
+    let items: Vec<std.meta.Item> = [
+        .Struct { name: "${d.name}.Metadata", fields: [] }
+        .Impl { trait_def: binding(s, "ActivityMetadata")?, self_type: metadata, fns: [binding_method("binary_result", binary)] }
+        binding_call(mut b, s, sig, offset, "start", binding(s, "Context.start_activity")?, "options", options)?
+        binding_call(mut b, s, sig, offset, "call", binding(s, "internal.call_activity")?, "seconds", seconds, true)?
+    ]
+    if !heartbeat {
+        let local = binding_ty(mut b, s, "LocalActivityOptions")?
+        items.push(binding_call(mut b, s, sig, offset, "start_local", binding(s, "Context.start_local_activity")?, "options", local)?)
+        items.push(binding_call(mut b, s, sig, offset, "local", binding(s, "internal.call_local")?, "options", local, true)?)
+    }
+    let json = binding_ty(mut b, s, "std.json.Value")?
     let needs: Vec<std.meta.Ty> = []
     for def in sig.needs { needs.push(std.meta.push_ty(mut b, .Named { def, args: [] })) }
-    std.meta.items(b, [
-        .Fn { name: "${d.name}.call", params: [param("wf", ctx, .Inout), param("input", input, .Read),
-            param("seconds", seconds, .Read)], return_type: sig.return_type, needs: [], overflow: .Default, body: call }
-        .Fn { name: "${d.name}.invoke", params: [param("task", task, .Read)],
-            return_type: json, needs, overflow: .Default, body: invoke }
-    ])
+    for local in [false, true] {
+        if heartbeat && local { break }
+        let task = if local { "LocalActivity" } else { "Activity" }
+        let task_ty = binding_ty(mut b, s, task)?
+        let args: Vec<std.meta.CallArg> = []
+        if heartbeat {
+            args.push(std.meta.read_arg(std.meta.param(mut b, 0)))
+        } else if offset == 1 {
+            let info = binding(s, "$task.info")?
+            args.push(std.meta.read_arg(forward(mut b, info, [], [std.meta.read_arg(std.meta.param(mut b, 0))], false)))
+        }
+        let input = std.meta.param(mut b, 0)
+        if heartbeat {
+            input = forward(mut b, binding(s, "ActivityContext.info")?, [], [std.meta.read_arg(input)], false)
+        }
+        let check = forward(mut b, binding(s, "internal.check_activity")?, [], [std.meta.read_arg(std.meta.str_lit(mut b, d.name)),
+            std.meta.read_arg(std.meta.field_expr(mut b, input, "name"))])
+        let invoke = invoke_binding(mut b, s, sig, input, task, move args)?
+        let body = std.meta.block_tail(mut b, [check], invoke)
+        if !heartbeat {
+            let index = items.len()
+            let suffix = if local { "invoke_local" } else { "invoke" }
+            items.push(.Fn { name: "${d.name}.$suffix", params: [param("task", task_ty, .Read)], return_type: json,
+                needs: needs.clone(), overflow: .Default, body })
+            body = forward(mut b, std.meta.emitted_def(index), [], [std.meta.read_arg(std.meta.param(mut b, if local { 0 } else { 1 }))])
+        }
+        let outcome = if local { binding(s, "LocalActivityOutcome")? } else { binding(s, "ActivityOutcome")? }
+        let result = std.meta.push_ty(mut b, .Named { def: outcome, args: [json] })
+        body = activity_outcome(mut b, s, if heartbeat { binding(s, "std.Result")? } else { outcome }, json, body, typed, heartbeat)?
+        if heartbeat {
+            let heartbeat_needs = needs.clone()
+            for service in ["std.tasks.Tasks", "std.sys.Net", "std.sys.Poll", "std.sys.Clock"] {
+                let def = binding(s, service)?
+                let included = false
+                for need in sig.needs { if need.id == def.id { included = true } }
+                if !included { needs.push(std.meta.push_ty(mut b, .Named { def, args: [] })) }
+            }
+            let ctx = binding_ty(mut b, s, "ActivityContext")?
+            let failure = binding_ty(mut b, s, "ActivityFailure")?
+            let ret = binding_ty(mut b, s, "std.Result", [json, failure])?
+            let handler = std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(items.len()) })
+            items.push(.Fn { name: "${d.name}.invoke_heartbeat", params: [param("ctx", ctx, .Read)], return_type: ret,
+                needs: heartbeat_needs, overflow: .Default, body })
+            body = forward(mut b, binding(s, "Client.with_heartbeat_failure")?, [json], [std.meta.inout_arg(std.meta.param(mut b, 0)),
+                std.meta.read_arg(std.meta.param(mut b, 1)), std.meta.read_arg(handler)], false)
+        }
+        let params: Vec<std.meta.ParamSig> = []
+        if !local { params.push(param(if heartbeat { "client" } else { "_client" }, binding_ty(mut b, s, "Client")?, .Inout)) }
+        params.push(param("task", task_ty, .Read))
+        let suffix = if local { "local_outcome" } else { "remote" }
+        items.push(.Fn { name: "${d.name}.$suffix", params, return_type: result, needs: needs.clone(), overflow: .Default, body })
+    }
+    std.meta.items(b, items)
+}
+
+priv fn activity_outcome(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Def, json: std.meta.Ty,
+    invoke: std.meta.Expr, typed: bool, heartbeat: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    let type_args: Vec<std.meta.Ty> = [json]
+    if heartbeat { type_args.push(binding_ty(mut b, s, "ActivityFailure")?) }
+    let ok = std.meta.push_expr(mut b, .EnumInit { ty, type_args: type_args.clone(), variant: if heartbeat { "Ok" } else { "Complete" },
+        fields: [std.meta.FieldInit { name: "value", value: invoke }] })
+    let failure = std.meta.push_pat(mut b, .Struct { ty: binding(s, "Failure")?, fields: [
+        std.meta.PatField { name: "message", pat: std.meta.bind_pat(mut b, "message") }
+    ] })
+    let message = std.meta.CallArg { convention: .Move, value: std.meta.local(mut b, "message") }
+    let permanent = forward(mut b, binding(s, "ActivityFailure.permanent")?, [], [message], false)
+    let variant = if heartbeat { "Err" } else { "Failed" }
+    let bad = std.meta.push_expr(mut b, .EnumInit { ty, type_args: type_args.clone(), variant: variant.clone(),
+        fields: [std.meta.FieldInit { name: "error", value: permanent }] })
+    let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, failure, bad)]
+    if typed {
+        let error = std.meta.local(mut b, "error")
+        let failed = std.meta.push_expr(mut b, .EnumInit { ty, type_args, variant,
+            fields: [std.meta.FieldInit { name: "error", value: error }] })
+        arms.push(std.meta.arm(mut b, std.meta.bind_pat(mut b, "error"), failed))
+    }
+    std.meta.push_expr(mut b, .Try { body: ok, arms, pass_on: false })
 }

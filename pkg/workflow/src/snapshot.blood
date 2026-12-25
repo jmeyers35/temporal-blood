@@ -94,7 +94,7 @@ pub fn Context.wait_state<T: std.Json + Eq>(mut ctx: Context, include_results: b
     }
 }
 
-/// Restore generated workflow state through one activation boundary.
+/// Restore workflow state through one activation boundary.
 pub fn Workflow.reduce<T: std.Json + Eq>(wf: Workflow, through: u64, events: Vec<WorkflowMessage>,
     init: () -> T from {} fails E, apply: (move T, WorkflowMessage) -> T from {} fails E) -> T fails { E } {
     let previous = wf.saved_state<T>(through) ?? (init()?, 0u64)
@@ -116,7 +116,7 @@ priv fn checkpoint<T, H: ?Discard + WorkflowHandler<T>>(mut state: ExecutionStat
     state.wf.snapshots.push(snapshot)
 }
 
-/// Generated synchronous reducers apply writes after messages in this task.
+/// Synchronous reducers apply writes after messages in this task.
 /// Only the working copy gets these snapshots. A cold replay rebuilds them.
 pub fn Context.store_state<T: std.Json + Eq>(mut ctx: Context, state: T, include_results: bool = false)
     fails { WorkflowError } {

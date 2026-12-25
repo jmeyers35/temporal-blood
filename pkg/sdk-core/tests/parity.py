@@ -549,8 +549,6 @@ def main():
     nexus = "nexus" in (args.cases or CASES)
     if not args.skip_build:
         if any(CASES[case][0] == "Approval" for case in args.cases or CASES):
-            sp.run(["pkg/macros/src/temporal-gen", "--app", "pkg/sdk-core/tests/fixtures/approval", "--check"],
-                   cwd=ROOT, check=True)
             sp.run(["blood", "build", "--dev", "approvals.main", "-o", str(APPROVAL)], cwd=ROOT, check=True)
         if not args.cases or "deployment" in args.cases:
             sp.run(["blood", "build", "--dev", "deployment.main", "-o", str(deployment)], cwd=ROOT, check=True)

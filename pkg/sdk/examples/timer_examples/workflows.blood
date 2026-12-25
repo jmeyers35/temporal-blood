@@ -1,22 +1,16 @@
 namespace timing
 
-@derive(Copy)
-pub struct Timing {}
+@derive(temporal.activity)
+pub fn Confirm(item: str) -> str { "confirmed $item" }
 
-@derive(Copy)
-pub struct Inspection {}
-
-@derive(Copy)
-pub struct Confirm {}
-
-pub fn Confirm.activity(item: str) -> str { "confirmed $item" }
-
-pub fn Inspection.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn Inspection(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     wf.sleep_for(std.time.millis(45))?
     "$item by ${wf.id()}"
 }
 
-pub fn Timing.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn Timing(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     let options = temporal.ActivityOptions {
         priority: temporal.ActivityPriority { key: 2, fairness_key: "orders", fairness_weight: 1.5 }
         start_to_close: .Some(std.time.millis(1750))

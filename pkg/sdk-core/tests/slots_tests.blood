@@ -297,7 +297,7 @@ test "only the last successful checkout may publish state even after close, fail
     assert proof.space.states_len() == 22
 }
 
-test "a generated wait stops at the first matching task and folds only uncached messages once" {
+test "a state wait stops at the first matching task and folds only uncached messages once" {
     verify.property(name: "slots.wait", seed: 0x9120, trials: 256) { mut t =>
         let count = t.uint_span(2, 24)
         let cached = t.uint_span(1, count)

@@ -4,7 +4,7 @@ priv fn run(port: u16, id: str)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let client = temporal.Client.connect_local(port, "default", "blood-calls")?
     defer { client.close() }
-    let worker = temporal.register(Workflows {})
+    let worker = temporal.register(Receipt.Registry {})
     let start = temporal.Start {
         workflow_id: id.clone()
         workflow_type: "Receipt"
@@ -14,7 +14,7 @@ priv fn run(port: u16, id: str)
     let options = temporal.StartOptions { execution_timeout_seconds: 30 }
     let short = temporal.RpcOptions { timeout_ms: .Some(50) }
     let waited = try client.with_rpc<bool>(short) { mut c =>
-        c.work_once<std.json.Value, temporal.Registered<Workflows>>(id, worker)?
+        c.work_once<std.json.Value, temporal.Registered<Receipt.Registry>>(id, worker)?
     }
     // Temporal rejects too-short long polls before the client timer fires.
     if !(waited is .Err(e) && (e.code is .DeadlineExceeded || e.code is .FailedPrecondition)) {
@@ -24,7 +24,7 @@ priv fn run(port: u16, id: str)
     source.workflow_id.push("-source")
     source.request_id.push("-source")
     let origin = client.start(source, "origin")?
-    if !client.work_once<std.json.Value, temporal.Registered<Workflows>>(id, worker)? {
+    if !client.work_once<std.json.Value, temporal.Registered<Receipt.Registry>>(id, worker)? {
         fail grpc.Status.internal("missing source workflow task after restoring deadline")
     }
     options.links.push(.WorkflowEvent {
@@ -35,7 +35,7 @@ priv fn run(port: u16, id: str)
     let rpc = temporal.RpcOptions { timeout_ms: .Some(5000), retry_options: .Some(temporal.RpcRetryOptions {}) }
     rpc.headers.append("x-blood-test", "eager")?
     let started = client.with_rpc<temporal.EagerStart>(rpc) { mut c =>
-        worker.start_eager(mut c, start, "tea", options, Workflows.local_activities)?
+        worker.start_eager(mut c, start, "tea", options, temporal.unknown_local_activity)?
     }?
     match started.dispatch {
         .Queued => fail grpc.Status.failed_precondition("server declined eager execution")

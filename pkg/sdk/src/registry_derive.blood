@@ -1,0 +1,97 @@
+namespace temporal
+
+pub struct RegistryAttrs {
+    workflow: str = ""
+    activity: str = ""
+}
+
+/// Each field declares one workflow registry or activity result type under a stable wire name.
+@deriver(temporal.internal.derive_registry, outputs: ["impl temporal.Registry for {T}"],
+    attrs: temporal.RegistryAttrs,
+    uses: [Registry, ActivityMetadata, temporal.internal.matches_workflow, temporal.internal.empty_snapshot,
+        temporal.internal.unknown_handler, temporal.internal.unknown_workflow, temporal.internal.unknown_message])
+pub trait registry {}
+
+pub fn temporal.internal.matches_workflow(ctx: Context, name: str) -> bool { ctx.history().name == name }
+pub fn temporal.internal.unknown_workflow(ctx: Context) -> std.json.Value fails { Failure } {
+    fail Failure { message: "unknown workflow ${ctx.history().name}" }
+}
+
+priv fn registry_method(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>,
+    op: str) -> std.meta.ImplFn fails { std.meta.Refused } {
+    let first = std.meta.param(mut b, 1)
+    let second = std.meta.param(mut b, 2)
+    let body = match op {
+        "execute" => forward(mut b, binding(s, "internal.unknown_workflow")?, [], [std.meta.read_arg(first)])
+        "dispatch" => forward(mut b, binding(s, "internal.unknown_message")?, [], [std.meta.read_arg(second)])
+        "snapshot" => forward(mut b, binding(s, "internal.empty_snapshot")?, [], [], false)
+        "resume_handler" => forward(mut b, binding(s, "internal.unknown_handler")?, [], [])
+        "on_cancel" => std.meta.unit(mut b)
+        _ => std.meta.bool_lit(mut b, false)
+    }
+    let context = op == "execute" || op == "on_cancel" || op == "resume_handler"
+    for field in fields {
+        let activity = field.attrs[0].key == "activity"
+        if activity && op != "binary_result" { continue }
+        let .Str { value } = field.attrs[0].value else { continue }
+        let wire = std.meta.str_lit(mut b, value)
+        let cond = match op {
+            "execute" | "on_cancel" | "resume_handler" => forward(mut b, binding(s, "internal.matches_workflow")?, [], [
+                std.meta.read_arg(first), std.meta.read_arg(wire)
+            ], false)
+            "snapshot" | "dispatch" => std.meta.bin(mut b, .Eq, std.meta.field_expr(mut b, first, "name"), wire)
+            _ => std.meta.bin(mut b, .Eq, first, wire)
+        }
+        if op == "binary_result" {
+            let kind = std.meta.bin(mut b, .Eq, second, std.meta.bool_lit(mut b, activity))
+            cond = std.meta.bin(mut b, .And, kind, cond)
+        }
+        let receiver = std.meta.field_expr(mut b, std.meta.param(mut b, 0), field.name)
+        let args: Vec<std.meta.CallArg> = [std.meta.read_arg(receiver)]
+        if !activity {
+            if context {
+                args.push(std.meta.inout_arg(first))
+            } else { args.push(std.meta.read_arg(first)) }
+            if op == "binary_result" || op == "dispatch" || op == "deferred" || op == "resume_handler" {
+                args.push(std.meta.read_arg(second))
+            }
+        }
+        let target = if activity { binding(s, "ActivityMetadata")? } else { binding(s, "Registry")? }
+        let call = std.meta.trait_call(mut b, target, op, args)
+        if context || op == "dispatch" {
+            call = std.meta.push_expr(mut b, .Propagate { value: call })
+        }
+        body = std.meta.if_expr(mut b, cond, call, body)
+    }
+    binding_method(op, body)
+}
+
+pub fn temporal.internal.derive_registry(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Struct { fields, .. } = s.defs[s.target.id].shape else {
+        return .Refuse { field: "", reason: "expected a registry struct" }
+    }
+    let names: Set<str> = Set.new()
+    for field in fields {
+        if field.attrs.len() != 1 {
+            return .Refuse { field: field.name.clone(), reason: "expected exactly one workflow or activity name" }
+        }
+        let attr = field.attrs[0]
+        let .Str { value } = attr.value else { return .Refuse { field: field.name.clone(), reason: "expected a wire name" } }
+        if value.is_empty() { return .Refuse { field: field.name.clone(), reason: "empty wire name" } }
+        let key = "${attr.key}:$value"
+        if names.contains(key) { return .Refuse { field: field.name.clone(), reason: "duplicate wire name" } }
+        names.insert(move key)
+    }
+    let b = std.meta.builder(s)
+    let self_type = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+    let fns: Vec<std.meta.ImplFn> = [
+        binding_method("intercepted", std.meta.bool_lit(mut b, false))
+        binding_method("before_call", std.meta.unit(mut b))
+        binding_method("before_send", std.meta.unit(mut b))
+    ]
+    for op in ["binary_result", "concurrent", "deferred",
+        "snapshot", "resume_handler", "on_cancel", "execute", "dispatch"] {
+        fns.push(registry_method(mut b, s, fields, op)?)
+    }
+    std.meta.items(b, [.Impl { trait_def: binding(s, "Registry")?, self_type, fns }])
+}

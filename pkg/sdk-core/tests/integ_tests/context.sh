@@ -4,7 +4,6 @@ cd "$(dirname "$0")/../../../.."
 port=${1:?expected a local Temporal server port}
 queue=audit-$(uuidgen)
 mkdir -p bin
-pkg/macros/src/temporal-gen --check -o pkg/sdk/examples/workflow_context/registry.blood pkg/sdk/examples/workflow_context/workflows.blood
 blood build --dev audit.main -o bin/audit
 result=$(bin/audit "$port" "$queue")
 if [[ ${EXPECT_CONTINUE_SUGGESTION:-0} == 1 ]]; then

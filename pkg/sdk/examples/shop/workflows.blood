@@ -1,9 +1,7 @@
 namespace shop
 
-@derive(Copy)
-pub struct Quote {}
-
-pub fn Quote.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn Quote(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     let price = LookupPrice.call(mut wf, item, 15)?
     wf.sleep(1)?
     "$item costs $price"
@@ -18,12 +16,10 @@ pub struct Counter {
 pub fn Counter.init(initial: i64) -> Counter { Counter { value: initial } }
 
 pub fn Counter.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
-    let _ = Counter.wait_until(mut wf) { c => c.done || c.value >= 100 }?
+    let _ = Counter.registry().wait_until(mut wf) { c => c.done || c.value >= 100 }?
     wf.wait_for_handlers()?
-    Counter.state(wf)?.value
+    Counter.registry().state(wf)?.value
 }
-
-pub fn Counter.unfinished_policy() -> temporal.UnfinishedPolicy { .Wait }
 
 pub fn Counter.signal_delayed_add(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
     wf.sleep(1)?
@@ -45,10 +41,8 @@ pub fn Counter.update_set(mut counter: Counter, amount: i64) -> i64 {
     counter.value
 }
 
-@derive(Copy)
-pub struct Review {}
-
-pub fn Review.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn Review(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     wf.sleep(if item == "manual" { 30 } else { 1 })?
     "approved $item"
 }
@@ -57,10 +51,8 @@ pub fn Review.on_cancel(mut wf: temporal.Context) fails { temporal.WorkflowError
     wf.sleep(1)?
 }
 
-@derive(Copy)
-pub struct Checkout {}
-
-pub fn Checkout.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn Checkout(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     wf.scoped<str> { mut group =>
         let review = Review.start_child(mut group, item, "${group.id()}-review")?
         let deadline = group.timer(3)?
@@ -80,22 +72,18 @@ pub fn Reminder.signal_change(mut reminder: Reminder, seconds: u64) {
 pub fn Reminder.query_delay(reminder: Reminder) -> u64 { reminder.seconds }
 
 pub fn Reminder.run(mut wf: temporal.Context) -> u64 fails { temporal.WorkflowError } {
-    let original = Reminder.state(wf)?
+    let original = Reminder.registry().state(wf)?
     wf.sleep(original.seconds)?
-    Reminder.state(wf)?.seconds
+    Reminder.registry().state(wf)?.seconds
 }
 
-@derive(Copy)
-pub struct LocalPrice {}
-
-pub fn LocalPrice.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn LocalPrice(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     LookupPrice.local(mut wf, item, temporal.LocalActivityOptions {})?
 }
 
-@derive(Copy)
-pub struct Order {}
-
-pub fn Order.run(mut wf: temporal.Context, item: str, quantity: i64) -> str fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn Order(mut wf: temporal.Context, item: str, quantity: i64) -> str fails { temporal.WorkflowError } {
     FormatOrder.call(mut wf, item, quantity, 15)?
 }
 
@@ -105,7 +93,7 @@ pub fn Counter.validate_deposit(_counter: Counter, amount: i64) fails { temporal
 
 pub fn Counter.update_deposit(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
     wf.sleep(2)?
-    Counter.state(wf)?.value + amount
+    Counter.registry().state(wf)?.value + amount
 }
 
 pub fn Counter.apply_deposit(mut counter: Counter, balance: i64) {
@@ -113,14 +101,158 @@ pub fn Counter.apply_deposit(mut counter: Counter, balance: i64) {
 }
 
 pub fn Counter.update_wait_for(mut wf: temporal.Context, minimum: i64) -> i64 fails { temporal.WorkflowError } {
-    Counter.wait_until(mut wf) { c => c.value >= minimum }?.value
+    Counter.registry().wait_until(mut wf) { c => c.value >= minimum }?.value
 }
 
 pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
-    Counter.modify(mut wf) { mut state => state.value += amount }?
+    Counter.registry().modify(mut wf) { mut state => state.value += amount }?
     wf.sleep(if amount == 10 { 4 } else { 1 })?
     if amount == 10 { wf.sleep(1)? }
     if amount < 0 { fail temporal.WorkflowError.application("reservation declined") }
-    Counter.modify(mut wf) { mut state => state.value += 1 }?
-    Counter.state(wf)?.value
+    Counter.registry().modify(mut wf) { mut state => state.value += 1 }?
+    Counter.registry().state(wf)?.value
+}
+
+@derive(Copy)
+pub struct CounterDef {}
+
+priv fn Counter.registry() -> temporal.Stateful<CounterDef, Counter, i64> {
+    temporal.Stateful { definition: CounterDef {} }
+}
+
+impl temporal.WorkflowDefinition<Counter, i64> for CounterDef {
+    fn name(_d: CounterDef) -> str { "Counter" }
+    fn mode(_d: CounterDef) -> temporal.StateMode { .Concurrent }
+
+    fn init(_d: CounterDef, wf: temporal.Workflow) -> Counter fails { temporal.WorkflowError } {
+        Counter.init(wf.argument<i64>()?)
+    }
+
+    fn run(_d: CounterDef, mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
+        Counter.run(mut wf)?
+    }
+
+    fn route(_d: CounterDef, mut state: Counter, m: temporal.WorkflowMessage, validate: bool)
+        -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
+        if m.completed {
+            if m.kind is .Signal && m.name == "delayed_add" { Counter.apply_delayed_add(mut state, m.argument<i64>()?) }
+            if m.kind is .Update && m.name == "deposit" { Counter.apply_deposit(mut state, m.argument<i64>()?) }
+            return temporal.Answer.json(true)
+        }
+        if m.kind is .Query && m.name == "count" {
+            return temporal.Answer.json(Counter.query_count(state))
+        }
+        if m.kind is .Signal && m.name == "add" {
+            let amount = m.signal_argument<i64>(0, 1, "i64")?
+            Counter.signal_add(mut state, amount)
+            return temporal.Answer.json(true)
+        }
+        if m.kind is .Signal && m.name == "delayed_add" {
+            let _ = m.signal_argument<i64>(0, 1, "i64")?
+            return temporal.Answer.deferred()
+        }
+        if m.kind is .Signal && m.name == "finish" {
+            let reason = m.signal_argument<str>(0, 1, "str")?
+            Counter.signal_finish(mut state, reason)
+            return temporal.Answer.json(true)
+        }
+        if m.kind is .Update && m.name == "deposit" {
+            let amount = m.argument<i64>()?
+            if validate { Counter.validate_deposit(state, amount)? }
+            return temporal.Answer.deferred()
+        }
+        if m.kind is .Update && m.name == "reserve" {
+            let _ = m.argument<i64>()?
+            return temporal.Answer.deferred()
+        }
+        if m.kind is .Update && m.name == "set" {
+            let amount = m.argument<i64>()?
+            if validate { Counter.validate_set(state, amount)? }
+            return m.sync_reply(Counter.update_set(mut state, amount))?
+        }
+        if m.kind is .Update && m.name == "wait_for" {
+            let _ = m.argument<i64>()?
+            return temporal.Answer.deferred()
+        }
+        if m.kind is .Signal { return temporal.Answer.json(false) }
+        fail temporal.Failure { message: "unknown message ${m.name}" }
+    }
+
+    fn policy(_d: CounterDef) -> temporal.UnfinishedPolicy { .Wait }
+
+    fn deferred(_d: CounterDef, m: temporal.WorkflowMessage) -> bool {
+        (m.kind is .Signal && m.name == "delayed_add") ||
+            (m.kind is .Update && (m.name == "deposit" || m.name == "reserve" || m.name == "wait_for"))
+    }
+
+    fn resume(_d: CounterDef, mut wf: temporal.Context, m: temporal.WorkflowMessage)
+        -> temporal.Answer fails { temporal.WorkflowError } {
+        if m.kind is .Signal && m.name == "delayed_add" {
+            let amount = m.signal_argument<i64>(0, 1, "i64")?
+            return temporal.Answer.json(Counter.signal_delayed_add(mut wf, amount)?)
+        }
+        if m.kind is .Update {
+            let amount = m.argument<i64>()?
+            match m.name {
+                "deposit" => return temporal.Answer.json(Counter.update_deposit(mut wf, amount)?)
+                "reserve" => return temporal.Answer.json(Counter.update_reserve(mut wf, amount)?)
+                "wait_for" => return temporal.Answer.json(Counter.update_wait_for(mut wf, amount)?)
+                _ => {}
+            }
+        }
+        fail temporal.WorkflowError.application("unknown deferred handler")
+    }
+}
+
+@derive(Copy)
+pub struct ReminderDef {}
+
+priv fn Reminder.registry() -> temporal.Stateful<ReminderDef, Reminder, u64> {
+    temporal.Stateful { definition: ReminderDef {} }
+}
+
+impl temporal.WorkflowDefinition<Reminder, u64> for ReminderDef {
+    fn name(_d: ReminderDef) -> str { "Reminder" }
+    fn mode(_d: ReminderDef) -> temporal.StateMode { .Inbox }
+
+    fn init(_d: ReminderDef, _wf: temporal.Workflow) -> Reminder fails { temporal.WorkflowError } {
+        Reminder {}
+    }
+
+    fn run(_d: ReminderDef, mut wf: temporal.Context) -> u64 fails { temporal.WorkflowError } {
+        Reminder.run(mut wf)?
+    }
+
+    fn route(_d: ReminderDef, mut state: Reminder, m: temporal.WorkflowMessage, _validate: bool)
+        -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
+        if m.kind is .Query && m.name == "delay" {
+            return temporal.Answer.json(Reminder.query_delay(state))
+        }
+        if m.kind is .Signal && m.name == "change" {
+            let seconds = m.signal_argument<u64>(0, 1, "u64")?
+            Reminder.signal_change(mut state, seconds)
+            return temporal.Answer.json(true)
+        }
+        if m.kind is .Signal { return temporal.Answer.json(false) }
+        fail temporal.Failure { message: "unknown message ${m.name}" }
+    }
+}
+
+@derive(Copy)
+pub struct ReviewRoute {}
+
+impl temporal.Registry for ReviewRoute {
+    fn execute(_r: ReviewRoute, mut ctx: temporal.Context)
+        -> std.json.Value fails { temporal.WorkflowError, temporal.Failure } {
+        temporal.Registry.execute(Review.Registry {}, mut ctx)?
+    }
+
+    fn on_cancel(_r: ReviewRoute, mut ctx: temporal.Context) fails { temporal.WorkflowError, temporal.Failure } {
+        Review.on_cancel(mut ctx)?
+    }
+
+    fn dispatch(_r: ReviewRoute, wf: temporal.Workflow, m: temporal.WorkflowMessage)
+        -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
+        temporal.Registry.dispatch(Review.Registry {}, wf, m)?
+    }
 }

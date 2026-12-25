@@ -1,7 +1,14 @@
 namespace timing
 
-@derive(Copy)
-pub struct Workflows {}
+@derive(temporal.registry)
+pub struct Workflows {
+    @temporal.registry(workflow: "Inspection")
+    inspection: Inspection.Registry = Inspection.Registry {}
+    @temporal.registry(workflow: "Timing")
+    timing: Timing.Registry = Timing.Registry {}
+    @temporal.registry(activity: "Confirm")
+    confirm: Confirm.Metadata = Confirm.Metadata {}
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -10,13 +17,8 @@ pub fn main() -> u8 {
         let port = std.num.parse_u64(args[0]) ?? 0
         if port == 0 || port > 65535 { return 2 }
         let options = temporal.WorkerOptions.local(port.to_u16(), args[1])
-        let stop = std.tasks.CancelSource.new()
-        defer { stop.close() }
-        Workflows.serve(options, stop) { event =>
-            match event {
-                .Retrying { error, .. } | .TaskError { error, .. } => std.sys.Stdio.eprintln(error.message)
-                _ => {}
-            }
+        temporal.register(Workflows {}).worker_with_observer(options, Confirm.remote, Confirm.local_outcome) { event =>
+            if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
         } catch {
             temporal.Failure { message } => {
                 std.sys.Stdio.eprintln(message)

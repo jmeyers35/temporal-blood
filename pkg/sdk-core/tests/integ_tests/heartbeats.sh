@@ -3,7 +3,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 port=${1:?expected Temporal server port}
 mkdir -p bin
-pkg/macros/src/temporal-gen --check -o pkg/sdk/examples/activity_heartbeating/registry.blood pkg/sdk/examples/activity_heartbeating/main.blood
 blood build --dev activityext.main -o bin/activityext
 queue=blood-heartbeat-$(uuidgen)
 log=bin/activityext.log
@@ -38,4 +37,4 @@ workflow retry result | jq -e '.status == "COMPLETED" and .result == "retry on a
 workflow transient result | jq -e '.result == "transient on attempt 2"' >/dev/null
 workflow transient show | jq -e 'any(.events[]; .activityTaskStartedEventAttributes.lastFailure.applicationFailureInfo.type == "Transient")' >/dev/null
 grep -qx 'stopped cancel' "$log"
-echo 'PASS  generated remote activities recover a checkpoint, heartbeat past timeout and acknowledge cancellation'
+echo 'PASS  remote activities recover a checkpoint, heartbeat past timeout and acknowledge cancellation'
