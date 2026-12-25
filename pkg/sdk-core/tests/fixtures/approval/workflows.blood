@@ -23,10 +23,8 @@ pub fn Approval.update_approve(mut s: Approval, name: str) -> str {
     s.reviewer.clone()
 }
 
-@derive(Copy)
-pub struct Remind {}
-
-pub fn Remind.activity(info: temporal.ActivityInfo, item: str) -> str needs { std.sys.Clock } fails { temporal.ActivityFailure } {
+@derive(temporal.activity)
+pub fn Remind(info: temporal.ActivityInfo, item: str) -> str needs { std.sys.Clock } fails { temporal.ActivityFailure } {
     if item.is_empty() { fail temporal.ActivityFailure.permanent("missing item") }
     if item == "urgent" && info.attempt == 1 {
         fail temporal.ActivityFailure.retryable("Unavailable", "mailbox busy")
@@ -38,13 +36,51 @@ pub fn Remind.activity(info: temporal.ActivityInfo, item: str) -> str needs { st
 priv fn decided(s: Approval) -> bool { s.withdrawn || !s.reviewer.is_empty() }
 
 pub fn Approval.run(mut wf: temporal.Context) -> Approval fails { temporal.WorkflowError } {
-    let item = Approval.state(wf)?.item
+    let item = Approval.registry().state(wf)?.item
     let seconds: u64 = if item == "urgent" || item == "slow" { 3 } else { 30 }
-    if !Approval.wait_for(mut wf, seconds, decided)? {
+    if !Approval.registry().wait_for(mut wf, seconds, decided)? {
         let options = temporal.ActivityOptions.retrying(5, 30, 4, std.time.millis(500))
         let reminder = Remind.start(mut wf, item, options)?
         let _ = wf.wait(reminder)?
-        Approval.modify(mut wf) { mut s => s.reminded = true }?
+        Approval.registry().modify(mut wf) { mut s => s.reminded = true }?
     }
-    Approval.wait_until(mut wf, decided)?
+    Approval.registry().wait_until(mut wf, decided)?
+}
+
+@derive(Copy)
+pub struct ApprovalDef {}
+
+priv fn Approval.registry() -> temporal.Stateful<ApprovalDef, Approval, Approval> {
+    temporal.Stateful { definition: ApprovalDef {} }
+}
+
+impl temporal.WorkflowDefinition<Approval, Approval> for ApprovalDef {
+    fn name(_d: ApprovalDef) -> str { "Approval" }
+    fn mode(_d: ApprovalDef) -> temporal.StateMode { .Projected }
+
+    fn init(_d: ApprovalDef, wf: temporal.Workflow) -> Approval fails { temporal.WorkflowError } {
+        Approval.init(wf.argument<str>()?)
+    }
+
+    fn run(_d: ApprovalDef, mut wf: temporal.Context) -> Approval fails { temporal.WorkflowError } {
+        Approval.run(mut wf)?
+    }
+
+    fn route(_d: ApprovalDef, mut state: Approval, m: temporal.WorkflowMessage, validate: bool)
+        -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
+        if m.kind is .Query && m.name == "status" {
+            return temporal.Answer.json(Approval.query_status(state))
+        }
+        if m.kind is .Signal && m.name == "withdraw" {
+            Approval.signal_withdraw(mut state)
+            return temporal.Answer.json(true)
+        }
+        if m.kind is .Update && m.name == "approve" {
+            let reviewer = m.argument<str>()?
+            if validate { Approval.validate_approve(state, reviewer)? }
+            return m.sync_reply(Approval.update_approve(mut state, reviewer))?
+        }
+        if m.kind is .Signal { return temporal.Answer.json(false) }
+        fail temporal.Failure { message: "unknown message ${m.name}" }
+    }
 }

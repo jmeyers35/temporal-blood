@@ -92,7 +92,7 @@ priv fn restore_completion(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } 
     fail grpc.Status.data_loss("update completion without acceptance")
 }
 
-/// Merge accepted messages and completed results in history order for generated reducers.
+/// Merge accepted messages and completed results in history order for completion reducers.
 pub fn Workflow.timeline(wf: Workflow) -> Vec<WorkflowMessage> {
     let out: Vec<WorkflowMessage> = []
     let n: u64 = 0

@@ -115,7 +115,7 @@ test "update protocol Any encodes only recognized update bodies" {
     }
 }
 
-test "generated accessors validate positional count before invoking workflow code" {
+test "positional accessors validate positional count before invoking workflow code" {
     let args = Arguments.new()
     args.push("tea")
     args.push<i64>(5)

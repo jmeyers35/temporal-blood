@@ -13,11 +13,8 @@ bin/shop "$port" "$queue" &
 worker=$!
 trap 'kill "$worker" 2>/dev/null || true; wait "$worker" 2>/dev/null || true' EXIT
 "$rust" "$port" "$queue" start
-echo 'PASS  Rust client against generated Blood worker'
-pkg/macros/src/temporal-gen --app pkg/sdk-core/tests/fixtures/approval --check
+echo 'PASS  Rust client against Blood worker'
 blood build --dev approvals.main -o bin/approvals
-fixture=pkg/sdk-core/tests/fixtures/parity
-pkg/macros/src/temporal-gen --check -o "$fixture/registry.blood" "$fixture/workflows.blood"
 blood build --dev parity.main -o bin/lifecycle
 blood build --dev deployment.main -o bin/deployment
 blood build --dev nexusdemo.main -o bin/nexus

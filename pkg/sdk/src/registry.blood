@@ -1,6 +1,6 @@
 namespace temporal
 
-/// The generated registry implements these pure operations once per package.
+/// A workflow registry supplies execution, message routing and replay metadata.
 pub trait Registry {
     fn binary_result(_r: Self, _name: str, _activity: bool) -> bool { false }
     fn intercepted(_r: Self) -> bool { false }
@@ -201,5 +201,40 @@ pub fn Registered.run_with_local<R: Registry + std.Shareable>(h: Registered<R>, 
     options.run_with_local_activities<std.json.Value, Registered<R>, Registered<R>, std.json.Value, std.json.Value>(
         stop, h, h, activity, local, observe) catch {
         grpc.Status { message, .. } => fail Failure { message }
+    }
+}
+
+pub fn unknown_activity(mut _client: Client, task: Activity) -> ActivityOutcome<std.json.Value> {
+    .Failed(ActivityFailure.permanent("unknown activity ${task.name}"))
+}
+
+pub fn unknown_local_activity(task: LocalActivity) -> LocalActivityOutcome<std.json.Value> {
+    .Failed(ActivityFailure.permanent("unknown activity ${task.name}"))
+}
+
+/// Run until the worker stops. Use worker_with_observer to observe retry and task errors.
+pub fn Registered.worker<R: Registry + std.Shareable>(h: Registered<R>, options: WorkerOptions,
+    activity: (mut Client, Activity) -> ActivityOutcome<std.json.Value>,
+    local: (LocalActivity) -> LocalActivityOutcome<std.json.Value>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
+        std.sys.TlsRoots } fails { Failure } {
+    h.worker_with_observer(options, activity, local, { _ => {} })?
+}
+
+pub fn Registered.worker_with_observer<R: Registry + std.Shareable>(h: Registered<R>, options: WorkerOptions,
+    activity: (mut Client, Activity) -> ActivityOutcome<std.json.Value>,
+    local: (LocalActivity) -> LocalActivityOutcome<std.json.Value>,
+    observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns,
+        std.sys.TlsRoots } fails { Failure } {
+    let stop = std.tasks.CancelSource.new()
+    defer { stop.close() }
+    h.run_with_local(options, stop, activity, local, observe)?
+}
+
+pub fn WorkerEvent.task_error(event: WorkerEvent) -> Option<str> {
+    match event {
+        .Retrying { error, .. } | .TaskError { error, .. } => .Some(error.message.clone())
+        _ => .None
     }
 }

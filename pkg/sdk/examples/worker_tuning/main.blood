@@ -1,7 +1,10 @@
 namespace slots
 
-@derive(Copy)
-pub struct Workflows {}
+@derive(Copy, temporal.registry)
+pub struct Workflows {
+    @temporal.registry(workflow: "Sum")
+    sum: temporal.Stateful<SumDef, Sum, i64> = temporal.Stateful { definition: SumDef {} }
+}
 
 priv fn run(port: u16, queue: str) -> u8
     needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
@@ -24,7 +27,7 @@ priv fn run(port: u16, queue: str) -> u8
         let worker = fork {
             defer { stop.cancel() }
             let registry = temporal.register(Workflows {})
-            try registry.run_tuned(options, tuner, stop, Workflows.activities, Workflows.local_activities) { event =>
+            try registry.run_tuned(options, tuner, stop, temporal.unknown_activity, temporal.unknown_local_activity) { event =>
                 metrics.observe(event)
                 match event {
                     .SlotsChanged { workflows, .. } => std.sys.Stdio.eprintln("slots $workflows")

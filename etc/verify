@@ -9,7 +9,6 @@ find pkg -type f -name '*.blood' ! -name package.blood -print0 | xargs -0 blood 
 blood test
 "$suite"/properties.sh
 python3 pkg/sdk-core/tests/test_history.py
-"$suite"/generation.sh
 
 port=${TEMPORAL_TEST_PORT:-18233}
 address=127.0.0.1:$port

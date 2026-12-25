@@ -1,0 +1,164 @@
+namespace temporal
+
+@derive(Copy)
+priv struct TallyDefinition { mode: StateMode }
+
+priv fn tally(mode: StateMode) -> Stateful<TallyDefinition, i64, i64> {
+    Stateful { definition: TallyDefinition { mode } }
+}
+
+priv fn run_tally(d: TallyDefinition, mut ctx: Context) -> i64 fails { WorkflowError } {
+    let r = tally(d.mode)
+    if !(d.mode is .Inbox) { r.modify(mut ctx) { mut n => n += 1 }? }
+    r.wait_until(mut ctx) { n => n >= 10 }?
+}
+
+impl WorkflowDefinition<i64, i64> for TallyDefinition {
+    fn name(_d: TallyDefinition) -> str { "Tally" }
+    fn mode(d: TallyDefinition) -> StateMode { d.mode }
+    fn init(_d: TallyDefinition, wf: Workflow) -> i64 fails { WorkflowError } { wf.argument<i64>()? }
+
+    fn run(d: TallyDefinition, mut ctx: Context) -> i64 fails { WorkflowError } {
+        run_tally(d, mut ctx)?
+    }
+
+    fn deferred(_d: TallyDefinition, m: WorkflowMessage) -> bool { m.name == "later" }
+
+    fn resume(_d: TallyDefinition, mut _ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+        Answer.json(m.argument<i64>()? * 2)
+    }
+
+    fn route(_d: TallyDefinition, mut state: i64, m: WorkflowMessage, validate: bool)
+        -> Answer fails { WorkflowError, Failure } {
+        if m.kind is .Query { return Answer.json(state) }
+        let delta = m.argument<i64>()?
+        if (m.name == "later" || m.name == "unrecognized") && !m.completed { return Answer.deferred() }
+        if validate && delta < 0 { fail Failure { message: "negative" } }
+        state += delta
+        m.sync_reply(state)?
+    }
+}
+
+test "inbox state folds accepted messages and refuses direct writes" {
+    let r = tally(.Inbox)
+    let ctx = Context { workflow: Workflow { name: "Tally", queue: "q", input: payloads(1i64) } }
+    assert (try r.modify(mut ctx) { mut n => n += 1 }) is .Err(_)
+    let env = test_workflow(r, "Tally", 2i64)?
+    env.signal("add", 3i64)?
+    let count: i64 = env.query("count")?
+    assert count == 5
+    let rejected: Option<i64> = try env.update("add", -1i64)
+    assert rejected.is_none()
+    let accepted: i64 = env.update("add", 5i64)?
+    let result: i64 = env.result()?
+    assert result == 10 && accepted == result
+}
+
+test "projected queries include committed writes and replay applies each message once" {
+    let env = test_workflow(tally(.Projected), "Tally", 2i64)?
+    let before: i64 = env.query("count")?
+    assert before == 3
+    env.signal("add", 4i64)?
+    let after: i64 = env.query("count")?
+    assert after == 7
+    env.signal("add", 3i64)?
+    let result: i64 = env.result()?
+    assert result == 10
+}
+
+priv fn check_deferred_update<R: Registry>(r: R, name: str, allowed: bool) fails { WorkflowError } {
+    let wf = Workflow { name: "Tally", queue: "q", input: payloads(1i64) }
+    let request = WorkflowMessage { kind: .Update, name: name.clone(), args: payloads(4i64) }
+    let answer = Registry.dispatch(r, wf, request) catch {
+        Failure { .. } => {
+            assert !allowed
+            return
+        }
+        _ => ?
+    }
+    assert allowed && answer.deferred
+}
+
+test "state adapters admit only deferred updates with a concurrent handler" {
+    let modes: Vec<StateMode> = [.Inbox, .Projected, .Concurrent]
+    for mode in modes {
+        let cached = tally(mode)
+        let uncached: Uncached<TallyDefinition, i64, i64> = Uncached { definition: cached.definition }
+        check_deferred_update(cached, "later", mode is .Concurrent)?
+        check_deferred_update(uncached, "later", mode is .Concurrent)?
+        check_deferred_update(cached, "unrecognized", false)?
+        check_deferred_update(uncached, "unrecognized", false)?
+    }
+}
+
+test "concurrent workflows apply a deferred signal result exactly once" {
+    let r = tally(.Concurrent)
+    assert Registry.concurrent(r, "Tally")
+    assert !Registry.concurrent(r, "Other")
+    let env = test_workflow(r, "Tally", 1i64)?
+    env.signal("later", 4i64)?
+    let result: i64 = env.result()?
+    assert result == 10
+}
+
+test "snapshots skip admission checks and reject changed synchronous replies" {
+    let r = tally(.Inbox)
+    let prior = WorkflowMessage {
+        kind: .Update, name: "add", args: payloads(-1i64), accepted: 4,
+        recorded_reply: .Some(payloads(3i64))
+    }
+    let wf = Workflow { name: "Tally", queue: "q", input: payloads(4i64), inbox: [prior] }
+    let query = WorkflowMessage { kind: .Query, name: "count", args: [] }
+    assert decode_payloads<i64>(Registry.dispatch(r, wf, query)?.data)? == 3
+    assert Registry.snapshot(r, wf).is_some()
+    wf.inbox[0].recorded_reply = .Some(payloads(5i64))
+    assert Registry.snapshot(r, wf).is_none()
+    let answer: Option<Answer> = try Registry.dispatch(r, wf, query)
+    assert answer.is_none()
+}
+
+@derive(Copy)
+priv struct PlainDefinition {}
+
+@derive(Copy)
+priv struct PlainState { value: i64 }
+
+priv fn plain() -> Uncached<PlainDefinition, PlainState, i64> {
+    Uncached { definition: PlainDefinition {} }
+}
+
+priv fn wait_for_plain(mut ctx: Context) -> i64 fails { WorkflowError } {
+    plain().wait_until(mut ctx) { s => s.value >= 10 }?.value
+}
+
+impl WorkflowDefinition<PlainState, i64> for PlainDefinition {
+    fn name(_d: PlainDefinition) -> str { "Plain" }
+    fn mode(_d: PlainDefinition) -> StateMode { .Inbox }
+    fn init(_d: PlainDefinition, wf: Workflow) -> PlainState fails { WorkflowError } {
+        PlainState { value: wf.argument_at<i64>(0, 2)? + wf.argument_at<i64>(1, 2)? }
+    }
+    fn run(_d: PlainDefinition, mut ctx: Context) -> i64 fails { WorkflowError } { wait_for_plain(mut ctx)? }
+    fn route(_d: PlainDefinition, mut state: PlainState, m: WorkflowMessage, _validate: bool)
+        -> Answer fails { WorkflowError, Failure } {
+        if m.kind is .Update && m.name == "finish" {
+            state.value = 10
+            return m.sync_reply(state.value)?
+        }
+        let sum = m.argument_at<i64>(0, 2)? + m.argument_at<i64>(1, 2)?
+        if m.kind is .Signal { state.value += sum }
+        Answer.json(state.value + sum)
+    }
+}
+
+test "uncached workflows fold only visible messages without requiring JSON state" {
+    let pair = Arguments.new()
+    pair.push(1i64)
+    pair.push(2i64)
+    let env = test_workflow(plain(), "Plain", pair)?
+    env.signal("add", pair)?
+    let count: i64 = env.query("plus", pair)?
+    assert count == 9
+    let reply: i64 = env.update("finish", Arguments.new())?
+    let result: i64 = env.result()?
+    assert result == 10 && reply == result
+}

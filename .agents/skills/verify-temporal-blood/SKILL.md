@@ -22,7 +22,7 @@ Require `ok: check` and `exit=0`. Launch copies the workspace, tests, docs, and 
 
 ## Doctor
 
-Run `"$v" doctor` after launch and whenever a drive looks wrong. It reads the launch marker, compares the revision with HEAD, checks the generator and property script, and prints tool versions. A missing Temporal CLI blocks live and parity. The offline and consumer checks can proceed.
+Run `"$v" doctor` after launch and whenever a drive looks wrong. It reads the launch marker, compares the revision with HEAD, checks that the property and compile-fail scripts are executable, and prints tool versions. A missing Temporal CLI blocks live and parity. The offline and consumer checks can proceed.
 
 ## Drive
 

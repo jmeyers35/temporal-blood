@@ -1,7 +1,26 @@
 namespace shop
 
-@derive(Copy)
-pub struct Workflows {}
+@derive(temporal.registry)
+pub struct Workflows {
+    @temporal.registry(workflow: "Checkout")
+    checkout: Checkout.Registry = Checkout.Registry {}
+    @temporal.registry(workflow: "Counter")
+    counter: temporal.Stateful<CounterDef, Counter, i64> = temporal.Stateful { definition: CounterDef {} }
+    @temporal.registry(workflow: "LocalPrice")
+    local_price: LocalPrice.Registry = LocalPrice.Registry {}
+    @temporal.registry(workflow: "Order")
+    order: Order.Registry = Order.Registry {}
+    @temporal.registry(workflow: "Quote")
+    quote: Quote.Registry = Quote.Registry {}
+    @temporal.registry(workflow: "Reminder")
+    reminder: temporal.Stateful<ReminderDef, Reminder, u64> = temporal.Stateful { definition: ReminderDef {} }
+    @temporal.registry(workflow: "Review")
+    review: ReviewRoute = ReviewRoute {}
+    @temporal.registry(activity: "LookupPrice")
+    lookup_price: LookupPrice.Metadata = LookupPrice.Metadata {}
+    @temporal.registry(activity: "FormatOrder")
+    format_order: FormatOrder.Metadata = FormatOrder.Metadata {}
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -21,15 +40,10 @@ pub fn main() -> u8 {
         if !args[1].starts_with("parity-reserve-") {
             options.sticky = .Some(temporal.StickyOptions { max_cached_workflows: 16 })
         }
-        let stop = std.tasks.CancelSource.new()
-        defer { stop.close() }
         let tea = std.sys.Env.var("ITEM_PRICE") ?? "10"
         provide { Catalog.Fixed(move tea) } {
-            Workflows.serve(options, stop) { event =>
-                match event {
-                    .Retrying { error, .. } | .TaskError { error, .. } => std.sys.Stdio.eprintln(error.message)
-                    _ => {}
-                }
+            temporal.register(Workflows {}).worker_with_observer(options, activities, local_activities) { event =>
+                if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
             } catch {
                 temporal.Failure { message } => {
                     std.sys.Stdio.eprintln(message)

@@ -56,6 +56,8 @@ sed 's/let price = LookupPrice.call/let _ = Catalog.price(item); let price = Loo
 reject service_wiring 'native workflow cannot access the catalog'
 sed 's/Value> needs { Catalog }/Value>/' native.original >"$native"
 reject service_wiring 'derived activity invocation requires the catalog'
+sed 's/LookupPrice(item: str)/LookupPrice(move item: str)/' native.original >"$native"
+reject 'expected borrowed JSON arguments' 'activity borrows its input'
 
 reject_workflow() {
     cp native.original "$native"
@@ -63,14 +65,77 @@ reject_workflow() {
     reject "$3" "$4"
 }
 signature='mut _wf: temporal.Context, _item: str'
-expected='expected mut temporal.Context and one borrowed JSON argument'
+expected='expected mut temporal.Context and borrowed JSON arguments'
 reject_workflow '_wf: temporal.Context, _item: str' '' "$expected" 'workflow requires a mutable context'
 reject_workflow 'mut _wf: str, _item: str' '' "$expected" 'workflow requires a Temporal context'
-reject_workflow 'mut _wf: temporal.Context' '' "$expected" 'workflow requires an input'
+reject_workflow '' '' "$expected" 'workflow requires a context'
 reject_workflow 'mut _wf: temporal.Context, move _item: str' '' "$expected" 'workflow borrows its input'
 reject_workflow "$signature" 'needs { Catalog }' 'a workflow cannot require services' 'workflow rejects host services'
 reject_workflow "$signature" 'fails { temporal.Failure }' 'a workflow can only fail with temporal.WorkflowError' 'workflow rejects activity errors'
 cp native.original "$native"
+
+probe=pkg/sdk/examples/teashop/probe.blood
+cat >"$probe" <<'BLOOD'
+namespace teashop
+
+@derive(temporal.workflow)
+pub fn Ping(mut _wf: temporal.Context) -> str { "pong" }
+
+@derive(temporal.heartbeat_activity)
+pub fn Transfer(_ctx: temporal.ActivityContext, item: str) -> str { item.clone() }
+BLOOD
+routes=pkg/sdk/examples/teashop/routes_probe.blood
+cat >"$routes" <<'BLOOD'
+namespace teashop
+
+@derive(temporal.registry)
+pub struct Routes {
+    @temporal.registry(workflow: "Ping")
+    ping: Ping.Registry
+    @temporal.registry(workflow: "Quote")
+    price: Quote.Registry
+    @temporal.registry(activity: "Transfer")
+    transfer: Transfer.Metadata
+    @temporal.registry(activity: "LookupPrice")
+    lookup: LookupPrice.Metadata
+}
+BLOOD
+blood check
+echo 'PASS  zero-input workflow and cross-file companions'
+
+cp "$routes" routes.original
+sed 's/workflow: "Quote"/workflow: "Ping"/' routes.original >"$routes"
+reject 'duplicate wire name' 'duplicate workflow name'
+sed 's/activity: "Transfer"/activity: "LookupPrice"/' routes.original >"$routes"
+reject 'duplicate wire name' 'duplicate activity name'
+sed 's/activity: "Transfer"/activity: ""/' routes.original >"$routes"
+reject 'empty wire name' 'empty activity name'
+sed 's/workflow: "Quote"/workflow: "Quote", activity: "Quote"/' routes.original >"$routes"
+reject 'expected exactly one workflow or activity name' 'ambiguous registry field'
+sed 's/Quote.Registry/str/' routes.original >"$routes"
+reject trait_impl 'workflow field must implement Registry'
+cp routes.original "$routes"
+
+cp "$probe" probe.original
+sed 's/fn Ping(/fn Removed(/' probe.original >"$probe"
+reject unbound_name 'removing a workflow invalidates its registration'
+cp probe.original "$probe"
+cat >>"$probe" <<'BLOOD'
+
+fn invalid(mut wf: temporal.Context) -> str fails { temporal.WorkflowError } {
+    Transfer.local(mut wf, "tea", temporal.LocalActivityOptions {})?
+}
+BLOOD
+reject 'Transfer.local' 'heartbeat activity cannot run locally'
+sed 's/temporal.ActivityContext, item: str/temporal.ActivityContext, move item: str/' probe.original >"$probe"
+reject 'expected borrowed JSON arguments' 'heartbeat activity borrows its input'
+cp probe.original "$probe"
+
+approval=pkg/sdk-core/tests/fixtures/approval/main.blood
+cp "$approval" approval.original
+sed 's/review.approve(mut client, "ada")/review.approve(mut client, true)/' approval.original >"$approval"
+reject type_mismatch 'approval client rejects the wrong reviewer type'
+cp approval.original "$approval"
 
 if [[ -n ${1:-} ]]; then
     sed 's/LookupPrice", item, 15/LookupPrice", item, 30/' "$original" > pkg/sdk-core/tests/fixtures/basic/quote.blood

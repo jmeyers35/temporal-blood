@@ -1,7 +1,12 @@
 namespace audit
 
-@derive(Copy)
-pub struct Workflows {}
+@derive(temporal.registry)
+pub struct Workflows {
+    @temporal.registry(workflow: "Audit")
+    audit: Audit.Registry = Audit.Registry {}
+    @temporal.registry(workflow: "InspectContext")
+    inspect_context: InspectContext.Registry = InspectContext.Registry {}
+}
 
 // Replay a deliberately incompatible revision through the low-level handler API.
 @derive(Copy)

@@ -1,7 +1,12 @@
 namespace deployment
 
-@derive(Copy)
-pub struct Workflows {}
+@derive(temporal.registry)
+pub struct Workflows {
+    @temporal.registry(workflow: "Route")
+    route: Route.Registry = Route.Registry {}
+    @temporal.registry(activity: "ReportBuild")
+    report_build: ReportBuild.Metadata = ReportBuild.Metadata {}
+}
 
 priv fn version(name: str, build_id: str) -> temporal.WorkerDeploymentVersion {
     temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: build_id.clone() }
@@ -88,7 +93,8 @@ pub fn main() -> u8 {
             let adapter = temporal.LambdaWorker { options: worker, version: version(args[1], "lambda") }
             provide { Release.Build("lambda") } {
                 adapter.run(runtime, { options, stop =>
-                    try Workflows.serve(options, stop, { _ => {} })
+                    try temporal.register(Workflows {}).run_with_local(options, stop,
+                        ReportBuild.remote, ReportBuild.local_outcome, { _ => {} })
                 }) catch {
                     grpc.Status { message, .. } => {
                         std.sys.Stdio.eprintln(message)
@@ -103,14 +109,9 @@ pub fn main() -> u8 {
             version: version(args[1], args[2])
             behavior: if args[2] == "stable" { .Pinned } else { .AutoUpgrade }
         }
-        let stop = std.tasks.CancelSource.new()
-        defer { stop.close() }
         provide { Release.Build(args[2].clone()) } {
-            Workflows.serve(worker, stop) { event =>
-                match event {
-                    .Retrying { error, .. } | .TaskError { error, .. } => std.sys.Stdio.eprintln(error.message)
-                    _ => {}
-                }
+            temporal.register(Workflows {}).worker_with_observer(worker, ReportBuild.remote, ReportBuild.local_outcome) { event =>
+                if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
             } catch {
                 temporal.Failure { message } => {
                     std.sys.Stdio.eprintln(message)

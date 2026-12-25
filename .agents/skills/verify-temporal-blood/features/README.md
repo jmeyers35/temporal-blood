@@ -4,7 +4,7 @@ Start with [Launch and Doctor](../SKILL.md) in Bash. Use the same `$RUN` and `$v
 
 | Feature | Entry points | What proves it |
 | --- | --- | --- |
-| [Offline SDK](offline.md) | Blood, Python, generation | Clean verdicts and registry checks |
+| [Offline SDK](offline.md) | Blood, Python, workflow derives | Passing tests and expected compiler errors |
 | [External consumer](consumer.md) | Git package, grants, test workflow | Denied grant, pinned dependency, approved review |
 | [History replay](replay.md) | Python comparison and Blood replay | Drift rejected and matching histories accepted |
 | [Live worker](live.md) | `etc/verify`, `etc/verify-live` | Recovery, CLI result, worker suite |

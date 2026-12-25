@@ -1,12 +1,15 @@
 namespace activityext
 
-@derive(Copy)
-pub struct Workflows {}
+@derive(temporal.registry)
+pub struct Workflows {
+    @temporal.registry(workflow: "Upload")
+    upload: Upload.Registry = Upload.Registry {}
+    @temporal.registry(activity: "Transfer")
+    transfer: Transfer.Metadata = Transfer.Metadata {}
+}
 
-@derive(Copy)
-pub struct Transfer {}
-
-pub fn Transfer.activity(ctx: temporal.ActivityContext, item: str) -> str
+@derive(temporal.heartbeat_activity)
+pub fn Transfer(ctx: temporal.ActivityContext, item: str) -> str
     needs { std.tasks.Tasks, std.sys.Stdio } fails { temporal.ActivityFailure } {
     let saved = ctx.heartbeat_details<str>() catch {
         temporal.Failure { message } => fail temporal.ActivityFailure.permanent(move message)
@@ -25,10 +28,8 @@ pub fn Transfer.activity(ctx: temporal.ActivityContext, item: str) -> str
     "$item on attempt ${ctx.info().attempt}"
 }
 
-@derive(Copy)
-pub struct Upload {}
-
-pub fn Upload.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn Upload(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     let handle = Transfer.start(mut wf, item, temporal.ActivityOptions {
         start_to_close_seconds: 10
         heartbeat_seconds: 1
@@ -49,13 +50,8 @@ pub fn main() -> u8 {
         let port = std.num.parse_u64(args[0]) ?? 0
         if port == 0 || port > 65535 { return 2 }
         let options = temporal.WorkerOptions.local(port.to_u16(), args[1])
-        let stop = std.tasks.CancelSource.new()
-        defer { stop.close() }
-        Workflows.serve(options, stop) { event =>
-            match event {
-                .Retrying { error, .. } | .TaskError { error, .. } => std.sys.Stdio.eprintln(error.message)
-                _ => {}
-            }
+        temporal.register(Workflows {}).worker_with_observer(options, Transfer.remote, temporal.unknown_local_activity) { event =>
+            if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
         } catch {
             temporal.Failure { message } => {
                 std.sys.Stdio.eprintln(message)

@@ -1,9 +1,7 @@
 namespace deployment
 
-@derive(Copy)
-pub struct Route {}
-
-pub fn Route.run(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+@derive(temporal.workflow)
+pub fn Route(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
     ReportBuild.call(mut wf, item, 10)?
 }
 
@@ -15,9 +13,7 @@ pub layer Release.Build(move id: str): Release {
     fn id() -> str { id.clone() }
 }
 
-@derive(Copy)
-pub struct ReportBuild {}
-
-pub fn ReportBuild.activity(item: str) -> str needs { Release } {
+@derive(temporal.activity)
+pub fn ReportBuild(item: str) -> str needs { Release } {
     "$item on ${Release.id()}"
 }

@@ -3,7 +3,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 port=${1:?expected Temporal test server port}
 mkdir -p bin
-pkg/macros/src/temporal-gen --check -o pkg/sdk/examples/shop/registry.blood pkg/sdk/examples/shop/workflows.blood pkg/sdk/examples/shop/activities.blood
 blood build --dev shop.main -o bin/shop
 queue=shop-$(uuidgen)
 worker=

@@ -79,12 +79,42 @@ For a real server, [LocalWorkflowEnvironment.with_client](pkg/sdk-core/tests/fix
 - **Update handlers** that raise an application error after acceptance now return the same outer failure and cause as Rust. If you branch on `UpdateFailure`, check for an empty type and `non_retryable == false` in this case. [Older histories](HANDLERS.md#upgrade) with a non-retryable `BloodError` still replay.
 - **Workers** can accept eager activities under a per-worker rate limit. Set `max_eager_activity_reservations_per_workflow_task` to zero to require polling. A queue-wide rate limit already requires polling.
 
-### Regenerating workers
+### Registering workflows and activities
 
-Run `pkg/macros/src/temporal-gen --app path/to/app` again, or repeat your original `-o` command if you list source files explicitly. Rebuild the worker and replay representative histories before deploying it.
+Replace the old worker registry with a struct. Give each workflow its own registry field and each activity a metadata field. Keep the wire names identical to the names in existing histories.
 
-- Generated workflow and activity results declared as `Vec<u8>` or `Option<Vec<u8>>` now use Temporal's binary encoding. An absent value uses `binary/null`. Update consumers that expect JSON arrays. Replay accepts the old JSON encoding for matching byte results.
-- Generated registries check successful synchronous update replies during replay. Keep handlers compatible with the replies in existing histories, even when the final workflow result stays the same.
+```rust
+@derive(temporal.registry)
+pub struct Workflows {
+    @temporal.registry(workflow: "Quote")
+    quote: Quote.Registry = Quote.Registry {}
+    @temporal.registry(activity: "LookupPrice")
+    lookup: LookupPrice.Metadata = LookupPrice.Metadata {}
+}
+```
+
+Pass `Workflows {}` to `temporal.register`. The derive rejects empty names and duplicates within each category. Metadata selects the result encoding. Supply the activity callbacks separately so only worker code needs the catalog service.
+
+```rust
+temporal.register(Workflows {}).worker(options, LookupPrice.remote, LookupPrice.local_outcome)?
+```
+
+Use `worker_with_observer` to receive worker events. Call `event.task_error()` for retry and task error messages. The [shop worker](pkg/sdk/examples/shop/main.blood) writes them to stderr. This keeps the `.Stdio` capability in the application.
+
+For a remote activity that records heartbeats, use `@derive(temporal.heartbeat_activity)` and take a `temporal.ActivityContext` first. Pass `temporal.unknown_local_activity` when the worker has no local activities. See the [upload worker](pkg/sdk/examples/activity_heartbeating/main.blood).
+
+For stateful workflows, implement `temporal.WorkflowDefinition` and register a `temporal.Stateful` field. The [shop](pkg/sdk/examples/shop/workflows.blood) routes signals, queries and updates by name. The [approval client](pkg/sdk-core/tests/fixtures/approval/client.blood) shows how to keep typed handles and request IDs.
+
+Rebuild and [replay](pkg/sdk/examples/shop/replay.blood) representative histories before deploying.
+
+```sh
+mkdir -p bin
+blood build --dev shop.main -o bin/shop
+bin/shop replay path/to/history.json
+```
+
+- Derived workflow and activity results declared as `Vec<u8>` or `Option<Vec<u8>>` now use Temporal's binary encoding. An absent value uses `binary/null`. Update consumers that expect JSON arrays. Replay accepts the old JSON encoding for matching byte results.
+- Use `WorkflowMessage.sync_reply` to check successful synchronous update replies during replay. Keep handlers compatible with the replies in existing histories, even when the final workflow result stays the same.
 - A malformed signal fails its workflow task. Use the signal name, history event ID, zero-based argument index and expected type in the error to find the incompatible sender. Deploy a handler that accepts both payload shapes, replay the history and route the workflow to the compatible worker. Sending another signal leaves the original event in history.
 - Use `Inspection.start_child_with_options(mut wf, input, options)` to pass [child timeouts](pkg/sdk/examples/timer_examples/workflows.blood). The existing `start_child` helper still takes a workflow ID.
 
@@ -188,9 +218,9 @@ Browse [all examples](pkg/sdk/examples) or read about [message handlers and repl
 
 ## Development
 
-The [tea shop worker](pkg/sdk/examples/teashop/main.blood) registers one stateless workflow with `temporal.register(Quote.Registry {})`. For multiple workflows or message handlers, see the [shop example](pkg/sdk/examples/shop) and its [registry generator](pkg/macros/src/temporal-gen).
+The [tea shop worker](pkg/sdk/examples/teashop/main.blood) registers one stateless workflow with `temporal.register(Quote.Registry {})`. For multiple workflows or message handlers, see the [shop registry](pkg/sdk/examples/shop/main.blood).
 
-Run [`etc/verify`](etc/verify) for type checking, lint, tests, code generation and [workflow history comparisons with the Rust SDK](pkg/sdk-core/tests/parity.py) on a local Temporal server.
+Run [`etc/verify`](etc/verify) for type checking, lint, tests and [workflow history comparisons with the Rust SDK](pkg/sdk-core/tests/parity.py) on a local Temporal server.
 
 Run [generated parity checks](docs/parity.md#generated-parity-checks) to explore signal and update ID collisions against real Blood and Rust workers.
 
