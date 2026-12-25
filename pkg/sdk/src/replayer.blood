@@ -46,8 +46,14 @@ priv fn replay_committed<T: std.Json, H: ?Discard + WorkflowHandler<T>>(events: 
     for i in 0..count { prefix.push(events[i].clone()) }
     let wf = offline_workflow(prefix)?
     let pending = decide<T, H>(mut wf, handler)?
-    // Renewal completes a workflow task without sending the local placeholders.
-    // External closure can preempt the batch before any result marker exists.
+    if has_unrecorded_commands(wf, pending) {
+        fail grpc.Status.failed_precondition("workflow produced an unrecorded command")
+    }
+}
+
+// Renewal completes a workflow task without sending the local placeholders.
+// External closure can preempt the batch before any result marker exists.
+priv fn has_unrecorded_commands(wf: Workflow, pending: Vec<Vec<u8>>) -> bool {
     let placeholders: u64 = 0
     for item in wf.locals {
         let record = wf.records[item.index]
@@ -55,9 +61,7 @@ priv fn replay_committed<T: std.Json, H: ?Discard + WorkflowHandler<T>>(events: 
             placeholders += 1
         }
     }
-    if pending.len() != placeholders {
-        fail grpc.Status.failed_precondition("workflow produced an unrecorded command")
-    }
+    pending.len() != placeholders
 }
 
 // Rust also numbers activities separately. Use that convention only for

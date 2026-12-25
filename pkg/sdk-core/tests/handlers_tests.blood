@@ -292,3 +292,75 @@ test "signal errors distinguish task retry, execution retry and permanent failur
         assert (number_field(bytes_field(failure, 5)?, 2)? != 0) == (name == "stop")
     }
 }
+
+@derive(Copy)
+priv struct LocalHandler {
+    extra_timer: bool = false
+}
+
+impl Registry for LocalHandler {
+    fn concurrent(_r: LocalHandler, _name: str) -> bool { true }
+    fn deferred(_r: LocalHandler, _name: str, _m: WorkflowMessage) -> bool { true }
+    fn dispatch(_r: LocalHandler, _wf: Workflow, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+        Answer.deferred()
+    }
+
+    fn resume_handler(r: LocalHandler, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+        let h = ctx.start_local_activity<str, str>(m.name, "tea", LocalActivityOptions {})?
+        if r.extra_timer { let _ = ctx.timer(1)? }
+        Answer.json(ctx.wait(h)?)
+    }
+
+    fn execute(r: LocalHandler, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+        ctx.run_handler(0, r, .Wait)?
+        ctx.wait_for_handlers()?
+        for event in ctx.history().timeline() {
+            if event.completed { return output(event.argument<str>()?)? }
+        }
+        fail Failure { message: "missing signal result" }
+    }
+}
+
+priv fn handler_local_marker(activation: u64) -> Vec<u8> {
+    let marker = proto.Writer.new()
+    marker.string(1, "core_local_activity")
+    local_detail(mut marker, "data", payloads(LocalMarker {
+        seq: 2_147_483_648, attempt: 1, activity_id: "2147483648", activity_type: "slow"
+        complete_time: .None, original_schedule_time: .None, activation_index: .Some(activation)
+    }))
+    local_detail(mut marker, "result", payloads("done"))
+    runtime_event(7, 25, 25, marker.view_of())
+}
+
+test "a renewed handler task permits a pending local activity but no unrecorded timer" {
+    let done = proto.Writer.new()
+    done.message(6, task_metadata(true))
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b"")
+        runtime_event(2, 26, 26, named("slow"))
+        runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, done.view_of())
+        runtime_event(5, 6, 11, b"")
+        runtime_event(6, 7, 12, b"")
+    ]
+    let worker = register(LocalHandler {})
+    let changed = register(LocalHandler { extra_timer: true })
+    let wf = offline_workflow(events)?
+    let result = try decide<std.json.Value, Registered<LocalHandler>>(mut wf, changed)
+    assert result is .Err(e) && e.code is .FailedPrecondition
+    let interrupted = events.clone()
+    interrupted.push(runtime_event(7, 27, 27, b""))
+    worker.replay(interrupted)?
+
+    let close = proto.Writer.new()
+    close.message(1, payloads("done"))
+    events.push(handler_local_marker(0))
+    let query = offline_workflow(events)?.project(LocalHandler {})?
+    assert query.timeline().len() == 1
+    events.push(runtime_event(8, 6, 11, b""))
+    events.push(runtime_event(9, 7, 12, b""))
+    events.push(runtime_event(10, 2, 7, close.view_of()))
+    worker.replay(events)?
+    events[6] = handler_local_marker(1)
+    assert (try worker.replay(events)) is .Err(_)
+}

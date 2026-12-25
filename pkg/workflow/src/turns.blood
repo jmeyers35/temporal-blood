@@ -22,8 +22,10 @@ priv fn reconstruct<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: Workf
         if prefix.wf.canceled || prefix.wf.tasks.len() >= wf.tasks.len() { break }
         let past = prefix.wf.clone()
         let pending = decide_task<T, H>(mut past, handler)?
-        if !pending.is_empty() { fail grpc.Status.failed_precondition("unrecorded command in completed handler task") }
-        for n in 0..past.records.len() {
+        if has_unrecorded_commands(past, pending) {
+            fail grpc.Status.failed_precondition("unrecorded command in completed handler task")
+        }
+        for n in 0..prefix.wf.records.len() {
             prefix.wf.records[n].owner = past.records[n].owner.clone()
             prefix.wf.records[n].cancellation_type = past.records[n].cancellation_type
         }

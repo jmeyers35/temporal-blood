@@ -48,6 +48,7 @@ priv struct Record {
     error: Option<ActivityError> = .None
     operation_failure: Option<OperationFailure> = .None
     completion_id: u64 = 0
+    renewed_local: bool = false
     canceled_local: bool = false
     cancel_requested: bool = false
     cancellation_type: ActivityCancellationType = .WaitCancellationCompleted
@@ -139,7 +140,11 @@ priv fn start_operation<T>(mut wf: Workflow, kind: Operation, move data: Vec<u8>
         fail mismatch(index)
     }
     if wf.staged && wf.records[index].event_id != 0 {
-        if wf.records[index].scheduled_at != wf.history_length() { fail mismatch(index) }
+        let recorded = wf.records[index].scheduled_at
+        let scheduled = wf.history_length()
+        if recorded != scheduled && !(wf.records[index].renewed_local && scheduled < recorded) {
+            fail mismatch(index)
+        }
         wf.records[index].owner = wf.owner.clone()
     }
     if kind == .Activity || kind == .LocalActivity { wf.activity_sequence += 1 }
