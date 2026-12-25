@@ -51,7 +51,14 @@ priv fn status_error(move status: grpc.Status) -> WorkflowError {
 }
 
 // A catch-all in application code must never turn suspension or an SDK error into success.
-priv fn block(mut ctx: Context, move cause: Cause) -> WorkflowError {
+priv fn block(mut ctx: Context, move reason: Cause) -> WorkflowError {
+    let cause: Cause = match move reason {
+        .Waiting(pause) if !ctx.event_groups.is_empty() && !pause.pending.is_empty() => {
+            pause.pending.append_move(group_markers(ctx.event_groups))
+            .Waiting(pause)
+        }
+        other => other
+    }
     if ctx.blocked.is_none() { ctx.blocked = .Some(cause.clone()) }
     WorkflowError { cause }
 }
