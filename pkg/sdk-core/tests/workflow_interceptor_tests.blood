@@ -34,6 +34,33 @@ impl WorkflowInterceptor for AppendLetter {
         args = Arguments.new()
         args.push("$text${i.letter}")
     }
+
+    fn outbound(i: AppendLetter, workflow: str, command: WorkflowCommand, mut metadata: CommandMetadata) {
+        if command is .StartTimer { metadata.summary = "$workflow${i.letter}" }
+    }
+}
+
+@derive(temporal.registry)
+priv struct EchoRegistry {
+    @temporal.registry(workflow: "Plain")
+    plain: EchoCalls = EchoCalls {}
+    @temporal.registry(workflow: "Echo")
+    echo: Intercepted<EchoCalls, AppendLetter>
+}
+
+test "derived registry forwards interceptor hooks only to the matching workflow" {
+    let worker = register(EchoCalls {}).intercept(AppendLetter { letter: "!" })
+    let registry = EchoRegistry { echo: worker.registry }
+    assert Registry.intercepted(registry)
+    let args = Arguments.new()
+    args.push("hello")
+    let metadata = CommandMetadata {}
+    Registry.before_call(registry, "Plain", .Execute, mut args)?
+    Registry.before_send(registry, "Plain", .StartTimer, mut metadata)
+    assert args.get<str>(0)? == "hello" && metadata.summary.is_empty()
+    Registry.before_call(registry, "Echo", .Execute, mut args)?
+    Registry.before_send(registry, "Echo", .StartTimer, mut metadata)
+    assert args.get<str>(0)? == "hello!" && metadata.summary == "Echo!"
 }
 
 test "interceptors project the same inputs on query, update, replay and sticky snapshots" {

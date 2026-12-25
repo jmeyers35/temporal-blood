@@ -32,7 +32,7 @@ impl WorkflowDefinition<i64, i64> for TallyDefinition {
         -> Answer fails { WorkflowError, Failure } {
         if m.kind is .Query { return Answer.json(state) }
         let delta = m.argument<i64>()?
-        if m.name == "later" && !m.completed { return Answer.deferred() }
+        if (m.name == "later" || m.name == "unrecognized") && !m.completed { return Answer.deferred() }
         if validate && delta < 0 { fail Failure { message: "negative" } }
         state += delta
         m.sync_reply(state)?
@@ -64,6 +64,31 @@ test "projected queries include committed writes and replay applies each message
     env.signal("add", 3i64)?
     let result: i64 = env.result()?
     assert result == 10
+}
+
+priv fn check_deferred_update<R: Registry>(r: R, name: str, allowed: bool) fails { WorkflowError } {
+    let wf = Workflow { name: "Tally", queue: "q", input: payloads(1i64) }
+    let request = WorkflowMessage { kind: .Update, name: name.clone(), args: payloads(4i64) }
+    let answer = Registry.dispatch(r, wf, request) catch {
+        Failure { .. } => {
+            assert !allowed
+            return
+        }
+        _ => ?
+    }
+    assert allowed && answer.deferred
+}
+
+test "state adapters admit only deferred updates with a concurrent handler" {
+    let modes: Vec<StateMode> = [.Inbox, .Projected, .Concurrent]
+    for mode in modes {
+        let cached = tally(mode)
+        let uncached: Uncached<TallyDefinition, i64, i64> = Uncached { definition: cached.definition }
+        check_deferred_update(cached, "later", mode is .Concurrent)?
+        check_deferred_update(uncached, "later", mode is .Concurrent)?
+        check_deferred_update(cached, "unrecognized", false)?
+        check_deferred_update(uncached, "unrecognized", false)?
+    }
 }
 
 test "concurrent workflows apply a deferred signal result exactly once" {
