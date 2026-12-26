@@ -112,7 +112,7 @@ impl Registry for PriorityProbe {
         output(ctx.wait(first)?)?
     }
 
-    fn dispatch(_r: PriorityProbe, _wf: Workflow, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_r: PriorityProbe, _wf: WorkflowContext, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
         fail Failure { message: "unexpected dispatch" }
     }
 }

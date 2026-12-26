@@ -1,13 +1,13 @@
 namespace temporal
 
-priv fn task_rank(wf: Workflow, id: u64) -> u64 fails { grpc.Status } {
+priv fn task_rank(wf: WorkflowContext, id: u64) -> u64 fails { grpc.Status } {
     for i in 0..wf.tasks.len() {
         if wf.tasks[i].id == id { return i + 1 }
     }
     fail grpc.Status.data_loss("unknown task $id")
 }
 
-priv fn counter_turns(wf: Workflow) -> str fails { grpc.Status, std.json.Bad } {
+priv fn counter_turns(wf: WorkflowContext) -> str fails { grpc.Status, std.json.Bad } {
     let writes = ""
     for w in wf.writes {
         let value = std.json.Cursor.new(std.bytes.of_str(w.data)).field("value")?.as_i64()?
@@ -26,7 +26,7 @@ priv fn counter_turns(wf: Workflow) -> str fails { grpc.Status, std.json.Bad } {
     "<<$writes>>, <<$results>>"
 }
 
-priv fn pending_owners(wf: Workflow) -> str {
+priv fn pending_owners(wf: WorkflowContext) -> str {
     let owners = ""
     for record in wf.records {
         assert record.kind == .Timer
@@ -37,7 +37,7 @@ priv fn pending_owners(wf: Workflow) -> str {
     "<<$owners>>"
 }
 
-priv fn record_results<R>(mut env: TestEnvironment<R>, wf: Workflow) fails { grpc.Status, proto.Error } {
+priv fn record_results<R>(mut env: TestEnvironment<R>, wf: WorkflowContext) fails { grpc.Status, proto.Error } {
     for c in wf.completions {
         if !c.send { continue }
         let reply = proto.Writer.new()

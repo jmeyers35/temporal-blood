@@ -27,7 +27,7 @@ priv fn ownership_marker(owner: str) -> Vec<u8> fails { grpc.Status } {
     command(9, 10, marker)
 }
 
-priv fn restore_signal(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } {
+priv fn restore_signal(mut wf: WorkflowContext, attrs: [u8]) fails { grpc.Status } {
     let id: u64 = 0
     let result: Vec<u8> = []
     for entry in fields(attrs, 2)? {
@@ -51,7 +51,7 @@ priv fn restore_signal(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } {
     fail grpc.Status.data_loss("signal completion without request")
 }
 
-priv fn completion_time(wf: Workflow, index: u64) -> u64 {
+priv fn completion_time(wf: WorkflowContext, index: u64) -> u64 {
     for result in wf.completions {
         if result.index == index { return result.visible_at }
     }
@@ -81,7 +81,7 @@ pub fn Context.wait_for_handlers(mut ctx: Context) fails { WorkflowError } {
     while !ctx.all_handlers_finished() { ctx.next_task()? }
 }
 
-priv fn cancel_handler(mut wf: Workflow, index: u64) fails { grpc.Status } {
+priv fn cancel_handler(mut wf: WorkflowContext, index: u64) fails { grpc.Status } {
     let owner = owner_key(wf.inbox[index])
     for i in 0..wf.records.len() {
         if wf.records[i].owner != owner { continue }

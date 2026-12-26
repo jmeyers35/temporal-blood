@@ -4,7 +4,7 @@ namespace example
 pub struct Worker {}
 
 impl temporal.WorkflowHandler<str> for Worker {
-    fn run(_worker: Worker, mut wf: temporal.Workflow) -> str
+    fn run(_worker: Worker, mut wf: temporal.WorkflowContext) -> str
         fails { grpc.Status, temporal.Suspended, temporal.Failure } {
         match wf.name {
             "Quote" => quote(mut wf)?

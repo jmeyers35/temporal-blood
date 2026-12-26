@@ -3,7 +3,7 @@ namespace temporal
 test "update replay selects only the owner's records in original order" {
     verify.property(name: "update.ownership", seed: 726, trials: 256) { mut t =>
         let mask = t.draw<u64>()
-        let wf = Workflow { name: "order", queue: "test", input: [] }
+        let wf = WorkflowContext { name: "order", queue: "test", input: [] }
         let selected = t.draw<bool>()
         if selected { wf.owner = "deposit" }
         let expected: Vec<u64> = []
@@ -25,7 +25,7 @@ test "update replay selects only the owner's records in original order" {
 }
 
 test "update completion order follows intervening signals and excludes failures" {
-    let wf = Workflow { name: "order", queue: "test", input: [] }
+    let wf = WorkflowContext { name: "order", queue: "test", input: [] }
     wf.inbox.push(WorkflowMessage { kind: .Update, name: "deposit", args: [], visible_at: 3 })
     wf.inbox.push(WorkflowMessage { kind: .Signal, name: "reset", args: [], visible_at: 4 })
     wf.completions.push(Completion { index: 0, after: 2, visible_at: 7, value: .Ok(payloads(10i64)) })
@@ -39,7 +39,7 @@ test "update completion order follows intervening signals and excludes failures"
 }
 
 test "a resumed update sees preceding reducers but cannot observe its own future" {
-    let wf = Workflow { name: "Counter", queue: "test", input: [] }
+    let wf = WorkflowContext { name: "Counter", queue: "test", input: [] }
     for id in ["a", "b", "c"] {
         wf.inbox.push(WorkflowMessage { kind: .Update, name: "deposit", id: id.clone(), args: [], visible_at: 3 })
     }
@@ -101,7 +101,7 @@ impl verify.Model<UpdateOrder, UpdateStep> for UpdateModel {
     }
 
     fn check(_m: Self, s: UpdateOrder, mut broken: Vec<verify.FailureId>) {
-        let wf = Workflow { name: "Counter", queue: "q", input: [] }
+        let wf = WorkflowContext { name: "Counter", queue: "q", input: [] }
         for id in ["a", "b"] {
             wf.inbox.push(WorkflowMessage { kind: .Update, name: "deposit", id: id.clone(), args: [] })
         }

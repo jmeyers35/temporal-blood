@@ -163,7 +163,7 @@ priv fn child_command(name: str, id: str, queue: str, input: [u8], options: Chil
     command(11, 12, attrs)
 }
 
-pub fn Workflow.continue_as_new<T: std.Json>(wf: Workflow, input: T, options: ContinueAsNewOptions)
+pub fn WorkflowContext.continue_as_new<T: std.Json>(wf: WorkflowContext, input: T, options: ContinueAsNewOptions)
     fails { grpc.Status, Suspended } {
     let attrs = proto.Writer.new()
     attrs.message(1, named(if options.workflow_type.is_empty() { wf.name } else { options.workflow_type }))

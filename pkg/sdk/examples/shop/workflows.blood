@@ -113,7 +113,7 @@ pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fail
     Counter.registry().state(wf)?.value
 }
 
-impl temporal.StatefulWorkflow<i64> for Counter {
+impl temporal.Workflow<i64> for Counter {
     fn handlers(mut h: temporal.Handlers<Counter, i64>) {
         h.init(Counter.init)
         h.run { mut wf => try Counter.run(mut wf) }
@@ -138,11 +138,11 @@ impl temporal.StatefulWorkflow<i64> for Counter {
     }
 }
 
-pub fn Counter.registry() -> temporal.Stateful<Counter, i64> {
-    temporal.stateful("Counter")
+pub fn Counter.registry() -> temporal.WorkflowRegistration<Counter, i64> {
+    temporal.register_workflow("Counter")
 }
 
-impl temporal.StatefulWorkflow<u64> for Reminder {
+impl temporal.Workflow<u64> for Reminder {
     fn handlers(mut h: temporal.Handlers<Reminder, u64>) {
         h.init0 { => Reminder {} }
         h.run { mut wf => try Reminder.run(mut wf) }
@@ -151,8 +151,8 @@ impl temporal.StatefulWorkflow<u64> for Reminder {
     }
 }
 
-pub fn Reminder.registry() -> temporal.Stateful<Reminder, u64> {
-    temporal.stateful("Reminder")
+pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, u64> {
+    temporal.register_workflow("Reminder")
 }
 
 @derive(Copy)
@@ -168,7 +168,7 @@ impl temporal.Registry for ReviewRoute {
         Review.on_cancel(mut ctx)?
     }
 
-    fn dispatch(_r: ReviewRoute, wf: temporal.Workflow, m: temporal.WorkflowMessage)
+    fn dispatch(_r: ReviewRoute, wf: temporal.WorkflowContext, m: temporal.WorkflowMessage)
         -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
         temporal.Registry.dispatch(Review.Registry {}, wf, m)?
     }

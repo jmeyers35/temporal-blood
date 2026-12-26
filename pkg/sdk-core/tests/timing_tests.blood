@@ -41,7 +41,7 @@ test "retry intervals survive activity metadata and reject an earlier maximum" {
 }
 
 test "fractional local retry backoff respects the cap before the schedule expires" {
-    let wf = Workflow { name: "Timing", queue: "q", input: [] }
+    let wf = WorkflowContext { name: "Timing", queue: "q", input: [] }
     let options = LocalActivityOptions {
         schedule_to_close_ms: 50
         retry_policy: RetryPolicy {
@@ -91,7 +91,7 @@ test "start delay and child timeout keep fractions and reject illegal combinatio
     }
     opts.cron_schedule = "@daily"
     assert (try start_request("ns", "me", start, payloads("x"), opts, false)) is .Err(e) && e.code is .InvalidArgument
-    let wf = Workflow { name: "Timing", queue: "q", input: [] }
+    let wf = WorkflowContext { name: "Timing", queue: "q", input: [] }
     assert (try wf.timer_for(std.time.millis(0))) is .Err(e) && e.code is .InvalidArgument
     let child = ChildWorkflowOptions { run_timeout: .Some(std.time.millis(1100)) }
     let _ = wf.start_child<str, str>("Inspect", "tea", child)?

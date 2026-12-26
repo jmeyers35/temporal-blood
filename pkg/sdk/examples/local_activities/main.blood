@@ -4,7 +4,7 @@ namespace localdemo
 priv struct Quote {}
 
 impl temporal.WorkflowHandler<str> for Quote {
-    fn run(_h: Quote, mut wf: temporal.Workflow) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    fn run(_h: Quote, mut wf: temporal.WorkflowContext) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
         let item = wf.input<str>()?
         if item == "parallel" || item == "cancel" {
             let first = wf.start_local_activity<str, str>("slow", item, temporal.LocalActivityOptions {})?

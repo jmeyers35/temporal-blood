@@ -3,14 +3,14 @@ namespace temporal
 @derive(Copy)
 priv struct EchoCalls {}
 
-priv fn echo_inputs(wf: Workflow) -> str fails { WorkflowError } {
+priv fn echo_inputs(wf: WorkflowContext) -> str fails { WorkflowError } {
     let text = wf.argument<str>()?
     for message in wf.inbox { text = "$text/${message.argument<str>()?}" }
     text
 }
 
 impl Registry for EchoCalls {
-    fn snapshot(_r: EchoCalls, wf: Workflow) -> Option<WorkflowSnapshot> {
+    fn snapshot(_r: EchoCalls, wf: WorkflowContext) -> Option<WorkflowSnapshot> {
         let text: Option<str> = try echo_inputs(wf)
         WorkflowSnapshot.new(text?, wf.inbox.len())
     }
@@ -20,7 +20,7 @@ impl Registry for EchoCalls {
         output(echo_inputs(ctx.history())?)?
     }
 
-    fn dispatch(_r: EchoCalls, wf: Workflow, m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_r: EchoCalls, wf: WorkflowContext, m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
         Answer.json("${echo_inputs(wf)?}/${m.argument<str>()?}")
     }
 }
@@ -90,15 +90,15 @@ test "interceptors project the same inputs on query, update, replay and sticky s
 @derive(Eq, std.Json)
 priv struct Echo { text: str }
 
-priv fn echo_registry() -> Stateful<Echo, str> {
-    stateful("Echo")
+priv fn echo_registry() -> WorkflowRegistration<Echo, str> {
+    register_workflow("Echo")
 }
 
 priv fn finish_echo(mut ctx: Context) -> str fails { WorkflowError } {
     echo_registry().wait_until(mut ctx) { echo => echo.text.split("/").len() == 3 }?.text
 }
 
-impl StatefulWorkflow<str> for Echo {
+impl Workflow<str> for Echo {
     fn handlers(mut h: Handlers<Echo, str>) {
         h.init { text: str => Echo { text: text.clone() } }
         h.run { mut ctx => try finish_echo(mut ctx) }
@@ -111,7 +111,7 @@ impl StatefulWorkflow<str> for Echo {
 @derive(temporal.registry)
 priv struct EchoRoutes {
     @temporal.registry(workflow: "Echo")
-    echo: Intercepted<Stateful<Echo, str>, AppendLetter>
+    echo: Intercepted<WorkflowRegistration<Echo, str>, AppendLetter>
 }
 
 test "derived typed handlers apply inbound transformations once on dispatch, snapshot and replay" {

@@ -14,7 +14,7 @@ impl Registry for CatchAll {
         output("done")?
     }
 
-    fn dispatch(_h: CatchAll, _wf: Workflow, _request: WorkflowMessage)
+    fn dispatch(_h: CatchAll, _wf: WorkflowContext, _request: WorkflowMessage)
         -> Answer fails { WorkflowError, Failure } {
         fail Failure { message: "no messages" }
     }
@@ -40,7 +40,7 @@ test "a catch-all cannot complete a suspended workflow or schedule later work" {
 }
 
 test "timer_fired hides future firings and ignores cancellations" {
-    let ctx = Context { workflow: Workflow {
+    let ctx = Context { workflow: WorkflowContext {
         name: "Incident", queue: "queue", input: []
         tasks: [Activation { id: 3 }, Activation { id: 7 }, Activation { id: 11 }]
         records: [
@@ -61,7 +61,7 @@ test "timer_fired hides future firings and ignores cancellations" {
 }
 
 test "a timed wait checks a ready predicate and polls zero deadlines without a timer" {
-    let ctx = Context { workflow: Workflow { name: "Ready", queue: "queue", input: [] } }
+    let ctx = Context { workflow: WorkflowContext { name: "Ready", queue: "queue", input: [] } }
     let ready = ctx.wait_for(60) { _wf => true }?
     let expired = ctx.wait_for(0) { _wf => false }?
     assert ready && !expired && ctx.workflow.commands.is_empty()
@@ -84,7 +84,7 @@ impl Registry for StreamProbe {
         Answer.json(true)
     }
 
-    fn dispatch(_r: StreamProbe, _wf: Workflow, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_r: StreamProbe, _wf: WorkflowContext, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
         fail Failure { message: "unexpected dispatch" }
     }
 }

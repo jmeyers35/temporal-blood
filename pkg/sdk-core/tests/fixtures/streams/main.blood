@@ -10,7 +10,7 @@ impl temporal.Registry for Probe {
         m.name == "issue" || m.name == "pause" || m.name == "draw"
     }
 
-    fn dispatch(_p: Probe, _wf: temporal.Workflow, _m: temporal.WorkflowMessage)
+    fn dispatch(_p: Probe, _wf: temporal.WorkflowContext, _m: temporal.WorkflowMessage)
         -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
         temporal.Answer.deferred()
     }

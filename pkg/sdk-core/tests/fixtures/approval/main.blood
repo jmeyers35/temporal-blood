@@ -3,7 +3,7 @@ namespace approvals
 @derive(temporal.registry)
 pub struct Workflows {
     @temporal.registry(workflow: "Approval")
-    approval: temporal.Stateful<Approval, Approval> = Approval.registry()
+    approval: temporal.WorkflowRegistration<Approval, Approval> = Approval.registry()
     @temporal.registry(activity: "Remind")
     remind: Remind.Metadata = Remind.Metadata {}
 }

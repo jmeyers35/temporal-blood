@@ -125,7 +125,7 @@ priv struct RaceSdk {
     fault: RaceFault = .None
 }
 
-priv fn observe_wait(mut wf: Workflow, handle: Handle<str>, pending: Phase, value: str) -> Phase fails { grpc.Status } {
+priv fn observe_wait(mut wf: WorkflowContext, handle: Handle<str>, pending: Phase, value: str) -> Phase fails { grpc.Status } {
     try {
         if wf.wait(handle)? == value { .Succeeded } else { .Invalid }
     } catch {

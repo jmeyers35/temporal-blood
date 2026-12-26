@@ -3,8 +3,8 @@ namespace temporal
 @derive(Copy)
 priv struct TallyDefinition { mode: StateMode }
 
-priv fn tally(mode: StateMode) -> Stateful<i64, i64, TallyDefinition> {
-    Stateful { definition: TallyDefinition { mode } }
+priv fn tally(mode: StateMode) -> WorkflowRegistration<i64, i64, TallyDefinition> {
+    WorkflowRegistration { definition: TallyDefinition { mode } }
 }
 
 priv fn run_tally(d: TallyDefinition, mut ctx: Context) -> i64 fails { WorkflowError } {
@@ -16,7 +16,7 @@ priv fn run_tally(d: TallyDefinition, mut ctx: Context) -> i64 fails { WorkflowE
 impl WorkflowDefinition<i64, i64> for TallyDefinition {
     fn name(_d: TallyDefinition) -> str { "Tally" }
     fn mode(d: TallyDefinition) -> StateMode { d.mode }
-    fn init(_d: TallyDefinition, wf: Workflow) -> i64 fails { WorkflowError } { wf.argument<i64>()? }
+    fn init(_d: TallyDefinition, wf: WorkflowContext) -> i64 fails { WorkflowError } { wf.argument<i64>()? }
 
     fn run(d: TallyDefinition, mut ctx: Context) -> i64 fails { WorkflowError } {
         run_tally(d, mut ctx)?
@@ -41,7 +41,7 @@ impl WorkflowDefinition<i64, i64> for TallyDefinition {
 
 test "inbox state folds accepted messages and refuses direct writes" {
     let r = tally(.Inbox)
-    let ctx = Context { workflow: Workflow { name: "Tally", queue: "q", input: payloads(1i64) } }
+    let ctx = Context { workflow: WorkflowContext { name: "Tally", queue: "q", input: payloads(1i64) } }
     assert (try r.modify(mut ctx) { mut n => n += 1 }) is .Err(_)
     let env = test_workflow(r, "Tally", 2i64)?
     env.signal("add", 3i64)?
@@ -67,7 +67,7 @@ test "projected queries include committed writes and replay applies each message
 }
 
 priv fn check_deferred_update<R: Registry>(r: R, name: str, allowed: bool) fails { WorkflowError } {
-    let wf = Workflow { name: "Tally", queue: "q", input: payloads(1i64) }
+    let wf = WorkflowContext { name: "Tally", queue: "q", input: payloads(1i64) }
     let request = WorkflowMessage { kind: .Update, name: name.clone(), args: payloads(4i64) }
     let answer = Registry.dispatch(r, wf, request) catch {
         Failure { .. } => {
@@ -107,7 +107,7 @@ test "snapshots skip admission checks and reject changed synchronous replies" {
         kind: .Update, name: "add", args: payloads(-1i64), accepted: 4,
         recorded_reply: .Some(payloads(3i64))
     }
-    let wf = Workflow { name: "Tally", queue: "q", input: payloads(4i64), inbox: [prior] }
+    let wf = WorkflowContext { name: "Tally", queue: "q", input: payloads(4i64), inbox: [prior] }
     let query = WorkflowMessage { kind: .Query, name: "count", args: [] }
     assert decode_payloads<i64>(Registry.dispatch(r, wf, query)?.data)? == 3
     assert Registry.snapshot(r, wf).is_some()
@@ -134,7 +134,7 @@ priv fn wait_for_plain(mut ctx: Context) -> i64 fails { WorkflowError } {
 impl WorkflowDefinition<PlainState, i64> for PlainDefinition {
     fn name(_d: PlainDefinition) -> str { "Plain" }
     fn mode(_d: PlainDefinition) -> StateMode { .Inbox }
-    fn init(_d: PlainDefinition, wf: Workflow) -> PlainState fails { WorkflowError } {
+    fn init(_d: PlainDefinition, wf: WorkflowContext) -> PlainState fails { WorkflowError } {
         PlainState { value: wf.argument_at<i64>(0, 2)? + wf.argument_at<i64>(1, 2)? }
     }
     fn run(_d: PlainDefinition, mut ctx: Context) -> i64 fails { WorkflowError } { wait_for_plain(mut ctx)? }

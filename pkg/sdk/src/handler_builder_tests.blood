@@ -15,9 +15,9 @@ priv fn positive(amount: i64) -> Result<(), Failure> {
     .Ok(())
 }
 
-priv fn balance() -> Stateful<Balance, i64> { stateful("Balance") }
+priv fn balance() -> WorkflowRegistration<Balance, i64> { register_workflow("Balance") }
 
-impl StatefulWorkflow<i64> for Balance {
+impl Workflow<i64> for Balance {
     fn handlers(mut h: Handlers<Balance, i64>) {
         h.init(initial_balance)
         h.signal("amount", "i64", credit)
@@ -36,7 +36,7 @@ priv fn mark_run(mut ctx: Context) -> Result<i64, WorkflowError> {
 @derive(Copy, Eq, std.Json)
 priv struct MissingInit { value: i64 }
 
-impl StatefulWorkflow<i64> for MissingInit {
+impl Workflow<i64> for MissingInit {
     fn handlers(mut h: Handlers<MissingInit, i64>) {
         h.run(mark_run)
     }
@@ -45,7 +45,7 @@ impl StatefulWorkflow<i64> for MissingInit {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateInit { value: i64 }
 
-impl StatefulWorkflow<i64> for DuplicateInit {
+impl Workflow<i64> for DuplicateInit {
     fn handlers(mut h: Handlers<DuplicateInit, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateInit { value: 0 } }
@@ -56,7 +56,7 @@ impl StatefulWorkflow<i64> for DuplicateInit {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateRun { value: i64 }
 
-impl StatefulWorkflow<i64> for DuplicateRun {
+impl Workflow<i64> for DuplicateRun {
     fn handlers(mut h: Handlers<DuplicateRun, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateRun { value: 0 } }
@@ -67,7 +67,7 @@ impl StatefulWorkflow<i64> for DuplicateRun {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateCancel { value: i64 }
 
-impl StatefulWorkflow<i64> for DuplicateCancel {
+impl Workflow<i64> for DuplicateCancel {
     fn handlers(mut h: Handlers<DuplicateCancel, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateCancel { value: 0 } }
@@ -79,7 +79,7 @@ impl StatefulWorkflow<i64> for DuplicateCancel {
 @derive(Copy, Eq, std.Json)
 priv struct EmptySignal { value: i64 }
 
-impl StatefulWorkflow<i64> for EmptySignal {
+impl Workflow<i64> for EmptySignal {
     fn handlers(mut h: Handlers<EmptySignal, i64>) {
         h.run(mark_run)
         h.init0 { => EmptySignal { value: 0 } }
@@ -90,7 +90,7 @@ impl StatefulWorkflow<i64> for EmptySignal {
 @derive(Copy, Eq, std.Json)
 priv struct EmptyQuery { value: i64 }
 
-impl StatefulWorkflow<i64> for EmptyQuery {
+impl Workflow<i64> for EmptyQuery {
     fn handlers(mut h: Handlers<EmptyQuery, i64>) {
         h.run(mark_run)
         h.init0 { => EmptyQuery { value: 0 } }
@@ -101,7 +101,7 @@ impl StatefulWorkflow<i64> for EmptyQuery {
 @derive(Copy, Eq, std.Json)
 priv struct EmptyUpdate { value: i64 }
 
-impl StatefulWorkflow<i64> for EmptyUpdate {
+impl Workflow<i64> for EmptyUpdate {
     fn handlers(mut h: Handlers<EmptyUpdate, i64>) {
         h.run(mark_run)
         h.init0 { => EmptyUpdate { value: 0 } }
@@ -112,7 +112,7 @@ impl StatefulWorkflow<i64> for EmptyUpdate {
 @derive(Copy, Eq, std.Json)
 priv struct ReservedQuery { value: i64 }
 
-impl StatefulWorkflow<i64> for ReservedQuery {
+impl Workflow<i64> for ReservedQuery {
     fn handlers(mut h: Handlers<ReservedQuery, i64>) {
         h.run(mark_run)
         h.init0 { => ReservedQuery { value: 0 } }
@@ -123,7 +123,7 @@ impl StatefulWorkflow<i64> for ReservedQuery {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateSignal { value: i64 }
 
-impl StatefulWorkflow<i64> for DuplicateSignal {
+impl Workflow<i64> for DuplicateSignal {
     fn handlers(mut h: Handlers<DuplicateSignal, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateSignal { value: 0 } }
@@ -135,7 +135,7 @@ impl StatefulWorkflow<i64> for DuplicateSignal {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateQuery { value: i64 }
 
-impl StatefulWorkflow<i64> for DuplicateQuery {
+impl Workflow<i64> for DuplicateQuery {
     fn handlers(mut h: Handlers<DuplicateQuery, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateQuery { value: 0 } }
@@ -147,7 +147,7 @@ impl StatefulWorkflow<i64> for DuplicateQuery {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateUpdate { value: i64 }
 
-impl StatefulWorkflow<i64> for DuplicateUpdate {
+impl Workflow<i64> for DuplicateUpdate {
     fn handlers(mut h: Handlers<DuplicateUpdate, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateUpdate { value: 0 } }
@@ -157,14 +157,14 @@ impl StatefulWorkflow<i64> for DuplicateUpdate {
 }
 
 priv fn check_no_run<R: Registry>(r: R) {
-    let ctx = Context { workflow: Workflow { name: "Invalid", queue: "q", input: [] } }
+    let ctx = Context { workflow: WorkflowContext { name: "Invalid", queue: "q", input: [] } }
     let result: Option<std.json.Value> = try Registry.execute(r, mut ctx)
     assert result.is_none() && ctx.history().current_details.is_empty()
 }
 
-priv fn check_invalid<S: StatefulWorkflow<i64> + std.Json + Eq + std.Clone + std.Storable>(expected: str) {
-    let ctx = Context { workflow: Workflow { name: "Invalid", queue: "q", input: [] } }
-    let cached = stateful<S, i64>("Invalid")
+priv fn check_invalid<S: Workflow<i64> + std.Json + Eq + std.Clone + std.Storable>(expected: str) {
+    let ctx = Context { workflow: WorkflowContext { name: "Invalid", queue: "q", input: [] } }
+    let cached = register_workflow<S, i64>("Invalid")
     let plain = uncached<S, i64>("Invalid")
     assert (try cached.state(ctx)) is .Err(e) && e.failure() is .Some(f) && f.message == expected
     assert (try plain.state(ctx)) is .Err(e) && e.failure() is .Some(f) && f.message == expected
@@ -189,7 +189,7 @@ test "invalid handler declarations fail before initialization or execution" {
 @derive(Copy, Eq, std.Json)
 priv struct ChangedBalance { amount: i64 }
 
-impl StatefulWorkflow<i64> for ChangedBalance {
+impl Workflow<i64> for ChangedBalance {
     fn handlers(mut h: Handlers<ChangedBalance, i64>) {
         h.init { n: i64 => ChangedBalance { amount: n } }
         h.update("amount", { mut b, amount: i64 => b.amount += amount; b.amount + 1 })
@@ -199,14 +199,14 @@ impl StatefulWorkflow<i64> for ChangedBalance {
 @derive(Copy, Eq, std.Json)
 priv struct Savings { amount: i64 }
 
-priv fn savings() -> Stateful<Savings, i64> { stateful("Balance") }
+priv fn savings() -> WorkflowRegistration<Savings, i64> { register_workflow("Balance") }
 
 priv fn post_interest(mut ctx: Context) -> i64 fails { WorkflowError } {
     savings().modify(mut ctx) { mut b => b.amount += 1 }?
     savings().wait_until(mut ctx) { b => b.amount >= 10 }?.amount
 }
 
-impl StatefulWorkflow<i64> for Savings {
+impl Workflow<i64> for Savings {
     fn handlers(mut h: Handlers<Savings, i64>) {
         h.init { n: i64 => Savings { amount: n } }
         h.signal("amount", "i64", { mut b, n: i64 => b.amount += n })
@@ -218,7 +218,7 @@ impl StatefulWorkflow<i64> for Savings {
 
 test "an inbox workflow without a main function accepts the same name across kinds" {
     let r = balance()
-    let ctx = Context { workflow: Workflow { name: "Balance", queue: "q", input: payloads(2i64) } }
+    let ctx = Context { workflow: WorkflowContext { name: "Balance", queue: "q", input: payloads(2i64) } }
     assert (try r.modify(mut ctx) { mut b => b.amount += 1 }) is .Err(_)
     let env = test_workflow(move r, "Balance", 2i64)?
     env.signal("amount", 3i64)?
@@ -246,7 +246,7 @@ test "a workflow without run detects a changed synchronous reply on replay" {
     assert reply == 5
     register(balance()).replay(env.events)?
     let expected = "synchronous update amount result changed at event 6"
-    assert (try register(stateful<ChangedBalance, i64>("Balance")).replay(env.events)) is .Err(e) && e.message == expected
+    assert (try register(register_workflow<ChangedBalance, i64>("Balance")).replay(env.events)) is .Err(e) && e.message == expected
     assert (try register(uncached<ChangedBalance, i64>("Balance")).replay(env.events)) is .Err(e) && e.message == expected
 }
 
@@ -267,7 +267,7 @@ test "restoration skips validation and checks the recorded synchronous reply" {
         kind: .Update, name: "deposit", args: payloads(-1i64), accepted: 4,
         recorded_reply: .Some(payloads(3i64))
     }
-    let wf = Workflow { name: "Balance", queue: "q", input: payloads(4i64), inbox: [m] }
+    let wf = WorkflowContext { name: "Balance", queue: "q", input: payloads(4i64), inbox: [m] }
     let query = WorkflowMessage { kind: .Query, name: "amount", args: [] }
     assert decode_payloads<i64>(Registry.dispatch(r, wf, query)?.data)? == 3
     assert Registry.snapshot(r, wf).is_some()
@@ -279,7 +279,7 @@ test "restoration skips validation and checks the recorded synchronous reply" {
 
 test "signal diagnostics retain event and type while unknown signals are ignored" {
     let worker = register(balance())
-    let wf = Workflow { name: "Balance", queue: "q", input: payloads(1i64) }
+    let wf = WorkflowContext { name: "Balance", queue: "q", input: payloads(1i64) }
     let m = WorkflowMessage { kind: .Signal, name: "amount", visible_at: 7, args: payloads("wrong") }
     assert handle_message(worker, wf, m) is .Err(reason) &&
         reason == "signal amount at event 7, argument 0 expected i64: Invalid JSON for requested payload type"
@@ -302,7 +302,7 @@ priv fn decline(mut ctx: Context, amount: i64) -> i64 fails { WorkflowError } {
     fail WorkflowError.application("declined")
 }
 
-impl StatefulWorkflow<i64> for Later {
+impl Workflow<i64> for Later {
     fn handlers(mut h: Handlers<Later, i64>) {
         h.init { n: i64 => Later { amount: n } }
         h.validated_deferred_update("later", { _, n => positive(n) },
@@ -319,14 +319,14 @@ impl StatefulWorkflow<i64> for Later {
     }
 }
 
-priv fn later_registry() -> Stateful<Later, i64> {
-    stateful("Later")
+priv fn later_registry() -> WorkflowRegistration<Later, i64> {
+    register_workflow("Later")
 }
 
 test "deferred admission validates before accepting and applies only the successful typed result" {
     let r = later_registry()
     assert Registry.concurrent(r, "Later")
-    let wf = Workflow { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    let wf = WorkflowContext { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
     let rejected = trace_update(mut wf, r, "bad", "later", -1)?
     assert rejected.matches("temporal.api.update.v1.Rejection")
     assert text_field(bytes_field(rejected.value, 4)?, 1)? == "positive amount required"
@@ -345,7 +345,7 @@ test "deferred admission validates before accepting and applies only the success
 
 test "only matching deferred handlers resume and updates may omit the reducer" {
     let r = later_registry()
-    let wf = Workflow { name: "Later", queue: "q", input: payloads(1i64), tasks: [Activation { id: 1 }] }
+    let wf = WorkflowContext { name: "Later", queue: "q", input: payloads(1i64), tasks: [Activation { id: 1 }] }
     let m = WorkflowMessage { kind: .Signal, name: "double", args: payloads(3i64), visible_at: 1 }
     assert !Registry.deferred(r, "Later", m)
     wf.inbox.push(WorkflowMessage { kind: .Update, name: "double", args: payloads(4i64), id: "a", visible_at: 1 })
@@ -359,7 +359,7 @@ test "only matching deferred handlers resume and updates may omit the reducer" {
 
 test "an accepted failure keeps earlier writes and skips the completion reducer" {
     let r = later_registry()
-    let wf = Workflow { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    let wf = WorkflowContext { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
     assert trace_update(mut wf, r, "a", "decline", -1)?.matches("temporal.api.update.v1.Acceptance")
     wf.staged = true
     let ctx = Context { workflow: wf }
@@ -370,7 +370,7 @@ test "an accepted failure keeps earlier writes and skips the completion reducer"
 
 test "cancellation settles pending updates and preserves the callback's context changes" {
     let m = WorkflowMessage { kind: .Update, name: "later", args: payloads(2i64), id: "a", visible_at: 1 }
-    let wf = Workflow {
+    let wf = WorkflowContext {
         name: "Later", queue: "q", input: payloads(1i64), tasks: [Activation { id: 1 }], canceled: true, inbox: [m]
     }
     WorkflowHandler.on_cancel(register(later_registry()), mut wf)?
@@ -380,7 +380,7 @@ test "cancellation settles pending updates and preserves the callback's context 
 
 priv struct Notes { text: str = "" }
 
-impl StatefulWorkflow<str> for Notes {
+impl Workflow<str> for Notes {
     fn handlers(mut h: Handlers<Notes, str>) {
         h.init0 { => Notes {} }
         h.signal0("append", { mut state => state.text.push("!") })

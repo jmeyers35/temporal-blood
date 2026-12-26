@@ -3,7 +3,7 @@ namespace counter
 @derive(Copy)
 pub struct Counter {}
 
-priv fn count(wf: temporal.Workflow) -> i64 fails { grpc.Status } {
+priv fn count(wf: temporal.WorkflowContext) -> i64 fails { grpc.Status } {
     let n = wf.input<i64>()?
     for event in wf.inbox {
         if event.kind is .Update && event.name == "set" { n = event.input<i64>()? }
@@ -13,7 +13,7 @@ priv fn count(wf: temporal.Workflow) -> i64 fails { grpc.Status } {
 }
 
 impl temporal.WorkflowHandler<i64> for Counter {
-    fn run(_c: Counter, mut wf: temporal.Workflow) -> i64
+    fn run(_c: Counter, mut wf: temporal.WorkflowContext) -> i64
         fails { grpc.Status, temporal.Suspended, temporal.Failure } {
         let _ = wf.signal<str>("finish")?
         count(wf)?
@@ -21,7 +21,7 @@ impl temporal.WorkflowHandler<i64> for Counter {
 }
 
 impl temporal.MessageHandler for Counter {
-    fn handle(_c: Counter, wf: temporal.Workflow, m: temporal.WorkflowMessage) -> temporal.Answer
+    fn handle(_c: Counter, wf: temporal.WorkflowContext, m: temporal.WorkflowMessage) -> temporal.Answer
         fails { temporal.Failure, grpc.Status } {
         if m.kind is .Query && m.name == "count" { return temporal.Answer.json(count(wf)?) }
         if m.kind is .Update && m.name == "set" {

@@ -13,7 +13,7 @@ pub struct Workflows {
 priv struct Changed {}
 
 impl temporal.WorkflowHandler<str> for Changed {
-    fn run(_h: Changed, mut wf: temporal.Workflow) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    fn run(_h: Changed, mut wf: temporal.WorkflowContext) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
         let _ = temporal.WorkflowHandler.run(temporal.register(Workflows {}), mut wf)?
         "unexpected revision"
     }

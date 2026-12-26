@@ -65,7 +65,7 @@ priv fn wrong_error(mut _wf: temporal.Context, n: i64) -> Result<i64, temporal.F
 @derive(temporal.registry)
 pub struct ProbeRoutes {
     @temporal.registry(workflow: "Cached")
-    cached: temporal.Stateful<Counter, i64> = temporal.stateful<Counter, i64>("Cached")
+    cached: temporal.WorkflowRegistration<Counter, i64> = temporal.register_workflow<Counter, i64>("Cached")
     @temporal.registry(workflow: "Reminder")
     reminder: temporal.Uncached<Reminder, u64> = temporal.uncached("Reminder")
 }
@@ -73,7 +73,7 @@ BLOOD
 blood check
 echo 'PASS  external registry with cached and uncached typed handlers'
 cp "$handlers" handlers.original
-sed '/cached: temporal.Stateful/s/Counter, i64/Counter, bool/g' handlers.original >"$handlers"
+sed '/cached: temporal.WorkflowRegistration/s/Counter, i64/Counter, bool/g' handlers.original >"$handlers"
 reject type_mismatch 'registration requires the declared workflow output'
 reject_handler() {
     awk -v stmt="$1" '/h.init\(Counter.init\)/ {print "        " stmt} {print}' handlers.original >"$handlers"

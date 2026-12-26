@@ -47,7 +47,7 @@ pub fn Approval.run(mut wf: temporal.Context) -> Approval fails { temporal.Workf
     Approval.registry().wait_until(mut wf, decided)?
 }
 
-impl temporal.StatefulWorkflow<Approval> for Approval {
+impl temporal.Workflow<Approval> for Approval {
     fn handlers(mut h: temporal.Handlers<Approval, Approval>) {
         h.init(Approval.init)
         h.main_writes()
@@ -60,6 +60,6 @@ impl temporal.StatefulWorkflow<Approval> for Approval {
     }
 }
 
-pub fn Approval.registry() -> temporal.Stateful<Approval, Approval> {
-    temporal.stateful("Approval")
+pub fn Approval.registry() -> temporal.WorkflowRegistration<Approval, Approval> {
+    temporal.register_workflow("Approval")
 }

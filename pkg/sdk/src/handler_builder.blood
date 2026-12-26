@@ -1,7 +1,7 @@
 namespace temporal
 
 /// Declare the same registrations on every pass. Only callbacks perform workflow work.
-pub trait StatefulWorkflow<O> {
+pub trait Workflow<O> {
     fn handlers(mut h: Handlers<Self, O>)
 }
 
@@ -32,7 +32,7 @@ priv enum HandlerOp {
 }
 
 priv fn empty_context() -> Context {
-    Context { workflow: Workflow { name: "", queue: "", input: [] } }
+    Context { workflow: WorkflowContext { name: "", queue: "", input: [] } }
 }
 
 /// A scoped pass over a declaration. No callback or mutable borrow escapes the pass.
@@ -56,22 +56,22 @@ pub struct Handlers<S, O> {
     priv rejection: Option<Failure> = .None
 }
 
-priv fn handler_plan<S: StatefulWorkflow<O>, O>(name: str) -> HandlerPlan<S, O> {
+priv fn handler_plan<S: Workflow<O>, O>(name: str) -> HandlerPlan<S, O> {
     let h = Handlers<S, O> { op: .Describe }
-    StatefulWorkflow.handlers(mut h)
+    Workflow.handlers(mut h)
     if !h.has_init && h.config_error.is_empty() { h.config_error = "missing init" }
     HandlerPlan { name: name.clone(), mode: h.mode, policy: h.policy,
         has_run: h.has_run, keys: h.keys, error: h.config_error }
 }
 
-/// Restore JSON state from a snapshot and the remaining visible messages.
-pub fn stateful<S: StatefulWorkflow<O> + std.Json + Eq + std.Clone, O: std.Json>(
-    name: str) -> Stateful<S, O> {
-    Stateful { definition: handler_plan<S, O>(name) }
+/// Build a workflow registration that restores JSON state from snapshots and visible messages.
+pub fn register_workflow<S: Workflow<O> + std.Json + Eq + std.Clone, O: std.Json>(
+    name: str) -> WorkflowRegistration<S, O> {
+    WorkflowRegistration { definition: handler_plan<S, O>(name) }
 }
 
-/// Replay visible messages without requiring JSON state.
-pub fn uncached<S: StatefulWorkflow<O> + std.Clone, O: std.Json>(
+/// Build a workflow registration that replays visible messages without requiring JSON state.
+pub fn uncached<S: Workflow<O> + std.Clone, O: std.Json>(
     name: str) -> Uncached<S, O> {
     Uncached { definition: handler_plan<S, O>(name) }
 }
@@ -80,17 +80,17 @@ priv fn HandlerPlan.check<S, O>(d: HandlerPlan<S, O>) fails { WorkflowError } {
     if !d.error.is_empty() { fail WorkflowError.application(d.error.clone()) }
 }
 
-impl<S: StatefulWorkflow<O> + std.Clone + std.Storable, O: std.Storable> WorkflowDefinition<S, O> for HandlerPlan<S, O> {
+impl<S: Workflow<O> + std.Clone + std.Storable, O: std.Storable> WorkflowDefinition<S, O> for HandlerPlan<S, O> {
     fn name(d: HandlerPlan<S, O>) -> str { d.name.clone() }
     fn mode(d: HandlerPlan<S, O>) -> StateMode { d.mode }
     fn policy(d: HandlerPlan<S, O>) -> UnfinishedPolicy { d.policy }
     fn has_run(d: HandlerPlan<S, O>) -> bool { d.has_run }
 
-    fn init(d: HandlerPlan<S, O>, wf: Workflow) -> S fails { WorkflowError } {
+    fn init(d: HandlerPlan<S, O>, wf: WorkflowContext) -> S fails { WorkflowError } {
         d.check()?
         let h = Handlers<S, O> { op: .Init }
         h.ctx.workflow.input = wf.input.clone()
-        StatefulWorkflow.handlers(mut h)
+        Workflow.handlers(mut h)
         if h.error is .Some(e) { fail e }
         let .Some(state) = h.state else { fail WorkflowError.application("missing init") }
         state
@@ -100,7 +100,7 @@ impl<S: StatefulWorkflow<O> + std.Clone + std.Storable, O: std.Storable> Workflo
         d.check()?
         let h = Handlers<S, O> { op: .Run, ctx: std.mem.replace(mut ctx, empty_context()) }
         defer { ctx = move h.ctx }
-        StatefulWorkflow.handlers(mut h)
+        Workflow.handlers(mut h)
         let .Some(result) = std.mem.replace(mut h.result, .None) else { fail WorkflowError.application("missing run") }
         result?
     }
@@ -109,7 +109,7 @@ impl<S: StatefulWorkflow<O> + std.Clone + std.Storable, O: std.Storable> Workflo
         d.check()?
         let h = Handlers<S, O> { op: .Cancel, ctx: std.mem.replace(mut ctx, empty_context()) }
         defer { ctx = move h.ctx }
-        StatefulWorkflow.handlers(mut h)
+        Workflow.handlers(mut h)
         if h.error is .Some(e) { fail e }
     }
 
@@ -119,7 +119,7 @@ impl<S: StatefulWorkflow<O> + std.Clone + std.Storable, O: std.Storable> Workflo
         let h = Handlers<S, O> { op: .Route, message: m.clone(), validate }
         let current = state.clone()
         h.state = .Some(move current)
-        StatefulWorkflow.handlers(mut h)
+        Workflow.handlers(mut h)
         if h.error is .Some(e) { fail e }
         if h.rejection is .Some(e) { fail e }
         if std.mem.replace(mut h.state, .None) is .Some(next) { state = next }
@@ -141,7 +141,7 @@ impl<S: StatefulWorkflow<O> + std.Clone + std.Storable, O: std.Storable> Workflo
         d.check()?
         let h = Handlers<S, O> { op: .Resume, message: m.clone(), ctx: std.mem.replace(mut ctx, empty_context()) }
         defer { ctx = move h.ctx }
-        StatefulWorkflow.handlers(mut h)
+        Workflow.handlers(mut h)
         if h.error is .Some(e) { fail e }
         let .Some(answer) = h.answer else { fail WorkflowError.application("unknown deferred handler") }
         answer
@@ -186,7 +186,7 @@ pub fn Handlers.on_cancel<S, O>(mut h: Handlers<S, O>, f: (mut Context) -> Resul
     if h.op is .Cancel && f(mut h.ctx) is .Err(e) { h.error = .Some(e) }
 }
 
-/// Enable main workflow writes through Stateful.modify.
+/// Enable main workflow writes through WorkflowRegistration.modify.
 pub fn Handlers.main_writes<S, O>(mut h: Handlers<S, O>) {
     if h.mode is .Inbox { h.mode = .Projected }
 }
@@ -313,7 +313,7 @@ pub fn Handlers.deferred_signal<S: std.Storable, O, A: std.Json, R: std.Json>(mu
     h.deferred(.Signal, name, expected, true, { _, _ => .Ok(()) }, body, apply)
 }
 
-/// Use when the handler makes its own writes with Stateful.modify.
+/// Use when the handler makes its own writes with WorkflowRegistration.modify.
 pub fn Handlers.deferred_update<S: std.Storable, O, A: std.Json, R: std.Json>(mut h: Handlers<S, O>, name: str,
     body: (mut Context, A) -> Result<R, WorkflowError> from {}) {
     h.deferred(.Update, name, "", false, { _, _ => .Ok(()) }, body, { mut _s, _r => () })

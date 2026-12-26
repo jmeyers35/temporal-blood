@@ -45,7 +45,7 @@ test "worker rejects invalid dispatch and connection options before starting" {
 priv struct PoolWorkflow {}
 
 impl WorkflowHandler<str> for PoolWorkflow {
-    fn run(_h: PoolWorkflow, mut wf: Workflow) -> str fails { grpc.Status, Suspended, Failure } {
+    fn run(_h: PoolWorkflow, mut wf: WorkflowContext) -> str fails { grpc.Status, Suspended, Failure } {
         wf.input<str>()?
     }
 }

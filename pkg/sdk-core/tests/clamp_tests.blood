@@ -5,7 +5,7 @@ priv struct GreetWithTimeout {
 }
 
 impl WorkflowHandler<str> for GreetWithTimeout {
-    fn run(h: GreetWithTimeout, mut wf: Workflow) -> str fails { grpc.Status, Suspended, Failure } {
+    fn run(h: GreetWithTimeout, mut wf: WorkflowContext) -> str fails { grpc.Status, Suspended, Failure } {
         let task = wf.start_activity<str, str>("Greet", "Ada", h.options)?
         wf.wait(task)?
     }

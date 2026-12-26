@@ -6,7 +6,7 @@ pub struct Quote {
     pub price: str
 }
 
-pub fn quote(mut wf: temporal.Workflow) -> str
+pub fn quote(mut wf: temporal.WorkflowContext) -> str
     fails { grpc.Status, temporal.Suspended, temporal.Failure } {
     let item = wf.input<str>()?
     let offer = wf.activity<str, Quote>("LookupPrice", item, 15)?

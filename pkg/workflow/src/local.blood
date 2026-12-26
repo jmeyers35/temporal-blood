@@ -63,7 +63,7 @@ priv fn local_key(seq: u64, id: str, name: str, input: [u8]) -> Vec<u8> {
 // A marker resolves the activity with its sequence number. Keep the event
 // and completion IDs with that result, and the owner with its command slot.
 // Only the decision copy is rearranged, never the cached event-to-ID index.
-priv fn match_local_slot(mut wf: Workflow, seq: u64) fails { grpc.Status } {
+priv fn match_local_slot(mut wf: WorkflowContext, seq: u64) fails { grpc.Status } {
     let i = wf.cursor
     if i == wf.records.len() || wf.records[i].kind != .LocalActivity { return }
     let .Some(j) = wf.local_history.activities.lookup(seq) else { fail mismatch(i) }
@@ -77,8 +77,8 @@ priv fn match_local_slot(mut wf: Workflow, seq: u64) fails { grpc.Status } {
     wf.local_history.activities.insert(other, j)
 }
 
-pub fn Workflow.start_local_activity<I: std.Json, O: std.Json>(
-    mut wf: Workflow, name: str, input: I, options: LocalActivityOptions
+pub fn WorkflowContext.start_local_activity<I: std.Json, O: std.Json>(
+    mut wf: WorkflowContext, name: str, input: I, options: LocalActivityOptions
 ) -> Handle<O> fails { grpc.Status } {
     if name.is_empty() || options.schedule_to_close_ms == 0 || options.schedule_to_close_ms > std.i64.MAX.to_u64() / 1_000_000 {
         fail grpc.Status.invalid_argument("expected local activity name and positive schedule-to-close timeout")
@@ -107,8 +107,8 @@ pub fn Workflow.start_local_activity<I: std.Json, O: std.Json>(
     handle
 }
 
-pub fn Workflow.local_activity<I: std.Json, O: std.Json>(
-    mut wf: Workflow, name: str, input: I, options: LocalActivityOptions
+pub fn WorkflowContext.local_activity<I: std.Json, O: std.Json>(
+    mut wf: WorkflowContext, name: str, input: I, options: LocalActivityOptions
 ) -> O fails { grpc.Status, Suspended, Failure } {
     let task = wf.start_local_activity<I, O>(name, input, options)?
     wf.wait(task)?

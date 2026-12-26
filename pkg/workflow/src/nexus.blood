@@ -59,7 +59,7 @@ priv fn write_nexus_headers(mut out: proto.Writer, tag: proto.FieldNumber, heade
     }
 }
 
-pub fn Workflow.start_nexus<I: std.Json, O: std.Json>(mut wf: Workflow, operation: str, input: I, options: NexusOptions)
+pub fn WorkflowContext.start_nexus<I: std.Json, O: std.Json>(mut wf: WorkflowContext, operation: str, input: I, options: NexusOptions)
     -> Handle<O> fails { grpc.Status } {
     if options.endpoint.is_empty() || options.service.is_empty() || operation.is_empty() {
         fail grpc.Status.invalid_argument("expected Nexus endpoint, service and operation")
@@ -79,7 +79,7 @@ pub fn Workflow.start_nexus<I: std.Json, O: std.Json>(mut wf: Workflow, operatio
 }
 
 /// Suspend until the operation starts. Synchronous operations have no token.
-pub fn Workflow.nexus_token<T>(mut wf: Workflow, handle: Handle<T>) -> Option<str>
+pub fn WorkflowContext.nexus_token<T>(mut wf: WorkflowContext, handle: Handle<T>) -> Option<str>
     fails { grpc.Status, Suspended, Failure } {
     let started = wf.records[handle.index].nexus.started
     let completion = wf.records[handle.index].completion_id
@@ -95,7 +95,7 @@ pub fn Workflow.nexus_token<T>(mut wf: Workflow, handle: Handle<T>) -> Option<st
     }
 }
 
-pub fn Workflow.nexus_result<T: std.Json>(mut wf: Workflow, handle: Handle<T>) -> NexusResult<T>
+pub fn WorkflowContext.nexus_result<T: std.Json>(mut wf: WorkflowContext, handle: Handle<T>) -> NexusResult<T>
     fails { grpc.Status, Suspended } {
     let kind = wf.records[handle.index].kind
     if kind != .Nexus && kind != .CanceledBeforeStart {

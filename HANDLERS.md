@@ -14,9 +14,9 @@ An uncaught `WorkflowError.application(message)` in a signal fails the entire ex
 
 ## Registering handlers
 
-The [shop Counter](pkg/sdk/examples/shop/workflows.blood) implements `temporal.StatefulWorkflow<i64>` on `Counter`. Its `handlers` method receives a scoped `temporal.Handlers<Counter, i64>`. The SDK calls the method at registration and again for each operation. Keep registrations deterministic. Run workflow logic inside callbacks.
+The [shop Counter](pkg/sdk/examples/shop/workflows.blood) implements `temporal.Workflow<i64>` on `Counter`. Its `handlers` method receives a scoped `temporal.Handlers<Counter, i64>`. The SDK calls the method at registration and again for each operation. Keep registrations deterministic. Run workflow logic inside callbacks.
 
-Register the workflow with `temporal.stateful<Counter, i64>("Counter")`. A field or return type of `temporal.Stateful<Counter, i64>` lets you write `temporal.stateful("Counter")`. Counter requires `Stateful` because its `reserve` update calls `modify`.
+Register the workflow with `temporal.register_workflow<Counter, i64>("Counter")`. A field or return type of `temporal.WorkflowRegistration<Counter, i64>` lets you write `temporal.register_workflow("Counter")`. Counter needs snapshots because its `reserve` update calls `modify`.
 
 `Uncached` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. The shop Reminder changes state only through its `change` signal, so you can register it with `temporal.Uncached<Reminder, u64>` and `temporal.uncached("Reminder")`.
 
@@ -46,13 +46,13 @@ Register exactly one `init` or `init0` and at most one `run` and `on_cancel` eac
 
 Synchronous handlers use inbox state by default. Call `h.main_writes()` to project main workflow writes, as in Approval. Any deferred handler selects concurrent execution regardless of registration order. Counter sets `h.policy(.Wait)` and calls `wf.wait_for_handlers()?`. The default policy is `.Abandon`.
 
-The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. With `Stateful`, queries and validators see committed `modify` writes.
+The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. With `WorkflowRegistration`, queries and validators see committed `modify` writes.
 
-If you implement `WorkflowDefinition<S, O>` directly, you can select `StateMode` and implement routing yourself. To migrate, move the definition type `D` to the last position. Change `Stateful<D, S, O>` to `Stateful<S, O, D>` and `Uncached<D, S, O>` to `Uncached<S, O, D>`. Both adapters default `D` to `HandlerPlan<S, O>`.
+If you implement `WorkflowDefinition<S, O>` directly, you can select `StateMode` and implement routing yourself. Put the definition type `D` last in `WorkflowRegistration<S, O, D>` or `Uncached<S, O, D>`. Both default to `HandlerPlan<S, O>` when you omit `D`.
 
 ## Writing state before a wait
 
-`Counter.registry()` returns the state adapter. Call `modify` before a wait to make a change visible to other handlers.
+`Counter.registry()` returns the workflow registration. Call `modify` before a wait to make a change visible to other handlers.
 
 ```rust
 pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
@@ -64,7 +64,7 @@ pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fail
 }
 ```
 
-The [checked-in version](pkg/sdk/examples/shop/workflows.blood) adds a second one-second wait for amount 10 to distinguish interleavings. The mutation closure has a short mutable borrow, no service capabilities and no suspension point. The adapter reads the latest typed state, applies the closure and checkpoints it with the current timeline position in memory. State must round-trip through JSON and compare equal. A query borrows immutable state. Compile-fail tests reject query mutation and environment access inside the closure.
+The [checked-in version](pkg/sdk/examples/shop/workflows.blood) adds a second one-second wait for amount 10 to distinguish interleavings. The mutation closure has a short mutable borrow, no service capabilities and no suspension point. The registration reads the latest typed state, applies the closure and checkpoints it with the current timeline position in memory. State must round-trip through JSON and compare equal. A query borrows immutable state. Compile-fail tests reject query mutation and environment access inside the closure.
 
 Keep `apply_*` for success-only changes, as in `apply_deposit`. Adding both a pre-wait increment and a reducer for that increment will double it.
 

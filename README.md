@@ -103,9 +103,9 @@ Use `worker_with_observer` to receive worker events. Call `event.task_error()` f
 
 For a remote activity that records heartbeats, use `@derive(temporal.heartbeat_activity)` and take a `temporal.ActivityContext` first. Pass `temporal.unknown_local_activity` when the worker has no local activities. See the [upload worker](pkg/sdk/examples/activity_heartbeating/main.blood).
 
-### Registering stateful workflows
+### Registering workflow handlers
 
-Implement `temporal.StatefulWorkflow<Output>` on your workflow state. Register each handler in `handlers`. The [shop's Reminder](pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
+Implement `temporal.Workflow<Output>` on your workflow state. Register each handler in `handlers`. The [shop's Reminder](pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
 
 ```rust
 @derive(Copy, Eq, std.Json)
@@ -113,7 +113,7 @@ pub struct Reminder {
     seconds: u64 = 2
 }
 
-impl temporal.StatefulWorkflow<u64> for Reminder {
+impl temporal.Workflow<u64> for Reminder {
     fn handlers(mut h: temporal.Handlers<Reminder, u64>) {
         h.init0 { => Reminder {} }
         h.run { mut wf => try Reminder.run(mut wf) }
@@ -122,23 +122,27 @@ impl temporal.StatefulWorkflow<u64> for Reminder {
     }
 }
 
-pub fn Reminder.registry() -> temporal.Stateful<Reminder, u64> {
-    temporal.stateful("Reminder")
+pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, u64> {
+    temporal.register_workflow("Reminder")
 }
 ```
 
-Add the adapter to your `@derive(temporal.registry)` struct.
+`temporal.register_workflow()` creates a `WorkflowRegistration` for one workflow, and `temporal.register()` wraps the registry for execution. Add the registration to your `@derive(temporal.registry)` struct.
 
 ```rust
     @temporal.registry(workflow: "Reminder")
-    reminder: temporal.Stateful<Reminder, u64> = Reminder.registry()
+    reminder: temporal.WorkflowRegistration<Reminder, u64> = Reminder.registry()
 ```
 
-Blood infers the state and output types from the return type of `Reminder.registry()`. Without a type annotation, write `temporal.stateful<Reminder, u64>("Reminder")`.
+Blood infers the state and output types from the return type of `Reminder.registry()`. Without a type annotation, write `temporal.register_workflow<Reminder, u64>("Reminder")`.
 
-Use `temporal.Stateful<S, O>` for snapshots. The state must implement `std.Json` and `Eq`. To rebuild state by replaying messages, use `temporal.Uncached<S, O>` with `temporal.uncached("Reminder")`. Both require cloneable state and JSON output.
+Use `temporal.WorkflowRegistration<S, O>` for snapshots. The state must implement `std.Json` and `Eq`. To rebuild state by replaying messages, use `temporal.Uncached<S, O>` with `temporal.uncached("Reminder")`. Both require cloneable state and JSON output.
 
 Call `h.main_writes()` when the main workflow uses `modify`, as in [Approval](pkg/sdk-core/tests/fixtures/approval/workflows.blood). A deferred signal or update automatically enables concurrent execution. See [handler registration and replay](HANDLERS.md#registering-handlers) for validation and completion rules. The [approval client](pkg/sdk-core/tests/fixtures/approval/client.blood) shows typed handles and request IDs.
+
+### Workflow context
+
+Workflow functions and deferred handlers receive `temporal.Context`. Call `wf.info()` to read `temporal.WorkflowInfo`, including the workflow ID, run IDs, and task queue. If you implement `temporal.WorkflowHandler` directly, its `run` method takes the low-level `temporal.WorkflowContext`. The same metadata is available in `wf.info`.
 
 ### Checking history compatibility
 
@@ -255,7 +259,7 @@ Browse [all examples](pkg/sdk/examples) or read about [message handlers and repl
 
 ## Development
 
-The [tea shop worker](pkg/sdk/examples/teashop/main.blood) registers one stateless workflow with `temporal.register(Quote.Registry {})`. For multiple workflows or message handlers, see the [shop registry](pkg/sdk/examples/shop/main.blood).
+The [tea shop worker](pkg/sdk/examples/teashop/main.blood) registers one workflow with `temporal.register(Quote.Registry {})`. For multiple workflows or message handlers, see the [shop registry](pkg/sdk/examples/shop/main.blood).
 
 Run [`etc/verify`](etc/verify) for type checking, lint, tests and [workflow history comparisons with the Rust SDK](pkg/sdk-core/tests/parity.py) on a local Temporal server.
 

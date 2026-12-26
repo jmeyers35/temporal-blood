@@ -176,7 +176,7 @@ pub fn TestEnvironment.query<R: Registry + std.Clone, O: std.Json>(
     decode_payloads<O>(response.data)?
 }
 
-priv fn TestEnvironment.answer<R: Registry + std.Clone>(env: TestEnvironment<R>, wf: Workflow,
+priv fn TestEnvironment.answer<R: Registry + std.Clone>(env: TestEnvironment<R>, wf: WorkflowContext,
     message: WorkflowMessage) -> Answer fails { grpc.Status } {
     match handle_message(register(env.registry.clone()), wf, message) {
         .Err(reason) => fail grpc.Status.failed_precondition(reason)

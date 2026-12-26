@@ -65,7 +65,8 @@ priv struct Record {
 @derive(Copy)
 priv enum CleanupMode { Unrecorded, Legacy, Isolated }
 
-pub struct Workflow {
+/// Low-level execution context for WorkflowHandler. Use Context in workflow functions.
+pub struct WorkflowContext {
     pub info: WorkflowInfo = WorkflowInfo {}
     priv shared_random_from: u64 = 0
     priv streams: Map<str, RandomStream> = Map.new()
@@ -119,7 +120,7 @@ pub struct Workflow {
     priv skip_eager: Set<str> = Set.new()
 }
 
-pub fn Workflow.input<T: std.Json>(wf: Workflow) -> T fails { grpc.Status } {
+pub fn WorkflowContext.input<T: std.Json>(wf: WorkflowContext) -> T fails { grpc.Status } {
     decode_payloads<T>(wf.input)?
 }
 
@@ -127,7 +128,7 @@ priv fn mismatch(index: u64) -> grpc.Status {
     grpc.Status.failed_precondition("workflow no longer matches history at step $index")
 }
 
-priv fn start_operation<T>(mut wf: Workflow, kind: Operation, move data: Vec<u8>) -> Handle<T> fails { grpc.Status } {
+priv fn start_operation<T>(mut wf: WorkflowContext, kind: Operation, move data: Vec<u8>) -> Handle<T> fails { grpc.Status } {
     let index = wf.cursor
     if index == wf.records.len() {
         if !wf.staged && !wf.owner.is_empty() {
@@ -154,11 +155,11 @@ priv fn start_operation<T>(mut wf: Workflow, kind: Operation, move data: Vec<u8>
     Handle { index }
 }
 
-pub fn Workflow.timer(mut wf: Workflow, seconds: u64) -> Handle<bool> fails { grpc.Status } {
+pub fn WorkflowContext.timer(mut wf: WorkflowContext, seconds: u64) -> Handle<bool> fails { grpc.Status } {
     schedule_timer(mut wf, timeout_value(seconds, .None)?)?
 }
 
-pub fn Workflow.start_activity<I: std.Json, O: std.Json>(mut wf: Workflow, name: str, input: I, options: ActivityOptions)
+pub fn WorkflowContext.start_activity<I: std.Json, O: std.Json>(mut wf: WorkflowContext, name: str, input: I, options: ActivityOptions)
     -> Handle<O> fails { grpc.Status } {
     let configured = options.clone()
     if wf.rust_replay && configured.activity_id.is_empty() {
@@ -173,14 +174,14 @@ pub fn Workflow.start_activity<I: std.Json, O: std.Json>(mut wf: Workflow, name:
     handle
 }
 
-pub fn Workflow.start_child<I: std.Json, O: std.Json>(mut wf: Workflow, name: str, input: I, options: ChildWorkflowOptions)
+pub fn WorkflowContext.start_child<I: std.Json, O: std.Json>(mut wf: WorkflowContext, name: str, input: I, options: ChildWorkflowOptions)
     -> Handle<O> fails { grpc.Status } {
     let id = if options.workflow_id.is_empty() { wf.uuid4() } else { options.workflow_id.clone() }
     let data = child_command(name, id, wf.queue, payloads(input), options)?
     start_operation<O>(mut wf, .Child, data)?
 }
 
-pub fn Workflow.signal_external<T: std.Json>(mut wf: Workflow, target: Run, name: str, input: T)
+pub fn WorkflowContext.signal_external<T: std.Json>(mut wf: WorkflowContext, target: Run, name: str, input: T)
     -> Handle<bool> fails { grpc.Status } {
     if name.is_empty() || target.workflow_id.is_empty() {
         fail grpc.Status.invalid_argument("expected external workflow ID and signal name")
@@ -195,12 +196,12 @@ pub fn Workflow.signal_external<T: std.Json>(mut wf: Workflow, target: Run, name
     start_operation<bool>(mut wf, .SignalExternal, command(12, 13, attrs))?
 }
 
-pub fn Workflow.cancel_external(mut wf: Workflow, target: Run, reason: str) -> Handle<bool> fails { grpc.Status } {
+pub fn WorkflowContext.cancel_external(mut wf: WorkflowContext, target: Run, reason: str) -> Handle<bool> fails { grpc.Status } {
     if target.workflow_id.is_empty() { fail grpc.Status.invalid_argument("expected external workflow ID") }
     start_operation<bool>(mut wf, .CancelExternal, external_cancel(target, reason, false))?
 }
 
-pub fn Workflow.wait<T: std.Json>(mut wf: Workflow, handle: Handle<T>) -> T fails { grpc.Status, Suspended, Failure } {
+pub fn WorkflowContext.wait<T: std.Json>(mut wf: WorkflowContext, handle: Handle<T>) -> T fails { grpc.Status, Suspended, Failure } {
     // Parent cancellation runs after the suspended handler. Do not deliver that
     // cancellation to the handler as though it had canceled its own operation.
     if !wf.owner.is_empty() && wf.records[handle.index].cancel_requested && !wf.records[handle.index].canceled_by_handler {
@@ -215,7 +216,7 @@ pub fn Workflow.wait<T: std.Json>(mut wf: Workflow, handle: Handle<T>) -> T fail
     }
 }
 
-pub fn Workflow.child_run<T>(mut wf: Workflow, handle: Handle<T>) -> Run fails { grpc.Status, Suspended, Failure } {
+pub fn WorkflowContext.child_run<T>(mut wf: WorkflowContext, handle: Handle<T>) -> Run fails { grpc.Status, Suspended, Failure } {
     let started = wf.records[handle.index].child_started
     let kind = wf.records[handle.index].kind
     if kind == .CanceledBeforeStart { fail Failure { message: "canceled before start" } }
@@ -239,7 +240,7 @@ priv fn first_ready(a: u64, b: u64) -> bool
 }
 
 /// Select the first completion in history, including a failed or canceled operation.
-pub fn Workflow.race<A, B>(mut wf: Workflow, first: Handle<A>, second: Handle<B>) -> Winner fails { Suspended } {
+pub fn WorkflowContext.race<A, B>(mut wf: WorkflowContext, first: Handle<A>, second: Handle<B>) -> Winner fails { Suspended } {
     let a = wf.records[first.index].completion_id
     let b = wf.records[second.index].completion_id
     if a == 0 && b == 0 { fail Suspended { pending: [] } }
@@ -252,7 +253,7 @@ pub fn Workflow.race<A, B>(mut wf: Workflow, first: Handle<A>, second: Handle<B>
     }
 }
 
-pub fn Workflow.cancel<T>(mut wf: Workflow, handle: Handle<T>) fails { grpc.Status } {
+pub fn WorkflowContext.cancel<T>(mut wf: WorkflowContext, handle: Handle<T>) fails { grpc.Status } {
     let i = handle.index
     if wf.records[i].canceled_by_handler { return }
     wf.records[i].canceled_by_handler = true
@@ -336,25 +337,25 @@ pub fn Workflow.cancel<T>(mut wf: Workflow, handle: Handle<T>) fails { grpc.Stat
     wf.commands.push(request)
 }
 
-pub fn Workflow.sleep(mut wf: Workflow, seconds: u64) fails { grpc.Status, Suspended } {
+pub fn WorkflowContext.sleep(mut wf: WorkflowContext, seconds: u64) fails { grpc.Status, Suspended } {
     let timer = wf.timer(seconds)?
     wait_timer(mut wf, timer)?
 }
 
-priv fn wait_timer(mut wf: Workflow, timer: Handle<bool>) fails { grpc.Status, Suspended } {
+priv fn wait_timer(mut wf: WorkflowContext, timer: Handle<bool>) fails { grpc.Status, Suspended } {
     let _ = wf.wait(timer) catch {
         Failure { message } => fail grpc.Status.cancelled(message)
         _ => ?
     }
 }
 
-pub fn Workflow.activity<I: std.Json, O: std.Json>(mut wf: Workflow, name: str, input: I, timeout_seconds: u64) -> O
+pub fn WorkflowContext.activity<I: std.Json, O: std.Json>(mut wf: WorkflowContext, name: str, input: I, timeout_seconds: u64) -> O
     fails { grpc.Status, Suspended, Failure } {
     let task = wf.start_activity<I, O>(name, input, ActivityOptions { start_to_close_seconds: timeout_seconds })?
     wf.wait(task)?
 }
 
-pub fn Workflow.signal<T: std.Json>(mut wf: Workflow, name: str) -> T fails { grpc.Status, Suspended } {
+pub fn WorkflowContext.signal<T: std.Json>(mut wf: WorkflowContext, name: str) -> T fails { grpc.Status, Suspended } {
     for i in 0..wf.inbox.len() {
         if wf.inbox[i].kind == .Signal && !wf.inbox[i].consumed && wf.inbox[i].name == name {
             wf.inbox[i].consumed = true
@@ -369,13 +370,13 @@ pub fn Workflow.signal<T: std.Json>(mut wf: Workflow, name: str) -> T fails { gr
 // Only server events enter this state. A decision runs on an isolated copy,
 // so commands and tentative updates cannot leak into the next activation.
 priv struct ExecutionState {
-    wf: Workflow
+    wf: WorkflowContext
     ids: Map<u64, u64> = Map.new()
     last: u64 = 0
     bytes: u64 = 0
 }
 
-priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> Workflow fails { grpc.Status } {
+priv fn replay(move name: str, queue: str, events: Vec<Vec<u8>>) -> WorkflowContext fails { grpc.Status } {
     let state = replay_state(move name, queue, events)?
     state.wf
 }
@@ -386,7 +387,7 @@ priv fn replay_state(move name: str, queue: str, events: Vec<Vec<u8>>) -> Execut
     }
     let start = bytes_field(events[0], 6)?
     let input = bytes_field(start, 6)?
-    let wf = Workflow { name, queue: queue.clone(), input }
+    let wf = WorkflowContext { name, queue: queue.clone(), input }
     wf.info = info_from_start(start, queue)?
     wf.start_retry_policy = bytes_field(start, 17)?
     wf.info.start_time = workflow_time(events[0])?
@@ -402,7 +403,7 @@ priv fn append_events(mut state: ExecutionState, events: Vec<Vec<u8>>) fails { g
     apply_history(mut state.wf, mut state.ids, mut state.last, events)?
 }
 
-priv fn apply_history(mut wf: Workflow, mut ids: Map<u64, u64>,
+priv fn apply_history(mut wf: WorkflowContext, mut ids: Map<u64, u64>,
     mut previous: u64, events: Vec<Vec<u8>>) fails { grpc.Status } {
     let task = Activation {}
     // The next delta records or discards the outstanding task.
@@ -561,12 +562,12 @@ pub trait WorkflowHandler<T> {
     fn binary_result(_h: Self, _name: str, _activity: bool) -> bool { false }
     fn concurrent(_h: Self, _name: str) -> bool { false }
     fn deferred(_h: Self, _name: str, _m: WorkflowMessage) -> bool { false }
-    fn snapshot(_h: Self, _wf: Workflow) -> Option<WorkflowSnapshot> { .None }
-    fn on_cancel(_h: Self, mut _wf: Workflow) fails { grpc.Status, Suspended, Failure } {}
-    fn run(h: Self, mut wf: Workflow) -> T from {} fails { grpc.Status, Suspended, Failure }
+    fn snapshot(_h: Self, _wf: WorkflowContext) -> Option<WorkflowSnapshot> { .None }
+    fn on_cancel(_h: Self, mut _wf: WorkflowContext) fails { grpc.Status, Suspended, Failure } {}
+    fn run(h: Self, mut wf: WorkflowContext) -> T from {} fails { grpc.Status, Suspended, Failure }
 }
 
-priv fn decide<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<Vec<u8>>
+priv fn decide<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: WorkflowContext, handler: H) -> Vec<Vec<u8>>
     fails { grpc.Status } {
     if !wf.legacy_handlers && !wf.tasks.is_empty() && WorkflowHandler.concurrent(handler, wf.name) {
         // Most runs of a workflow type may never receive a suspending
@@ -579,7 +580,7 @@ priv fn decide<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: Workflow, 
     decide_task<T, H>(mut wf, handler)?
 }
 
-priv fn decide_task<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: Workflow, handler: H) -> Vec<Vec<u8>>
+priv fn decide_task<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: WorkflowContext, handler: H) -> Vec<Vec<u8>>
     fails { grpc.Status } {
     wf.evaluated = true
     // Preserve decisions committed by old workers. The first fresh task

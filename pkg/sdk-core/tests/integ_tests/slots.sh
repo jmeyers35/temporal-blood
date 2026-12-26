@@ -72,4 +72,4 @@ grep -Eq '^temporal_history_hits_total [1-9][0-9]*$' "$log"
 grep -Eq '^temporal_history_misses_total [1-9][0-9]*$' "$log"
 grep -qx 'temporal_workflow_task_errors_total 0' "$log"
 if grep -q 'shutdown RPC failed' "$log"; then exit 1; fi
-echo 'PASS  stateful workflows, sticky hits, eviction, history recovery, slot limits, shutdown and OTLP trace export'
+echo 'PASS  workflow handlers, sticky hits, eviction, history recovery, slot limits, shutdown and OTLP trace export'
