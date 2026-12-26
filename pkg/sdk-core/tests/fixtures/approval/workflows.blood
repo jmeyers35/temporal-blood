@@ -48,39 +48,21 @@ pub fn Approval.run(mut wf: temporal.Context) -> Approval fails { temporal.Workf
 }
 
 @derive(Copy)
-pub struct ApprovalDef {}
+pub struct ApprovalHandlers {}
 
-priv fn Approval.registry() -> temporal.Stateful<ApprovalDef, Approval, Approval> {
-    temporal.Stateful { definition: ApprovalDef {} }
+impl temporal.HandlerSet<Approval, Approval> for ApprovalHandlers {
+    fn declare(_d: ApprovalHandlers, mut h: temporal.Handlers<Approval, Approval>) {
+        h.init(Approval.init)
+        h.main_writes()
+        h.run { mut wf => try Approval.run(mut wf) }
+        h.query("status", Approval.query_status)
+        h.signal0("withdraw", Approval.signal_withdraw)
+        h.validated_update("approve",
+            { s, name => try Approval.validate_approve(s, name) },
+            Approval.update_approve)
+    }
 }
 
-impl temporal.WorkflowDefinition<Approval, Approval> for ApprovalDef {
-    fn name(_d: ApprovalDef) -> str { "Approval" }
-    fn mode(_d: ApprovalDef) -> temporal.StateMode { .Projected }
-
-    fn init(_d: ApprovalDef, wf: temporal.Workflow) -> Approval fails { temporal.WorkflowError } {
-        Approval.init(wf.argument<str>()?)
-    }
-
-    fn run(_d: ApprovalDef, mut wf: temporal.Context) -> Approval fails { temporal.WorkflowError } {
-        Approval.run(mut wf)?
-    }
-
-    fn route(_d: ApprovalDef, mut state: Approval, m: temporal.WorkflowMessage, validate: bool)
-        -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
-        if m.kind is .Query && m.name == "status" {
-            return temporal.Answer.json(Approval.query_status(state))
-        }
-        if m.kind is .Signal && m.name == "withdraw" {
-            Approval.signal_withdraw(mut state)
-            return temporal.Answer.json(true)
-        }
-        if m.kind is .Update && m.name == "approve" {
-            let reviewer = m.argument<str>()?
-            if validate { Approval.validate_approve(state, reviewer)? }
-            return m.sync_reply(Approval.update_approve(mut state, reviewer))?
-        }
-        if m.kind is .Signal { return temporal.Answer.json(false) }
-        fail temporal.Failure { message: "unknown message ${m.name}" }
-    }
+pub fn Approval.registry() -> temporal.Stateful<temporal.HandlerPlan<ApprovalHandlers>, Approval, Approval> {
+    temporal.stateful("Approval", ApprovalHandlers {})
 }

@@ -1,0 +1,293 @@
+namespace temporal
+
+@derive(Copy)
+priv enum InvalidHandlers {
+    MissingInit, DuplicateInit, DuplicateRun, DuplicateCancel,
+    Signal, Query, Update, EmptySignal, EmptyQuery, EmptyUpdate, ReservedQuery
+}
+
+impl HandlerSet<i64, i64> for InvalidHandlers {
+    fn declare(d: InvalidHandlers, mut h: Handlers<i64, i64>) {
+        h.run { mut ctx =>
+            ctx.set_current_details("ran")
+            .Ok(0)
+        }
+        if d is .MissingInit { return }
+        h.init0 { => 0i64 }
+        match d {
+            .MissingInit => {}
+            .DuplicateInit => h.init(initial_balance)
+            .DuplicateRun => h.run { mut _ctx => .Ok(1) }
+            .DuplicateCancel => {
+                h.on_cancel { mut _ctx => .Ok(()) }
+                h.on_cancel { mut _ctx => .Ok(()) }
+            }
+            .EmptySignal => h.signal("", "i64", credit)
+            .EmptyQuery => h.query("", initial_balance)
+            .EmptyUpdate => h.update("", deposit)
+            .ReservedQuery => h.query("__temporal_workflow_metadata", initial_balance)
+            .Signal => {
+                h.signal0("x", { mut n => n += 1 })
+                h.signal("x", "i64", credit)
+            }
+            .Query => {
+                h.query("x", initial_balance)
+                h.query_with("x", plus)
+            }
+            .Update => {
+                h.update("x", deposit)
+                h.deferred_update("x", double_later)
+            }
+        }
+    }
+}
+
+priv fn check_invalid(d: InvalidHandlers, expected: str) {
+    let r: Stateful<HandlerPlan<InvalidHandlers>, i64, i64> = stateful("Invalid", d)
+    let ctx = Context { workflow: Workflow { name: "Invalid", queue: "q", input: [] } }
+    assert (try r.state(ctx)) is .Err(e) && e.failure() is .Some(f) && f.message == expected
+    let result: Option<std.json.Value> = try Registry.execute(r, mut ctx)
+    assert result.is_none() && ctx.history().current_details.is_empty()
+}
+
+test "invalid handler declarations fail before initialization or execution" {
+    check_invalid(.MissingInit, "missing init")
+    check_invalid(.DuplicateInit, "duplicate init")
+    check_invalid(.DuplicateRun, "duplicate run")
+    check_invalid(.DuplicateCancel, "duplicate on_cancel")
+    check_invalid(.EmptySignal, "empty signal name")
+    check_invalid(.EmptyQuery, "empty query name")
+    check_invalid(.EmptyUpdate, "empty update name")
+    check_invalid(.ReservedQuery, "reserved query __temporal_workflow_metadata")
+    check_invalid(.Signal, "duplicate signal x")
+    check_invalid(.Query, "duplicate query x")
+    check_invalid(.Update, "duplicate update x")
+}
+
+priv fn initial_balance(n: i64) -> i64 { n }
+priv fn plus(n: i64, amount: i64) -> i64 { n + amount }
+priv fn credit(mut n: i64, amount: i64) { n += amount }
+priv fn deposit(mut n: i64, amount: i64) -> i64 {
+    n += amount
+    n
+}
+priv fn positive(_n: i64, amount: i64) -> Result<(), Failure> {
+    if amount <= 0 { return .Err(Failure { message: "positive amount required" }) }
+    .Ok(())
+}
+
+@derive(Copy)
+priv struct BalanceHandlers { writes: bool, changed_reply: bool = false }
+
+priv fn balance(writes: bool = false) -> Stateful<HandlerPlan<BalanceHandlers>, i64, i64> {
+    stateful("Balance", BalanceHandlers { writes })
+}
+
+priv fn post_interest(mut ctx: Context) -> i64 fails { WorkflowError } {
+    balance(true).modify(mut ctx) { mut n => n += 1 }?
+    balance(true).wait_until(mut ctx) { n => n >= 10 }?
+}
+
+impl HandlerSet<i64, i64> for BalanceHandlers {
+    fn declare(d: BalanceHandlers, mut h: Handlers<i64, i64>) {
+        h.init(initial_balance)
+        h.signal("amount", "i64", credit)
+        h.query("amount", initial_balance)
+        h.query_with("plus", plus)
+        if d.changed_reply {
+            h.update("amount", { mut n, amount: i64 => deposit(mut n, amount) + 1 })
+        } else { h.update("amount", deposit) }
+        h.validated_update("deposit", positive, deposit)
+        if d.writes {
+            h.main_writes()
+            h.run { mut ctx => try post_interest(mut ctx) }
+        }
+    }
+}
+
+test "an inbox workflow without a main function accepts the same name across kinds" {
+    let r = balance()
+    let ctx = Context { workflow: Workflow { name: "Balance", queue: "q", input: payloads(2i64) } }
+    assert (try r.modify(mut ctx) { mut n => n += 1 }) is .Err(_)
+    let env = test_workflow(move r, "Balance", 2i64)?
+    env.signal("amount", 3i64)?
+    let args = Arguments.new()
+    args.push(10i64)
+    let estimate: i64 = env.query("plus", args)?
+    assert estimate == 15
+    let rejected: Result<i64, grpc.Status> = try env.update("deposit", 0i64)
+    assert rejected is .Err(err) && err.message == "positive amount required"
+    let first: i64 = env.update("amount", 1i64)?
+    let second: i64 = env.update("deposit", 4i64)?
+    let current: i64 = env.query("amount")?
+    assert first == 6 && second == 10 && current == 10 && !env.is_closed()
+}
+
+test "a workflow without run rejects a malformed signal on the signal task" {
+    let env = test_workflow(balance(), "Balance", 2i64)?
+    assert (try env.signal("amount", "wrong")) is .Err(e) &&
+        e.message == "signal amount at event 4, argument 0 expected i64: Invalid JSON for requested payload type"
+}
+
+test "a workflow without run detects a changed synchronous reply on replay" {
+    let env = test_workflow(balance(), "Balance", 2i64)?
+    let reply: i64 = env.update("amount", 3i64)?
+    assert reply == 5
+    register(balance()).replay(env.events)?
+    let changed = BalanceHandlers { writes: false, changed_reply: true }
+    let expected = "synchronous update amount result changed at event 6"
+    assert (try register(stateful("Balance", changed)).replay(env.events)) is .Err(e) && e.message == expected
+    assert (try register(uncached("Balance", changed)).replay(env.events)) is .Err(e) && e.message == expected
+}
+
+test "main writes project into queries and survive suspension" {
+    let r = balance(true)
+    assert !Registry.concurrent(r, "Balance")
+    let env = test_workflow(move r, "Balance", 2i64)?
+    let current: i64 = env.query("amount")?
+    assert current == 3
+    env.signal("amount", 7i64)?
+    let total: i64 = env.result()?
+    assert total == 10
+}
+
+test "restoration skips validation and checks the recorded synchronous reply" {
+    let r = balance()
+    let m = WorkflowMessage {
+        kind: .Update, name: "deposit", args: payloads(-1i64), accepted: 4,
+        recorded_reply: .Some(payloads(3i64))
+    }
+    let wf = Workflow { name: "Balance", queue: "q", input: payloads(4i64), inbox: [m] }
+    let query = WorkflowMessage { kind: .Query, name: "amount", args: [] }
+    assert decode_payloads<i64>(Registry.dispatch(r, wf, query)?.data)? == 3
+    assert Registry.snapshot(r, wf).is_some()
+    wf.inbox[0].recorded_reply = .Some(payloads(5i64))
+    assert Registry.snapshot(r, wf).is_none()
+    assert handle_message(register(move r), wf, query) is .Err(reason) &&
+        reason == "synchronous update deposit result changed at event 4"
+}
+
+test "signal diagnostics retain event and type while unknown signals are ignored" {
+    let worker = register(balance())
+    let wf = Workflow { name: "Balance", queue: "q", input: payloads(1i64) }
+    let m = WorkflowMessage { kind: .Signal, name: "amount", visible_at: 7, args: payloads("wrong") }
+    assert handle_message(worker, wf, m) is .Err(reason) &&
+        reason == "signal amount at event 7, argument 0 expected i64: Invalid JSON for requested payload type"
+    m.name = "absent"
+    assert handle_message(worker, wf, m) is .Ok(answer) && !decode_payloads<bool>(answer.data)?
+    m.kind = .Query
+    assert handle_message(worker, wf, m) is .Err(reason) && reason == "unknown message absent"
+    m.kind = .Update
+    assert handle_message(worker, wf, m) is .Err(reason) && reason == "unknown message absent"
+}
+
+@derive(Copy)
+priv struct LaterHandlers {}
+
+priv fn double_later(mut _ctx: Context, amount: i64) -> Result<i64, WorkflowError> { .Ok(amount * 2) }
+priv fn describe_amount(mut _ctx: Context, amount: i64) -> Result<str, WorkflowError> { .Ok("$amount") }
+
+priv fn decline(mut ctx: Context, amount: i64) -> i64 fails { WorkflowError } {
+    later_registry().modify(mut ctx) { mut n => n += amount }?
+    fail WorkflowError.application("declined")
+}
+
+impl HandlerSet<i64, i64> for LaterHandlers {
+    fn declare(_d: LaterHandlers, mut h: Handlers<i64, i64>) {
+        h.init(initial_balance)
+        h.validated_deferred_update("later", positive, describe_amount, { mut n, s => n += s.len().to_i64() })
+        h.deferred_update_apply("double", double_later, credit)
+        h.deferred_update("echo", double_later)
+        h.deferred_update_apply("decline", { mut ctx, n => try decline(mut ctx, n) }, credit)
+        h.main_writes()
+        h.policy(.Wait)
+        h.on_cancel { mut ctx =>
+            ctx.set_current_details("cleaned up")
+            .Ok(())
+        }
+    }
+}
+
+priv fn later_registry() -> Stateful<HandlerPlan<LaterHandlers>, i64, i64> {
+    stateful("Later", LaterHandlers {})
+}
+
+test "deferred admission validates before accepting and applies only the successful typed result" {
+    let r = later_registry()
+    assert Registry.concurrent(r, "Later")
+    let wf = Workflow { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    let rejected = trace_update(mut wf, r, "bad", "later", -1)?
+    assert rejected.matches("temporal.api.update.v1.Rejection")
+    assert text_field(bytes_field(rejected.value, 4)?, 1)? == "positive amount required"
+    assert wf.inbox.is_empty() && wf.completions.is_empty()
+    let accepted = trace_update(mut wf, r, "good", "later", 123)?
+    assert accepted.matches("temporal.api.update.v1.Acceptance")
+    assert wf.inbox.len() == 1 && wf.completions.is_empty()
+    let ctx = Context { workflow: wf }
+    assert r.state(ctx)? == 5
+    ctx.run_handler(0, r, .Wait)?
+    assert ctx.history().completions[0].value is .Ok(data) && decode_payloads<str>(data)? == "123"
+    assert r.state(ctx)? == 8
+    ctx.run_handler(0, r, .Wait)?
+    assert ctx.history().completions.len() == 1 && r.state(ctx)? == 8
+}
+
+test "only matching deferred handlers resume and updates may omit the reducer" {
+    let r = later_registry()
+    let wf = Workflow { name: "Later", queue: "q", input: payloads(1i64), tasks: [Activation { id: 1 }] }
+    let m = WorkflowMessage { kind: .Signal, name: "double", args: payloads(3i64), visible_at: 1 }
+    assert !Registry.deferred(r, "Later", m)
+    wf.inbox.push(WorkflowMessage { kind: .Update, name: "double", args: payloads(4i64), id: "a", visible_at: 1 })
+    wf.inbox.push(WorkflowMessage { kind: .Update, name: "echo", args: payloads(5i64), id: "b", visible_at: 1 })
+    let ctx = Context { workflow: wf }
+    let suspended: Option<std.json.Value> = try Registry.execute(r, mut ctx)
+    assert suspended.is_none() && ctx.policy == .Wait
+    assert ctx.history().completions.len() == 2 && r.state(ctx)? == 9
+    assert ctx.history().completions[1].value is .Ok(data) && decode_payloads<i64>(data)? == 10
+}
+
+test "an accepted failure keeps earlier writes and skips the completion reducer" {
+    let r = later_registry()
+    let wf = Workflow { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    assert trace_update(mut wf, r, "a", "decline", -1)?.matches("temporal.api.update.v1.Acceptance")
+    wf.staged = true
+    let ctx = Context { workflow: wf }
+    ctx.run_handler(0, r, .Wait)?
+    assert ctx.history().completions[0].value == .Err("declined")
+    assert r.state(ctx)? == 4
+}
+
+test "cancellation settles pending updates and preserves the callback's context changes" {
+    let m = WorkflowMessage { kind: .Update, name: "later", args: payloads(2i64), id: "a", visible_at: 1 }
+    let wf = Workflow {
+        name: "Later", queue: "q", input: payloads(1i64), tasks: [Activation { id: 1 }], canceled: true, inbox: [m]
+    }
+    WorkflowHandler.on_cancel(register(later_registry()), mut wf)?
+    assert wf.current_details == "cleaned up"
+    assert wf.completions.len() == 1 && wf.completions[0].value == .Err("handler canceled")
+}
+
+priv struct Notes { text: str = "" }
+
+@derive(Copy)
+priv struct NotesHandlers {}
+
+impl HandlerSet<Notes, str> for NotesHandlers {
+    fn declare(_d: NotesHandlers, mut h: Handlers<Notes, str>) {
+        h.init0 { => Notes {} }
+        h.signal0("append", { mut state => state.text.push("!") })
+        h.deferred_signal("double", "i64", double_later, { mut state, n => state.text.push("$n") })
+        h.query("text", { state => state.text.clone() })
+    }
+}
+
+test "uncached handlers replay zero-argument and deferred signals with non-JSON state" {
+    let r: Uncached<HandlerPlan<NotesHandlers>, Notes, str> = uncached("Notes", NotesHandlers {})
+    assert Registry.concurrent(r, "Notes")
+    let env = test_workflow(move r, "Notes", true)?
+    env.signal("append", true)?
+    env.signal("double", 3i64)?
+    env.signal("append", true)?
+    let message: str = env.query("text")?
+    assert message == "!6!"
+}

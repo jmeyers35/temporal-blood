@@ -6,7 +6,7 @@ A standalone review app imports `temporal` and runs its own typed workflow with 
 
 - `consumer-lock` resolves `pkg` at the local Git revision.
 - `consumer-deny` detects missing authority for `schedule`.
-- `consumer-run` checks and tests `Approve`.
+- `consumer-run` checks and tests `Approve` and the stateful `Review` registry.
 
 ## How to get to it (user POV)
 
@@ -18,7 +18,7 @@ Preconditions include a committed SDK revision and a writable Blood package cach
 
 - Inspect `$RUN/package.blood` for direct capabilities, transitive grants, and the two FFI approvals. Check the `temporal` entry in `$RUN/package.lock` against `git rev-parse HEAD`.
 - Read `$RUN/denied.log`. With the schedule grant removed, Blood must reject the `temporal -> http -> schedule` path and request `.Clock`.
-- Check `$RUN/consumer.log` for the restored `ok: check` and one executed, passing test. Read `$RUN/review.blood` to confirm that `temporal.test_workflow` returned true for reviewer `ada`.
+- Check `$RUN/consumer.log` for the restored `ok: check` and two executed, passing tests. Read `$RUN/review.blood` to confirm that `env.result()` returned `true` for reviewer `ada` and that the `rename` signal changed the `approved` query result.
 
 ## Gotchas
 

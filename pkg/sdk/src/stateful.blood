@@ -1,5 +1,6 @@
 namespace temporal
 
+/// Low-level execution mode for raw WorkflowDefinition implementations. HandlerSet infers it.
 @derive(Copy)
 pub enum StateMode {
     Inbox
@@ -13,6 +14,7 @@ pub trait WorkflowDefinition<S, O> {
     fn name(d: Self) -> str from {}
     fn mode(d: Self) -> StateMode
     fn init(d: Self, wf: Workflow) -> S from {} fails { WorkflowError }
+    fn has_run(_d: Self) -> bool { true }
     fn run(d: Self, mut ctx: Context) -> O from {} fails { WorkflowError }
     fn route(d: Self, mut state: S, m: WorkflowMessage, validate: bool)
         -> Answer from {} fails { WorkflowError, Failure }
@@ -66,6 +68,11 @@ pub fn Stateful.wait_until<D: WorkflowDefinition<S, O>, S: std.Json + Eq, O>(
     }
 }
 
+priv fn Stateful.wait_for_messages<D: WorkflowDefinition<S, O>, S: std.Json + Eq, O>(
+    r: Stateful<D, S, O>, mut ctx: Context) fails { WorkflowError } {
+    let _ = r.wait_until(mut ctx) { _ => false }?
+}
+
 pub fn Stateful.wait_for<D: WorkflowDefinition<S, O>, S: std.Json + Eq, O>(
     r: Stateful<D, S, O>, mut ctx: Context, seconds: u64, ready: S -> bool) -> bool fails { WorkflowError } {
     ctx.wait_for(seconds) { current => ready(r.state(current)?) }?
@@ -80,8 +87,8 @@ pub fn Stateful.modify<D: WorkflowDefinition<S, O>, S: std.Json + Eq, O>(
     ctx.store_state(state, mode is .Concurrent)?
 }
 
-priv fn execute_definition<D: WorkflowDefinition<S, O>, S, O: std.Json, R: Registry>(
-    definition: D, registry: R, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+priv fn prepare_definition<D: WorkflowDefinition<S, O>, S, O, R: Registry>(
+    definition: D, registry: R, mut ctx: Context) fails { WorkflowError, Failure } {
     if ctx.history().name != WorkflowDefinition.name(definition) {
         fail Failure { message: "unknown workflow ${ctx.history().name}" }
     }
@@ -92,7 +99,6 @@ priv fn execute_definition<D: WorkflowDefinition<S, O>, S, O: std.Json, R: Regis
             }
         }
     }
-    output(WorkflowDefinition.run(definition, mut ctx)?)?
 }
 
 priv fn admit_answer<R: Registry>(r: R, name: str, request: WorkflowMessage, move answer: Answer)
@@ -132,7 +138,9 @@ impl<D: WorkflowDefinition<S, O> + std.Clone, S: std.Json + Eq, O: std.Json> Reg
     }
 
     fn execute(r: Stateful<D, S, O>, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
-        execute_definition<D, S, O, Stateful<D, S, O>>(r.definition, r, mut ctx)?
+        prepare_definition<D, S, O, Stateful<D, S, O>>(r.definition, r, mut ctx)?
+        if !WorkflowDefinition.has_run(r.definition) { r.wait_for_messages(mut ctx)? }
+        output(WorkflowDefinition.run(r.definition, mut ctx)?)?
     }
 
     fn dispatch(r: Stateful<D, S, O>, wf: Workflow, request: WorkflowMessage)
@@ -187,6 +195,11 @@ pub fn Uncached.wait_until<D: WorkflowDefinition<S, O>, S, O>(r: Uncached<D, S, 
     }
 }
 
+priv fn Uncached.wait_for_messages<D: WorkflowDefinition<S, O>, S, O>(
+    r: Uncached<D, S, O>, mut ctx: Context) fails { WorkflowError } {
+    let _ = r.wait_until(mut ctx) { _ => false }?
+}
+
 pub fn Uncached.wait_for<D: WorkflowDefinition<S, O>, S, O>(
     r: Uncached<D, S, O>, mut ctx: Context, seconds: u64, ready: S -> bool) -> bool fails { WorkflowError } {
     ctx.wait_for(seconds) { current => ready(r.state(current)?) }?
@@ -214,7 +227,9 @@ impl<D: WorkflowDefinition<S, O> + std.Clone, S, O: std.Json> Registry for Uncac
     }
 
     fn execute(r: Uncached<D, S, O>, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
-        execute_definition<D, S, O, Uncached<D, S, O>>(r.definition, r, mut ctx)?
+        prepare_definition<D, S, O, Uncached<D, S, O>>(r.definition, r, mut ctx)?
+        if !WorkflowDefinition.has_run(r.definition) { r.wait_for_messages(mut ctx)? }
+        output(WorkflowDefinition.run(r.definition, mut ctx)?)?
     }
 
     fn dispatch(r: Uncached<D, S, O>, wf: Workflow, request: WorkflowMessage)

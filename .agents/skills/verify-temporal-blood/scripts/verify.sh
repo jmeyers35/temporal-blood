@@ -48,6 +48,32 @@ test "the external workflow accepts Ada" {
     let approved: bool = env.result()?
     assert approved
 }
+
+@derive(Copy)
+pub struct Reviews {}
+
+impl temporal.HandlerSet<str, bool> for Reviews {
+    fn declare(_d: Reviews, mut h: temporal.Handlers<str, bool>) {
+        h.init { name: str => name.clone() }
+        h.signal("rename", "str", { mut name, value: str => name = value.clone() })
+        h.query("approved", { name => name == "ada" })
+    }
+}
+
+@derive(temporal.registry)
+pub struct Workflows {
+    @temporal.registry(workflow: "Review")
+    review: temporal.Stateful<temporal.HandlerPlan<Reviews>, str, bool> = temporal.stateful("Review", Reviews {})
+}
+
+test "an external registry runs typed stateful handlers" {
+    let env = temporal.test_workflow(Workflows {}, "Review", "bob")?
+    let before: bool = env.query("approved")?
+    env.signal("rename", "ada")?
+    let after: bool = env.query("approved")?
+    assert !before && after
+}
+
 BLOOD
     cp package.blood review.blood "$run/"
     blood pkg lock

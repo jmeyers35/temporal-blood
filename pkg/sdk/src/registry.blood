@@ -1,5 +1,7 @@
 namespace temporal
 
+priv const WORKFLOW_METADATA_QUERY: str = "__temporal_workflow_metadata"
+
 /// A workflow registry supplies execution, message routing and replay metadata.
 pub trait Registry {
     fn binary_result(_r: Self, _name: str, _activity: bool) -> bool { false }
@@ -125,7 +127,7 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
 impl<R: Registry> MessageHandler for Registered<R> {
     fn handle(h: Registered<R>, wf: Workflow, m: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
         try {
-            if m.kind is .Query && m.name == "__temporal_workflow_metadata" {
+            if m.kind is .Query && m.name == WORKFLOW_METADATA_QUERY {
                 let details = if wf.evaluated { wf.current_details.clone() } else { project_registered(wf, h)?.current_details }
                 let metadata: Map<str, str> = Map.new()
                 if !details.is_empty() { metadata.insert("currentDetails", move details) }

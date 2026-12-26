@@ -103,7 +103,40 @@ Use `worker_with_observer` to receive worker events. Call `event.task_error()` f
 
 For a remote activity that records heartbeats, use `@derive(temporal.heartbeat_activity)` and take a `temporal.ActivityContext` first. Pass `temporal.unknown_local_activity` when the worker has no local activities. See the [upload worker](pkg/sdk/examples/activity_heartbeating/main.blood).
 
-For stateful workflows, implement `temporal.WorkflowDefinition` and register a `temporal.Stateful` field. The [shop](pkg/sdk/examples/shop/workflows.blood) routes signals, queries and updates by name. The [approval client](pkg/sdk-core/tests/fixtures/approval/client.blood) shows how to keep typed handles and request IDs.
+### Registering stateful workflows
+
+Implement `temporal.HandlerSet<State, Output>` and register each handler once. The [shop's Reminder](pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
+
+```rust
+@derive(Copy)
+pub struct ReminderHandlers {}
+
+impl temporal.HandlerSet<Reminder, u64> for ReminderHandlers {
+    fn declare(_d: ReminderHandlers, mut h: temporal.Handlers<Reminder, u64>) {
+        h.init0 { => Reminder {} }
+        h.run { mut wf => try Reminder.run(mut wf) }
+        h.signal("change", "u64", Reminder.signal_change)
+        h.query("delay", Reminder.query_delay)
+    }
+}
+
+pub fn Reminder.registry() -> temporal.Stateful<temporal.HandlerPlan<ReminderHandlers>, Reminder, u64> {
+    temporal.stateful("Reminder", ReminderHandlers {})
+}
+```
+
+Add the adapter to your `@derive(temporal.registry)` struct.
+
+```rust
+    @temporal.registry(workflow: "Reminder")
+    reminder: temporal.Stateful<temporal.HandlerPlan<ReminderHandlers>, Reminder, u64> = Reminder.registry()
+```
+
+Use `temporal.stateful` for JSON state with equality and snapshot support. Use `temporal.uncached` with a `temporal.Uncached` field to rebuild state by replaying messages. Both require cloneable state.
+
+Call `h.main_writes()` when the main workflow uses `modify`, as in [Approval](pkg/sdk-core/tests/fixtures/approval/workflows.blood). A deferred signal or update automatically enables concurrent execution. See [handler registration and replay](HANDLERS.md#registering-handlers) for validation and completion rules. The [approval client](pkg/sdk-core/tests/fixtures/approval/client.blood) shows typed handles and request IDs.
+
+### Checking history compatibility
 
 Rebuild and [replay](pkg/sdk/examples/shop/replay.blood) representative histories before deploying.
 
@@ -114,7 +147,7 @@ bin/shop replay path/to/history.json
 ```
 
 - Derived workflow and activity results declared as `Vec<u8>` or `Option<Vec<u8>>` now use Temporal's binary encoding. An absent value uses `binary/null`. Update consumers that expect JSON arrays. Replay accepts the old JSON encoding for matching byte results.
-- Use `WorkflowMessage.sync_reply` to check successful synchronous update replies during replay. Keep handlers compatible with the replies in existing histories, even when the final workflow result stays the same.
+- The builder checks synchronous update replies during replay. If you implement `WorkflowDefinition` directly, call `WorkflowMessage.sync_reply` for this check. Keep handlers compatible with the replies in existing histories, even when the final workflow result stays the same.
 - A malformed signal fails its workflow task. Use the signal name, history event ID, zero-based argument index and expected type in the error to find the incompatible sender. Deploy a handler that accepts both payload shapes, replay the history and route the workflow to the compatible worker. Sending another signal leaves the original event in history.
 - Use `Inspection.start_child_with_options(mut wf, input, options)` to pass [child timeouts](pkg/sdk/examples/timer_examples/workflows.blood). The existing `start_child` helper still takes a workflow ID.
 

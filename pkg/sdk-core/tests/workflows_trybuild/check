@@ -48,6 +48,74 @@ sed 's/state.value += amount/let _ = std.sys.Env.var("ITEM_PRICE"); state.value 
 reject service_wiring 'handler mutation cannot read the environment'
 cp "$shop" pkg/sdk/examples/shop/workflows.blood
 
+handlers=pkg/sdk/examples/shop/handlers_probe.blood
+cat >"$handlers" <<'BLOOD'
+namespace shop
+
+@derive(Copy)
+pub struct ProbeHandlers {}
+
+priv fn check_text(_s: Counter, _text: str) -> Result<(), temporal.Failure> { .Ok(()) }
+priv fn later(mut wf: temporal.Context, n: i64) -> Result<i64, temporal.WorkflowError> {
+    try Counter.update_deposit(mut wf, n)
+}
+priv fn wrong_context(mut s: Counter, n: i64) -> Result<i64, temporal.WorkflowError> {
+    .Ok(Counter.update_set(mut s, n))
+}
+priv fn wrong_error(mut _wf: temporal.Context, n: i64) -> Result<i64, temporal.Failure> { .Ok(n) }
+
+impl temporal.HandlerSet<Counter, i64> for ProbeHandlers {
+    fn declare(_d: ProbeHandlers, mut h: temporal.Handlers<Counter, i64>) {
+        h.init0 { => Counter {} }
+        h.signal0("reset") { mut s => s.value = 0 }
+        h.signal<Counter, i64, i64>("add", "i64", Counter.signal_add)
+        h.query("count", Counter.query_count)
+        h.validated_update("set", { s, n => try Counter.validate_set(s, n) }, Counter.update_set)
+        h.validated_deferred_update("later",
+            { s, n => try Counter.validate_deposit(s, n) }, later, Counter.apply_deposit)
+    }
+}
+
+@derive(temporal.registry)
+pub struct ProbeRoutes {
+    @temporal.registry(workflow: "Cached")
+    cached: temporal.Stateful<temporal.HandlerPlan<ProbeHandlers>, Counter, i64> =
+        temporal.stateful("Cached", ProbeHandlers {})
+    @temporal.registry(workflow: "Plain")
+    plain: temporal.Uncached<temporal.HandlerPlan<ProbeHandlers>, Counter, i64> =
+        temporal.uncached("Plain", ProbeHandlers {})
+}
+BLOOD
+blood check
+echo 'PASS  external registry with cached and uncached typed handlers'
+cp "$handlers" handlers.original
+reject_handler() {
+    awk -v stmt="$1" '/h.init0/ {print "        " stmt} {print}' handlers.original >"$handlers"
+    reject "$2" "$3"
+}
+reject_handler 'h.query("bad", { mut s => s.value })' convention_mismatch 'query requires immutable state'
+reject_handler 'h.query("bad", { s => s.value += 1; s.value })' cannot_mutate_immutable_borrow 'query cannot write to state'
+reject_handler 'h.validated_update("bad", { s, n => s.value = n; .Ok(()) }, Counter.update_set)' \
+    cannot_mutate_immutable_borrow 'validator cannot write to state'
+for effect in 'std.sys.Env.var("ITEM_PRICE")' 'std.sys.Clock.sleep(std.time.millis(1))' 'Catalog.price("tea")'; do
+    reject_handler "h.query(\"bad\", { s => let _ = $effect; s.value })" service_wiring "query refuses $effect"
+done
+reject_handler 'let _ = std.sys.Env.var("ITEM_PRICE")' service_wiring 'declaration cannot read the environment'
+reject_handler 'h.signal<Counter, i64, str>("bad", "str", Counter.signal_add)' type_mismatch 'signal rejects wrong input'
+reject_handler 'h.update<Counter, i64, str, i64>("bad", Counter.update_set)' type_mismatch 'update rejects wrong input'
+reject_handler 'h.validated_update("bad", check_text, Counter.update_set)' type_mismatch 'validator must match update input'
+reject_handler 'h.validated_deferred_update("bad", check_text, later, Counter.apply_deposit)' \
+    type_mismatch 'validator must match deferred update input'
+reject_handler 'h.deferred_update_apply("bad", later, Counter.signal_finish)' type_mismatch 'reducer must match deferred result'
+reject_handler 'h.validated_deferred_update("bad", { _, _ => .Ok(()) }, later, Counter.signal_finish)' \
+    type_mismatch 'reducer must match validated deferred result'
+reject_handler 'h.deferred_signal("bad", "i64", later, Counter.signal_finish)' type_mismatch 'reducer must match signal result'
+reject_handler 'h.query("bad", { _s => ProbeHandlers {} })' trait_impl 'query result must implement Json'
+reject_handler 'h.deferred_update("bad", wrong_context)' type_mismatch 'deferred body requires a workflow context'
+reject_handler 'h.deferred_update("bad", wrong_error)' type_mismatch 'deferred body must return a workflow error'
+reject_handler 'h.run { mut _wf => .Ok(true) }' type_mismatch 'main must return the workflow output type'
+cp handlers.original "$handlers"
+
 native=pkg/sdk/examples/teashop/main.blood
 cp "$native" native.original
 sed 's/LookupPrice(item: str)/LookupPrice(item: bool)/;s/Catalog.price(item)/Catalog.price(if item { "tea" } else { "coffee" })/' native.original >"$native"
