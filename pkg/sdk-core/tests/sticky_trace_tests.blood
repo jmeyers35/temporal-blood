@@ -1,0 +1,45 @@
+namespace temporal
+
+priv fn trace_slot(ticket: u64, state: Option<ExecutionState>) -> str {
+    let .Some(s) = state else { return "<<$ticket,0,0>>" }
+    let started = s.wf.tasks[s.wf.tasks.len() - 1].id
+    "<<$ticket,${s.last},$started>>"
+}
+
+priv fn trace_sticky(cache: HistoryCache, run: str, normal: str, sticky: str) needs { std.sys.Stdio } fails { grpc.Status } {
+    let owner = cache.active.lookup(run) ?? 0
+    let cached = if cache.entries.lookup(run) is .Some(s) { s.last } else { 0 }
+    let observation = "<<$owner,$cached,$normal,$sticky>>"
+    std.sys.Stdio.write_out("TRACE StickyWorker $observation\n") ?? fail grpc.Status.internal("stdout")
+}
+
+test "sticky replacement replays its own speculative task after a cache miss" {
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b""), runtime_event(2, 5, 10, b""), runtime_event(3, 6, 11, b"")
+        runtime_event(4, 7, 12, b""), runtime_event(5, 5, 10, b""), runtime_event(6, 6, 11, b"")
+    ]
+    let server = events.slice(0, 5)
+    server.push(signal_event(6, 7))
+    server.push(signal_event(7, 8))
+    let run = "A"
+    let cache = HistoryCache {}
+    cache.entries.insert(run.clone(), replay_state("Sum", "q", events.slice(0, 3))?)
+    provide { std.sys.SystemStdio } {
+        let idle = trace_slot(0, .None)
+        trace_sticky(cache, run, idle, idle)?
+
+        let first = checkout(mut cache, run)
+        let claimed = trace_slot(first.0, first.1)
+        trace_sticky(cache, run, claimed, idle)?
+        let second = checkout(mut cache, run)
+        let replacement = trace_slot(second.0, second.1)
+        trace_sticky(cache, run, claimed, replacement)?
+
+        let full = sticky_history(move first.1, events.clone(), 0, 6, "Sum", unexpected_load, { _ => () })?
+        let normal = trace_slot(first.0, .Some(resume_task(move full, "Sum", "q")?))
+        trace_sticky(cache, run, normal, replacement)?
+        let delta = sticky_history(move second.1, events.slice(3, 6), 3, 6, "Sum", { => .Ok(server.clone()) }, { _ => () })?
+        let sticky = trace_slot(second.0, .Some(resume_task(move delta, "Sum", "q")?))
+        trace_sticky(cache, run, normal, sticky)?
+    }
+}

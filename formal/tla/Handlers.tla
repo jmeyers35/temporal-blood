@@ -2,18 +2,53 @@
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANT Amounts
-VARIABLES amount, firedAt, task, turn, writes, completions, query, pc
-vars == <<amount, firedAt, task, turn, writes, completions, query, pc>>
+VARIABLES request, accepted, status, amount, firedAt, task, turn, writes,
+          timers, completions, query, pc
+inputs == <<request, amount, firedAt>>
+vars == <<inputs, accepted, status, task, turn, writes, timers, completions, query, pc>>
 Inbox == 1..2
 LastTask == IF 3 \in {firedAt[i] : i \in Inbox} THEN 3 ELSE 2
 
-\* Two accepted Counter.reserve updates. Each reaches one sleep in task 1.
+\* TallyDefinition uses the same admission rules in both adapters and all StateModes.
+Tally == [adapter : {"Stateful", "Uncached"}, mode : {"Inbox", "Projected", "Concurrent"},
+          name : {"add", "later", "unrecognized"}, delta : {-1,4}]
+
 Init ==
-    /\ amount \in [Inbox -> (Amounts \cup {-1})]
-    /\ firedAt \in {<<2,2>>, <<2,3>>, <<3,2>>}
+    /\ \/ /\ request = [adapter |-> "Stateful", mode |-> "Concurrent", name |-> "reserve", delta |-> 0]
+          /\ amount \in [Inbox -> (Amounts \cup {-1})]
+          /\ firedAt \in {<<2,2>>, <<2,3>>, <<3,2>>}
+       \/ /\ request \in {r \in Tally : r.name = "add" \/ r.delta = 4}
+          /\ amount = <<>> /\ firedAt = <<>>
+    /\ accepted = 0 /\ status = "none" /\ pc = "admit"
     /\ task = 1 /\ turn = 1
-    /\ writes = <<>> /\ completions = <<>>
-    /\ query = [view |-> <<>>, balance |-> 5] /\ pc = "dispatch"
+    /\ writes = <<>> /\ timers = {} /\ completions = <<>>
+    /\ query = [view |-> <<>>, balance |-> 5]
+
+\* route(validate=true), then admit_answer, before handle_updates appends to inbox.
+DefinitionDeferred == request.name \in {"later", "reserve"}
+RegistryDeferred == request.mode = "Concurrent" /\ DefinitionDeferred
+MissingHandler == IF request.name = "later" THEN "no deferred handler for later"
+                  ELSE "no deferred handler for unrecognized"
+Admit ==
+    LET invalid == request.name = "add" /\ request.delta < 0
+        deferred == request.name # "add"
+        reject == invalid \/ (deferred /\ ~RegistryDeferred)
+    IN /\ pc = "admit"
+       /\ accepted' = IF reject THEN accepted ELSE accepted + 1
+       /\ status' = IF invalid THEN "negative"
+                    ELSE IF reject THEN MissingHandler
+                    ELSE "accepted"
+       /\ pc' = IF reject THEN "rejected"
+                ELSE IF request.name = "reserve" THEN IF accepted = 0 THEN "admit" ELSE "dispatch"
+                ELSE IF deferred THEN "resume" ELSE "sync"
+       /\ UNCHANGED <<inputs, task, turn, writes, timers, completions, query>>
+
+\* TallyDefinition.resume returns twice the input. Both adapters restore via timeline.
+ResumeTally ==
+    /\ pc = "resume" /\ RegistryDeferred
+    /\ completions' = <<[index |-> 1, visibleAt |-> task, value |-> 2 * request.delta]>>
+    /\ status' = "completed" /\ pc' = "settled"
+    /\ UNCHANGED <<inputs, accepted, task, turn, writes, timers, query>>
 
 \* Workflow.saved_state after run_handler has cleared the previous local copy.
 SavedState(t, i) ==
@@ -31,12 +66,13 @@ RunHandler ==
         result == [index |-> turn, visibleAt |-> task,
                    value |-> IF success THEN value ELSE "declined"]
     IN /\ pc = "dispatch"
+       /\ timers' = IF task = 1 THEN timers \cup {turn} ELSE IF resume THEN timers \ {turn} ELSE timers
        /\ writes' = IF task = 1 \/ (resume /\ success)
                      THEN Append(writes, snapshot) ELSE writes
        /\ completions' = IF resume THEN Append(completions, result) ELSE completions
        /\ turn' = turn + 1
        /\ pc' = IF turn = 2 THEN "recorded" ELSE "dispatch"
-       /\ UNCHANGED <<amount, firedAt, task, query>>
+       /\ UNCHANGED <<inputs, accepted, status, task, query>>
 
 \* Standalone count query on a recorded prefix with an optional undelivered add(2).
 \* The suffix starts at WorkflowTaskCompleted (7), then has timer starts
@@ -56,14 +92,45 @@ Project ==
             signal == \E k \in DOMAIN view : view[k] = 26
         IN query' = [view |-> view, balance |-> SavedState(task, 3) + IF signal THEN 2 ELSE 0]
     /\ pc' = "queried"
-    /\ UNCHANGED <<amount, firedAt, task, turn, writes, completions>>
+    /\ UNCHANGED <<inputs, accepted, status, timers, task, turn, writes, completions>>
 
 NextTask ==
     /\ pc = "queried" /\ task < LastTask
     /\ task' = task + 1 /\ turn' = 1 /\ pc' = "dispatch"
-    /\ UNCHANGED <<amount, firedAt, writes, completions, query>>
-Done == pc = "queried" /\ task = LastTask /\ UNCHANGED vars
-Next == RunHandler \/ Project \/ NextTask \/ Done
+    /\ UNCHANGED <<inputs, accepted, status, timers, writes, completions, query>>
+
+\* Event 20 instead of the last firing. Registered.run cancels only unfinished updates.
+CancelPending ==
+    /\ pc = "queried" /\ task = 2 /\ LastTask = 3
+    /\ LET i == CHOOSE j \in Inbox : \A c \in DOMAIN completions : completions[c].index # j
+       IN /\ timers' = timers \ {i}
+          /\ completions' = Append(completions, [index |-> i, visibleAt |-> task + 1, value |-> "handler canceled"])
+    /\ task' = task + 1 /\ pc' = "closed"
+    /\ UNCHANGED <<inputs, accepted, status, turn, writes, query>>
+
+Done ==
+    /\ (pc \in {"rejected", "sync", "settled", "closed"} \/ (pc = "queried" /\ task = LastTask))
+    /\ UNCHANGED vars
+Next == Admit \/ ResumeTally \/ RunHandler \/ Project \/ NextTask \/ CancelPending \/ Done
+
+TallyBalance ==
+    IF accepted = 0 THEN 5
+    ELSE IF request.name = "add" THEN 5 + request.delta
+    ELSE IF completions = <<>> THEN 5 ELSE 5 + completions[1].value
+
+NoEffects ==
+    /\ pc = "rejected" /\ accepted = 0 /\ TallyBalance = 5
+    /\ writes = <<>> /\ timers = {} /\ completions = <<>>
+
+ValidatorRejection ==
+    (request.name = "add" /\ request.delta < 0 /\ pc # "admit") =>
+        (NoEffects /\ status = "negative")
+
+DeferredAdmission ==
+    (request.name # "add" /\ pc # "admit") =>
+        IF request.mode # "Concurrent" \/ request.name = "unrecognized"
+        THEN NoEffects /\ status = MissingHandler
+        ELSE accepted > 0 /\ status \in {"accepted", "completed"}
 
 \* Independent balance from the inputs and the set of successful timer resumes.
 Balance(t, i) ==
@@ -75,15 +142,24 @@ TurnVisibility == pc = "queried" =>
     /\ SavedState(1, 1) = 5 /\ SavedState(1, 2) = 5 + amount[1]
     /\ \A t \in 2..task, i \in Inbox : SavedState(t, i) = Balance(t, i)
 
-OrderedReplies == pc = "queried" =>
+ReplyMatches(k) ==
+    LET c == completions[k]
+        i == c.index
+        earlier == {j \in Inbox : firedAt[j] < firedAt[i] \/
+                      (firedAt[j] = firedAt[i] /\ j < i)}
+    IN /\ k = Cardinality(earlier) + 1 /\ c.visibleAt = firedAt[i]
+       /\ c.value = IF amount[i] < 0 THEN "declined" ELSE Balance(firedAt[i], i+1)
+
+OrderedReplies == pc \in {"recorded", "queried"} =>
     /\ Len(completions) = Cardinality({i \in Inbox : firedAt[i] <= task})
-    /\ \A k \in DOMAIN completions :
-        LET c == completions[k]
-            i == c.index
-            earlier == {j \in Inbox : firedAt[j] < firedAt[i] \/
-                          (firedAt[j] = firedAt[i] /\ j < i)}
-        IN /\ k = Cardinality(earlier) + 1 /\ c.visibleAt = firedAt[i]
-           /\ c.value = IF amount[i] < 0 THEN "declined" ELSE Balance(firedAt[i], i+1)
+    /\ \A k \in DOMAIN completions : ReplyMatches(k)
+
+PendingCancellation == pc = "closed" =>
+    /\ task = 3 /\ timers = {} /\ Len(completions) = 2
+    /\ ReplyMatches(1)
+    /\ completions[2] = [index |-> CHOOSE i \in Inbox : firedAt[i] = 3,
+                         visibleAt |-> 3, value |-> "handler canceled"]
+    /\ SavedState(3, 3) = Balance(2, 3)
 
 CommittedProjection == pc = "queried" =>
     /\ query.view = Recorded

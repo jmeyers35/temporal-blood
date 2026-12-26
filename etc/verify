@@ -9,6 +9,11 @@ find pkg -type f -name '*.blood' ! -name package.blood -print0 | xargs -0 blood 
 blood test
 "$suite"/properties.sh
 python3 pkg/sdk-core/tests/test_history.py
+if command -v tlc >/dev/null; then
+    etc/verify-formal
+else
+    echo "Skipping formal verification (tlc not found)."
+fi
 
 port=${TEMPORAL_TEST_PORT:-18233}
 address=127.0.0.1:$port

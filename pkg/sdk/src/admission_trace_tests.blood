@@ -1,0 +1,53 @@
+namespace temporal
+
+priv fn observe_admission<R: Registry>(prefix: str, r: R, wf: Workflow, reason: str)
+    needs { std.sys.Stdio } fails { grpc.Status, Failure, WorkflowError, std.sys.IoError } {
+    let query = WorkflowMessage { kind: .Query, name: "count", args: [] }
+    let view = wf.clone()
+    view.evaluated = true
+    let balance = decode_payloads<i64>(Registry.dispatch(r, view, query)?.data)?
+    let state = "$balance, ${wf.inbox.len()}, ${wf.writes.len()}, ${wf.commands.len()}"
+    std.sys.Stdio.write_out("$prefix, $state, ${std.json.encode(reason)}>>\n")?
+}
+
+priv fn trace_admission<R: Registry + std.Clone>(scenario: str, adapter: str, mode: str, r: R, name: str, amount: i64)
+    needs { std.sys.Stdio } fails { grpc.Status, Failure, WorkflowError, std.sys.IoError, proto.Error } {
+    let wf = Workflow { name: "Tally", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    let request = update_request("ns", "me", Run.current("id"), name, payloads(amount), UpdateOptions { update_id: "u" })?
+    let task = proto.Writer.new()
+    let message = task.begin_message(15)
+    task.string(1, "request")
+    task.string(2, "u")
+    task.message(5, wellknown.Any.pack("temporal.api.update.v1.Request", bytes_field(request.view_of(), 5)?).encode())
+    task.end_message(15, message)
+
+    let prefix = "TRACE $scenario <<\"$adapter\", \"$mode\", \"$name\", $amount"
+    let reply = proto.Writer.new()
+    observe_admission(prefix, r, wf, "none")?
+    handle_updates(mut reply, register(r.clone()), mut wf, task.view_of())?
+    let responses = fields(reply.view_of(), 11)?
+    assert responses.len() == 1
+    let response = wellknown.Any.decode(bytes_field(responses[0], 5)?)?
+    if response.matches("temporal.api.update.v1.Rejection") {
+        let reason = text_field(bytes_field(response.value, 4)?, 1)?
+        observe_admission(prefix, r, wf, reason)?
+        return
+    }
+    assert response.matches("temporal.api.update.v1.Acceptance")
+    observe_admission(prefix, r, wf, "accepted")?
+    wf.staged = true
+    let ctx = Context { workflow: wf }
+    ctx.run_handler(0, r, .Wait)?
+    assert ctx.workflow.completions.len() == 1 && ctx.workflow.completions[0].value is .Ok(_)
+    observe_admission(prefix, r, ctx.workflow, "completed")?
+}
+
+test "trace admission" {
+    provide { std.sys.SystemStdio } {
+        trace_admission("Validator", "Stateful", "Inbox", tally(.Inbox), "add", -1)?
+        trace_admission("WrongMode", "Stateful", "Projected", tally(.Projected), "later", 4)?
+        let uncached: Uncached<TallyDefinition, i64, i64> = Uncached { definition: TallyDefinition { mode: .Concurrent } }
+        trace_admission("Unsupported", "Uncached", "Concurrent", uncached, "unrecognized", 4)?
+        trace_admission("Resumed", "Uncached", "Concurrent", uncached, "later", 4)?
+    }
+}

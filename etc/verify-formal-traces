@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+scratch=$(mktemp -d /tmp/temporal-blood-traces.XXXXXXXX)
+trap 'rm -rf -- "$scratch"' EXIT
+cp formal/tla/*.{tla,cfg} "$scratch/"
+BLOOD_NO_VERDICT_CACHE=1 blood test pkg/sdk/src/admission_trace_tests.blood \
+    pkg/sdk-core/tests/{replay,sticky}_trace_tests.blood --engine native --show-output |
+    tee "$scratch/output"
+cd "$scratch"
+
+traces=0 steps=0
+for name in Validator WrongMode Unsupported Resumed Replay StickyWorker; do
+    case $name in
+        Replay|StickyWorker) spec=$name ;;
+        *) spec=Handlers ;;
+    esac
+    mapfile -t observations < <(sed -n "s/^TRACE $name //p" output)
+    states=${#observations[@]}
+    count=$((states - 1))
+    if (( count < 1 )); then
+        echo "Missing or empty Blood trace for $name" >&2
+        exit 1
+    fi
+    {
+        echo '---- MODULE Observations ----'
+        echo "EXTENDS ${spec}Trace"
+        echo "TraceName == \"$name\""
+        echo 'Trace == <<'
+        printf '%s\n' "${observations[@]}" | paste -sd,
+        echo '>>'
+        echo '===='
+    } >Observations.tla
+    {
+        sed '/^INIT /d; /^NEXT /d' "$spec.cfg"
+        echo 'INIT TraceInit'
+        echo 'NEXT TraceNext'
+        echo 'INVARIANTS InitialObservation CompleteTrace'
+    } >CheckTrace.cfg
+    echo "Checking $name ($states observations)"
+    if ! tlc -workers 1 -seed 1 -fp 0 -metadir "$scratch/$name-states" CheckTrace.tla >tlc.log 2>&1 ||
+       ! grep -Fq ", $states distinct states found, 0 states left on queue." tlc.log; then
+        cat tlc.log >&2
+        echo "Expected one reachable state per observation in $name" >&2
+        exit 1
+    fi
+    traces=$((traces + 1))
+    steps=$((steps + count))
+done
+echo "Checked $traces Blood traces ($steps steps)"
