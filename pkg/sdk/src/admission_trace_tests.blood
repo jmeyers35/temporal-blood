@@ -37,7 +37,7 @@ test "trace admission" {
     provide { std.sys.SystemStdio } {
         trace_admission("Validator", "Stateful", "Inbox", tally(.Inbox), "add", -1)?
         trace_admission("WrongMode", "Stateful", "Projected", tally(.Projected), "later", 4)?
-        let uncached: Uncached<TallyDefinition, i64, i64> = Uncached { definition: TallyDefinition { mode: .Concurrent } }
+        let uncached: Uncached<i64, i64, TallyDefinition> = Uncached { definition: TallyDefinition { mode: .Concurrent } }
         trace_admission("Unsupported", "Uncached", "Concurrent", uncached, "unrecognized", 4)?
         trace_admission("Resumed", "Uncached", "Concurrent", uncached, "later", 4)?
     }

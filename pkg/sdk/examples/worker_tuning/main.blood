@@ -3,7 +3,7 @@ namespace slots
 @derive(temporal.registry)
 pub struct Workflows {
     @temporal.registry(workflow: "Sum")
-    sum: temporal.Stateful<temporal.HandlerPlan<SumHandlers>, Sum, i64> = Sum.registry()
+    sum: temporal.Stateful<Sum, i64> = Sum.registry()
 }
 
 priv fn run(port: u16, queue: str) -> u8

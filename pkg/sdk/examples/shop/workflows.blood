@@ -113,11 +113,8 @@ pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fail
     Counter.registry().state(wf)?.value
 }
 
-@derive(Copy)
-pub struct CounterHandlers {}
-
-impl temporal.HandlerSet<Counter, i64> for CounterHandlers {
-    fn declare(_d: CounterHandlers, mut h: temporal.Handlers<Counter, i64>) {
+impl temporal.StatefulWorkflow<i64> for Counter {
+    fn handlers(mut h: temporal.Handlers<Counter, i64>) {
         h.init(Counter.init)
         h.run { mut wf => try Counter.run(mut wf) }
         h.policy(.Wait)
@@ -141,15 +138,12 @@ impl temporal.HandlerSet<Counter, i64> for CounterHandlers {
     }
 }
 
-pub fn Counter.registry() -> temporal.Stateful<temporal.HandlerPlan<CounterHandlers>, Counter, i64> {
-    temporal.stateful("Counter", CounterHandlers {})
+pub fn Counter.registry() -> temporal.Stateful<Counter, i64> {
+    temporal.stateful("Counter")
 }
 
-@derive(Copy)
-pub struct ReminderHandlers {}
-
-impl temporal.HandlerSet<Reminder, u64> for ReminderHandlers {
-    fn declare(_d: ReminderHandlers, mut h: temporal.Handlers<Reminder, u64>) {
+impl temporal.StatefulWorkflow<u64> for Reminder {
+    fn handlers(mut h: temporal.Handlers<Reminder, u64>) {
         h.init0 { => Reminder {} }
         h.run { mut wf => try Reminder.run(mut wf) }
         h.signal("change", "u64", Reminder.signal_change)
@@ -157,8 +151,8 @@ impl temporal.HandlerSet<Reminder, u64> for ReminderHandlers {
     }
 }
 
-pub fn Reminder.registry() -> temporal.Stateful<temporal.HandlerPlan<ReminderHandlers>, Reminder, u64> {
-    temporal.stateful("Reminder", ReminderHandlers {})
+pub fn Reminder.registry() -> temporal.Stateful<Reminder, u64> {
+    temporal.stateful("Reminder")
 }
 
 @derive(Copy)

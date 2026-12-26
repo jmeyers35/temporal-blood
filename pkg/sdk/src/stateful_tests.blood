@@ -3,7 +3,7 @@ namespace temporal
 @derive(Copy)
 priv struct TallyDefinition { mode: StateMode }
 
-priv fn tally(mode: StateMode) -> Stateful<TallyDefinition, i64, i64> {
+priv fn tally(mode: StateMode) -> Stateful<i64, i64, TallyDefinition> {
     Stateful { definition: TallyDefinition { mode } }
 }
 
@@ -83,7 +83,7 @@ test "state adapters admit only deferred updates with a concurrent handler" {
     let modes: Vec<StateMode> = [.Inbox, .Projected, .Concurrent]
     for mode in modes {
         let cached = tally(mode)
-        let uncached: Uncached<TallyDefinition, i64, i64> = Uncached { definition: cached.definition }
+        let uncached: Uncached<i64, i64, TallyDefinition> = Uncached { definition: cached.definition }
         check_deferred_update(cached, "later", mode is .Concurrent)?
         check_deferred_update(uncached, "later", mode is .Concurrent)?
         check_deferred_update(cached, "unrecognized", false)?
@@ -123,7 +123,7 @@ priv struct PlainDefinition {}
 @derive(Copy)
 priv struct PlainState { value: i64 }
 
-priv fn plain() -> Uncached<PlainDefinition, PlainState, i64> {
+priv fn plain() -> Uncached<PlainState, i64, PlainDefinition> {
     Uncached { definition: PlainDefinition {} }
 }
 

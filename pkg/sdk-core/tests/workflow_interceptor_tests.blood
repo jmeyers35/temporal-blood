@@ -87,31 +87,31 @@ test "interceptors project the same inputs on query, update, replay and sticky s
     worker.replay(env.events)?
 }
 
-@derive(Copy)
-priv struct EchoHandlers {}
+@derive(Eq, std.Json)
+priv struct Echo { text: str }
 
-priv fn echo_registry() -> Stateful<HandlerPlan<EchoHandlers>, str, str> {
-    stateful("Echo", EchoHandlers {})
+priv fn echo_registry() -> Stateful<Echo, str> {
+    stateful("Echo")
 }
 
 priv fn finish_echo(mut ctx: Context) -> str fails { WorkflowError } {
-    echo_registry().wait_until(mut ctx) { text => text.split("/").len() == 3 }?
+    echo_registry().wait_until(mut ctx) { echo => echo.text.split("/").len() == 3 }?.text
 }
 
-impl HandlerSet<str, str> for EchoHandlers {
-    fn declare(_d: EchoHandlers, mut h: Handlers<str, str>) {
-        h.init { text: str => text.clone() }
+impl StatefulWorkflow<str> for Echo {
+    fn handlers(mut h: Handlers<Echo, str>) {
+        h.init { text: str => Echo { text: text.clone() } }
         h.run { mut ctx => try finish_echo(mut ctx) }
-        h.signal("send", "str", { mut text, value: str => text.push("/$value") })
-        h.query_with("read", { text, value: str => "$text/$value" })
-        h.update("write", { mut text, value: str => text.push("/$value"); text.clone() })
+        h.signal("send", "str", { mut echo, value: str => echo.text.push("/$value") })
+        h.query_with("read", { echo, value: str => "${echo.text}/$value" })
+        h.update("write", { mut echo, value: str => echo.text.push("/$value"); echo.text.clone() })
     }
 }
 
 @derive(temporal.registry)
 priv struct EchoRoutes {
     @temporal.registry(workflow: "Echo")
-    echo: Intercepted<Stateful<HandlerPlan<EchoHandlers>, str, str>, AppendLetter>
+    echo: Intercepted<Stateful<Echo, str>, AppendLetter>
 }
 
 test "derived typed handlers apply inbound transformations once on dispatch, snapshot and replay" {
@@ -125,7 +125,7 @@ test "derived typed handlers apply inbound transformations once on dispatch, sna
     assert query == "start!/signal!/query!"
     let wf = offline_workflow(env.events)?
     let .Some(saved) = WorkflowHandler.snapshot(worker, wf) else { assert false; return }
-    assert saved.data == std.json.encode("start!/signal!")
+    assert saved.data == std.json.encode(Echo { text: "start!/signal!" })
     let reply: str = env.update("write", "update")?
     let result: str = env.result()?
     assert reply == "start!/signal!/update!" && result == reply

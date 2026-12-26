@@ -49,21 +49,21 @@ test "the external workflow accepts Ada" {
     assert approved
 }
 
-@derive(Copy)
-pub struct Reviews {}
+@derive(Eq, std.Json)
+pub struct Review { reviewer: str }
 
-impl temporal.HandlerSet<str, bool> for Reviews {
-    fn declare(_d: Reviews, mut h: temporal.Handlers<str, bool>) {
-        h.init { name: str => name.clone() }
-        h.signal("rename", "str", { mut name, value: str => name = value.clone() })
-        h.query("approved", { name => name == "ada" })
+impl temporal.StatefulWorkflow<bool> for Review {
+    fn handlers(mut h: temporal.Handlers<Review, bool>) {
+        h.init { name: str => Review { reviewer: name.clone() } }
+        h.signal("rename", "str", { mut review, name: str => review.reviewer = name.clone() })
+        h.query("approved", { review => review.reviewer == "ada" })
     }
 }
 
 @derive(temporal.registry)
 pub struct Workflows {
     @temporal.registry(workflow: "Review")
-    review: temporal.Stateful<temporal.HandlerPlan<Reviews>, str, bool> = temporal.stateful("Review", Reviews {})
+    review: temporal.Stateful<Review, bool> = temporal.stateful("Review")
 }
 
 test "an external registry runs typed stateful handlers" {

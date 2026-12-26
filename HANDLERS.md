@@ -14,7 +14,11 @@ An uncaught `WorkflowError.application(message)` in a signal fails the entire ex
 
 ## Registering handlers
 
-Use `temporal.stateful("Counter", CounterHandlers {})` for the [shop Counter](pkg/sdk/examples/shop/workflows.blood). Its `HandlerSet<Counter, i64>` declaration receives a scoped `temporal.Handlers<Counter, i64>`. The SDK revisits the declaration for each operation. Keep registrations deterministic and put workflow work inside callbacks.
+The [shop Counter](pkg/sdk/examples/shop/workflows.blood) implements `temporal.StatefulWorkflow<i64>` on `Counter`. Its `handlers` method receives a scoped `temporal.Handlers<Counter, i64>`. The SDK calls the method at registration and again for each operation. Keep registrations deterministic. Run workflow logic inside callbacks.
+
+Register the workflow with `temporal.stateful<Counter, i64>("Counter")`. A field or return type of `temporal.Stateful<Counter, i64>` lets you write `temporal.stateful("Counter")`. Counter requires `Stateful` because its `reserve` update calls `modify`.
+
+`Uncached` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. The shop Reminder changes state only through its `change` signal, so you can register it with `temporal.Uncached<Reminder, u64>` and `temporal.uncached("Reminder")`.
 
 This excerpt pairs each validator with its update. Blood checks that both accept the same input type. For a deferred handler, the completion reducer takes the body's successful result type.
 
@@ -42,7 +46,9 @@ Register exactly one `init` or `init0` and at most one `run` and `on_cancel` eac
 
 Synchronous handlers use inbox state by default. Call `h.main_writes()` to project main workflow writes, as in Approval. Any deferred handler selects concurrent execution regardless of registration order. Counter sets `h.policy(.Wait)` and calls `wf.wait_for_handlers()?`. The default policy is `.Abandon`.
 
-The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. Queries and validators see committed writes. Raw `WorkflowDefinition` implementations can still select `StateMode` and implement routing directly.
+The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. With `Stateful`, queries and validators see committed `modify` writes.
+
+If you implement `WorkflowDefinition<S, O>` directly, you can select `StateMode` and implement routing yourself. To migrate, move the definition type `D` to the last position. Change `Stateful<D, S, O>` to `Stateful<S, O, D>` and `Uncached<D, S, O>` to `Uncached<S, O, D>`. Both adapters default `D` to `HandlerPlan<S, O>`.
 
 ## Writing state before a wait
 

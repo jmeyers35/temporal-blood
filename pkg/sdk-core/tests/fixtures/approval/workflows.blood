@@ -47,11 +47,8 @@ pub fn Approval.run(mut wf: temporal.Context) -> Approval fails { temporal.Workf
     Approval.registry().wait_until(mut wf, decided)?
 }
 
-@derive(Copy)
-pub struct ApprovalHandlers {}
-
-impl temporal.HandlerSet<Approval, Approval> for ApprovalHandlers {
-    fn declare(_d: ApprovalHandlers, mut h: temporal.Handlers<Approval, Approval>) {
+impl temporal.StatefulWorkflow<Approval> for Approval {
+    fn handlers(mut h: temporal.Handlers<Approval, Approval>) {
         h.init(Approval.init)
         h.main_writes()
         h.run { mut wf => try Approval.run(mut wf) }
@@ -63,6 +60,6 @@ impl temporal.HandlerSet<Approval, Approval> for ApprovalHandlers {
     }
 }
 
-pub fn Approval.registry() -> temporal.Stateful<temporal.HandlerPlan<ApprovalHandlers>, Approval, Approval> {
-    temporal.stateful("Approval", ApprovalHandlers {})
+pub fn Approval.registry() -> temporal.Stateful<Approval, Approval> {
+    temporal.stateful("Approval")
 }

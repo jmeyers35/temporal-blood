@@ -1,8 +1,8 @@
 namespace temporal
 
 /// Declare the same registrations on every pass. Only callbacks perform workflow work.
-pub trait HandlerSet<S, O> {
-    fn declare(d: Self, mut h: Handlers<S, O>)
+pub trait StatefulWorkflow<O> {
+    fn handlers(mut h: Handlers<Self, O>)
 }
 
 priv struct HandlerKey {
@@ -11,10 +11,9 @@ priv struct HandlerKey {
     deferred: bool
 }
 
-/// The declaration and its validated registration metadata.
-pub struct HandlerPlan<D> {
+/// Registration metadata for a workflow and its output type.
+pub struct HandlerPlan<S, O> {
     priv name: str
-    priv handlers: D
     priv mode: StateMode
     priv policy: UnfinishedPolicy
     priv has_run: bool
@@ -57,70 +56,70 @@ pub struct Handlers<S, O> {
     priv rejection: Option<Failure> = .None
 }
 
-priv fn handler_plan<D: HandlerSet<S, O> + std.Clone, S, O>(name: str, handlers: D) -> HandlerPlan<D> {
+priv fn handler_plan<S: StatefulWorkflow<O>, O>(name: str) -> HandlerPlan<S, O> {
     let h = Handlers<S, O> { op: .Describe }
-    HandlerSet.declare(handlers, mut h)
+    StatefulWorkflow.handlers(mut h)
     if !h.has_init && h.config_error.is_empty() { h.config_error = "missing init" }
-    HandlerPlan { name: name.clone(), handlers: handlers.clone(), mode: h.mode, policy: h.policy,
+    HandlerPlan { name: name.clone(), mode: h.mode, policy: h.policy,
         has_run: h.has_run, keys: h.keys, error: h.config_error }
 }
 
 /// Restore JSON state from a snapshot and the remaining visible messages.
-pub fn stateful<D: HandlerSet<S, O> + std.Clone, S: std.Json + Eq + std.Clone, O: std.Json>(
-    name: str, handlers: D) -> Stateful<HandlerPlan<D>, S, O> {
-    Stateful { definition: handler_plan<D, S, O>(name, handlers) }
+pub fn stateful<S: StatefulWorkflow<O> + std.Json + Eq + std.Clone, O: std.Json>(
+    name: str) -> Stateful<S, O> {
+    Stateful { definition: handler_plan<S, O>(name) }
 }
 
 /// Replay visible messages without requiring JSON state.
-pub fn uncached<D: HandlerSet<S, O> + std.Clone, S: std.Clone, O: std.Json>(
-    name: str, handlers: D) -> Uncached<HandlerPlan<D>, S, O> {
-    Uncached { definition: handler_plan<D, S, O>(name, handlers) }
+pub fn uncached<S: StatefulWorkflow<O> + std.Clone, O: std.Json>(
+    name: str) -> Uncached<S, O> {
+    Uncached { definition: handler_plan<S, O>(name) }
 }
 
-priv fn HandlerPlan.check<D>(d: HandlerPlan<D>) fails { WorkflowError } {
+priv fn HandlerPlan.check<S, O>(d: HandlerPlan<S, O>) fails { WorkflowError } {
     if !d.error.is_empty() { fail WorkflowError.application(d.error.clone()) }
 }
 
-impl<D: HandlerSet<S, O>, S: std.Clone + std.Storable, O: std.Storable> WorkflowDefinition<S, O> for HandlerPlan<D> {
-    fn name(d: HandlerPlan<D>) -> str { d.name.clone() }
-    fn mode(d: HandlerPlan<D>) -> StateMode { d.mode }
-    fn policy(d: HandlerPlan<D>) -> UnfinishedPolicy { d.policy }
-    fn has_run(d: HandlerPlan<D>) -> bool { d.has_run }
+impl<S: StatefulWorkflow<O> + std.Clone + std.Storable, O: std.Storable> WorkflowDefinition<S, O> for HandlerPlan<S, O> {
+    fn name(d: HandlerPlan<S, O>) -> str { d.name.clone() }
+    fn mode(d: HandlerPlan<S, O>) -> StateMode { d.mode }
+    fn policy(d: HandlerPlan<S, O>) -> UnfinishedPolicy { d.policy }
+    fn has_run(d: HandlerPlan<S, O>) -> bool { d.has_run }
 
-    fn init(d: HandlerPlan<D>, wf: Workflow) -> S fails { WorkflowError } {
+    fn init(d: HandlerPlan<S, O>, wf: Workflow) -> S fails { WorkflowError } {
         d.check()?
         let h = Handlers<S, O> { op: .Init }
         h.ctx.workflow.input = wf.input.clone()
-        HandlerSet.declare(d.handlers, mut h)
+        StatefulWorkflow.handlers(mut h)
         if h.error is .Some(e) { fail e }
         let .Some(state) = h.state else { fail WorkflowError.application("missing init") }
         state
     }
 
-    fn run(d: HandlerPlan<D>, mut ctx: Context) -> O fails { WorkflowError } {
+    fn run(d: HandlerPlan<S, O>, mut ctx: Context) -> O fails { WorkflowError } {
         d.check()?
         let h = Handlers<S, O> { op: .Run, ctx: std.mem.replace(mut ctx, empty_context()) }
         defer { ctx = move h.ctx }
-        HandlerSet.declare(d.handlers, mut h)
+        StatefulWorkflow.handlers(mut h)
         let .Some(result) = std.mem.replace(mut h.result, .None) else { fail WorkflowError.application("missing run") }
         result?
     }
 
-    fn on_cancel(d: HandlerPlan<D>, mut ctx: Context) fails { WorkflowError, Failure } {
+    fn on_cancel(d: HandlerPlan<S, O>, mut ctx: Context) fails { WorkflowError, Failure } {
         d.check()?
         let h = Handlers<S, O> { op: .Cancel, ctx: std.mem.replace(mut ctx, empty_context()) }
         defer { ctx = move h.ctx }
-        HandlerSet.declare(d.handlers, mut h)
+        StatefulWorkflow.handlers(mut h)
         if h.error is .Some(e) { fail e }
     }
 
-    fn route(d: HandlerPlan<D>, mut state: S, m: WorkflowMessage, validate: bool)
+    fn route(d: HandlerPlan<S, O>, mut state: S, m: WorkflowMessage, validate: bool)
         -> Answer fails { WorkflowError, Failure } {
         d.check()?
         let h = Handlers<S, O> { op: .Route, message: m.clone(), validate }
         let current = state.clone()
         h.state = .Some(move current)
-        HandlerSet.declare(d.handlers, mut h)
+        StatefulWorkflow.handlers(mut h)
         if h.error is .Some(e) { fail e }
         if h.rejection is .Some(e) { fail e }
         if std.mem.replace(mut h.state, .None) is .Some(next) { state = next }
@@ -130,7 +129,7 @@ impl<D: HandlerSet<S, O>, S: std.Clone + std.Storable, O: std.Storable> Workflow
         temporal.internal.unknown_message(m)?
     }
 
-    fn deferred(d: HandlerPlan<D>, m: WorkflowMessage) -> bool {
+    fn deferred(d: HandlerPlan<S, O>, m: WorkflowMessage) -> bool {
         if !d.error.is_empty() { return false }
         for key in d.keys {
             if key.kind == m.kind && key.name == m.name { return key.deferred }
@@ -138,11 +137,11 @@ impl<D: HandlerSet<S, O>, S: std.Clone + std.Storable, O: std.Storable> Workflow
         false
     }
 
-    fn resume(d: HandlerPlan<D>, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+    fn resume(d: HandlerPlan<S, O>, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
         d.check()?
         let h = Handlers<S, O> { op: .Resume, message: m.clone(), ctx: std.mem.replace(mut ctx, empty_context()) }
         defer { ctx = move h.ctx }
-        HandlerSet.declare(d.handlers, mut h)
+        StatefulWorkflow.handlers(mut h)
         if h.error is .Some(e) { fail e }
         let .Some(answer) = h.answer else { fail WorkflowError.application("unknown deferred handler") }
         answer

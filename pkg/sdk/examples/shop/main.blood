@@ -5,7 +5,7 @@ pub struct Workflows {
     @temporal.registry(workflow: "Checkout")
     checkout: Checkout.Registry = Checkout.Registry {}
     @temporal.registry(workflow: "Counter")
-    counter: temporal.Stateful<temporal.HandlerPlan<CounterHandlers>, Counter, i64> = Counter.registry()
+    counter: temporal.Stateful<Counter, i64> = Counter.registry()
     @temporal.registry(workflow: "LocalPrice")
     local_price: LocalPrice.Registry = LocalPrice.Registry {}
     @temporal.registry(workflow: "Order")
@@ -13,7 +13,7 @@ pub struct Workflows {
     @temporal.registry(workflow: "Quote")
     quote: Quote.Registry = Quote.Registry {}
     @temporal.registry(workflow: "Reminder")
-    reminder: temporal.Stateful<temporal.HandlerPlan<ReminderHandlers>, Reminder, u64> = Reminder.registry()
+    reminder: temporal.Stateful<Reminder, u64> = Reminder.registry()
     @temporal.registry(workflow: "Review")
     review: ReviewRoute = ReviewRoute {}
     @temporal.registry(activity: "LookupPrice")

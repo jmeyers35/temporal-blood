@@ -105,14 +105,16 @@ For a remote activity that records heartbeats, use `@derive(temporal.heartbeat_a
 
 ### Registering stateful workflows
 
-Implement `temporal.HandlerSet<State, Output>` and register each handler once. The [shop's Reminder](pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
+Implement `temporal.StatefulWorkflow<Output>` on your workflow state. Register each handler in `handlers`. The [shop's Reminder](pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
 
 ```rust
-@derive(Copy)
-pub struct ReminderHandlers {}
+@derive(Copy, Eq, std.Json)
+pub struct Reminder {
+    seconds: u64 = 2
+}
 
-impl temporal.HandlerSet<Reminder, u64> for ReminderHandlers {
-    fn declare(_d: ReminderHandlers, mut h: temporal.Handlers<Reminder, u64>) {
+impl temporal.StatefulWorkflow<u64> for Reminder {
+    fn handlers(mut h: temporal.Handlers<Reminder, u64>) {
         h.init0 { => Reminder {} }
         h.run { mut wf => try Reminder.run(mut wf) }
         h.signal("change", "u64", Reminder.signal_change)
@@ -120,8 +122,8 @@ impl temporal.HandlerSet<Reminder, u64> for ReminderHandlers {
     }
 }
 
-pub fn Reminder.registry() -> temporal.Stateful<temporal.HandlerPlan<ReminderHandlers>, Reminder, u64> {
-    temporal.stateful("Reminder", ReminderHandlers {})
+pub fn Reminder.registry() -> temporal.Stateful<Reminder, u64> {
+    temporal.stateful("Reminder")
 }
 ```
 
@@ -129,10 +131,12 @@ Add the adapter to your `@derive(temporal.registry)` struct.
 
 ```rust
     @temporal.registry(workflow: "Reminder")
-    reminder: temporal.Stateful<temporal.HandlerPlan<ReminderHandlers>, Reminder, u64> = Reminder.registry()
+    reminder: temporal.Stateful<Reminder, u64> = Reminder.registry()
 ```
 
-Use `temporal.stateful` for JSON state with equality and snapshot support. Use `temporal.uncached` with a `temporal.Uncached` field to rebuild state by replaying messages. Both require cloneable state.
+Blood infers the state and output types from the return type of `Reminder.registry()`. Without a type annotation, write `temporal.stateful<Reminder, u64>("Reminder")`.
+
+Use `temporal.Stateful<S, O>` for snapshots. The state must implement `std.Json` and `Eq`. To rebuild state by replaying messages, use `temporal.Uncached<S, O>` with `temporal.uncached("Reminder")`. Both require cloneable state and JSON output.
 
 Call `h.main_writes()` when the main workflow uses `modify`, as in [Approval](pkg/sdk-core/tests/fixtures/approval/workflows.blood). A deferred signal or update automatically enables concurrent execution. See [handler registration and replay](HANDLERS.md#registering-handlers) for validation and completion rules. The [approval client](pkg/sdk-core/tests/fixtures/approval/client.blood) shows typed handles and request IDs.
 

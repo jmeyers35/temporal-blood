@@ -19,11 +19,8 @@ pub fn Sum.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError }
     state.value
 }
 
-@derive(Copy)
-pub struct SumHandlers {}
-
-impl temporal.HandlerSet<Sum, i64> for SumHandlers {
-    fn declare(_d: SumHandlers, mut h: temporal.Handlers<Sum, i64>) {
+impl temporal.StatefulWorkflow<i64> for Sum {
+    fn handlers(mut h: temporal.Handlers<Sum, i64>) {
         h.init(Sum.init)
         h.run { mut wf => try Sum.run(mut wf) }
         h.signal("add", "i64", Sum.signal_add)
@@ -32,6 +29,6 @@ impl temporal.HandlerSet<Sum, i64> for SumHandlers {
     }
 }
 
-pub fn Sum.registry() -> temporal.Stateful<temporal.HandlerPlan<SumHandlers>, Sum, i64> {
-    temporal.stateful("Sum", SumHandlers {})
+pub fn Sum.registry() -> temporal.Stateful<Sum, i64> {
+    temporal.stateful("Sum")
 }
