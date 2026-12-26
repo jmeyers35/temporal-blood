@@ -52,8 +52,11 @@ priv fn run(port: u16, storage_port: u16, id: str, codec: temporal.PayloadCodec)
     args.push("echo")
     args.null()
     args.binary(b"\x00\xff")
-    let start = temporal.Start { workflow_id: id.clone(), workflow_type: "Echo", request_id: id.clone(), task_queue: id.clone() }
-    let execution = client.start(start, args)?
+    let workflow = temporal.WorkflowDefinition<Echo, temporal.Arguments, Vec<u8>> { name: "Echo" }
+    let start = temporal.WorkflowStartOptions {
+        workflow_id: id.clone(), request_id: id.clone(), task_queue: id.clone()
+    }
+    let execution = client.start_workflow(workflow, args, start)?
     let worker = temporal.Client.connect_local(port, "default", "worker")?
     defer { worker.close() }
     worker.set_converter(converter)?
@@ -63,7 +66,8 @@ priv fn run(port: u16, storage_port: u16, id: str, codec: temporal.PayloadCodec)
     bytes.push(42)
     worker.complete_activity(move task, bytes)?
     if !worker.work_once<Vec<u8>, Echo>(id, Echo {})? { fail grpc.Status.not_found("missing completion task") }
-    if !std.bytes.eq(client.result<Vec<u8>>(execution)?, b"\x00\xff*") {
+    let result = execution.get_result(mut client)?
+    if !std.bytes.eq(result, b"\x00\xff*") {
         fail grpc.Status.data_loss("unexpected workflow result")
     }
 }

@@ -271,7 +271,7 @@ pub struct Activity {
     pub name: str
     pub id: str
     pub attempt: u64
-    pub run: Run
+    pub run: WorkflowExecutionInfo
     pub workflow_type: str
     pub workflow_namespace: str
     pub activity_run_id: str
@@ -321,7 +321,7 @@ priv fn activity_task(task: [u8], ns: str, queue: str) -> Option<Activity> fails
         name: text_field(bytes_field(task, 5)?, 1)?
         id: text_field(task, 6)?
         attempt: number_field(task, 13)?
-        run: Run { workflow_id: text_field(execution, 1)?, run_id: text_field(execution, 2)? }
+        run: WorkflowExecutionInfo { workflow_id: text_field(execution, 1)?, run_id: text_field(execution, 2)? }
         workflow_type: text_field(bytes_field(task, 3)?, 1)?
         workflow_namespace: text_field(task, 2)?
         activity_run_id: text_field(task, 20)?

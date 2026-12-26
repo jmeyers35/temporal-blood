@@ -14,23 +14,33 @@ An uncaught `WorkflowError.application(message)` in a signal fails the entire ex
 
 ## Registering handlers
 
-The [shop Counter](pkg/sdk/examples/shop/workflows.blood) implements `temporal.Workflow<i64>` on `Counter`. Its `handlers` method receives a scoped `temporal.Handlers<Counter, i64>`. The SDK calls the method at registration and again for each operation. Keep registrations deterministic. Run workflow logic inside callbacks.
+The [shop Counter](pkg/sdk/examples/shop/workflows.blood) implements `temporal.Workflow<i64, i64>` on `Counter`. Its `handlers` method receives a scoped `temporal.Handlers<Counter, i64, i64>`. The SDK calls the method at registration and again for each operation. Keep registrations deterministic. Run workflow logic inside callbacks.
 
-Register the workflow with `temporal.register_workflow<Counter, i64>("Counter")`. A field or return type of `temporal.WorkflowRegistration<Counter, i64>` lets you write `temporal.register_workflow("Counter")`. Counter needs snapshots because its `reserve` update calls `modify`.
+Register the workflow with `temporal.register_workflow(Counter.definition())`. The definition fixes the workflow state, input, and output types. Counter needs snapshots because its `reserve` update calls `modify`.
 
-`temporal.internal.MessageReplayRegistration` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. The SDK tests this internal adapter with non-JSON state. It has no effect on the worker’s sticky cache.
+`temporal.internal.MessageReplayRegistration` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. This internal adapter supports non-JSON state and has no effect on the worker's sticky cache. The shop Reminder changes state only through its `change` signal, so `temporal.internal.register_message_replay(Reminder.definition())` can rebuild its state without snapshots. Both registration functions require `std.Clone` for state and `std.Json` for output.
+
+Declare each wire name once in a typed definition. The first type parameter is the state type. For example, `Counter.set()` returns a definition that the worker and [client](pkg/sdk-core/tests/fixtures/clientdemo/main.blood) both use.
+
+```rust
+pub fn Counter.set() -> temporal.UpdateDefinition<Counter, i64, i64> {
+    temporal.UpdateDefinition { name: "set" }
+}
+```
+
+Use `SignalDefinition<S, I>` for signals and `QueryDefinition<S, I, R>` for queries. For `signal0` and `query`, use `temporal.Arguments` as the input type and pass `temporal.Arguments.new()` from the client. For a deferred signal, the reducer's input stays local to the worker.
 
 This excerpt pairs each validator with its update. Blood checks that both accept the same input type. For a deferred handler, the completion reducer takes the body's successful result type.
 
 ```rust
-h.validated_update("set",
+h.validated_update(Counter.set(),
     { s, n => try Counter.validate_set(s, n) },
     Counter.update_set)
-h.validated_deferred_update("deposit",
+h.validated_deferred_update(Counter.deposit(),
     { s, n => try Counter.validate_deposit(s, n) },
     { mut wf, n => try Counter.update_deposit(mut wf, n) },
     Counter.apply_deposit)
-h.deferred_update("reserve", { mut wf, n => try Counter.update_reserve(mut wf, n) })
+h.deferred_update(Counter.reserve(), { mut wf, n => try Counter.update_reserve(mut wf, n) })
 ```
 
 Register exactly one `init` or `init0` and at most one `run` and `on_cancel` each. If you omit `run`, the workflow folds visible messages on each task and waits indefinitely. Handler names must be nonempty and unique within each message kind. A query and a signal can share a name. The SDK reserves the query name `__temporal_workflow_metadata`. Invalid registrations fail before callbacks run.
@@ -48,7 +58,7 @@ Synchronous handlers use inbox state by default. Call `h.main_writes()` to proje
 
 The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. With `WorkflowRegistration`, queries and validators see committed `modify` writes.
 
-The SDK infers `temporal.internal.StateMode` from registered callbacks. Both adapters default to `temporal.internal.HandlerPlan<S, O>`, which implements `temporal.internal.WorkflowDefinition<S, O>`.
+The SDK infers `temporal.internal.StateMode` from registered callbacks. Both adapters default to `temporal.internal.HandlerPlan<S, I, O>`. To select the mode and route messages yourself, implement the internal trait `temporal.internal.WorkflowDefinition<S, O>` on a type `D`. Supply it as the last type parameter in `WorkflowRegistration<S, I, O, D>` or `temporal.internal.MessageReplayRegistration<S, I, O, D>`.
 
 ## Writing state before a wait
 

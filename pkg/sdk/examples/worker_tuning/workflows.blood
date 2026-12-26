@@ -19,16 +19,32 @@ pub fn Sum.run(mut wf: temporal.WorkflowContext) -> i64 fails { temporal.Workflo
     state.value
 }
 
-impl temporal.Workflow<i64> for Sum {
-    fn handlers(mut h: temporal.Handlers<Sum, i64>) {
+pub fn Sum.definition() -> temporal.WorkflowDefinition<Sum, i64, i64> {
+    temporal.WorkflowDefinition { name: "Sum" }
+}
+
+pub fn Sum.add() -> temporal.SignalDefinition<Sum, i64> {
+    temporal.SignalDefinition { name: "add" }
+}
+
+pub fn Sum.finish() -> temporal.SignalDefinition<Sum, temporal.Arguments> {
+    temporal.SignalDefinition { name: "finish" }
+}
+
+pub fn Sum.value() -> temporal.QueryDefinition<Sum, temporal.Arguments, i64> {
+    temporal.QueryDefinition { name: "value" }
+}
+
+impl temporal.Workflow<i64, i64> for Sum {
+    fn handlers(mut h: temporal.Handlers<Sum, i64, i64>) {
         h.init(Sum.init)
         h.run { mut wf => try Sum.run(mut wf) }
-        h.signal("add", "i64", Sum.signal_add)
-        h.signal0("finish", Sum.signal_finish)
-        h.query("value", Sum.query_value)
+        h.signal(Sum.add(), "i64", Sum.signal_add)
+        h.signal0(Sum.finish(), Sum.signal_finish)
+        h.query(Sum.value(), Sum.query_value)
     }
 }
 
-pub fn Sum.registry() -> temporal.WorkflowRegistration<Sum, i64> {
-    temporal.register_workflow("Sum")
+pub fn Sum.registry() -> temporal.WorkflowRegistration<Sum, i64, i64> {
+    temporal.register_workflow(Sum.definition())
 }

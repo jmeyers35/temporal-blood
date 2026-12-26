@@ -35,22 +35,19 @@ priv fn nexus_workflow_id(ns: str, token: str) -> str fails { grpc.Status } {
 
 /// Use a distinct workflow ID per operation. A delayed cancellation targets that ID across runs.
 pub fn Client.start_nexus_workflow<T: std.Json>(mut c: Client, move task: NexusTask, workflow_id: str,
-    workflow_type: str, queue: str, input: T, options: StartOptions) -> Run
+    workflow_type: str, queue: str, input: T, options: WorkflowStartOptions) -> WorkflowExecutionInfo
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     nexus_start_workflow(mut c, move task, workflow_id, workflow_type, queue, payloads(input), options)?
 }
 
 priv fn nexus_start_workflow(mut c: Client, move task: NexusTask, workflow_id: str,
-    workflow_type: str, queue: str, input: [u8], options: StartOptions) -> Run
+    workflow_type: str, queue: str, input: [u8], options: WorkflowStartOptions) -> WorkflowExecutionInfo
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let .Start(start) = task.request else { fail grpc.Status.invalid_argument("expected Nexus start") }
-    let target = Start {
-        workflow_id: workflow_id.clone()
-        workflow_type: workflow_type.clone()
-        task_queue: queue.clone()
-        request_id: start.request_id.clone()
-    }
     let linked = options.clone()
+    linked.workflow_id = workflow_id.clone()
+    linked.task_queue = queue.clone()
+    linked.request_id = start.request_id.clone()
     let links: Vec<Link> = []
     for source in start.links {
         if nexus_caller(source) is .Some(link) {
@@ -64,9 +61,9 @@ priv fn nexus_start_workflow(mut c: Client, move task: NexusTask, workflow_id: s
         headers.insert("nexus-operation-token", token.clone())
         linked.completion_callbacks.push(CompletionCallback { url: start.callback.clone(), headers, links })
     }
-    let request = start_request(c.ns, c.identity, target, input, linked, false)?
+    let request = start_request(c.ns, c.identity, workflow_type, input, linked, false)?
     let reply = call(mut c, "StartWorkflowExecution", request)?
-    let run = started_run(target, reply)?
+    let run = started_run(linked, reply)?
     if nexus_started_link(bytes_field(reply, 4)?)? is .Some(link) { task.response_links.push(link) }
     c.accept_nexus(move task, token)?
     run
@@ -77,6 +74,6 @@ pub fn Client.cancel_nexus_workflow(mut c: Client, move task: NexusTask)
     let .Cancel(token) = task.request else { fail grpc.Status.invalid_argument("expected Nexus cancellation") }
     let id = nexus_workflow_id(c.ns, token)?
     let request_id = "nexus-cancel-${std.hash.fnv1a(token)}"
-    c.cancel(Run { workflow_id: id, run_id: "" }, request_id)?
+    c.cancel(WorkflowExecutionInfo { workflow_id: id, run_id: "" }, request_id)?
     c.acknowledge_nexus_cancel(move task)?
 }

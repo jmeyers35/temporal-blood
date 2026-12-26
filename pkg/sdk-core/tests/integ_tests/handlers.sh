@@ -38,7 +38,7 @@ workflow update execute --name deposit --input 20 >bin/second.json &
 second=$!
 start
 await_timers 3
-workflow query --type count | jq -e '.queryResult == [5]' >/dev/null
+workflow query --type count --input 0 | jq -e '.queryResult == [5]' >/dev/null
 stop
 workflow signal --name finish --input '"done"' >/dev/null
 start
@@ -47,7 +47,7 @@ wait "$second"
 jq -es 'map(.result) == [18,38] or map(.result) == [38,28]' bin/first.json bin/second.json >/dev/null
 workflow result | jq -e '.status == "COMPLETED" and .result == 38' >/dev/null
 workflow show >bin/drain.history.json
-workflow query --type count | jq -e '.queryResult == [38]' >/dev/null
+workflow query --type count --input 0 | jq -e '.queryResult == [38]' >/dev/null
 jq -e '([.events[] | select(.workflowExecutionUpdateCompletedEventAttributes)] | length == 2) and
        ([.events[] | select(.markerRecordedEventAttributes)] | length == 0) and
        all(.events[]; .eventType != "EVENT_TYPE_WORKFLOW_TASK_FAILED")' bin/drain.history.json >/dev/null

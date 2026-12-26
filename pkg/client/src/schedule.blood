@@ -85,27 +85,27 @@ priv fn patch_schedule(mut c: Client, handle: ScheduleHandle, patch: proto.Write
     let _ = call(mut c, "PatchSchedule", request)?
 }
 
-pub fn Client.pause_schedule(mut c: Client, handle: ScheduleHandle, note: str)
+pub fn ScheduleHandle.pause(handle: ScheduleHandle, mut c: Client, note: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let patch = proto.Writer.new()
     patch.string(3, if note.is_empty() { "Paused via Blood SDK" } else { note })
     patch_schedule(mut c, handle, patch)?
 }
 
-pub fn Client.unpause_schedule(mut c: Client, handle: ScheduleHandle, note: str)
+pub fn ScheduleHandle.unpause(handle: ScheduleHandle, mut c: Client, note: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let patch = proto.Writer.new()
     patch.string(4, if note.is_empty() { "Unpaused via Blood SDK" } else { note })
     patch_schedule(mut c, handle, patch)?
 }
 
-pub fn Client.trigger_schedule(mut c: Client, handle: ScheduleHandle, policy: ScheduleOverlapPolicy)
+pub fn ScheduleHandle.trigger(handle: ScheduleHandle, mut c: Client, policy: ScheduleOverlapPolicy)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     patch_schedule(mut c, handle, trigger_patch(policy))?
 }
 
 /// Replay matching times after each start time, up to and including its end time.
-pub fn Client.backfill_schedule(mut c: Client, handle: ScheduleHandle, ranges: [ScheduleBackfill])
+pub fn ScheduleHandle.backfill(handle: ScheduleHandle, mut c: Client, ranges: [ScheduleBackfill])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     if ranges.len() == 0 { fail grpc.Status.invalid_argument("expected at least one backfill range") }
     let patch = proto.Writer.new()
@@ -124,7 +124,7 @@ pub fn Client.backfill_schedule(mut c: Client, handle: ScheduleHandle, ranges: [
     patch_schedule(mut c, handle, patch)?
 }
 
-pub fn Client.delete_schedule(mut c: Client, handle: ScheduleHandle)
+pub fn ScheduleHandle.delete(handle: ScheduleHandle, mut c: Client)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = schedule_request(c, handle)?
     request.string(3, c.identity)

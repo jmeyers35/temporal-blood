@@ -26,7 +26,7 @@ priv fn heartbeat_trace(mut tape: std.Tape) -> bool fails { grpc.Status, Failure
         if tape.draw<bool>() { cancelled.cancel() }
         if ctx.is_cancelled() != cancelled.is_cancelled() || ctx.heartbeat_details<u64>()? != saved { return false }
         let data = heartbeat_snapshot(checkpoint)
-        let request = activity_rpc(task.async_handle(), .Heartbeat, "default", "worker", data, b"")?
+        let request = activity_rpc(task.async_handle().identifier, .Heartbeat, "default", "worker", data, b"")?
         if bytes_field(request.view_of(), 2)? != expected { return false }
     }
     true

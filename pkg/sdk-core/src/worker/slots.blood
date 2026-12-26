@@ -260,7 +260,7 @@ priv fn pooled_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHan
         return
     }
     let execution = bytes_field(task, 2)?
-    let run = Run { workflow_id: text_field(execution, 1)?, run_id: text_field(execution, 2)? }
+    let run = WorkflowExecutionInfo { workflow_id: text_field(execution, 1)?, run_id: text_field(execution, 2)? }
     if run.run_id.is_empty() { fail grpc.Status.data_loss("sticky workflow task has no run ID") }
     let claimed = histories.with { mut cache => checkout(mut cache, run.run_id) }
     let ticket = claimed.0
@@ -271,7 +271,7 @@ priv fn pooled_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHan
             let fetch = std.Log.span_at(.Info, "temporal", .None, "temporal.get_workflow_execution_history", [
                 .Str("temporal.workflow_id", run.workflow_id), .Str("temporal.run_id", run.run_id)
             ])
-            let result = try c.history(run)
+            let result = try c.fetch_history(run)
             fetch.end_with(if result is .Ok(_) { .Ok } else { .Error }, [])
             move result
         }, observe)?

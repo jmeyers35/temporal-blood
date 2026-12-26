@@ -1,23 +1,16 @@
 namespace temporal
 
-pub struct Start {
-    pub workflow_id: str
-    pub workflow_type: str
-    pub task_queue: str
-    pub request_id: str
-}
-
-pub struct Run {
+pub struct WorkflowExecutionInfo {
     pub workflow_id: str
     pub run_id: str
 }
 
 /// Target the current execution of a workflow ID, even after Continue-As-New.
-pub fn Run.current(workflow_id: str) -> Run {
-    Run { workflow_id: workflow_id.clone(), run_id: "" }
+pub fn WorkflowExecutionInfo.current(workflow_id: str) -> WorkflowExecutionInfo {
+    WorkflowExecutionInfo { workflow_id: workflow_id.clone(), run_id: "" }
 }
 
-priv fn execution_data(run: Run) -> Vec<u8> fails { grpc.Status } {
+priv fn execution_data(run: WorkflowExecutionInfo) -> Vec<u8> fails { grpc.Status } {
     if run.workflow_id.is_empty() { fail grpc.Status.invalid_argument("expected workflow ID") }
     let execution = proto.Writer.new()
     execution.string(1, run.workflow_id)
@@ -25,20 +18,20 @@ priv fn execution_data(run: Run) -> Vec<u8> fails { grpc.Status } {
     execution.finish()
 }
 
-priv fn run_request(ns: str, run: Run) -> proto.Writer fails { grpc.Status } {
+priv fn run_request(ns: str, run: WorkflowExecutionInfo) -> proto.Writer fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, ns)
     request.message(2, execution_data(run)?)
     request
 }
 
-pub fn Client.signal<T: std.Json>(mut c: Client, run: Run, name: str, input: T, request_id: str)
+pub fn Client.signal<T: std.Json>(mut c: Client, run: WorkflowExecutionInfo, name: str, input: T, request_id: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.signal_with_header(run, name, input, request_id, PayloadFields {})?
 }
 
 pub fn Client.signal_with_header<T: std.Json>(
-    mut c: Client, run: Run, name: str, input: T, request_id: str, header: PayloadFields
+    mut c: Client, run: WorkflowExecutionInfo, name: str, input: T, request_id: str, header: PayloadFields
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if name.is_empty() || request_id.is_empty() {
         fail grpc.Status.invalid_argument("signal requires a name and request ID")
@@ -52,12 +45,12 @@ pub fn Client.signal_with_header<T: std.Json>(
     let _ = call(mut c, "SignalWorkflowExecution", request)?
 }
 
-pub fn Client.cancel(mut c: Client, run: Run, request_id: str)
+pub fn Client.cancel(mut c: Client, run: WorkflowExecutionInfo, request_id: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.cancel_with_reason(run, request_id, "")?
 }
 
-pub fn Client.cancel_with_reason(mut c: Client, run: Run, request_id: str, reason: str)
+pub fn Client.cancel_with_reason(mut c: Client, run: WorkflowExecutionInfo, request_id: str, reason: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if request_id.is_empty() {
         fail grpc.Status.invalid_argument("cancel requires a request ID")
@@ -69,7 +62,7 @@ pub fn Client.cancel_with_reason(mut c: Client, run: Run, request_id: str, reaso
     let _ = call(mut c, "RequestCancelWorkflowExecution", request)?
 }
 
-priv fn terminate_request(mut c: Client, run: Run, reason: str, details: [u8])
+priv fn terminate_request(mut c: Client, run: WorkflowExecutionInfo, reason: str, details: [u8])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = run_request(c.ns, run)?
     request.string(3, reason)
@@ -78,12 +71,12 @@ priv fn terminate_request(mut c: Client, run: Run, reason: str, details: [u8])
     let _ = call(mut c, "TerminateWorkflowExecution", request)?
 }
 
-pub fn Client.terminate(mut c: Client, run: Run, reason: str)
+pub fn Client.terminate(mut c: Client, run: WorkflowExecutionInfo, reason: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     terminate_request(mut c, run, reason, b"")?
 }
 
-pub fn Client.terminate_with_details<T: std.Json>(mut c: Client, run: Run, reason: str, details: T)
+pub fn Client.terminate_with_details<T: std.Json>(mut c: Client, run: WorkflowExecutionInfo, reason: str, details: T)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     terminate_request(mut c, run, reason, payloads(details))?
 }
@@ -96,18 +89,18 @@ pub enum QueryRejectCondition {
     NotCompletedCleanly
 }
 
-pub struct QueryOptions {
+pub struct WorkflowQueryOptions {
     pub reject_condition: QueryRejectCondition = .Default
     pub header: PayloadFields = PayloadFields {}
 }
 
-pub fn Client.query<I: std.Json, O: std.Json>(mut c: Client, run: Run, name: str, input: I) -> O
+pub fn Client.query<I: std.Json, O: std.Json>(mut c: Client, run: WorkflowExecutionInfo, name: str, input: I) -> O
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    c.query_with_options<I, O>(run, name, input, QueryOptions {})?
+    c.query_with_options<I, O>(run, name, input, WorkflowQueryOptions {})?
 }
 
 pub fn Client.query_with_options<I: std.Json, O: std.Json>(
-    mut c: Client, run: Run, name: str, input: I, options: QueryOptions
+    mut c: Client, run: WorkflowExecutionInfo, name: str, input: I, options: WorkflowQueryOptions
 ) -> O needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if name.is_empty() { fail grpc.Status.invalid_argument("query requires a name") }
     let request = run_request(c.ns, run)?

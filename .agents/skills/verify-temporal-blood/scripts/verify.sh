@@ -52,26 +52,56 @@ test "the external workflow accepts Ada" {
 @derive(Eq, std.Json)
 pub struct Review { reviewer: str }
 
-impl temporal.Workflow<bool> for Review {
-    fn handlers(mut h: temporal.Handlers<Review, bool>) {
+pub fn Review.definition() -> temporal.WorkflowDefinition<Review, str, bool> {
+    temporal.WorkflowDefinition { name: "Review" }
+}
+
+pub fn Review.rename() -> temporal.SignalDefinition<Review, str> {
+    temporal.SignalDefinition { name: "rename" }
+}
+
+pub fn Review.approved() -> temporal.QueryDefinition<Review, temporal.Arguments, bool> {
+    temporal.QueryDefinition { name: "approved" }
+}
+
+pub fn Review.approve() -> temporal.UpdateDefinition<Review, str, bool> {
+    temporal.UpdateDefinition { name: "approve" }
+}
+
+pub fn drive(mut client: temporal.Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Ok(handle) = try client.start_workflow(Review.definition(), "bob", temporal.WorkflowStartOptions {
+        workflow_id: "review", task_queue: "reviews", request_id: "start"
+    }) else { return false }
+    if (try handle.signal(mut client, Review.rename(), "ada", "rename")).is_err() { return false }
+    let current = client.get_workflow_handle(Review.definition(), handle.info.workflow_id)
+    let .Ok(approved) = try current.query(mut client, Review.approved(), temporal.Arguments.new()) else { return false }
+    let update = temporal.WorkflowUpdateOptions { update_id: "approve" }
+    let .Ok(accepted) = try current.execute_update(mut client, Review.approve(), "ada", update) else { return false }
+    approved && accepted
+}
+
+impl temporal.Workflow<str, bool> for Review {
+    fn handlers(mut h: temporal.Handlers<Review, str, bool>) {
         h.init { name: str => Review { reviewer: name.clone() } }
-        h.signal("rename", "str", { mut review, name: str => review.reviewer = name.clone() })
-        h.query("approved", { review => review.reviewer == "ada" })
+        h.signal(Review.rename(), "str", { mut review, name: str => review.reviewer = name.clone() })
+        h.query(Review.approved(), { review => review.reviewer == "ada" })
+        h.update(Review.approve(), { mut review, name => review.reviewer = name.clone(); name == "ada" })
     }
 }
 
 @derive(temporal.registry)
 pub struct Workflows {
     @temporal.registry(workflow: "Review")
-    review: temporal.WorkflowRegistration<Review, bool> = temporal.register_workflow("Review")
+    review: temporal.WorkflowRegistration<Review, str, bool> = temporal.register_workflow(Review.definition())
 }
 
 test "an external workflow handles a signal and a query" {
-    let env = temporal.test_workflow(Workflows {}, "Review", "bob")?
-    let before: bool = env.query("approved")?
-    env.signal("rename", "ada")?
-    let after: bool = env.query("approved")?
-    assert !before && after
+    let env = temporal.test_workflow(Workflows {}, Review.definition().name, "bob")?
+    let before: bool = env.query(Review.approved().name)?
+    env.signal(Review.rename().name, "ada")?
+    let after: bool = env.query(Review.approved().name)?
+    let accepted: bool = env.update(Review.approve().name, "ada")?
+    assert !before && after && accepted
 }
 
 BLOOD

@@ -47,19 +47,35 @@ pub fn Approval.run(mut wf: temporal.WorkflowContext) -> Approval fails { tempor
     Approval.registry().wait_until(mut wf, decided)?
 }
 
-impl temporal.Workflow<Approval> for Approval {
-    fn handlers(mut h: temporal.Handlers<Approval, Approval>) {
+pub fn Approval.definition() -> temporal.WorkflowDefinition<Approval, str, Approval> {
+    temporal.WorkflowDefinition { name: "Approval" }
+}
+
+pub fn Approval.status() -> temporal.QueryDefinition<Approval, temporal.Arguments, Approval> {
+    temporal.QueryDefinition { name: "status" }
+}
+
+pub fn Approval.withdraw() -> temporal.SignalDefinition<Approval, temporal.Arguments> {
+    temporal.SignalDefinition { name: "withdraw" }
+}
+
+pub fn Approval.approve() -> temporal.UpdateDefinition<Approval, str, str> {
+    temporal.UpdateDefinition { name: "approve" }
+}
+
+impl temporal.Workflow<str, Approval> for Approval {
+    fn handlers(mut h: temporal.Handlers<Approval, str, Approval>) {
         h.init(Approval.init)
         h.main_writes()
         h.run { mut wf => try Approval.run(mut wf) }
-        h.query("status", Approval.query_status)
-        h.signal0("withdraw", Approval.signal_withdraw)
-        h.validated_update("approve",
+        h.query(Approval.status(), Approval.query_status)
+        h.signal0(Approval.withdraw(), Approval.signal_withdraw)
+        h.validated_update(Approval.approve(),
             { s, name => try Approval.validate_approve(s, name) },
             Approval.update_approve)
     }
 }
 
-pub fn Approval.registry() -> temporal.WorkflowRegistration<Approval, Approval> {
-    temporal.register_workflow("Approval")
+pub fn Approval.registry() -> temporal.WorkflowRegistration<Approval, str, Approval> {
+    temporal.register_workflow(Approval.definition())
 }

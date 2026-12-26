@@ -38,7 +38,7 @@ def upgrade(old, new, port, out):
     replay_blood(new, out / "pending.json")
     with process([new, str(port), queue], out / "new.log"):
         for _ in range(60):
-            if workflow("query", "--type", "count")["queryResult"] == [8]:
+            if workflow("query", "--type", "count", "--input", "0")["queryResult"] == [8]:
                 break
             time.sleep(.05)
         else:

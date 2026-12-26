@@ -129,7 +129,9 @@ pub fn trace_counter<R: Registry + std.Clone>(move registry: R, scenario: str, a
             signal.message(2, payloads(2i64))
             env.events.push(runtime_event(env.events.len() + 1, 26, 26, signal.view_of()))
         }
-        let count: i64 = env.query("count")?
+        let args = Arguments.new()
+        args.push(0i64)
+        let count: i64 = env.query("count", args)?
         std.sys.Stdio.write_out("$prefix <<\"count\", $rank, $count>>\n")?
         if wf.completions.len() == 2 { return }
     }

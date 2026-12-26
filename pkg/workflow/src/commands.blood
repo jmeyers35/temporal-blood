@@ -183,7 +183,7 @@ pub fn BaseWorkflowContext.continue_as_new<T: std.Json>(wf: BaseWorkflowContext,
     fail suspend(command(10, 11, attrs))
 }
 
-priv fn external_cancel(target: Run, reason: str, child_only: bool) -> Vec<u8> {
+priv fn external_cancel(target: WorkflowExecutionInfo, reason: str, child_only: bool) -> Vec<u8> {
     let attrs = proto.Writer.new()
     attrs.string(2, target.workflow_id)
     if !target.run_id.is_empty() { attrs.string(3, target.run_id) }

@@ -25,7 +25,7 @@ priv fn validate_page_size(size: u32) fails { grpc.Status } {
     if size > 2_147_483_647 { fail grpc.Status.invalid_argument("page size exceeds int32") }
 }
 
-pub fn Client.history_page(mut c: Client, run: Run, options: HistoryOptions, token: [u8]) -> HistoryPage
+pub fn Client.fetch_history_page(mut c: Client, run: WorkflowExecutionInfo, options: HistoryOptions, token: [u8]) -> HistoryPage
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     validate_page_size(options.page_size)?
     let request = run_request(c.ns, run)?
@@ -43,11 +43,11 @@ pub fn Client.history_page(mut c: Client, run: Run, options: HistoryOptions, tok
     HistoryPage { events, next_page_token: bytes_field(reply, 3)?, archived: number_field(reply, 4)? != 0 }
 }
 
-pub fn Client.history(mut c: Client, run: Run) -> Vec<Vec<u8>>
+pub fn Client.fetch_history(mut c: Client, run: WorkflowExecutionInfo) -> Vec<Vec<u8>>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let events: Vec<Vec<u8>> = []
     loop (token: Vec<u8> = []) {
-        let page = c.history_page(run, HistoryOptions {}, token)?
+        let page = c.fetch_history_page(run, HistoryOptions {}, token)?
         events.append_move(move page.events)
         if page.next_page_token.is_empty() { break events }
         continue(page.next_page_token)
@@ -114,29 +114,29 @@ pub fn CloseEvent.result<T: std.Json>(event: CloseEvent) -> T fails { grpc.Statu
 }
 
 /// Wait for a single execution to close, preserving cancellation and termination details.
-pub fn Client.close_event(mut c: Client, run: Run) -> CloseEvent
+pub fn Client.close_event(mut c: Client, run: WorkflowExecutionInfo) -> CloseEvent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let options = HistoryOptions { filter: .Close, wait_new_event: true, skip_archival: true }
     loop (token: Vec<u8> = []) {
-        let page = c.history_page(run, options, token)?
+        let page = c.fetch_history_page(run, options, token)?
         if page.events.len() == 1 { break CloseEvent.decode(page.events[0])? }
         if !page.events.is_empty() { fail grpc.Status.data_loss("multiple workflow close events") }
         continue(page.next_page_token)
     }
 }
 
-pub fn Client.result_once<T: std.Json>(mut c: Client, run: Run) -> T
+pub fn Client.get_result_once<T: std.Json>(mut c: Client, run: WorkflowExecutionInfo) -> T
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.close_event(run)?.result<T>()?
 }
 
 /// Follow Continue-As-New, retries and cron successors within the same execution chain.
-pub fn Client.result<T: std.Json>(mut c: Client, run: Run) -> T
+pub fn Client.get_result<T: std.Json>(mut c: Client, run: WorkflowExecutionInfo) -> T
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     loop (current = run.clone()) {
         let event = c.close_event(current)?
         if event.next_run_id.is_empty() { break event.result<T>()? }
         if event.next_run_id == current.run_id { fail grpc.Status.data_loss("workflow references its own run") }
-        continue(Run { workflow_id: run.workflow_id.clone(), run_id: event.next_run_id })
+        continue(WorkflowExecutionInfo { workflow_id: run.workflow_id.clone(), run_id: event.next_run_id })
     }
 }

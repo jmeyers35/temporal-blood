@@ -52,7 +52,7 @@ test "wire metadata obeys per-key override precedence for binary and ASCII value
 }
 
 test "inline task must target the returned execution and carry a token" {
-    let run = Run { workflow_id: "receipt", run_id: "first" }
+    let run = WorkflowExecutionInfo { workflow_id: "receipt", run_id: "first" }
     let task = proto.Writer.new()
     task.message(2, execution_data(run)?)
     task.message(3, named("Receipt"))
@@ -65,28 +65,27 @@ test "inline task must target the returned execution and carry a token" {
 }
 
 test "start links and callback links stay in distinct fields and signal-start rejects callbacks" {
-    let start = Start { workflow_id: "target", workflow_type: "Receipt", task_queue: "q", request_id: "r" }
-    let options = StartOptions {}
-    let run = Run { workflow_id: "source", run_id: "run" }
+    let options = WorkflowStartOptions { workflow_id: "target", task_queue: "q", request_id: "r" }
+    let run = WorkflowExecutionInfo { workflow_id: "source", run_id: "run" }
     options.links.push(.WorkflowEvent {
         ns: "default"
         run
         reference: .Some(.Request { request_id: "source-request", event_type: 1 })
     })
-    let signal = start_request("ns", "id", start, payloads("tea"), options, true)?.finish()
+    let signal = start_request("ns", "id", "Receipt", payloads("tea"), options, true)?.finish()
     let event = bytes_field(bytes_field(signal, 24)?, 1)?
     assert text_field(bytes_field(event, 101)?, 1)? == "source-request"
     let cb = CompletionCallback { url: "https://example.invalid/complete", links: [.BatchJob("batch")] }
     cb.headers.insert("nexus-operation-token", "opaque")
     options.completion_callbacks.push(move cb)
-    let normal = start_request("ns", "id", start, payloads("tea"), options, false)?.finish()
+    let normal = start_request("ns", "id", "Receipt", payloads("tea"), options, false)?.finish()
     assert fields(normal, 24)? == fields(signal, 24)?
     let callback = bytes_field(normal, 21)?
     let nexus = bytes_field(callback, 2)?
     assert text_field(nexus, 1)? == "https://example.invalid/complete"
     assert nexus_headers(nexus, 2)?.lookup("nexus-operation-token") == .Some("opaque")
     assert text_field(bytes_field(bytes_field(callback, 100)?, 2)?, 1)? == "batch"
-    assert (try start_request("ns", "id", start, payloads("tea"), options, true)) is .Err(e) &&
+    assert (try start_request("ns", "id", "Receipt", payloads("tea"), options, true)) is .Err(e) &&
         e.code is .InvalidArgument
 }
 

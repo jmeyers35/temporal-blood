@@ -229,7 +229,7 @@ pub fn WorkflowContext.deprecate_patch(mut ctx: WorkflowContext, id: str) fails 
     }
 }
 
-pub fn WorkflowContext.signal_workflow<T: std.Json>(mut ctx: WorkflowContext, target: Run, name: str, input: T)
+pub fn WorkflowContext.signal_workflow<T: std.Json>(mut ctx: WorkflowContext, target: WorkflowExecutionInfo, name: str, input: T)
     -> CancellableFuture<bool> fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.signal_workflow(target, name, input) catch {
@@ -237,7 +237,7 @@ pub fn WorkflowContext.signal_workflow<T: std.Json>(mut ctx: WorkflowContext, ta
     }
 }
 
-pub fn WorkflowContext.cancel_external_workflow(mut ctx: WorkflowContext, target: Run, reason: str)
+pub fn WorkflowContext.cancel_external_workflow(mut ctx: WorkflowContext, target: WorkflowExecutionInfo, reason: str)
     -> CancellableFuture<bool> fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.cancel_external_workflow(target, reason) catch {
@@ -245,7 +245,7 @@ pub fn WorkflowContext.cancel_external_workflow(mut ctx: WorkflowContext, target
     }
 }
 
-pub fn WorkflowContext.child_run<T>(mut ctx: WorkflowContext, handle: CancellableFuture<T>) -> Run fails { WorkflowError } {
+pub fn WorkflowContext.child_run<T>(mut ctx: WorkflowContext, handle: CancellableFuture<T>) -> WorkflowExecutionInfo fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.child_run(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))

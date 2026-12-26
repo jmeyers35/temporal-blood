@@ -31,18 +31,18 @@ save() {
 }
 start 10
 begin Counter 5
-workflow query --type count | jq -e '.queryResult == [5]' >/dev/null
+workflow query --type count --input 0 | jq -e '.queryResult == [5]' >/dev/null
 workflow update execute --name set --input 11 | jq -e '.result == 11' >/dev/null
 if rejection=$(workflow update execute --name set --input=-1 2>&1); then exit 1; fi
 grep -Fq 'the counter cannot be negative' <<<"$rejection"
 stop
 start 10
-workflow query --type count | jq -e '.queryResult == [11]' >/dev/null
+workflow query --type count --input 0 | jq -e '.queryResult == [11]' >/dev/null
 workflow signal --name future_signal --input 1 >/dev/null
-workflow query --type count | jq -e '.queryResult == [11]' >/dev/null
+workflow query --type count --input 0 | jq -e '.queryResult == [11]' >/dev/null
 workflow signal --name add --input 89 >/dev/null
 workflow result | jq -e '.status == "COMPLETED" and .result == 100' >/dev/null
-workflow query --type count | jq -e '.queryResult == [100]' >/dev/null
+workflow query --type count --input 0 | jq -e '.queryResult == [100]' >/dev/null
 save
 echo 'PASS  typed signal, query, validated update, restart and condition'
 begin Counter 5 Deposit
@@ -54,13 +54,13 @@ for i in {1..60}; do
     if workflow show | jq -e 'any(.events[]; .eventType == "EVENT_TYPE_TIMER_STARTED")' >/dev/null; then break; fi
     sleep .05
 done
-workflow query --type count | jq -e '.queryResult == [5]' >/dev/null
+workflow query --type count --input 0 | jq -e '.queryResult == [5]' >/dev/null
 stop
 workflow signal --name add --input 7 >/dev/null
 start 10
 wait "$deposit"
 jq -e '.result == 32' bin/deposit.json >/dev/null
-workflow query --type count | jq -e '.queryResult == [32]' >/dev/null
+workflow query --type count --input 0 | jq -e '.queryResult == [32]' >/dev/null
 workflow signal --name finish --input '"done"' >/dev/null
 workflow result | jq -e '.result == 32' >/dev/null
 workflow show | jq -e '([.events[] | select(.eventType == "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED")] | length == 1)

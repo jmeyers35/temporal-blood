@@ -10,7 +10,7 @@ priv fn run_counter(program: Vec<u64>) -> Vec<i64> {
             let value = (op % 19).to_i64() - 9
             if (try c.validate_set(value)) is .Ok(_) { let _ = c.update_set(value) }
         }
-        reads.push(c.query_count())
+        reads.push(c.query_count(0i64))
     }
     reads
 }
@@ -84,12 +84,12 @@ priv fn check_history(read: i64, after: i64) -> verify.Proof<verify.Call<Call>> 
 
 test "overlapping read may see either value but a later read cannot lose the update" {
     let c = Counter.init(0)
-    let before = c.query_count()
+    let before = c.query_count(0i64)
     c.validate_set(11)?
     let after = c.update_set(11)
     assert (try c.validate_set(-1)) is .Err(_)
-    check_history(before, c.query_count()).assert_proved()
-    check_history(after, c.query_count()).assert_proved()
+    check_history(before, c.query_count(0i64)).assert_proved()
+    check_history(after, c.query_count(0i64)).assert_proved()
     let stale = check_history(after, before)
     verify.breaks("lost write", stale, verify.BreakOptions { kind: .Some(.Linearizability) }).assert_caught()
 }

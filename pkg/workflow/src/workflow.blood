@@ -190,7 +190,7 @@ pub fn BaseWorkflowContext.start_child_workflow<I: std.Json, O: std.Json>(mut wf
     start_operation<O>(mut wf, .Child, data)?
 }
 
-pub fn BaseWorkflowContext.signal_workflow<T: std.Json>(mut wf: BaseWorkflowContext, target: Run, name: str, input: T)
+pub fn BaseWorkflowContext.signal_workflow<T: std.Json>(mut wf: BaseWorkflowContext, target: WorkflowExecutionInfo, name: str, input: T)
     -> CancellableFuture<bool> fails { grpc.Status } {
     if name.is_empty() || target.workflow_id.is_empty() {
         fail grpc.Status.invalid_argument("expected external workflow ID and signal name")
@@ -205,7 +205,7 @@ pub fn BaseWorkflowContext.signal_workflow<T: std.Json>(mut wf: BaseWorkflowCont
     start_operation<bool>(mut wf, .SignalExternal, command(12, 13, attrs))?
 }
 
-pub fn BaseWorkflowContext.cancel_external_workflow(mut wf: BaseWorkflowContext, target: Run, reason: str) -> CancellableFuture<bool> fails { grpc.Status } {
+pub fn BaseWorkflowContext.cancel_external_workflow(mut wf: BaseWorkflowContext, target: WorkflowExecutionInfo, reason: str) -> CancellableFuture<bool> fails { grpc.Status } {
     if target.workflow_id.is_empty() { fail grpc.Status.invalid_argument("expected external workflow ID") }
     start_operation<bool>(mut wf, .CancelExternal, external_cancel(target, reason, false))?
 }
@@ -225,7 +225,7 @@ pub fn BaseWorkflowContext.wait<T: std.Json>(mut wf: BaseWorkflowContext, handle
     }
 }
 
-pub fn BaseWorkflowContext.child_run<T>(mut wf: BaseWorkflowContext, handle: CancellableFuture<T>) -> Run fails { grpc.Status, temporal.internal.Suspended, Failure } {
+pub fn BaseWorkflowContext.child_run<T>(mut wf: BaseWorkflowContext, handle: CancellableFuture<T>) -> WorkflowExecutionInfo fails { grpc.Status, temporal.internal.Suspended, Failure } {
     let started = wf.records[handle.index].child_started
     let kind = wf.records[handle.index].kind
     if kind == .CanceledBeforeStart { fail Failure { message: "canceled before start" } }
@@ -238,7 +238,7 @@ pub fn BaseWorkflowContext.child_run<T>(mut wf: BaseWorkflowContext, handle: Can
         if record.outcome is .Failed(message) { fail Failure { message: message.clone() } }
         fail suspend([])
     }
-    Run { workflow_id: text_field(record.attrs, 2)?, run_id: record.child_run_id.clone() }
+    WorkflowExecutionInfo { workflow_id: text_field(record.attrs, 2)?, run_id: record.child_run_id.clone() }
 }
 
 // Zero means pending. Equal completion IDs select the first handle.
@@ -334,7 +334,7 @@ pub fn BaseWorkflowContext.cancel<T>(mut wf: BaseWorkflowContext, handle: Cancel
             command(6, 7, attrs)
         }
         .Child => {
-            let target = Run {
+            let target = WorkflowExecutionInfo {
                 workflow_id: text_field(wf.records[i].attrs, 2)?
                 // Follow the child execution chain across continue-as-new.
                 run_id: ""

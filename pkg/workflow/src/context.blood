@@ -5,7 +5,7 @@ pub struct WorkflowInfo {
     pub original_run_id: str = ""
     pub first_run_id: str = ""
     pub continued_from: str = ""
-    pub parent: Option<Run> = .None
+    pub parent: Option<WorkflowExecutionInfo> = .None
     pub identity: str = ""
     pub parent_namespace: str = ""
     pub start_time: WorkflowTime = WorkflowTime {}
@@ -51,7 +51,7 @@ priv fn info_from_start(attrs: [u8], queue: str) -> WorkflowInfo fails { grpc.St
         last_completion_result: bytes_field(attrs, 13)?
     }
     if !parent.is_empty() {
-        info.parent = .Some(Run { workflow_id: text_field(parent, 1)?, run_id: text_field(parent, 2)? })
+        info.parent = .Some(WorkflowExecutionInfo { workflow_id: text_field(parent, 1)?, run_id: text_field(parent, 2)? })
     }
     info
 }

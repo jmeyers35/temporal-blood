@@ -5,13 +5,12 @@ priv fn run(port: u16, id: str)
     let client = temporal.Client.connect_local(port, "default", "blood-calls")?
     defer { client.close() }
     let worker = temporal.register(Receipt.Registry {})
-    let start = temporal.Start {
+    let workflow = temporal.WorkflowDefinition<Receipt.Registry, str, str> { name: "Receipt" }
+    let start = temporal.WorkflowStartOptions {
         workflow_id: id.clone()
-        workflow_type: "Receipt"
         task_queue: id.clone()
         request_id: id.clone()
     }
-    let options = temporal.StartOptions { execution_timeout_seconds: 30 }
     let short = temporal.RpcOptions { timeout_ms: .Some(50) }
     let waited = try client.with_rpc<bool>(short) { mut c =>
         c.work_once<std.json.Value, temporal.Registered<Receipt.Registry>>(id, worker)?
@@ -23,26 +22,27 @@ priv fn run(port: u16, id: str)
     let source = start.clone()
     source.workflow_id.push("-source")
     source.request_id.push("-source")
-    let origin = client.start(source, "origin")?
+    let origin = client.start_workflow(workflow, "origin", source)?
     if !client.work_once<std.json.Value, temporal.Registered<Receipt.Registry>>(id, worker)? {
         fail grpc.Status.internal("missing source workflow task after restoring deadline")
     }
-    options.links.push(.WorkflowEvent {
+    start.execution_timeout_seconds = 30
+    start.links.push(.WorkflowEvent {
         ns: "default"
-        run: origin
+        run: origin.info
         reference: .Some(.Event { event_id: 1, event_type: 1 })
     })
     let rpc = temporal.RpcOptions { timeout_ms: .Some(5000), retry_options: .Some(temporal.RpcRetryOptions {}) }
     rpc.headers.append("x-blood-test", "eager")?
-    let started = client.with_rpc<temporal.EagerStart>(rpc) { mut c =>
-        worker.start_eager(mut c, start, "tea", options, temporal.unknown_local_activity)?
+    let started = client.with_rpc(rpc) { mut c =>
+        worker.start_eager(mut c, workflow, "tea", start, temporal.unknown_local_activity)?
     }?
     match started.dispatch {
         .Queued => fail grpc.Status.failed_precondition("server declined eager execution")
         .Failed(error) => fail error
         .Completed => ()
     }
-    if client.result<str>(started.run)? != "$id-tea" { fail grpc.Status.internal("wrong result") }
+    if started.handle.get_result(mut client)? != "$id-tea" { fail grpc.Status.internal("wrong result") }
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {

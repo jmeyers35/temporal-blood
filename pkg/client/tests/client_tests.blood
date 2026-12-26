@@ -30,16 +30,16 @@ test "search attributes carry the indexed type in Payload metadata" {
 }
 
 test "signal with start shifts retry, memo and priority fields but retains timeout and policy tags" {
-    let start = Start { workflow_id: "id", workflow_type: "order", task_queue: "q", request_id: "r" }
-    let opts = StartOptions {
+    let opts = WorkflowStartOptions {
+        workflow_id: "id", task_queue: "q", request_id: "r"
         execution_timeout_seconds: 30
         retry_policy: .Some(RetryPolicy { maximum_attempts: 3 })
         id_conflict_policy: .UseExisting
         priority: .Some(Priority { key: 4 })
     }
     opts.memo.put("id", "key")
-    let normal = start_request("ns", "me", start, payloads("x"), opts, false)?.finish()
-    let signal = start_request("ns", "me", start, payloads("x"), opts, true)?.finish()
+    let normal = start_request("ns", "me", "order", payloads("x"), opts, false)?.finish()
+    let signal = start_request("ns", "me", "order", payloads("x"), opts, true)?.finish()
     assert number_field(bytes_field(normal, 12)?, 4)? == 3
     assert number_field(bytes_field(signal, 15)?, 4)? == 3
     assert number_field(bytes_field(signal, 6)?, 1)? == 30
@@ -87,8 +87,8 @@ test "a retry, cron or continued run can follow a closed execution" {
 
 test "visibility preserves unknown statuses and parent identifiers" {
     let info = proto.Writer.new()
-    info.message(1, execution_data(Run { workflow_id: "child", run_id: "c" })?)
-    info.message(8, execution_data(Run { workflow_id: "parent", run_id: "p" })?)
+    info.message(1, execution_data(WorkflowExecutionInfo { workflow_id: "child", run_id: "c" })?)
+    info.message(8, execution_data(WorkflowExecutionInfo { workflow_id: "parent", run_id: "p" })?)
     info.uint32(5, 77)
     info.uint32(6, 36)
     let parsed = execution_info(info.view_of())?
@@ -100,10 +100,49 @@ test "visibility preserves unknown statuses and parent identifiers" {
 }
 
 test "update acceptance preserves the requested run when the server omits the reference" {
-    let run = Run { workflow_id: "order", run_id: "first" }
-    assert accepted_update(run, "set", b"\x18\x01")?.is_none()
-    let accepted = accepted_update(run, "set", b"\x18\x02")?
+    let run = WorkflowExecutionInfo { workflow_id: "order", run_id: "first" }
+    assert accepted_update<i64>("ns", run, "set", b"\x18\x01")?.is_none()
+    let accepted = accepted_update<i64>("ns", run, "set", b"\x18\x02")?
     assert accepted is .Some(handle) && handle.run.run_id == "first"
-    assert (try accepted_update(run, "set", b"\x18\x03")).is_err()
-    assert (try accepted_update(run, "set", b"\x18\x02\x0a\x05\x12\x03bad")).is_err()
+    assert (try accepted_update<i64>("ns", run, "set", b"\x18\x03")).is_err()
+    assert (try accepted_update<i64>("ns", run, "set", b"\x18\x02\x0a\x05\x12\x03bad")).is_err()
+}
+
+test "workflow, update and activity handles reject another namespace before sending an RPC" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.new<RpcRequest>(4)
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(2)
+        for data in ["\x0a\x03run", "\x18\x02"] {
+            assert replies.send(.Ok(grpc.UnaryReply {
+                payload: std.bytes.of_str(data), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+            })).is_ok()
+        }
+        replies.close()
+        let origin = Client { ns: "one", identity: "client", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { origin.close() }
+        let closed = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(1)
+        closed.close()
+        let other = Client { ns: "two", identity: "client", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies: closed }) }
+        defer { other.close() }
+
+        let workflow = WorkflowDefinition<i64, i64, i64> { name: "Counter" }
+        let update = UpdateDefinition<i64, i64, i64> { name: "set" }
+        let started = origin.start_workflow(workflow, 0, WorkflowStartOptions {
+            workflow_id: "counter", task_queue: "queue", request_id: "start"
+        })?
+        let accepted = started.start_update(mut origin, update, 1, WorkflowUpdateOptions { update_id: "set" })?
+        assert calls.try_recv() is .Ok(start) && start.path.ends_with("/StartWorkflowExecution")
+        assert calls.try_recv() is .Ok(set) && set.path.ends_with("/UpdateWorkflowExecution")
+
+        let current = origin.get_workflow_handle(workflow, "counter")
+        let existing = current.get_update_handle(update, "set")
+        let activity = origin.get_async_activity_handle(.Workflow { run: current.info.clone(), activity_id: "work" })
+        assert (try started.terminate(mut other, "stop")) is .Err(e) && e.code is .InvalidArgument
+        assert (try current.cancel(mut other, "stop")) is .Err(e) && e.code is .InvalidArgument
+        assert (try accepted.get_result(mut other)) is .Err(e) && e.code is .InvalidArgument
+        assert (try existing.get_outcome(mut other)) is .Err(e) && e.code is .InvalidArgument
+        assert (try activity.complete(mut other, true)) is .Err(e) && e.code is .InvalidArgument
+        assert calls.try_recv() is .Err(.Empty)
+    }
 }

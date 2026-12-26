@@ -83,14 +83,16 @@ test "child IDs replay by run seed and explicit IDs preserve the random stream" 
 }
 
 test "start delay and child timeout keep fractions and reject illegal combinations" {
-    let start = Start { workflow_id: "id", workflow_type: "order", task_queue: "q", request_id: "r" }
-    let opts = StartOptions { delay: .Some(std.time.millis(440)) }
+    let opts = WorkflowStartOptions {
+        workflow_id: "id", task_queue: "q", request_id: "r"
+        delay: .Some(std.time.millis(440))
+    }
     for signal in [false, true] {
-        let data = start_request("ns", "me", start, payloads("x"), opts, signal)?.finish()
+        let data = start_request("ns", "me", "order", payloads("x"), opts, signal)?.finish()
         assert number_field(bytes_field(data, 20)?, 2)? == 440_000_000
     }
     opts.cron_schedule = "@daily"
-    assert (try start_request("ns", "me", start, payloads("x"), opts, false)) is .Err(e) && e.code is .InvalidArgument
+    assert (try start_request("ns", "me", "order", payloads("x"), opts, false)) is .Err(e) && e.code is .InvalidArgument
     let wf = BaseWorkflowContext { name: "Timing", queue: "q", input: [] }
     assert (try wf.timer_for(std.time.millis(0))) is .Err(e) && e.code is .InvalidArgument
     let child = ChildWorkflowOptions { run_timeout: .Some(std.time.millis(1100)) }

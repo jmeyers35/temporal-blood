@@ -81,11 +81,10 @@ test "storage reference uses Rust protobuf JSON names and preserves encoded size
 
 test "request conversion excludes searchable values and preserves unknown bytes" {
     provide { std.sys.Host } {
-        let options = StartOptions {}
+        let options = WorkflowStartOptions { workflow_id: "id", request_id: "req", task_queue: "q" }
         options.search_attributes.put_search("Category", .Keyword("tea"))
         options.memo.put("name", "tea")
-        let start = Start { workflow_id: "id", request_id: "req", workflow_type: "Brew", task_queue: "q" }
-        let req = start_request("ns", "me", start, payloads("tea"), options, false)?
+        let req = start_request("ns", "me", "Brew", payloads("tea"), options, false)?
         req.bytes(1000, b"\xff")
         let c = DataConverter {}.then(.Zlib)
         let encoded = convert_fields(c, "StartWorkflowExecutionRequest", req.view_of(), true, 0)?
@@ -101,7 +100,7 @@ test "request conversion excludes searchable values and preserves unknown bytes"
 test "update protocol Any encodes only recognized update bodies" {
     provide { std.sys.Host } {
         let converter = DataConverter {}.then(.Gzip)
-        let request = update_request("ns", "me", Run.current("id"), "add", payloads("tea"), UpdateOptions { update_id: "u" })?
+        let request = update_request("ns", "me", WorkflowExecutionInfo.current("id"), "add", payloads("tea"), WorkflowUpdateOptions { update_id: "u" })?
         let raw = bytes_field(request.view_of(), 5)?
         for name in ["temporal.api.update.v1.Request", "example.Request"] {
             let any = wellknown.Any.pack(name, raw.clone())

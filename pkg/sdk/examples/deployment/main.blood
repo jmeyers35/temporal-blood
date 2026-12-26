@@ -14,15 +14,16 @@ priv fn version(name: str, build_id: str) -> temporal.WorkerDeploymentVersion {
 
 priv fn run(mut c: temporal.Client, name: str, label: str, routing: Option<temporal.VersioningOverride>, expected: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let start = temporal.Start {
+    let workflow = temporal.WorkflowDefinition<Route.Registry, str, str> { name: "Route" }
+    let options = temporal.WorkflowStartOptions {
         workflow_id: "$name-$label"
-        workflow_type: "Route"
         task_queue: name.clone()
         request_id: "$name-$label"
+        versioning_override: routing.clone()
+        execution_timeout_seconds: 15
     }
-    let options = temporal.StartOptions { versioning_override: routing.clone(), execution_timeout_seconds: 15 }
-    let result = c.start_with_options(start, label, options)?
-    let got = c.result<str>(result)?
+    let result = c.start_workflow(workflow, label, options)?
+    let got = result.get_result(mut c)?
     if got != "$label on $expected" { fail grpc.Status.internal("expected $expected, got $got") }
 }
 

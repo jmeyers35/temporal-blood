@@ -1,7 +1,7 @@
 namespace temporal
 
 @derive(Copy)
-pub enum IdReusePolicy {
+pub enum WorkflowIdReusePolicy {
     Default
     AllowDuplicate
     AllowDuplicateFailedOnly
@@ -9,7 +9,7 @@ pub enum IdReusePolicy {
 }
 
 @derive(Copy)
-pub enum IdConflictPolicy {
+pub enum WorkflowIdConflictPolicy {
     Default
     Fail
     UseExisting
@@ -17,9 +17,13 @@ pub enum IdConflictPolicy {
 }
 
 /// Zero timeouts defer to Temporal's defaults. Omit a retry policy for one attempt.
-pub struct StartOptions {
-    pub id_reuse_policy: IdReusePolicy = .Default
-    pub id_conflict_policy: IdConflictPolicy = .Default
+pub struct WorkflowStartOptions {
+    pub workflow_id: str
+    pub task_queue: str
+    /// Reuse this ID when retrying the same logical start.
+    pub request_id: str
+    pub id_reuse_policy: WorkflowIdReusePolicy = .Default
+    pub id_conflict_policy: WorkflowIdConflictPolicy = .Default
     pub execution_timeout_seconds: u64 = 0
     pub execution_timeout: Option<std.time.Duration> = .None
     pub run_timeout_seconds: u64 = 0
@@ -46,10 +50,10 @@ priv fn start_duration(mut request: proto.Writer, tag: proto.FieldNumber, second
     if seconds > 0 { request.message(tag, duration(seconds)) }
 }
 
-priv fn start_request(ns: str, identity: str, start: Start, input: [u8], options: StartOptions,
+priv fn start_request(ns: str, identity: str, workflow_type: str, input: [u8], options: WorkflowStartOptions,
                       with_signal: bool) -> proto.Writer fails { grpc.Status } {
-    if start.workflow_id.is_empty() || start.workflow_type.is_empty() ||
-        start.task_queue.is_empty() || start.request_id.is_empty() {
+    if options.workflow_id.is_empty() || workflow_type.is_empty() ||
+        options.task_queue.is_empty() || options.request_id.is_empty() {
         fail grpc.Status.invalid_argument("start requires a workflow ID, workflow type, task queue and request ID")
     }
     if (options.delay_seconds != 0 || options.delay.is_some()) && !options.cron_schedule.is_empty() {
@@ -57,15 +61,15 @@ priv fn start_request(ns: str, identity: str, start: Start, input: [u8], options
     }
     let request = proto.Writer.new()
     request.string(1, ns)
-    request.string(2, start.workflow_id)
-    request.message(3, named(start.workflow_type))
-    request.message(4, named(start.task_queue))
+    request.string(2, options.workflow_id)
+    request.message(3, named(workflow_type))
+    request.message(4, named(options.task_queue))
     request.message(5, input)
     write_timeout(mut request, 6, options.execution_timeout_seconds, options.execution_timeout)?
     write_timeout(mut request, 7, options.run_timeout_seconds, options.run_timeout)?
     write_timeout(mut request, 8, options.task_timeout_seconds, options.task_timeout)?
     request.string(9, identity)
-    request.string(10, start.request_id)
+    request.string(10, options.request_id)
     request.enum_i32(11, match options.id_reuse_policy {
         .Default => 0
         .AllowDuplicate => 1
@@ -111,29 +115,28 @@ priv fn start_request(ns: str, identity: str, start: Start, input: [u8], options
     request
 }
 
-priv fn started_run(start: Start, reply: [u8]) -> Run fails { grpc.Status } {
+priv fn started_run(options: WorkflowStartOptions, reply: [u8]) -> WorkflowExecutionInfo fails { grpc.Status } {
     let run_id = text_field(reply, 1)?
     if run_id.is_empty() { fail grpc.Status.data_loss("workflow start returned no run ID") }
-    Run { workflow_id: start.workflow_id.clone(), run_id }
+    WorkflowExecutionInfo { workflow_id: options.workflow_id.clone(), run_id }
 }
 
-pub fn Client.start<T: std.Json>(mut c: Client, options: Start, input: T) -> Run
+pub fn Client.start_workflow<W, I: std.Json, O>(mut c: Client, workflow: WorkflowDefinition<W, I, O>,
+    input: I, options: WorkflowStartOptions) -> WorkflowHandle<W, O>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    c.start_with_options(options, input, StartOptions {})?
+    let request = start_request(c.ns, c.identity, workflow.name, payloads(input), options, false)?
+    let info = started_run(options, call(mut c, "StartWorkflowExecution", request)?)?
+    WorkflowHandle { ns: c.ns.clone(), info }
 }
 
-pub fn Client.start_with_options<T: std.Json>(mut c: Client, start: Start, input: T, options: StartOptions) -> Run
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let request = start_request(c.ns, c.identity, start, payloads(input), options, false)?
-    started_run(start, call(mut c, "StartWorkflowExecution", request)?)?
-}
-
-pub fn Client.signal_with_start<I: std.Json, S: std.Json>(
-    mut c: Client, start: Start, input: I, name: str, signal_input: S, options: StartOptions
-) -> Run needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    if name.is_empty() { fail grpc.Status.invalid_argument("signal requires a name") }
-    let request = start_request(c.ns, c.identity, start, payloads(input), options, true)?
-    request.string(12, name)
+pub fn Client.signal_with_start_workflow<W, I: std.Json, O, S: std.Json>(
+    mut c: Client, workflow: WorkflowDefinition<W, I, O>, input: I, signal: SignalDefinition<W, S>,
+    signal_input: S, options: WorkflowStartOptions
+) -> WorkflowHandle<W, O> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if signal.name.is_empty() { fail grpc.Status.invalid_argument("signal requires a name") }
+    let request = start_request(c.ns, c.identity, workflow.name, payloads(input), options, true)?
+    request.string(12, signal.name)
     request.message(13, payloads(signal_input))
-    started_run(start, call(mut c, "SignalWithStartWorkflowExecution", request)?)?
+    let info = started_run(options, call(mut c, "SignalWithStartWorkflowExecution", request)?)?
+    WorkflowHandle { ns: c.ns.clone(), info }
 }

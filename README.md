@@ -109,7 +109,7 @@ Local activities use the workflow's task queue. Fields unavailable on `LocalActi
 
 ### Registering workflow handlers
 
-Implement `temporal.Workflow<Output>` on your workflow state. Register each handler in `handlers`. The [shop's Reminder](pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
+Implement `temporal.Workflow<Input, Output>` on your workflow state. Register each handler in `handlers`. The [shop's Reminder](pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
 
 ```rust
 @derive(Copy, Eq, std.Json)
@@ -117,17 +117,29 @@ pub struct Reminder {
     seconds: u64 = 2
 }
 
-impl temporal.Workflow<u64> for Reminder {
-    fn handlers(mut h: temporal.Handlers<Reminder, u64>) {
+pub fn Reminder.definition() -> temporal.WorkflowDefinition<Reminder, temporal.Arguments, u64> {
+    temporal.WorkflowDefinition { name: "Reminder" }
+}
+
+pub fn Reminder.change() -> temporal.SignalDefinition<Reminder, u64> {
+    temporal.SignalDefinition { name: "change" }
+}
+
+pub fn Reminder.delay() -> temporal.QueryDefinition<Reminder, temporal.Arguments, u64> {
+    temporal.QueryDefinition { name: "delay" }
+}
+
+impl temporal.Workflow<temporal.Arguments, u64> for Reminder {
+    fn handlers(mut h: temporal.Handlers<Reminder, temporal.Arguments, u64>) {
         h.init0 { => Reminder {} }
         h.run { mut wf => try Reminder.run(mut wf) }
-        h.signal("change", "u64", Reminder.signal_change)
-        h.query("delay", Reminder.query_delay)
+        h.signal(Reminder.change(), "u64", Reminder.signal_change)
+        h.query(Reminder.delay(), Reminder.query_delay)
     }
 }
 
-pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, u64> {
-    temporal.register_workflow("Reminder")
+pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, temporal.Arguments, u64> {
+    temporal.register_workflow(Reminder.definition())
 }
 ```
 
@@ -135,14 +147,36 @@ pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, u64> {
 
 ```rust
     @temporal.registry(workflow: "Reminder")
-    reminder: temporal.WorkflowRegistration<Reminder, u64> = Reminder.registry()
+    reminder: temporal.WorkflowRegistration<Reminder, temporal.Arguments, u64> = Reminder.registry()
 ```
 
-Blood infers the state and output types from the return type of `Reminder.registry()`. Without a type annotation, write `temporal.register_workflow<Reminder, u64>("Reminder")`.
+Blood infers the state, input, and output types from the definition. Use `init` with the declared input type or `init0` with `temporal.Arguments`.
 
-`temporal.WorkflowRegistration<S, O>` restores state from snapshots and visible messages. State must implement `std.Json`, `Eq`, and `std.Clone`. The output must implement `std.Json`.
+`temporal.WorkflowRegistration<S, I, O>` restores state from snapshots and visible messages. State must implement `std.Json`, `Eq`, and `std.Clone`. The output must implement `std.Json`. The internal [message replay adapter](HANDLERS.md#registering-handlers) accepts the same typed workflow definition and can rebuild non-JSON state without snapshots.
 
-Call `h.main_writes()` when the main workflow uses `modify`, as in [Approval](pkg/sdk-core/tests/fixtures/approval/workflows.blood). A deferred signal or update automatically enables concurrent execution. See [handler registration and replay](HANDLERS.md#registering-handlers) for validation and completion rules. The [approval client](pkg/sdk-core/tests/fixtures/approval/client.blood) shows typed handles and request IDs.
+Call `h.main_writes()` when the main workflow uses `modify`, as in [Approval](pkg/sdk-core/tests/fixtures/approval/workflows.blood). A deferred signal or update automatically enables concurrent execution. See [handler registration and replay](HANDLERS.md#registering-handlers) for validation and completion rules.
+
+### Starting and calling a workflow
+
+Pass a workflow definition, input, and start options to `start_workflow`. The [approval client](pkg/sdk-core/tests/fixtures/approval/main.blood) uses the [same definitions as the worker](pkg/sdk-core/tests/fixtures/approval/workflows.blood).
+
+```rust
+let review = client.start_workflow(Approval.definition(), "release", temporal.WorkflowStartOptions {
+    workflow_id: "release-42"
+    task_queue: "approvals"
+    request_id: temporal.request_id()?
+})?
+let status = review.query(mut client, Approval.status(), temporal.Arguments.new())?
+let reviewer = review.execute_update(mut client, Approval.approve(), "ada",
+    temporal.WorkflowUpdateOptions { update_id: "review-42" })?
+let result = review.get_result(mut client)?
+```
+
+The returned `WorkflowHandle<Approval, Approval>` targets the started run. Use `client.get_workflow_handle(Approval.definition(), "release-42")` to target the current run. Pass a run ID as the third argument to select a specific run. The caller owns the connection and passes it to each operation as `mut client`. Workflow, update, schedule, and async activity handles reject clients in another namespace before sending an RPC.
+
+Starts require a workflow ID, task queue, and request ID. The helper `temporal.request_id()` needs `std.sys.Random`. Choose a request ID once per logical start or signal. Reuse it for retries. Use an update ID to retrieve a result later with `review.get_update_handle(Approval.approve(), "review-42").get_result(mut client)?`. To inspect an application failure separately from an RPC failure, call `get_outcome` on the update handle.
+
+Use `client.create_schedule` or `client.get_schedule_handle` to obtain a [schedule handle](pkg/sdk/examples/schedules/main.blood). Use `client.get_async_activity_handle` with an `ActivityIdentifier` to [complete an activity from another process](pkg/sdk-core/tests/fixtures/activities/main.blood).
 
 ### Workflow context
 

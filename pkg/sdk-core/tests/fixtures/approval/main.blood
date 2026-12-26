@@ -3,23 +3,32 @@ namespace approvals
 @derive(temporal.registry)
 pub struct Workflows {
     @temporal.registry(workflow: "Approval")
-    approval: temporal.WorkflowRegistration<Approval, Approval> = Approval.registry()
+    approval: temporal.WorkflowRegistration<Approval, str, Approval> = Approval.registry()
     @temporal.registry(activity: "Remind")
     remind: Remind.Metadata = Remind.Metadata {}
 }
 
 priv fn drive(mut client: temporal.Client, args: Vec<str>) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { grpc.Status } {
-    let review = Approval.handle(args[3])
+    let review = client.get_workflow_handle(Approval.definition(), args[3])
     match args[4] {
         "start" if args.len() == 6 => {
-            let options = temporal.StartOptions { execution_timeout_seconds: 60 }
-            Approval.start_with_id(mut client, args[3], args[2], args[5], options, "start-${args[3]}")?.run.run_id
+            let options = temporal.WorkflowStartOptions {
+                workflow_id: args[3].clone()
+                task_queue: args[2].clone()
+                request_id: "start-${args[3]}"
+                execution_timeout_seconds: 60
+            }
+            client.start_workflow(Approval.definition(), args[5], options)?.info.run_id
         }
-        "status" => std.json.encode(review.status(mut client)?)
-        "withdraw" => { review.withdraw(mut client)?; "sent" }
-        "approve" if args.len() == 6 => review.approve(mut client, args[5])?
-        "result" => std.json.encode(review.result(mut client)?)
+        "status" => std.json.encode(review.query(mut client, Approval.status(), temporal.Arguments.new())?)
+        "withdraw" => {
+            review.signal(mut client, Approval.withdraw(), temporal.Arguments.new(), temporal.request_id()?)?
+            "sent"
+        }
+        "approve" if args.len() == 6 => review.execute_update(mut client, Approval.approve(), args[5],
+            temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+        "result" => std.json.encode(review.get_result(mut client)?)
         _ => fail grpc.Status.invalid_argument("invalid approval command")
     }
 }
@@ -31,15 +40,15 @@ priv struct Simulation {
 }
 
 priv fn simulate(item: str) -> Simulation needs { std.sys.Clock } fails { grpc.Status } {
-    let env = Approval.test_start(item)?
+    let env = temporal.test_workflow(Workflows {}, Approval.definition().name, item)?
     let attempt: u64 = 0
     if item == "release" {
-        let _ = env.update<Workflows, str, str>("approve", "ada")?
+        let _ = env.update<Workflows, str, str>(Approval.approve().name, "ada")?
     } else {
         env.advance(std.time.millis(3000))?
         let input: str = env.activity_input(0)?
         if input != item { fail grpc.Status.failed_precondition("wrong reminder input") }
-        if item == "slow" { let _ = env.update<Workflows, str, str>("approve", "ada")? }
+        if item == "slow" { let _ = env.update<Workflows, str, str>(Approval.approve().name, "ada")? }
         if item == "urgent" {
             let .Err(error) = try Remind(env.activity_info(0)?, input) else {
                 fail grpc.Status.failed_precondition("first reminder succeeded")
@@ -57,7 +66,7 @@ priv fn simulate(item: str) -> Simulation needs { std.sys.Clock } fails { grpc.S
             }
         } else { "sent" }
         env.complete_activity(0, reply)?
-        if item == "urgent" { env.signal("withdraw", temporal.Arguments.new())? }
+        if item == "urgent" { env.signal(Approval.withdraw().name, temporal.Arguments.new())? }
     }
     Simulation { result: env.result()?, attempt }
 }
@@ -100,9 +109,14 @@ pub fn main() -> u8 {
                     std.sys.Stdio.write_out(drive(mut client, args)?)?
                     return 0
                 }
-                let review = Approval.start(mut client, args[1], "approvals", "release")?
-                let _ = review.approve(mut client, "ada")?
-                let result = review.result(mut client)?
+                let review = client.start_workflow(Approval.definition(), "release", temporal.WorkflowStartOptions {
+                    workflow_id: args[1].clone()
+                    task_queue: "approvals"
+                    request_id: temporal.request_id()?
+                })?
+                let _ = review.execute_update(mut client, Approval.approve(), "ada",
+                    temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+                let result = review.get_result(mut client)?
                 std.sys.Stdio.write_out(result.reviewer)?
             }
             0

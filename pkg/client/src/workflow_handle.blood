@@ -1,0 +1,94 @@
+namespace temporal
+
+/// W identifies the workflow even when two workflows have the same input and output.
+pub struct WorkflowDefinition<W, I, O> { pub name: str }
+pub struct SignalDefinition<W, I> { pub name: str }
+pub struct QueryDefinition<W, I, R> { pub name: str }
+pub struct UpdateDefinition<W, I, R> { pub name: str }
+
+/// A started handle targets the returned run. An empty run ID targets the current run.
+pub struct WorkflowHandle<W, O> {
+    pub ns: str
+    pub info: WorkflowExecutionInfo
+}
+
+pub fn Client.get_workflow_handle<W, I, O>(c: Client, _workflow: WorkflowDefinition<W, I, O>,
+    workflow_id: str, run_id: str = "") -> WorkflowHandle<W, O> {
+    WorkflowHandle { ns: c.ns.clone(), info: WorkflowExecutionInfo { workflow_id: workflow_id.clone(), run_id: run_id.clone() } }
+}
+
+pub fn WorkflowHandle.signal<W, O, I: std.Json>(h: WorkflowHandle<W, O>, mut c: Client,
+    signal: SignalDefinition<W, I>, input: I, request_id: str, header: PayloadFields = PayloadFields {})
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, h.ns)?
+    c.signal_with_header(h.info, signal.name, input, request_id, header)?
+}
+
+pub fn WorkflowHandle.query<W, O, I: std.Json, R: std.Json>(h: WorkflowHandle<W, O>, mut c: Client,
+    query: QueryDefinition<W, I, R>, input: I, options: WorkflowQueryOptions = WorkflowQueryOptions {})
+    -> R needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, h.ns)?
+    c.query_with_options<I, R>(h.info, query.name, input, options)?
+}
+
+pub fn WorkflowHandle.start_update<W, O, I: std.Json, R>(h: WorkflowHandle<W, O>, mut c: Client,
+    update: UpdateDefinition<W, I, R>, input: I, options: WorkflowUpdateOptions)
+    -> WorkflowUpdateHandle<R> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, h.ns)?
+    c.start_update<I, R>(h.info, update.name, input, options)?
+}
+
+pub fn WorkflowHandle.get_update_handle<W, O, I, R>(h: WorkflowHandle<W, O>,
+    _update: UpdateDefinition<W, I, R>, update_id: str) -> WorkflowUpdateHandle<R> {
+    WorkflowUpdateHandle { ns: h.ns.clone(), run: h.info.clone(), update_id: update_id.clone() }
+}
+
+pub fn WorkflowHandle.execute_update<W, O, I: std.Json, R: std.Json>(h: WorkflowHandle<W, O>, mut c: Client,
+    update: UpdateDefinition<W, I, R>, input: I, options: WorkflowUpdateOptions)
+    -> R needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    h.start_update(mut c, update, input, options)?.get_result(mut c)?
+}
+
+pub fn WorkflowHandle.get_result<W, O: std.Json>(h: WorkflowHandle<W, O>, mut c: Client)
+    -> O needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, h.ns)?
+    c.get_result<O>(h.info)?
+}
+
+pub fn WorkflowHandle.describe<W, O>(h: WorkflowHandle<W, O>, mut c: Client)
+    -> WorkflowExecutionDescription needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, h.ns)?
+    c.describe(h.info)?
+}
+
+pub fn WorkflowHandle.fetch_history<W, O>(h: WorkflowHandle<W, O>, mut c: Client)
+    -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, h.ns)?
+    c.fetch_history(h.info)?
+}
+
+pub fn WorkflowHandle.fetch_history_page<W, O>(h: WorkflowHandle<W, O>, mut c: Client,
+    options: HistoryOptions, token: [u8])
+    -> HistoryPage needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, h.ns)?
+    c.fetch_history_page(h.info, options, token)?
+}
+
+pub fn WorkflowHandle.cancel<W, O>(h: WorkflowHandle<W, O>, mut c: Client, request_id: str, reason: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, h.ns)?
+    c.cancel_with_reason(h.info, request_id, reason)?
+}
+
+pub fn WorkflowHandle.terminate<W, O>(h: WorkflowHandle<W, O>, mut c: Client, reason: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, h.ns)?
+    c.terminate(h.info, reason)?
+}
+
+pub fn WorkflowHandle.terminate_with_details<W, O, T: std.Json>(h: WorkflowHandle<W, O>, mut c: Client,
+    reason: str, details: T)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, h.ns)?
+    c.terminate_with_details(h.info, reason, details)?
+}

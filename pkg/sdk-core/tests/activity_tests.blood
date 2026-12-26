@@ -5,7 +5,7 @@ test "activity retries recover the checkpoint and choose the earlier deadline" {
     wire.bytes(1, "task")
     wire.string(2, "tenant")
     wire.message(3, named("Invoice"))
-    wire.message(4, execution_data(Run { workflow_id: "invoice-12", run_id: "run-13" })?)
+    wire.message(4, execution_data(WorkflowExecutionInfo { workflow_id: "invoice-12", run_id: "run-13" })?)
     wire.message(5, named("Index"))
     wire.string(6, "index-1")
     let headers = PayloadFields {}

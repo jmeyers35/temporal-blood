@@ -19,9 +19,11 @@ priv fn batch(port: u16, queue: str, start: bool)
     let c = temporal.Client.connect_local(port, "default", "batch")?
     defer { c.close() }
     if start {
-        let _ = c.start_with_options(temporal.Start {
-            workflow_id: queue.clone(), workflow_type: "Batch", task_queue: queue.clone(), request_id: queue.clone()
-        }, true, temporal.StartOptions { execution_timeout_seconds: 60 })?
+        let workflow = temporal.WorkflowDefinition<Batch, bool, str> { name: "Batch" }
+        let _ = c.start_workflow(workflow, true, temporal.WorkflowStartOptions {
+            workflow_id: queue.clone(), task_queue: queue.clone(), request_id: queue.clone()
+            execution_timeout_seconds: 60
+        })?
     }
     if !c.work_once<str, Batch>(queue, Batch {})? { fail grpc.Status.not_found("missing workflow task") }
 }
