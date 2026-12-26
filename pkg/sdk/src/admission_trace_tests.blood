@@ -13,21 +13,9 @@ priv fn observe_admission<R: Registry>(prefix: str, r: R, wf: Workflow, reason: 
 priv fn trace_admission<R: Registry + std.Clone>(scenario: str, adapter: str, mode: str, r: R, name: str, amount: i64)
     needs { std.sys.Stdio } fails { grpc.Status, Failure, WorkflowError, std.sys.IoError, proto.Error } {
     let wf = Workflow { name: "Tally", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
-    let request = update_request("ns", "me", Run.current("id"), name, payloads(amount), UpdateOptions { update_id: "u" })?
-    let task = proto.Writer.new()
-    let message = task.begin_message(15)
-    task.string(1, "request")
-    task.string(2, "u")
-    task.message(5, wellknown.Any.pack("temporal.api.update.v1.Request", bytes_field(request.view_of(), 5)?).encode())
-    task.end_message(15, message)
-
     let prefix = "TRACE $scenario <<\"$adapter\", \"$mode\", \"$name\", $amount"
-    let reply = proto.Writer.new()
     observe_admission(prefix, r, wf, "none")?
-    handle_updates(mut reply, register(r.clone()), mut wf, task.view_of())?
-    let responses = fields(reply.view_of(), 11)?
-    assert responses.len() == 1
-    let response = wellknown.Any.decode(bytes_field(responses[0], 5)?)?
+    let response = trace_update(mut wf, r, "u", name, amount)?
     if response.matches("temporal.api.update.v1.Rejection") {
         let reason = text_field(bytes_field(response.value, 4)?, 1)?
         observe_admission(prefix, r, wf, reason)?
@@ -38,7 +26,10 @@ priv fn trace_admission<R: Registry + std.Clone>(scenario: str, adapter: str, mo
     wf.staged = true
     let ctx = Context { workflow: wf }
     ctx.run_handler(0, r, .Wait)?
-    assert ctx.workflow.completions.len() == 1 && ctx.workflow.completions[0].value is .Ok(_)
+    assert ctx.workflow.completions.len() == 1
+    let result = ctx.workflow.completions[0]
+    assert result.index == 0 && result.visible_at == 1
+    assert result.value is .Ok(data) && decode_payloads<i64>(data)? == 2 * amount
     observe_admission(prefix, r, ctx.workflow, "completed")?
 }
 
@@ -50,4 +41,21 @@ test "trace admission" {
         trace_admission("Unsupported", "Uncached", "Concurrent", uncached, "unrecognized", 4)?
         trace_admission("Resumed", "Uncached", "Concurrent", uncached, "later", 4)?
     }
+}
+
+priv fn trace_update<R: Registry + std.Clone>(mut wf: Workflow, r: R, id: str, name: str, amount: i64)
+    -> wellknown.Any fails { grpc.Status, proto.Error } {
+    let request = update_request("ns", "me", Run.current("id"), name, payloads(amount), UpdateOptions { update_id: id.clone() })?
+    let task = proto.Writer.new()
+    let message = task.begin_message(15)
+    task.string(1, "request-$id")
+    task.string(2, id)
+    task.message(5, wellknown.Any.pack("temporal.api.update.v1.Request", bytes_field(request.view_of(), 5)?).encode())
+    task.end_message(15, message)
+
+    let reply = proto.Writer.new()
+    handle_updates(mut reply, register(r.clone()), mut wf, task.view_of())?
+    let responses = fields(reply.view_of(), 11)?
+    assert responses.len() == 1 && text_field(responses[0], 2)? == id
+    wellknown.Any.decode(bytes_field(responses[0], 5)?)?
 }

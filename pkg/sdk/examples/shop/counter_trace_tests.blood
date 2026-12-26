@@ -1,0 +1,11 @@
+namespace shop
+
+test "trace Counter reservations" {
+    provide { std.sys.SystemStdio } {
+        let counter: temporal.Stateful<CounterDef, Counter, i64> = temporal.Stateful { definition: CounterDef {} }
+        temporal.trace_counter(counter, "Together", [2, -1], [2, 2], false)?
+        temporal.trace_counter(counter, "Forward", [2, 15], [2, 3], false)?
+        temporal.trace_counter(counter, "Reverse", [2, 15], [3, 2], false)?
+        temporal.trace_counter(counter, "Canceled", [2, 15], [3, 2], true)?
+    }
+}

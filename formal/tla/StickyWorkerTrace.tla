@@ -14,5 +14,5 @@ Observe ==
     LET cached == IF Len(entries) > 0 /\ entries[1].id = "A" THEN entries[1].last ELSE 0
     IN <<active["A"], cached, Slot(1), Slot(2)>>
 
-Finished == stage = <<"respond", "respond">> /\ ticket = <<1, 2>> /\ ~stop
+Finished(name) == stage = <<"respond", "respond">> /\ ticket = <<1, 2>> /\ ~stop
 ==========================================================================

@@ -1,0 +1,136 @@
+namespace temporal
+
+priv fn task_rank(wf: Workflow, id: u64) -> u64 fails { grpc.Status } {
+    for i in 0..wf.tasks.len() {
+        if wf.tasks[i].id == id { return i + 1 }
+    }
+    fail grpc.Status.data_loss("unknown task $id")
+}
+
+priv fn counter_turns(wf: Workflow) -> str fails { grpc.Status, std.json.Bad } {
+    let writes = ""
+    for w in wf.writes {
+        let value = std.json.Cursor.new(std.bytes.of_str(w.data)).field("value")?.as_i64()?
+        if !writes.is_empty() { writes.push(", ") }
+        writes.push("<<${task_rank(wf, w.through)?}, ${w.turn}, $value>>")
+    }
+    let results = ""
+    for c in wf.completions {
+        let value = match c.value {
+            .Ok(data) => std.json.encode(decode_payloads<i64>(data)?)
+            .Err(message) => std.json.encode(message)
+        }
+        if !results.is_empty() { results.push(", ") }
+        results.push("<<${c.index + 1}, ${task_rank(wf, c.visible_at)?}, $value>>")
+    }
+    "<<$writes>>, <<$results>>"
+}
+
+priv fn pending_owners(wf: Workflow) -> str {
+    let owners = ""
+    for record in wf.records {
+        assert record.kind == .Timer
+        if record.completion_id != 0 { continue }
+        if !owners.is_empty() { owners.push(", ") }
+        owners.push(std.json.encode(record.owner))
+    }
+    "<<$owners>>"
+}
+
+priv fn record_results<R>(mut env: TestEnvironment<R>, wf: Workflow) fails { grpc.Status, proto.Error } {
+    for c in wf.completions {
+        if !c.send { continue }
+        let reply = proto.Writer.new()
+        let m = wf.inbox[c.index]
+        complete_update(mut reply, m, c.value, c.wrap_application_error)
+        let response = wellknown.Any.decode(bytes_field(bytes_field(reply.view_of(), 11)?, 5)?)?
+        let completed = proto.Writer.new()
+        completed.message(1, bytes_field(response.value, 1)?)
+        completed.message(2, bytes_field(response.value, 2)?)
+        completed.uint64(3, m.accepted)
+        env.events.push(runtime_event(env.events.len() + 1, 43, 48, completed.view_of()))
+    }
+}
+
+pub fn trace_counter<R: Registry + std.Clone>(move registry: R, scenario: str, amounts: Vec<i64>, fires: Vec<u64>, cancel: bool)
+    needs { std.sys.Stdio } fails { grpc.Status, proto.Error, std.json.Bad, WorkflowError, std.sys.IoError } {
+    let env = TestEnvironment<R> { registry }
+    let start = proto.Writer.new()
+    start.message(1, named("Counter"))
+    start.message(5, named("q"))
+    start.message(6, payloads(5i64))
+    env.events.push(runtime_event(1, 1, 6, start.view_of()))
+    let starts: Vec<u64> = []
+    let worker = register(env.registry.clone())
+    let prefix = "TRACE $scenario"
+    for task in 1..=3 {
+        if task == 3 && cancel {
+            env.events.push(runtime_event(env.events.len() + 1, 20, 28, b""))
+        } else {
+            for i in 0..fires.len() {
+                if fires[i] != task { continue }
+                let attrs = proto.Writer.new()
+                attrs.string(1, text_field(bytes_field(env.events[starts[i] - 1], 20)?, 1)?)
+                attrs.uint64(2, starts[i])
+                env.events.push(runtime_event(env.events.len() + 1, 18, 21, attrs.view_of()))
+            }
+        }
+        env.events.push(runtime_event(env.events.len() + 1, 6, 11, b""))
+        let wf = offline_workflow(env.events)?
+        let rank = wf.tasks.len()
+        if wf.canceled {
+            let commands = decide<std.json.Value, Registered<R>>(mut wf, worker)?
+            assert wf.completions.len() == 2 && wf.completions[1].send
+            assert commands.len() == 2 && number_field(commands[1], 1)? == 7
+            assert number_field(commands[0], 1)? == 6
+            let timer = text_field(bytes_field(commands[0], 7)?, 1)?
+            for i in 0..starts.len() {
+                if fires[i] == task { assert timer == text_field(bytes_field(env.events[starts[i] - 1], 20)?, 1)? }
+            }
+            std.sys.Stdio.write_out("$prefix <<\"closed\", $rank, ${counter_turns(wf)?}, ${pending_owners(wf)}>>\n")?
+            return
+        }
+
+        let accepted: Vec<Vec<u8>> = []
+        std.sys.Stdio.write_out("$prefix <<\"inbox\", $rank, ${wf.inbox.len()}>>\n")?
+        if task == 1 {
+            for i in 0..amounts.len() {
+                let id = "${i + 1}"
+                let ack = trace_update(mut wf, env.registry, id, "reserve", amounts[i])?
+                assert ack.matches("temporal.api.update.v1.Acceptance")
+                let attrs = proto.Writer.new()
+                attrs.string(1, id)
+                attrs.message(4, bytes_field(ack.value, 3)?)
+                accepted.push(attrs.finish())
+                std.sys.Stdio.write_out("$prefix <<\"inbox\", $rank, ${wf.inbox.len()}>>\n")?
+            }
+        }
+
+        let ctx = Context { workflow: wf.clone() }
+        reconstruct<std.json.Value, Registered<R>>(mut ctx.workflow, worker)?
+        ctx.run_handler(0, env.registry, .Wait)?
+        std.sys.Stdio.write_out("$prefix <<\"turn\", ${ctx.workflow.tasks.len()}, ${counter_turns(ctx.workflow)?}>>\n")?
+        let commands = decide<std.json.Value, Registered<R>>(mut wf, worker)?
+        std.sys.Stdio.write_out("$prefix <<\"recorded\", $rank, ${counter_turns(wf)?}, ${pending_owners(wf)}>>\n")?
+
+        let completed = proto.Writer.new()
+        completed.message(6, task_metadata(true))
+        env.events.push(runtime_event(env.events.len() + 1, 7, 12, completed.view_of()))
+        for attrs in accepted { env.events.push(runtime_event(env.events.len() + 1, 41, 46, attrs)) }
+        record_results(mut env, wf)?
+        for cmd in commands {
+            assert number_field(cmd, 1)? == 3
+            env.events.push(runtime_event(env.events.len() + 1, 17, 20, bytes_field(cmd, 3)?))
+            starts.push(env.events.len())
+        }
+        if wf.completions.len() == 2 {
+            let signal = proto.Writer.new()
+            signal.string(1, "add")
+            signal.message(2, payloads(2i64))
+            env.events.push(runtime_event(env.events.len() + 1, 26, 26, signal.view_of()))
+        }
+        let count: i64 = env.query("count")?
+        std.sys.Stdio.write_out("$prefix <<\"count\", $rank, $count>>\n")?
+        if wf.completions.len() == 2 { return }
+    }
+}

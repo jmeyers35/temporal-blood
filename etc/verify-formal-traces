@@ -5,12 +5,13 @@ scratch=$(mktemp -d /tmp/temporal-blood-traces.XXXXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
 cp formal/tla/*.{tla,cfg} "$scratch/"
 BLOOD_NO_VERDICT_CACHE=1 blood test pkg/sdk/src/admission_trace_tests.blood \
+    pkg/sdk/examples/shop/counter_trace_tests.blood \
     pkg/sdk-core/tests/{replay,sticky}_trace_tests.blood --engine native --show-output |
     tee "$scratch/output"
 cd "$scratch"
 
 traces=0 steps=0
-for name in Validator WrongMode Unsupported Resumed Replay StickyWorker; do
+for name in Validator WrongMode Unsupported Resumed Together Forward Reverse Canceled Replay StickyWorker; do
     case $name in
         Replay|StickyWorker) spec=$name ;;
         *) spec=Handlers ;;

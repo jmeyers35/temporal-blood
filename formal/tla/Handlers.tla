@@ -64,7 +64,7 @@ RunHandler ==
         value == SavedState(task, turn) + change
         snapshot == [through |-> task, turn |-> turn, value |-> value]
         result == [index |-> turn, visibleAt |-> task,
-                   value |-> IF success THEN value ELSE "declined"]
+                   value |-> IF success THEN value ELSE "reservation declined"]
     IN /\ pc = "dispatch"
        /\ timers' = IF task = 1 THEN timers \cup {turn} ELSE IF resume THEN timers \ {turn} ELSE timers
        /\ writes' = IF task = 1 \/ (resume /\ success)
@@ -119,18 +119,34 @@ TallyBalance ==
     ELSE IF completions = <<>> THEN 5 ELSE 5 + completions[1].value
 
 NoEffects ==
-    /\ pc = "rejected" /\ accepted = 0 /\ TallyBalance = 5
+    /\ pc = "rejected" /\ accepted = 0
     /\ writes = <<>> /\ timers = {} /\ completions = <<>>
 
 ValidatorRejection ==
     (request.name = "add" /\ request.delta < 0 /\ pc # "admit") =>
         (NoEffects /\ status = "negative")
 
+SyncAdmission ==
+    (request.name = "add" /\ request.delta >= 0 /\ pc # "admit") =>
+        /\ pc = "sync" /\ accepted = 1 /\ status = "accepted"
+        /\ TallyBalance = 5 + request.delta
+
 DeferredAdmission ==
-    (request.name # "add" /\ pc # "admit") =>
-        IF request.mode # "Concurrent" \/ request.name = "unrecognized"
-        THEN NoEffects /\ status = MissingHandler
-        ELSE accepted > 0 /\ status \in {"accepted", "completed"}
+    (request.name # "add" /\ (pc # "admit" \/ status # "none")) =>
+        CASE request.name = "reserve" ->
+                 status = "accepted" /\ accepted = (IF pc = "admit" THEN 1 ELSE 2)
+          [] request.name = "unrecognized" ->
+                 NoEffects /\ status = "no deferred handler for unrecognized"
+          [] request.name = "later" /\ request.mode # "Concurrent" ->
+                 NoEffects /\ status = "no deferred handler for later"
+          [] OTHER ->
+                 accepted = 1 /\ pc \in {"resume", "settled"} /\
+                 (pc = "resume" => status = "accepted" /\ completions = <<>> /\ TallyBalance = 5)
+
+TallyResume == pc = "settled" =>
+    /\ request.name = "later" /\ status = "completed"
+    /\ completions = <<[index |-> 1, visibleAt |-> 1, value |-> request.delta + request.delta]>>
+    /\ TallyBalance = 13
 
 \* Independent balance from the inputs and the set of successful timer resumes.
 Balance(t, i) ==
@@ -148,11 +164,16 @@ ReplyMatches(k) ==
         earlier == {j \in Inbox : firedAt[j] < firedAt[i] \/
                       (firedAt[j] = firedAt[i] /\ j < i)}
     IN /\ k = Cardinality(earlier) + 1 /\ c.visibleAt = firedAt[i]
-       /\ c.value = IF amount[i] < 0 THEN "declined" ELSE Balance(firedAt[i], i+1)
+       /\ c.value = IF amount[i] < 0 THEN "reservation declined" ELSE Balance(firedAt[i], i+1)
 
 OrderedReplies == pc \in {"recorded", "queried"} =>
     /\ Len(completions) = Cardinality({i \in Inbox : firedAt[i] <= task})
     /\ \A k \in DOMAIN completions : ReplyMatches(k)
+
+PendingTimers == (request.name = "reserve" /\ pc # "closed") =>
+    timers = {i \in Inbox :
+        LET through == IF i < turn THEN task ELSE task - 1
+        IN through >= 1 /\ through < firedAt[i]}
 
 PendingCancellation == pc = "closed" =>
     /\ task = 3 /\ timers = {} /\ Len(completions) = 2
