@@ -27,6 +27,12 @@ pub shareable extern service Native {
     fn session(ctx: u64) -> u64 = "SSL_new"
     fn free_session(ssl: u64) = "SSL_free"
     fn bind(ssl: u64, fd: i32) -> i32 = "SSL_set_fd"
+    fn set_output(ssl: u64, bio: u64) = "SSL_set0_wbio"
+    fn output(ssl: u64) -> u64 = "SSL_get_wbio"
+    fn new_bio(method: u64) -> u64 = "BIO_new"
+    fn memory() -> u64 = "BIO_s_mem"
+    fn pending(bio: u64) -> u64 = "BIO_ctrl_pending"
+    fn read_bio(bio: u64, @ptr mut data: [u8], len: i32) -> i32 = "BIO_read"
     fn server_name(ssl: u64, cmd: i32, arg: i64, host: std.ffi.CStr) -> i64 = "SSL_ctrl"
     fn host(ssl: u64, name: std.ffi.CStr) -> i32 = "SSL_set1_host"
     fn params(ssl: u64) -> u64 = "SSL_get0_param"
@@ -146,13 +152,8 @@ priv fn dial(host: str, port: u16, allow_private: bool, deadline: u64) -> std.os
     fail grpc.Status.unavailable("no permitted address connected")
 }
 
-priv fn wait_ready(fd: std.os.Fd, ssl: u64, result: i32, deadline: u64)
-    needs { Native, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let interest = match Native.error(ssl, result) {
-        2 => std.sys.Interest.of(.Readable)
-        3 => std.sys.Interest.of(.Writable)
-        _ => fail grpc.Status.unavailable("TLS handshake or I/O failed")
-    }
+priv fn wait_ready(fd: std.os.Fd, interest: std.sys.Interest, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     try {
         let poll = std.sys.Poll.open()?
         defer { std.sys.Poll.close(mut poll) ?? () }
@@ -169,14 +170,53 @@ priv fn wait_ready(fd: std.os.Fd, ssl: u64, result: i32, deadline: u64)
     }
 }
 
+// Even SSL_read can write an alert. Send all TLS output through Net so a closed peer
+// reports a socket error instead of terminating the process with SIGPIPE.
+priv fn flush_output(fd: std.os.Fd, ssl: u64, deadline: u64)
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let bio = Native.output(ssl)
+    while Native.pending(bio) > 0 {
+        let data: [u8; 16384] = [0; 16384]
+        let n = Native.read_bio(bio, mut data, 16384)
+        if n <= 0 { fail grpc.Status.internal("cannot read TLS output") }
+        let at: u64 = 0
+        while at < n.to_u64() {
+            let sent = std.sys.Net.send_vectored2(fd, data[at..n.to_u64()], b"") catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => {
+                    wait_ready(fd, std.sys.Interest.of(.Writable), deadline)?
+                    continue
+                }
+                _ => fail grpc.Status.unavailable("TLS socket write failed")
+            }
+            if sent == 0 { fail grpc.Status.unavailable("TLS socket closed") }
+            at += sent
+        }
+    }
+}
+
+priv fn finish_io(fd: std.os.Fd, ssl: u64, result: i32, deadline: u64) -> u64
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let error = if result <= 0 { Native.error(ssl, result) } else { 0 }
+    flush_output(fd, ssl, deadline)?
+    if result > 0 { return result.to_u64() }
+    let interest = match error {
+        2 => std.sys.Interest.of(.Readable)
+        3 => std.sys.Interest.of(.Writable)
+        _ => fail grpc.Status.unavailable("TLS handshake or I/O failed")
+    }
+    wait_ready(fd, interest, deadline)?
+    0
+}
+
 priv fn handshake(fd: std.os.Fd, ssl: u64, deadline: u64)
-    needs { Native, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if Native.bind(ssl, fd.borrow().raw_fd()) != 1 { fail grpc.Status.unavailable("cannot bind TLS socket") }
+    let bio = Native.new_bio(Native.memory())
+    if bio == 0 { fail grpc.Status.internal("cannot allocate TLS output") }
+    Native.set_output(ssl, bio)
     loop {
         Native.clear_errors()
-        let n = Native.connect(ssl)
-        if n == 1 { break }
-        wait_ready(fd, ssl, n, deadline)?
+        if finish_io(fd, ssl, Native.connect(ssl), deadline)? == 1 { break }
     }
     let data: u64 = 0
     let len: u32 = 0
