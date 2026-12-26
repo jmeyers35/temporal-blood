@@ -113,46 +113,94 @@ pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fail
     Counter.registry().state(wf)?.value
 }
 
+pub fn Counter.definition() -> temporal.WorkflowDefinition<Counter, i64, i64> {
+    temporal.WorkflowDefinition { name: "Counter" }
+}
+
+pub fn Counter.add() -> temporal.SignalDefinition<Counter, i64> {
+    temporal.SignalDefinition { name: "add" }
+}
+
+pub fn Counter.finish() -> temporal.SignalDefinition<Counter, str> {
+    temporal.SignalDefinition { name: "finish" }
+}
+
+pub fn Counter.count() -> temporal.QueryDefinition<Counter, temporal.Arguments, i64> {
+    temporal.QueryDefinition { name: "count" }
+}
+
+pub fn Counter.set() -> temporal.UpdateDefinition<Counter, i64, i64> {
+    temporal.UpdateDefinition { name: "set" }
+}
+
+pub fn Counter.delayed_add() -> temporal.SignalDefinition<Counter, i64> {
+    temporal.SignalDefinition { name: "delayed_add" }
+}
+
+pub fn Counter.deposit() -> temporal.UpdateDefinition<Counter, i64, i64> {
+    temporal.UpdateDefinition { name: "deposit" }
+}
+
+pub fn Counter.reserve() -> temporal.UpdateDefinition<Counter, i64, i64> {
+    temporal.UpdateDefinition { name: "reserve" }
+}
+
+pub fn Counter.wait_for() -> temporal.UpdateDefinition<Counter, i64, i64> {
+    temporal.UpdateDefinition { name: "wait_for" }
+}
+
 impl temporal.Workflow<i64> for Counter {
     fn handlers(mut h: temporal.Handlers<Counter, i64>) {
         h.init(Counter.init)
         h.run { mut wf => try Counter.run(mut wf) }
         h.policy(.Wait)
 
-        h.signal("add", "i64", Counter.signal_add)
-        h.signal("finish", "str", Counter.signal_finish)
-        h.query("count", Counter.query_count)
-        h.validated_update("set",
+        h.signal(Counter.add(), "i64", Counter.signal_add)
+        h.signal(Counter.finish(), "str", Counter.signal_finish)
+        h.query(Counter.count(), Counter.query_count)
+        h.validated_update(Counter.set(),
             { s, n => try Counter.validate_set(s, n) },
             Counter.update_set)
 
-        h.deferred_signal("delayed_add", "i64",
+        h.deferred_signal(Counter.delayed_add(), "i64",
             { mut wf, n => try Counter.signal_delayed_add(mut wf, n) },
             Counter.apply_delayed_add)
-        h.validated_deferred_update("deposit",
+        h.validated_deferred_update(Counter.deposit(),
             { s, n => try Counter.validate_deposit(s, n) },
             { mut wf, n => try Counter.update_deposit(mut wf, n) },
             Counter.apply_deposit)
-        h.deferred_update("reserve", { mut wf, n => try Counter.update_reserve(mut wf, n) })
-        h.deferred_update("wait_for", { mut wf, n => try Counter.update_wait_for(mut wf, n) })
+        h.deferred_update(Counter.reserve(), { mut wf, n => try Counter.update_reserve(mut wf, n) })
+        h.deferred_update(Counter.wait_for(), { mut wf, n => try Counter.update_wait_for(mut wf, n) })
     }
 }
 
 pub fn Counter.registry() -> temporal.WorkflowRegistration<Counter, i64> {
-    temporal.register_workflow("Counter")
+    temporal.register_workflow(Counter.definition().name)
+}
+
+pub fn Reminder.definition() -> temporal.WorkflowDefinition<Reminder, temporal.Arguments, u64> {
+    temporal.WorkflowDefinition { name: "Reminder" }
+}
+
+pub fn Reminder.change() -> temporal.SignalDefinition<Reminder, u64> {
+    temporal.SignalDefinition { name: "change" }
+}
+
+pub fn Reminder.delay() -> temporal.QueryDefinition<Reminder, temporal.Arguments, u64> {
+    temporal.QueryDefinition { name: "delay" }
 }
 
 impl temporal.Workflow<u64> for Reminder {
     fn handlers(mut h: temporal.Handlers<Reminder, u64>) {
         h.init0 { => Reminder {} }
         h.run { mut wf => try Reminder.run(mut wf) }
-        h.signal("change", "u64", Reminder.signal_change)
-        h.query("delay", Reminder.query_delay)
+        h.signal(Reminder.change(), "u64", Reminder.signal_change)
+        h.query(Reminder.delay(), Reminder.query_delay)
     }
 }
 
 pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, u64> {
-    temporal.register_workflow("Reminder")
+    temporal.register_workflow(Reminder.definition().name)
 }
 
 @derive(Copy)

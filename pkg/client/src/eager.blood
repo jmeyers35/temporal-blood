@@ -2,7 +2,7 @@ namespace temporal
 
 /// A successful start retains its run even if processing the first task fails.
 pub struct EagerStart {
-    pub run: Run
+    pub run: WorkflowExecutionInfo
     pub dispatch: EagerDispatch
 }
 
@@ -12,7 +12,7 @@ pub enum EagerDispatch {
     Failed(grpc.Status)
 }
 
-priv fn eager_token(task: [u8], run: Run, workflow_type: str) -> Vec<u8> fails { grpc.Status } {
+priv fn eager_token(task: [u8], run: WorkflowExecutionInfo, workflow_type: str) -> Vec<u8> fails { grpc.Status } {
     let token = bytes_field(task, 1)?
     let execution = bytes_field(task, 2)?
     if token.is_empty() || text_field(execution, 1)? != run.workflow_id ||
@@ -23,23 +23,23 @@ priv fn eager_token(task: [u8], run: Run, workflow_type: str) -> Vec<u8> fails {
 }
 
 /// Handle an inline first task with this registry. A queued run still needs a polling worker.
-pub fn Registered.start_eager<R: Registry, I: std.Json>(
-    worker: Registered<R>, mut c: Client, start: Start, input: I, options: StartOptions,
+pub fn Registered.start_eager<R: Registry, W, I: std.Json, O>(
+    worker: Registered<R>, mut c: Client, workflow: WorkflowDefinition<W, I, O>, input: I, options: WorkflowStartOptions,
     local: (LocalActivity) -> LocalActivityOutcome<std.json.Value>
 ) -> EagerStart needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let request = start_request(c.ns, c.identity, start, payloads(input), options, false)?
+    let request = start_request(c.ns, c.identity, workflow.name, payloads(input), options, false)?
     request.bool(17, true)
     let reply = call(mut c, "StartWorkflowExecution", request)?
-    let run = started_run(start, reply)?
+    let run = started_run(options, reply)?
     let dispatch: EagerDispatch = try {
         let tasks = fields(reply, 2)?
         if tasks.is_empty() {
             .Queued
         } else {
             let task = tasks[0]
-            let token = eager_token(task, run, start.workflow_type)?
+            let token = eager_token(task, run, workflow.name)?
             respond_with_local_activities<std.json.Value, Registered<R>, Registered<R>, std.json.Value>(
-                mut c, start.task_queue, worker, worker, task, token, local)?
+                mut c, options.task_queue, worker, worker, task, token, local)?
             .Completed
         }
     } catch {

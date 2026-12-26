@@ -40,9 +40,10 @@ priv fn convert(op: temporal.Conversion, bytes: [u8]) -> Vec<u8> fails { grpc.St
 
 priv fn drive(mut c: temporal.Client, id: str, reject: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let run = c.start(temporal.Start {
-        workflow_type: "Echo", workflow_id: id.clone(), task_queue: id.clone(), request_id: id.clone()
-    }, "tea")?
+    let workflow = temporal.WorkflowDefinition<Echo, str, str> { name: "Echo" }
+    let run = c.start_workflow(workflow, "tea", temporal.WorkflowStartOptions {
+        workflow_id: id.clone(), task_queue: id.clone(), request_id: id.clone()
+    })?
     if !c.work_once<str, Echo>(id, Echo {})? { fail grpc.Status.not_found("missing workflow task") }
     let .Some(task) = c.poll_activity(id)? else { fail grpc.Status.not_found("missing activity task") }
     if task.input<str>()? != "tea" { fail grpc.Status.data_loss("invalid input") }
@@ -53,8 +54,8 @@ priv fn drive(mut c: temporal.Client, id: str, reject: bool)
     } else { c.complete_activity(move task, "ready")? }
     if !c.work_once<str, Echo>(id, Echo {})? { fail grpc.Status.not_found("missing completion") }
     let expected = if reject { "declined" } else { "ready" }
-    if c.result<str>(run)? != expected { fail grpc.Status.data_loss("unexpected result") }
-    temporal.replay_history<str, Echo>(c.history(run)?, Echo {})?
+    if run.get_result(mut c)? != expected { fail grpc.Status.data_loss("unexpected result") }
+    temporal.replay_history<str, Echo>(run.fetch_history(mut c)?, Echo {})?
 }
 
 priv fn run(port: u16, queue: str)

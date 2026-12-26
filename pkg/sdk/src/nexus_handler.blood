@@ -15,7 +15,7 @@ priv enum NexusAction {
     Complete(Vec<u8>)
     Fail { kind: NexusFailure, message: str }
     Reject { error_type: str, message: str, retryable: bool }
-    Workflow { id: str, name: str, queue: str, input: Vec<u8>, options: StartOptions }
+    Workflow { id: str, name: str, queue: str, input: Vec<u8>, options: WorkflowStartOptions }
     CancelWorkflow
     Acknowledge
 }
@@ -44,7 +44,7 @@ pub fn NexusTask.sync<I: std.Json, O: std.Json>(task: NexusTask, handler: (I) ->
 }
 
 /// Use a stable ID per request, including retries. Route cancellations to that workflow.
-pub fn NexusTask.workflow<I: std.Json>(task: NexusTask, id_prefix: str, name: str, queue: str, options: StartOptions)
+pub fn NexusTask.workflow<I: std.Json>(task: NexusTask, id_prefix: str, name: str, queue: str, options: WorkflowStartOptions)
     -> NexusReply {
     let .Start(start) = task.request else { return NexusReply { action: .CancelWorkflow } }
     let input = task.input<I>() catch {

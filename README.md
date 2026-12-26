@@ -113,17 +113,29 @@ pub struct Reminder {
     seconds: u64 = 2
 }
 
+pub fn Reminder.definition() -> temporal.WorkflowDefinition<Reminder, temporal.Arguments, u64> {
+    temporal.WorkflowDefinition { name: "Reminder" }
+}
+
+pub fn Reminder.change() -> temporal.SignalDefinition<Reminder, u64> {
+    temporal.SignalDefinition { name: "change" }
+}
+
+pub fn Reminder.delay() -> temporal.QueryDefinition<Reminder, temporal.Arguments, u64> {
+    temporal.QueryDefinition { name: "delay" }
+}
+
 impl temporal.Workflow<u64> for Reminder {
     fn handlers(mut h: temporal.Handlers<Reminder, u64>) {
         h.init0 { => Reminder {} }
         h.run { mut wf => try Reminder.run(mut wf) }
-        h.signal("change", "u64", Reminder.signal_change)
-        h.query("delay", Reminder.query_delay)
+        h.signal(Reminder.change(), "u64", Reminder.signal_change)
+        h.query(Reminder.delay(), Reminder.query_delay)
     }
 }
 
 pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, u64> {
-    temporal.register_workflow("Reminder")
+    temporal.register_workflow(Reminder.definition().name)
 }
 ```
 
@@ -138,7 +150,29 @@ Blood infers the state and output types from the return type of `Reminder.regist
 
 Use `temporal.WorkflowRegistration<S, O>` for snapshots. The state must implement `std.Json` and `Eq`. To rebuild state by replaying messages, use `temporal.Uncached<S, O>` with `temporal.uncached("Reminder")`. Both require cloneable state and JSON output.
 
-Call `h.main_writes()` when the main workflow uses `modify`, as in [Approval](pkg/sdk-core/tests/fixtures/approval/workflows.blood). A deferred signal or update automatically enables concurrent execution. See [handler registration and replay](HANDLERS.md#registering-handlers) for validation and completion rules. The [approval client](pkg/sdk-core/tests/fixtures/approval/client.blood) shows typed handles and request IDs.
+Call `h.main_writes()` when the main workflow uses `modify`, as in [Approval](pkg/sdk-core/tests/fixtures/approval/workflows.blood). A deferred signal or update automatically enables concurrent execution. See [handler registration and replay](HANDLERS.md#registering-handlers) for validation and completion rules.
+
+### Starting and calling a workflow
+
+Pass a workflow definition, input, and start options to `start_workflow`. The [approval client](pkg/sdk-core/tests/fixtures/approval/main.blood) uses the [same definitions as the worker](pkg/sdk-core/tests/fixtures/approval/workflows.blood).
+
+```rust
+let review = client.start_workflow(Approval.definition(), "release", temporal.WorkflowStartOptions {
+    workflow_id: "release-42"
+    task_queue: "approvals"
+    request_id: temporal.request_id()?
+})?
+let status = review.query(mut client, Approval.status(), temporal.Arguments.new())?
+let reviewer = review.execute_update(mut client, Approval.approve(), "ada",
+    temporal.WorkflowUpdateOptions { update_id: "review-42" })?
+let result = review.get_result(mut client)?
+```
+
+The returned `WorkflowHandle<Approval, Approval>` targets the started run. Use `client.get_workflow_handle(Approval.definition(), "release-42")` to target the current run. Pass a run ID as the third argument to select a specific run. The caller owns the connection and passes it to each operation as `mut client`.
+
+Choose a request ID once per logical start or signal. Reuse it for retries. Use an update ID to retrieve a result later with `review.get_update_handle(Approval.approve(), "review-42").get_result(mut client)?`. To inspect an application failure separately from an RPC failure, call `get_outcome` on the update handle.
+
+Use `client.create_schedule` or `client.get_schedule_handle` to obtain a [schedule handle](pkg/sdk/examples/schedules/main.blood). Use `client.get_async_activity_handle` with an `ActivityIdentifier` to [complete an activity from another process](pkg/sdk-core/tests/fixtures/activities/main.blood).
 
 ### Workflow context
 
@@ -155,7 +189,7 @@ bin/shop replay path/to/history.json
 ```
 
 - Derived workflow and activity results declared as `Vec<u8>` or `Option<Vec<u8>>` now use Temporal's binary encoding. An absent value uses `binary/null`. Update consumers that expect JSON arrays. Replay accepts the old JSON encoding for matching byte results.
-- The builder checks synchronous update replies during replay. If you implement `WorkflowDefinition` directly, call `WorkflowMessage.sync_reply` for this check. Keep handlers compatible with the replies in existing histories, even when the final workflow result stays the same.
+- The builder checks synchronous update replies during replay. If you implement `temporal.internal.WorkflowDefinition` directly, call `WorkflowMessage.sync_reply` for this check. Keep handlers compatible with the replies in existing histories, even when the final workflow result stays the same.
 - A malformed signal fails its workflow task. Use the signal name, history event ID, zero-based argument index and expected type in the error to find the incompatible sender. Deploy a handler that accepts both payload shapes, replay the history and route the workflow to the compatible worker. Sending another signal leaves the original event in history.
 - Use `Inspection.start_child_with_options(mut wf, input, options)` to pass [child timeouts](pkg/sdk/examples/timer_examples/workflows.blood). The existing `start_child` helper still takes a workflow ID.
 

@@ -138,13 +138,13 @@ priv fn verify_typed(port: u16, queue: str)
     check_extensions()?
     let client = temporal.Client.connect_local(port, "default", "typed")?
     defer { client.close() }
-    let rust = temporal.Run.current("$queue-rust")
+    let rust = temporal.WorkflowExecutionInfo.current("$queue-rust")
     let _ = client.with_conversion<bool>({ op, data =>
         try op.convert_failure(data, { direction, error => try typed(direction, error) })
     }) { mut c =>
         try {
             drive(mut c, "$queue-blood", true)?
-            temporal.replay_history<str, Echo>(c.history(rust)?, Echo {})?
+            temporal.replay_history<str, Echo>(c.fetch_history(rust)?, Echo {})?
             true
         }
     }?
@@ -158,7 +158,7 @@ priv fn verify_typed(port: u16, queue: str)
             }
         })
     }) { mut c =>
-        try { temporal.replay_history<str, Echo>(c.history(rust)?, Echo {})?; true }
+        try { temporal.replay_history<str, Echo>(c.fetch_history(rust)?, Echo {})?; true }
     }
     if !(rejected is .Err(e) && e.code is .DataLoss && e.message == "missing cause for declined") {
         fail grpc.Status.internal("accepted broken cause chain")

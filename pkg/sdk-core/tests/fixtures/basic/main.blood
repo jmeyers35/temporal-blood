@@ -21,16 +21,16 @@ priv fn execute(args: Vec<str>) -> str
     let c = temporal.Client.connect_local(port.to_u16(), "default", "blood-example")?
     defer { c.close() }
     let queue = args[2]
-    let run = temporal.Run { workflow_id: queue.clone(), run_id: args.get_cloned(3) ?? "" }
+    let run = temporal.WorkflowExecutionInfo { workflow_id: queue.clone(), run_id: args.get_cloned(3) ?? "" }
     match args[1] {
         "start" if args.len() == 5 => {
-            let options = temporal.Start {
+            let workflow = temporal.WorkflowDefinition<Worker, str, str> { name: args[3].clone() }
+            let options = temporal.WorkflowStartOptions {
                 workflow_id: queue.clone()
-                workflow_type: args[3].clone()
                 task_queue: queue.clone()
                 request_id: "start-$queue"
             }
-            c.start(options, args[4])?.run_id
+            c.start_workflow(workflow, args[4], options)?.info.run_id
         }
         "workflow" => {
             if c.work_once<str, Worker>(queue, Worker {})? { "worked" } else { "idle" }
@@ -47,7 +47,7 @@ priv fn execute(args: Vec<str>) -> str
             c.cancel(run, "cancel-${run.run_id}")?
             "requested"
         }
-        "result" => c.result<str>(run)?
+        "result" => c.get_result<str>(run)?
         _ => fail grpc.Status.invalid_argument("invalid operation or arguments")
     }
 }

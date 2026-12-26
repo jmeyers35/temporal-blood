@@ -1,13 +1,13 @@
 namespace temporal
 
 test "normal and signal starts encode exactly one routing override for any deployment version" {
-    let start = Start { workflow_id: "order", workflow_type: "Order", task_queue: "orders", request_id: "r" }
     verify.property(name: "deployment.start", seed: 0x53c9, trials: 256) { mut t =>
         let name = "workers-${t.utf8(32)}"
         let build = "build-${t.utf8(32)}"
         let version = WorkerDeploymentVersion { deployment_name: name.clone(), build_id: build.clone() }
         let mode = t.pick(4)
-        let options = StartOptions {
+        let options = WorkflowStartOptions {
+            workflow_id: "order", task_queue: "orders", request_id: "r"
             versioning_override: match mode {
                 0 => .None
                 1 => .Some(.AutoUpgrade)
@@ -16,7 +16,7 @@ test "normal and signal starts encode exactly one routing override for any deplo
             }
         }
         try {
-            let wire = start_request("ns", "client", start, payloads(true), options, t.bool())?.finish()
+            let wire = start_request("ns", "client", "Order", payloads(true), options, t.bool())?.finish()
             let routing = bytes_field(wire, 25)?
             let pinned = bytes_field(routing, 3)?
             let once = bytes_field(routing, 5)?

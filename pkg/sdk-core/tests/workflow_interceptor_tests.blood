@@ -102,9 +102,11 @@ impl Workflow<str> for Echo {
     fn handlers(mut h: Handlers<Echo, str>) {
         h.init { text: str => Echo { text: text.clone() } }
         h.run { mut ctx => try finish_echo(mut ctx) }
-        h.signal("send", "str", { mut echo, value: str => echo.text.push("/$value") })
-        h.query_with("read", { echo, value: str => "${echo.text}/$value" })
-        h.update("write", { mut echo, value: str => echo.text.push("/$value"); echo.text.clone() })
+        h.signal(SignalDefinition<Echo, str> { name: "send" },
+            "str", { mut echo, value: str => echo.text.push("/$value") })
+        h.query_with(QueryDefinition<Echo, str, str> { name: "read" }, { echo, value: str => "${echo.text}/$value" })
+        h.update(UpdateDefinition<Echo, str, str> { name: "write" },
+            { mut echo, value: str => echo.text.push("/$value"); echo.text.clone() })
     }
 }
 

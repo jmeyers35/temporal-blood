@@ -37,8 +37,8 @@ pub fn main() -> u8 {
             try {
                 let options = temporal.RpcOptions { retry_options: .Some(temporal.RpcRetryOptions { max_retries: 1 }) }
                 options.headers.append("x-blood-client", "scoped")?
-                let first = client.with_rpc<temporal.WorkflowCount>(options) { mut c => c.count("")? }?
-                let second = client.count("")?
+                let first = client.with_rpc<temporal.WorkflowCount>(options) { mut c => c.count_workflows("")? }?
+                let second = client.count_workflows("")?
                 std.sys.Stdio.write_out("${first.count} ${second.count}\n") ?? fail grpc.Status.internal("stdout")
             }
         } catch {

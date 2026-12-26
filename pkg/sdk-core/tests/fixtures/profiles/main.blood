@@ -25,9 +25,9 @@ pub fn main() -> u8 {
                     if options.client_tls.is_some() {
                         let rpc = temporal.RpcOptions { retry_options: .Some(temporal.RpcRetryOptions { max_retries: 1 }) }
                         rpc.headers.append("x-blood-client", "scoped")?
-                        let _ = client.with_rpc<temporal.WorkflowCount>(rpc) { mut c => c.count("")? }?
+                        let _ = client.with_rpc<temporal.WorkflowCount>(rpc) { mut c => c.count_workflows("")? }?
                     }
-                    let n = client.count("")?.count
+                    let n = client.count_workflows("")?.count
                     std.sys.Stdio.write_out("$n\n") ?? fail grpc.Status.internal("stdout")
                 }
             }?

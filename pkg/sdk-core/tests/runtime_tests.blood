@@ -218,7 +218,7 @@ test "waiting on a canceled timer does not need an extra workflow task" {
 }
 
 test "an external cancellation waits for the acknowledgment and matches its target on replay" {
-    let target = Run { workflow_id: "recipient", run_id: "" }
+    let target = WorkflowExecutionInfo { workflow_id: "recipient", run_id: "" }
     let attrs = proto.Writer.new()
     attrs.message(3, named("recipient"))
     attrs.string(6, "shutdown")
@@ -354,7 +354,7 @@ test "external signal and cancellation failures retain the missing target cause"
         runtime_event(7, 38, 43, b"\x08\x01\x28\x05")
         runtime_event(8, 23, 31, b"\x08\x01\x28\x06")
     ])? }
-    let target = Run.current("recipient")
+    let target = WorkflowExecutionInfo.current("recipient")
     let signal = ctx.signal_external(target, "notify", "done")?
     let request = ctx.cancel_external(target, "")?
     assert (try ctx.wait(signal)) is .Err(e) && e.external() is .Some(s) && s.kind == .Signal && s.cause == .NotFound

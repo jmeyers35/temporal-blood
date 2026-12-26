@@ -25,7 +25,7 @@ priv fn listed(mut c: temporal.Client, id: str)
 priv fn finish_reports(mut c: temporal.Client, handle: temporal.ScheduleHandle, yesterday: i64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     for _ in 0..100 {
-        let desc = c.describe_schedule(handle)?
+        let desc = handle.describe(mut c)?
         if desc.recent_actions.len() == 2 && desc.action_count == 2 {
             let backfilled = false
             for item in desc.recent_actions {
@@ -38,7 +38,7 @@ priv fn finish_reports(mut c: temporal.Client, handle: temporal.ScheduleHandle, 
                 }
             }
             for item in desc.recent_actions {
-                if c.result<str>(item.run)? != "sent digest" {
+                if c.get_result<str>(item.run)? != "sent digest" {
                     fail grpc.Status.internal("unexpected report result")
                 }
             }
@@ -67,44 +67,49 @@ priv fn run_schedule(port: u16, id: str)
     let handle = c.intercept<temporal.CreateScheduleOptions, temporal.ScheduleHandle, ReportDefaults>(
         [ReportDefaults {}], move options) { mut client, request => try client.create_schedule(id, request) }?
     errdefer {
-        c.delete_schedule(handle) catch {
+        handle.delete(mut c) catch {
             grpc.Status { message, .. } => std.sys.Stdio.eprintln("could not delete $id. $message")
         }
     }
-    let initial = c.describe_schedule(handle)?
+    let initial = handle.describe(mut c)?
     if !initial.paused || initial.note != .Some("draft") || initial.memo.get<str>("owner")? != "reports" ||
         initial.action.args<str>()? != .Some("digest") || initial.future_action_times.is_empty() {
         fail grpc.Status.internal("unexpected initial schedule")
     }
     listed(mut c, id)?
+    let other = c.get_schedule_handle("$id-other")
+    let wrong = try other.send_update(mut c, initial, temporal.ScheduleUpdate {})
+    if !(wrong is .Err(e) && e.code is .InvalidArgument) {
+        fail grpc.Status.internal("expected rejection of a different schedule's conflict token")
+    }
     let now = std.time.wall_ns() / 1_000_000_000
     let yesterday = now - 86400
     let interval = temporal.ScheduleIntervalSpec { every_seconds: 86400, offset_seconds: (now % 86400).to_u64() }
-    c.send_schedule_update(initial, temporal.ScheduleUpdate {
+    handle.send_update(mut c, initial, temporal.ScheduleUpdate {
         spec: .Some(temporal.ScheduleSpec { intervals: [interval] })
         note: .Some("daily")
         overlap_policy: .Some(.AllowAll)
     })?
-    c.update_schedule(handle, temporal.ScheduleUpdate { pause_on_failure: .Some(true) })?
-    if c.describe_schedule(handle)?.note != .Some("daily") {
+    handle.update(mut c, temporal.ScheduleUpdate { pause_on_failure: .Some(true) })?
+    if handle.describe(mut c)?.note != .Some("daily") {
         fail grpc.Status.internal("schedule update lost the note")
     }
-    c.unpause_schedule(handle, "ready")?
-    if c.describe_schedule(handle)?.paused { fail grpc.Status.internal("schedule still paused") }
-    c.pause_schedule(handle, "manual")?
-    let paused = c.describe_schedule(handle)?
+    handle.unpause(mut c, "ready")?
+    if handle.describe(mut c)?.paused { fail grpc.Status.internal("schedule still paused") }
+    handle.pause(mut c, "manual")?
+    let paused = handle.describe(mut c)?
     if !paused.paused || paused.note != .Some("manual") { fail grpc.Status.internal("schedule still active") }
-    c.trigger_schedule(handle, .AllowAll)?
+    handle.trigger(mut c, .AllowAll)?
     let period = temporal.ScheduleBackfill {
         start_time: temporal.ExecutionTime { seconds: yesterday - 1, nanos: 0 }
         end_time: temporal.ExecutionTime { seconds: yesterday, nanos: 0 }
         overlap_policy: .AllowAll
     }
-    c.backfill_schedule(handle, [period])?
+    handle.backfill(mut c, [period])?
     finish_reports(mut c, handle, yesterday)?
-    c.delete_schedule(handle)?
+    handle.delete(mut c)?
     let deleted = try {
-        let _ = c.describe_schedule(handle)?
+        let _ = handle.describe(mut c)?
         false
     } catch { grpc.Status { code, .. } => code is .NotFound }
     if !deleted { fail grpc.Status.internal("expected a deleted schedule") }

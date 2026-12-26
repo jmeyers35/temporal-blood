@@ -28,10 +28,18 @@ pub fn ActivityHeartbeat.should_stop(beat: ActivityHeartbeat) -> bool {
 }
 
 /// A token binds to a specific attempt. By ID, an empty run ID targets the latest execution.
-pub enum AsyncActivityHandle {
+pub enum ActivityIdentifier {
     Token { token: Vec<u8> }
-    Workflow { run: Run, activity_id: str }
+    Workflow { run: WorkflowExecutionInfo, activity_id: str }
     Standalone { activity: ActivityHandle }
+}
+
+pub struct AsyncActivityHandle {
+    pub identifier: ActivityIdentifier
+}
+
+pub fn Client.get_async_activity_handle(_c: Client, move identifier: ActivityIdentifier) -> AsyncActivityHandle {
+    AsyncActivityHandle { identifier }
 }
 
 pub struct ActivityHandle {
@@ -40,7 +48,7 @@ pub struct ActivityHandle {
 }
 
 pub fn Activity.async_handle(task: Activity) -> AsyncActivityHandle {
-    .Token(task.token.clone())
+    AsyncActivityHandle { identifier: .Token(task.token.clone()) }
 }
 
 priv fn activity_failure(error: ActivityFailure) -> Vec<u8> fails { grpc.Status } {
@@ -64,11 +72,11 @@ priv enum ActivityResponse {
     Cancel
 }
 
-priv fn activity_rpc(handle: AsyncActivityHandle, kind: ActivityResponse, ns: str, identity: str,
+priv fn activity_rpc(identifier: ActivityIdentifier, kind: ActivityResponse, ns: str, identity: str,
     data: [u8], heartbeat: [u8]) -> proto.Writer fails { grpc.Status } {
     let request = proto.Writer.new()
     let resource_tag: u32 = if kind is .Cancel || kind is .Fail { 8 } else { 7 }
-    let id = match handle {
+    let id = match identifier {
         .Token(token) => {
             if token.is_empty() { fail grpc.Status.invalid_argument("empty activity token") }
             request.bytes(1, token)
@@ -109,8 +117,8 @@ priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: Activ
         .Fail => "RespondActivityTaskFailed"
         .Cancel => "RespondActivityTaskCanceled"
     }
-    let request = activity_rpc(handle, kind, c.ns, c.identity, data, heartbeat)?
-    if handle is .Token(_) {
+    let request = activity_rpc(handle.identifier, kind, c.ns, c.identity, data, heartbeat)?
+    if handle.identifier is .Token(_) {
         match kind {
             .Complete | .Cancel => write_deployment(c.deployment_options, mut request, 7)
             .Fail => write_deployment(c.deployment_options, mut request, 8)
@@ -122,7 +130,7 @@ priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: Activ
     call(mut c, method, request)?
 }
 
-pub fn Client.heartbeat_async_activity<T: std.Json>(mut c: Client, handle: AsyncActivityHandle, details: T) -> ActivityHeartbeat
+pub fn AsyncActivityHandle.heartbeat<T: std.Json>(handle: AsyncActivityHandle, mut c: Client, details: T) -> ActivityHeartbeat
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     send_heartbeat(mut c, handle, payloads(details))?
 }
@@ -137,34 +145,34 @@ priv fn send_heartbeat(mut c: Client, handle: AsyncActivityHandle, details: [u8]
     }
 }
 
-pub fn Client.complete_async_activity<T: std.Json>(mut c: Client, handle: AsyncActivityHandle, value: T)
+pub fn AsyncActivityHandle.complete<T: std.Json>(handle: AsyncActivityHandle, mut c: Client, value: T)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let _ = respond_activity(mut c, handle, .Complete, payloads(value), b"")?
 }
 
-pub fn Client.fail_async_activity(mut c: Client, handle: AsyncActivityHandle, error: ActivityFailure)
+pub fn AsyncActivityHandle.r#fail(handle: AsyncActivityHandle, mut c: Client, error: ActivityFailure)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let _ = respond_activity(mut c, handle, .Fail, activity_failure(error)?, error.last_heartbeat_details)?
 }
 
-pub fn Client.cancel_async_activity<T: std.Json>(mut c: Client, handle: AsyncActivityHandle, details: T)
+pub fn AsyncActivityHandle.report_cancelation<T: std.Json>(handle: AsyncActivityHandle, mut c: Client, details: T)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let _ = respond_activity(mut c, handle, .Cancel, payloads(details), b"")?
 }
 
 pub fn Client.record_heartbeat<T: std.Json>(mut c: Client, task: Activity, details: T) -> ActivityHeartbeat
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    c.heartbeat_async_activity(task.async_handle(), details)?
+    task.async_handle().heartbeat(mut c, details)?
 }
 
 pub fn Client.complete_activity<T: std.Json>(mut c: Client, move task: Activity, value: T)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    c.complete_async_activity(task.async_handle(), value)?
+    task.async_handle().complete(mut c, value)?
 }
 
 pub fn Client.fail_activity_with(mut c: Client, move task: Activity, error: ActivityFailure)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    c.fail_async_activity(task.async_handle(), error)?
+    task.async_handle().r#fail(mut c, error)?
 }
 
 pub fn Client.fail_activity(mut c: Client, move task: Activity, message: str)
@@ -174,7 +182,7 @@ pub fn Client.fail_activity(mut c: Client, move task: Activity, message: str)
 
 pub fn Client.report_activity_cancellation<T: std.Json>(mut c: Client, move task: Activity, details: T)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    c.cancel_async_activity(task.async_handle(), details)?
+    task.async_handle().report_cancelation(mut c, details)?
 }
 
 pub fn Client.execute_activity<T: std.Json>(mut c: Client, move task: Activity,

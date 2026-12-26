@@ -1,10 +1,10 @@
 namespace approvals
 
 test "a rejected update leaves the deadline armed and approval cancels it" {
-    let env = Approval.test_start("release")?
-    let rejected: Option<str> = try env.update("approve", "")
+    let env = temporal.test_workflow(Workflows {}, Approval.definition().name, "release")?
+    let rejected: Option<str> = try env.update(Approval.approve().name, "")
     assert rejected.is_none() && env.timer_count() == 1
-    let reviewer: str = env.update("approve", "ada")?
+    let reviewer: str = env.update(Approval.approve().name, "ada")?
     assert reviewer == "ada" && env.timer_count() == 0
     env.advance(std.time.millis(60000))?
     assert env.activity_count("Remind") == 0
@@ -13,7 +13,7 @@ test "a rejected update leaves the deadline armed and approval cancels it" {
 }
 
 test "the virtual deadline runs one reminder and publishes progress to queries" {
-    let env = Approval.test_start("release")?
+    let env = temporal.test_workflow(Workflows {}, Approval.definition().name, "release")?
     env.advance(std.time.millis(29999))?
     assert env.activity_count("Remind") == 0
     env.advance(std.time.millis(1))?
@@ -21,27 +21,27 @@ test "the virtual deadline runs one reminder and publishes progress to queries" 
     let item: str = env.activity_input(0)?
     assert item == "release"
     env.complete_activity(0, "sent")?
-    let status: Approval = env.query("status")?
+    let status: Approval = env.query(Approval.status().name)?
     assert status.reminded && !env.is_closed()
-    env.signal("withdraw", temporal.Arguments.new())?
+    env.signal(Approval.withdraw().name, temporal.Arguments.new())?
     let result: Approval = env.result()?
     assert result.withdrawn && result.reminded
 }
 
 test "an update during a reminder survives a main workflow write and replay" {
-    let env = Approval.test_start("release")?
+    let env = temporal.test_workflow(Workflows {}, Approval.definition().name, "release")?
     env.advance(std.time.millis(30000))?
-    let reviewer: str = env.update("approve", "ada")?
+    let reviewer: str = env.update(Approval.approve().name, "ada")?
     assert !env.is_closed()
     env.complete_activity(0, "sent")?
-    let closed: Approval = env.query("status")?
+    let closed: Approval = env.query(Approval.status().name)?
     assert closed.reminded && closed.reviewer == reviewer
     let result: Approval = env.result()?
     assert result == closed
 }
 
 test "a terminal reminder failure closes the workflow" {
-    let env = Approval.test_start("release")?
+    let env = temporal.test_workflow(Workflows {}, Approval.definition().name, "release")?
     env.advance(std.time.millis(30000))?
     env.fail_activity(0, temporal.ActivityFailure.permanent("invalid request"))?
     assert env.is_closed()
@@ -50,7 +50,7 @@ test "a terminal reminder failure closes the workflow" {
 }
 
 test "virtual activity retries respect backoff and stop at the attempt limit" {
-    let env = Approval.test_start("urgent")?
+    let env = temporal.test_workflow(Workflows {}, Approval.definition().name, "urgent")?
     env.advance(std.time.millis(3000))?
     let busy = temporal.ActivityFailure.retryable("Unavailable", "mailbox busy")
     let attempt: u64 = 1
@@ -74,7 +74,7 @@ test "virtual activity retries respect backoff and stop at the attempt limit" {
 }
 
 test "virtual retry delay overrides the policy and a permanent failure ends retries" {
-    let env = Approval.test_start("urgent")?
+    let env = temporal.test_workflow(Workflows {}, Approval.definition().name, "urgent")?
     env.advance(std.time.millis(3000))?
     let busy = temporal.ActivityFailure.retryable("Unavailable", "mailbox busy")
     busy.next_retry_delay_ms = .Some(42)
@@ -88,7 +88,7 @@ test "virtual retry delay overrides the policy and a permanent failure ends retr
 }
 
 test "virtual backoff consumes the schedule to close budget" {
-    let env = Approval.test_start("urgent", "deadline")?
+    let env = temporal.test_workflow(Workflows {}, Approval.definition().name, "urgent", "deadline")?
     env.advance(std.time.millis(3000))?
     assert env.activity_info(0)?.workflow_id == "deadline"
     let busy = temporal.ActivityFailure.retryable("Unavailable", "mailbox busy")

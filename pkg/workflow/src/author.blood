@@ -228,7 +228,7 @@ pub fn Context.deprecate_patch(mut ctx: Context, id: str) fails { WorkflowError 
     }
 }
 
-pub fn Context.signal_external<T: std.Json>(mut ctx: Context, target: Run, name: str, input: T)
+pub fn Context.signal_external<T: std.Json>(mut ctx: Context, target: WorkflowExecutionInfo, name: str, input: T)
     -> Handle<bool> fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.signal_external(target, name, input) catch {
@@ -236,7 +236,7 @@ pub fn Context.signal_external<T: std.Json>(mut ctx: Context, target: Run, name:
     }
 }
 
-pub fn Context.cancel_external(mut ctx: Context, target: Run, reason: str)
+pub fn Context.cancel_external(mut ctx: Context, target: WorkflowExecutionInfo, reason: str)
     -> Handle<bool> fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.cancel_external(target, reason) catch {
@@ -244,7 +244,7 @@ pub fn Context.cancel_external(mut ctx: Context, target: Run, reason: str)
     }
 }
 
-pub fn Context.child_run<T>(mut ctx: Context, handle: Handle<T>) -> Run fails { WorkflowError } {
+pub fn Context.child_run<T>(mut ctx: Context, handle: Handle<T>) -> WorkflowExecutionInfo fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.child_run(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))

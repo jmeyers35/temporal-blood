@@ -2,13 +2,10 @@ namespace clientdemo
 
 priv fn interact(mut c: temporal.Client, queue: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let start = temporal.Start {
+    let options = temporal.WorkflowStartOptions {
         workflow_id: queue.clone()
         task_queue: queue.clone()
-        workflow_type: "Counter"
         request_id: "signal-$queue"
-    }
-    let options = temporal.StartOptions {
         execution_timeout_seconds: 120
         run_timeout_seconds: 60
         task_timeout_seconds: 10
@@ -16,81 +13,81 @@ priv fn interact(mut c: temporal.Client, queue: str)
         static_details: "Starts at five."
     }
     options.memo.put("origin", "clientdemo")
-    let run = c.signal_with_start<i64, i64>(start, 5, "add", 3, options)?
-    if c.query<i64, i64>(run, "count", 0)? != 8 { fail grpc.Status.internal("missing initial signal") }
-    let info = c.describe(temporal.Run.current(queue))?
-    if info.info.run.run_id != run.run_id || info.info.status != .Running ||
+    let run = c.signal_with_start_workflow(shop.Counter.definition(), 5, shop.Counter.add(), 3, options)?
+    if run.query(mut c, shop.Counter.count(), count_input())? != 8 { fail grpc.Status.internal("missing initial signal") }
+    let info = c.get_workflow_handle(shop.Counter.definition(), queue).describe(mut c)?
+    if info.info.run.run_id != run.info.run_id || info.info.status != .Running ||
         info.info.memo.get<str>("origin")? != "clientdemo" || info.static_summary != .Some("Example counter") ||
         info.static_details != .Some("Starts at five.") {
         fail grpc.Status.internal("unexpected description")
     }
-    if c.update<i64, i64>(run, "set", 11, "set")? != 11 ||
-        c.update_result<i64>(run.update_handle("set"))? != 11 {
+    if run.execute_update(mut c, shop.Counter.set(), 11, temporal.WorkflowUpdateOptions { update_id: "set" })? != 11 ||
+        run.get_update_handle(shop.Counter.set(), "set").get_result(mut c)? != 11 {
         fail grpc.Status.internal("unexpected update result")
     }
-    let invalid = c.start_update<i64>(run, "set", -1, temporal.UpdateOptions { update_id: "invalid" })?
-    let .Err(error) = c.update_outcome<i64>(invalid)? else { fail grpc.Status.internal("expected rejection") }
+    let invalid = run.start_update(mut c, shop.Counter.set(), -1, temporal.WorkflowUpdateOptions { update_id: "invalid" })?
+    let .Err(error) = invalid.get_outcome(mut c)? else { fail grpc.Status.internal("expected rejection") }
     if error.message != "the counter cannot be negative" { fail grpc.Status.internal("unexpected rejection") }
-    c.signal(run, "finish", "done", "finish")?
-    if c.result<i64>(run)? != 11 { fail grpc.Status.internal("unexpected workflow result") }
-    let first = c.history_page(run, temporal.HistoryOptions { page_size: 1 }, b"")?
-    let events = c.history(run)?
+    run.signal(mut c, shop.Counter.finish(), "done", "finish")?
+    if run.get_result(mut c)? != 11 { fail grpc.Status.internal("unexpected workflow result") }
+    let first = run.fetch_history_page(mut c, temporal.HistoryOptions { page_size: 1 }, b"")?
+    let events = run.fetch_history(mut c)?
     if first.next_page_token.is_empty() || events.len() <= first.events.len() ||
-        events.len() != c.describe(run)?.info.history_length {
+        events.len() != run.describe(mut c)?.info.history_length {
         fail grpc.Status.internal("unexpected history length")
     }
-    let second = temporal.Start { workflow_id: "$queue-two", request_id: "start-$queue", ..start }
-    let update = temporal.UpdateOptions { update_id: "initial" }
-    let policy = temporal.StartOptions { id_conflict_policy: .UseExisting }
-    let handle = c.start_update_with_start<i64, i64>(second, 0, policy, "set", 42, update)?
-    if c.update_result<i64>(handle)? != 42 { fail grpc.Status.internal("unexpected initial update") }
-    let again = temporal.Start { request_id: "existing-$queue", ..second }
-    let existing = c.start_with_options<i64>(again, 100, policy)?
-    if existing.run_id != handle.run.run_id { fail grpc.Status.internal("expected existing run") }
-    let set = temporal.UpdateOptions { update_id: "again" }
-    let set_start = temporal.Start { request_id: "repeat-$queue", ..again }
-    if c.update_with_start<i64, i64, i64>(set_start, 100, policy, "set", 7, set)? != 7 {
+    let second = temporal.WorkflowStartOptions {
+        workflow_id: "$queue-two", task_queue: queue.clone(), request_id: "start-$queue", id_conflict_policy: .UseExisting
+    }
+    let update = temporal.WorkflowUpdateOptions { update_id: "initial" }
+    let handle = c.start_update_with_start_workflow(shop.Counter.definition(), 0, shop.Counter.set(), 42, second, update)?
+    if handle.get_result(mut c)? != 42 { fail grpc.Status.internal("unexpected initial update") }
+    let again = temporal.WorkflowStartOptions { request_id: "existing-$queue", ..second }
+    let existing = c.start_workflow(shop.Counter.definition(), 100, again)?
+    if existing.info.run_id != handle.run.run_id { fail grpc.Status.internal("expected existing run") }
+    let set = temporal.WorkflowUpdateOptions { update_id: "again" }
+    let set_start = temporal.WorkflowStartOptions { request_id: "repeat-$queue", ..again }
+    if c.execute_update_with_start_workflow(shop.Counter.definition(), 100, shop.Counter.set(), 7, set_start, set)? != 7 {
         fail grpc.Status.internal("expected update on existing workflow")
     }
-    c.terminate_with_details(existing, "done", "cleanup")?
-    let close = c.close_event(existing)?
+    existing.terminate_with_details(mut c, "done", "cleanup")?
+    let close = c.close_event(existing.info)?
     let .Terminated { reason, details } = close.outcome else { fail grpc.Status.internal("expected termination") }
     if reason != "done" || temporal.decode_payloads<str>(details)? != "cleanup" {
         fail grpc.Status.internal("unexpected termination details")
     }
     let rejected = try {
-        let condition = temporal.QueryOptions { reject_condition: .NotOpen }
-        let _ = c.query_with_options<i64, i64>(existing, "count", 0, condition)?
+        let condition = temporal.WorkflowQueryOptions { reject_condition: .NotOpen }
+        let _ = existing.query(mut c, shop.Counter.count(), count_input(), condition)?
         false
     } catch { grpc.Status { code, .. } => code is .FailedPrecondition }
     if !rejected { fail grpc.Status.internal("expected rejection of query on closed workflow") }
 
-    let duplicate = temporal.Start { request_id: "duplicate-$queue", ..set_start }
-    let forbid = temporal.StartOptions { id_reuse_policy: .RejectDuplicate }
-    let reuse = try c.start_with_options<i64>(duplicate, 0, forbid)
+    let duplicate = temporal.WorkflowStartOptions {
+        workflow_id: "$queue-two", task_queue: queue.clone(), request_id: "duplicate-$queue", id_reuse_policy: .RejectDuplicate
+    }
+    let reuse = try c.start_workflow(shop.Counter.definition(), 0, duplicate)
     if !(reuse is .Err(e) && e.code is .AlreadyExists) {
         fail grpc.Status.internal("expected a duplicate ID error after termination")
     }
 
-    let scheduled = temporal.Start {
+    let cron = c.start_workflow(shop.Counter.definition(), 0, temporal.WorkflowStartOptions {
         workflow_id: "$queue-cron"
         request_id: "cron-$queue"
-        ..duplicate
-    }
-    let cron = c.start_with_options<i64>(scheduled, 0, temporal.StartOptions {
+        task_queue: queue.clone()
         cron_schedule: "0 0 * * *"
         priority: .Some(temporal.WorkflowPriority { key: 3 })
         retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 2 })
     })?
-    c.terminate(cron, "test complete")?
+    cron.terminate(mut c, "test complete")?
 }
 
 priv fn visible(mut c: temporal.Client, queue: str) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let query = "WorkflowId IN ('$queue', '$queue-two') AND ExecutionStatus != 'Running'"
-    if c.count(query)?.count != 2 { return false }
-    let first = c.list_page(query, 1, b"")?
-    let all = c.list(query, 1)?
+    if c.count_workflows(query)?.count != 2 { return false }
+    let first = c.list_workflows_page(query, 1, b"")?
+    let all = c.list_workflows(query, 1)?
     if first.executions.len() != 1 || first.next_page_token.is_empty() || all.len() != 2 ||
         all[0].run.workflow_id == all[1].run.workflow_id {
         fail grpc.Status.internal("unexpected workflow page")
@@ -134,7 +131,7 @@ priv fn profile_result(args: [str]) -> i64
     options.allow_private_ips = true
     let c = temporal.Client.connect(options)?
     defer { c.close() }
-    c.result<i64>(temporal.Run.current(queue))?
+    c.get_workflow_handle(shop.Counter.definition(), queue).get_result(mut c)?
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio,
@@ -212,24 +209,24 @@ impl temporal.ClientOperationInterceptor<temporal.QueryWorkflowInput<i64>, str> 
 
 priv fn check_hooks(mut c: temporal.Client, queue: str, port: u16)
     needs { std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let start = temporal.Start {
-        workflow_id: "$queue-hooks", task_queue: queue.clone(), workflow_type: "Counter", request_id: "$queue-hooks"
+    let start = temporal.WorkflowStartOptions {
+        workflow_id: "$queue-hooks", task_queue: queue.clone(), request_id: "$queue-hooks"
     }
-    let run = c.start<i64>(start, 0)?
+    let run = c.start_workflow(shop.Counter.definition(), 0, start)?
     let hooks = [Rewrite { factor: 3 }, Rewrite { factor: 2 }]
     let rpc = [RetryOnce {}]
     let options = temporal.RpcOptions { retry_options: .Some(temporal.RpcRetryOptions { max_retries: 1 }) }
     let value = c.with_interceptors<RetryOnce, i64>(rpc) { mut scoped =>
         try scoped.with_rpc<i64>(options) { mut client =>
             let request = temporal.UpdateWorkflowInput<i64> {
-                run: run.clone(), name: "set", input: 4, update_id: "rewritten"
+                run: run.info.clone(), name: shop.Counter.set().name, input: 4, update_id: "rewritten"
             }
             client.intercept<temporal.UpdateWorkflowInput<i64>, i64, Rewrite>(hooks, move request) { mut target, q =>
-                try target.update<i64, i64>(q.run, q.name, q.input, q.update_id)
+                try target.execute_update<i64, i64>(q.run, q.name, q.input, q.update_id)
             }?
         }
     }?
-    if value != 166 || c.query<i64, i64>(run, "count", 0)? != 27 {
+    if value != 166 || run.query(mut c, shop.Counter.count(), count_input())? != 27 {
         fail grpc.Status.internal("expected request 4 to become 27 and result 27 to become 166")
     }
     for i in 0..hooks.len() {
@@ -241,7 +238,7 @@ priv fn check_hooks(mut c: temporal.Client, queue: str, port: u16)
     let reader = temporal.Client.connect_local(port, "default", "registered")?
     let scoped = reader.intercepted<QueryFallback>([QueryFallback {}])
     defer { scoped.close() }
-    let query = temporal.QueryWorkflowInput<i64> { run: run.clone(), name: "count", input: 0 }
+    let query = temporal.QueryWorkflowInput<i64> { run: run.info.clone(), name: shop.Counter.count().name, input: 0 }
     if scoped.query<i64, str, QueryFallback>(move query)? != "wrong result type" {
         fail grpc.Status.internal("expected hook to recover from decoding a number as text")
     }
@@ -249,22 +246,29 @@ priv fn check_hooks(mut c: temporal.Client, queue: str, port: u16)
     let writer = temporal.Client.connect_local(port, "default", "writer")?
     let updates = writer.intercepted<Rewrite>(move local)
     defer { updates.close() }
-    let cached = temporal.UpdateWorkflowInput<i64> { run: run.clone(), name: "cached", input: 0, update_id: "cached" }
-    if updates.update<i64, i64, Rewrite>(move cached)? != 244 {
+    let cached = temporal.UpdateWorkflowInput<i64> { run: run.info.clone(), name: "cached", input: 0, update_id: "cached" }
+    if updates.execute_update<i64, i64, Rewrite>(move cached)? != 244 {
         fail grpc.Status.internal("expected transformed local result")
     }
-    let denied = temporal.UpdateWorkflowInput<i64> { run: run.clone(), name: "denied", input: 0, update_id: "denied" }
-    let error = try updates.update<i64, i64, Rewrite>(move denied)
+    let denied = temporal.UpdateWorkflowInput<i64> { run: run.info.clone(), name: "denied", input: 0, update_id: "denied" }
+    let error = try updates.execute_update<i64, i64, Rewrite>(move denied)
     if !(error is .Err(status) && status.code is .PermissionDenied && status.message == "blocked update 2 3") {
         fail grpc.Status.internal("denial did not unwind entered hooks in reverse order")
     }
-    let real = temporal.UpdateWorkflowInput<i64> { run: run.clone(), name: "set", input: 0, update_id: "bound" }
-    if updates.update<i64, i64, Rewrite>(move real)? != 322 || c.query<i64, i64>(run, "count", 0)? != 13 {
+    let real = temporal.UpdateWorkflowInput<i64> { run: run.info.clone(), name: shop.Counter.set().name, input: 0, update_id: "bound" }
+    if updates.execute_update<i64, i64, Rewrite>(move real)? != 322 || run.query(mut c, shop.Counter.count(), count_input())? != 13 {
         fail grpc.Status.internal("registered update hooks did not persist")
     }
-    if c.update<i64, i64>(run, "set", 12, "plain")? != 12 || rpc[0].attempts.load(.SeqCst) != 2 {
+    if run.execute_update(mut c, shop.Counter.set(), 12, temporal.WorkflowUpdateOptions { update_id: "plain" })? != 12 || rpc[0].attempts.load(.SeqCst) != 2 {
         fail grpc.Status.internal("RPC interceptor leaked outside the failed scope")
     }
-    c.signal(run, "finish", "done", "done")?
-    if c.result<i64>(run)? != 12 { fail grpc.Status.internal("unexpected workflow result after hooks") }
+    run.signal(mut c, shop.Counter.finish(), "done", "done")?
+    if run.get_result(mut c)? != 12 { fail grpc.Status.internal("unexpected workflow result after hooks") }
+}
+
+// The paired Rust worker expects an unused i64 argument on count.
+priv fn count_input() -> temporal.Arguments {
+    let input = temporal.Arguments.new()
+    input.push(0i64)
+    input
 }

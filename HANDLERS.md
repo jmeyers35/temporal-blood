@@ -20,17 +20,27 @@ Register the workflow with `temporal.register_workflow<Counter, i64>("Counter")`
 
 `Uncached` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. The shop Reminder changes state only through its `change` signal, so you can register it with `temporal.Uncached<Reminder, u64>` and `temporal.uncached("Reminder")`.
 
+Declare each wire name once in a typed definition. The first type parameter is the state type. For example, `Counter.set()` returns a definition that the worker and [client](pkg/sdk-core/tests/fixtures/clientdemo/main.blood) both use.
+
+```rust
+pub fn Counter.set() -> temporal.UpdateDefinition<Counter, i64, i64> {
+    temporal.UpdateDefinition { name: "set" }
+}
+```
+
+Use `SignalDefinition<S, I>` for signals and `QueryDefinition<S, I, R>` for queries. For `signal0` and `query`, use `temporal.Arguments` as the input type and pass `temporal.Arguments.new()` from the client. For a deferred signal, the reducer's input stays local to the worker.
+
 This excerpt pairs each validator with its update. Blood checks that both accept the same input type. For a deferred handler, the completion reducer takes the body's successful result type.
 
 ```rust
-h.validated_update("set",
+h.validated_update(Counter.set(),
     { s, n => try Counter.validate_set(s, n) },
     Counter.update_set)
-h.validated_deferred_update("deposit",
+h.validated_deferred_update(Counter.deposit(),
     { s, n => try Counter.validate_deposit(s, n) },
     { mut wf, n => try Counter.update_deposit(mut wf, n) },
     Counter.apply_deposit)
-h.deferred_update("reserve", { mut wf, n => try Counter.update_reserve(mut wf, n) })
+h.deferred_update(Counter.reserve(), { mut wf, n => try Counter.update_reserve(mut wf, n) })
 ```
 
 Register exactly one `init` or `init0` and at most one `run` and `on_cancel` each. If you omit `run`, the workflow folds visible messages on each task and waits indefinitely. Handler names must be nonempty and unique within each message kind. A query and a signal can share a name. The SDK reserves the query name `__temporal_workflow_metadata`. Invalid registrations fail before callbacks run.
@@ -48,7 +58,7 @@ Synchronous handlers use inbox state by default. Call `h.main_writes()` to proje
 
 The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. With `WorkflowRegistration`, queries and validators see committed `modify` writes.
 
-If you implement `WorkflowDefinition<S, O>` directly, you can select `StateMode` and implement routing yourself. Put the definition type `D` last in `WorkflowRegistration<S, O, D>` or `Uncached<S, O, D>`. Both default to `HandlerPlan<S, O>` when you omit `D`.
+If you implement `temporal.internal.WorkflowDefinition<S, O>` directly, you can select `StateMode` and implement routing yourself. Put the definition type `D` last in `WorkflowRegistration<S, O, D>` or `Uncached<S, O, D>`. Both default to `HandlerPlan<S, O>` when you omit `D`.
 
 ## Writing state before a wait
 

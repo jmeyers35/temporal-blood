@@ -73,9 +73,12 @@ priv fn updated_schedule(original: [u8], update: ScheduleUpdate) -> Vec<u8> fail
     replace_schedule_fields(original, edits)?
 }
 
-pub fn Client.send_schedule_update(mut c: Client, description: ScheduleDescription, update: ScheduleUpdate)
+pub fn ScheduleHandle.send_update(handle: ScheduleHandle, mut c: Client, description: ScheduleDescription, update: ScheduleUpdate)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
-    let request = schedule_request(c, description.handle)?
+    if description.handle.ns != handle.ns || description.handle.schedule_id != handle.schedule_id {
+        fail grpc.Status.invalid_argument("description belongs to a different schedule")
+    }
+    let request = schedule_request(c, handle)?
     request.message(3, updated_schedule(bytes_field(description.raw, 1)?, update)?)
     request.bytes(4, description.conflict_token)
     request.string(5, c.identity)
@@ -83,8 +86,8 @@ pub fn Client.send_schedule_update(mut c: Client, description: ScheduleDescripti
     let _ = call(mut c, "UpdateSchedule", request)?
 }
 
-pub fn Client.update_schedule(mut c: Client, handle: ScheduleHandle, update: ScheduleUpdate)
+pub fn ScheduleHandle.update(handle: ScheduleHandle, mut c: Client, update: ScheduleUpdate)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
-    let description = c.describe_schedule(handle)?
-    c.send_schedule_update(description, update)?
+    let description = handle.describe(mut c)?
+    handle.send_update(mut c, description, update)?
 }

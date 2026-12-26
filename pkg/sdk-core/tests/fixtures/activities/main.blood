@@ -5,15 +5,15 @@ priv fn activity_demo(port: u16, queue: str)
     fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "activity-worker")?
     defer { c.close() }
-    let run = c.start(temporal.Start {
+    let workflow = temporal.WorkflowDefinition<example.Worker, str, str> { name: "Quote" }
+    let run = c.start_workflow(workflow, "tea", temporal.WorkflowStartOptions {
         workflow_id: queue.clone()
-        workflow_type: "Quote"
         task_queue: queue.clone()
         request_id: "start-$queue"
-    }, "tea")?
+    })?
     let _ = c.work_once<str, example.Worker>(queue, example.Worker {})?
     let .Some(task) = c.poll_activity(queue)? else { fail grpc.Status.not_found("no first attempt") }
-    if task.name != "LookupPrice" || task.attempt != 1 || task.run.run_id != run.run_id ||
+    if task.name != "LookupPrice" || task.attempt != 1 || task.run.run_id != run.info.run_id ||
         task.heartbeat_details<str>()?.is_some() || task.deadline_ms().is_none() {
         fail grpc.Status.data_loss("wrong initial activity metadata")
     }
@@ -31,17 +31,18 @@ priv fn activity_demo(port: u16, queue: str)
         fail grpc.Status.data_loss("retry lost its checkpoint")
     }
     let item = retry.input<str>()?
-    let handle = temporal.AsyncActivityHandle.Workflow { run: run.clone(), activity_id: retry.id.clone() }
+    let activity_id = retry.id.clone()
     let token = retry.async_handle()
     c.execute_activity<example.Quote>(move retry) { mut _conn, _work => .Async }?
     let other = temporal.Client.connect_local(port, "default", "external-completer")?
     defer { other.close() }
-    let beat = other.heartbeat_async_activity(token, "verified")?
+    let beat = token.heartbeat(mut other, "verified")?
     if beat.should_stop() { fail grpc.Status.cancelled("unexpected external cancellation") }
-    other.complete_async_activity(handle, example.Quote { item, price: "19" })?
+    let handle = other.get_async_activity_handle(.Workflow { run: run.info.clone(), activity_id })
+    handle.complete(mut other, example.Quote { item, price: "19" })?
     let _ = c.work_once<str, example.Worker>(queue, example.Worker {})?
     let _ = c.work_once<str, example.Worker>(queue, example.Worker {})?
-    let result = c.result<str>(run)?
+    let result = run.get_result(mut c)?
     if result != "tea costs 19" { fail grpc.Status.data_loss("unexpected result $result") }
 }
 
@@ -111,8 +112,8 @@ priv fn standalone_demo(port: u16, queue: str)
         (!work.activity_run_id.is_empty() && work.activity_run_id != handle.run_id) {
         fail grpc.Status.data_loss("wrong standalone metadata")
     }
-    let async_id = temporal.AsyncActivityHandle.Standalone(handle.clone())
-    let _ = c.heartbeat_async_activity(async_id, "loading")?
+    let completion = c.get_async_activity_handle(.Standalone(handle.clone()))
+    let _ = completion.heartbeat(mut c, "loading")?
     let view = c.describe_activity(handle, temporal.ActivityDescribeOptions {
         include_input: true
         include_heartbeat_details: true

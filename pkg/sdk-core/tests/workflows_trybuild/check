@@ -48,8 +48,8 @@ sed 's/state.value += amount/let _ = std.sys.Env.var("ITEM_PRICE"); state.value 
 reject service_wiring 'handler mutation cannot read the environment'
 handlers=pkg/sdk/examples/shop/workflows.blood
 sed '/h.init(Counter.init)/a\
-        h.signal0("reset") { mut s => s.value = 0 }\
-        h.signal<Counter, i64, i64>("increment", "i64", Counter.signal_add)
+        h.signal0(temporal.SignalDefinition<Counter, temporal.Arguments> { name: "reset" }) { mut s => s.value = 0 }\
+        h.signal(temporal.SignalDefinition<Counter, i64> { name: "increment" }, "i64", Counter.signal_add)
 ' "$shop" >"$handlers"
 cat >>"$handlers" <<'BLOOD'
 
@@ -79,26 +79,27 @@ reject_handler() {
     awk -v stmt="$1" '/h.init\(Counter.init\)/ {print "        " stmt} {print}' handlers.original >"$handlers"
     reject "$2" "$3"
 }
-reject_handler 'h.query("bad", { mut s => s.value })' convention_mismatch 'query requires immutable state'
-reject_handler 'h.query("bad", { s => s.value += 1; s.value })' cannot_mutate_immutable_borrow 'query cannot write to state'
-reject_handler 'h.validated_update("bad", { s, n => s.value = n; .Ok(()) }, Counter.update_set)' \
+reject_handler 'h.query(Counter.count(), { mut s => s.value })' convention_mismatch 'query requires immutable state'
+reject_handler 'h.query(Counter.count(), { s => s.value += 1; s.value })' cannot_mutate_immutable_borrow 'query cannot write to state'
+reject_handler 'h.validated_update(Counter.set(), { s, n => s.value = n; .Ok(()) }, Counter.update_set)' \
     cannot_mutate_immutable_borrow 'validator cannot write to state'
 for effect in 'std.sys.Env.var("ITEM_PRICE")' 'std.sys.Clock.sleep(std.time.millis(1))' 'Catalog.price("tea")'; do
-    reject_handler "h.query(\"bad\", { s => let _ = $effect; s.value })" service_wiring "query refuses $effect"
+    reject_handler "h.query(Counter.count(), { s => let _ = $effect; s.value })" service_wiring "query refuses $effect"
 done
 reject_handler 'let _ = std.sys.Env.var("ITEM_PRICE")' service_wiring 'declaration cannot read the environment'
-reject_handler 'h.signal<Counter, i64, str>("bad", "str", Counter.signal_add)' type_mismatch 'signal rejects wrong input'
-reject_handler 'h.update<Counter, i64, str, i64>("bad", Counter.update_set)' type_mismatch 'update rejects wrong input'
-reject_handler 'h.validated_update("bad", check_text, Counter.update_set)' type_mismatch 'validator must match update input'
-reject_handler 'h.validated_deferred_update("bad", check_text, later, Counter.apply_deposit)' \
+reject_handler 'h.signal(Counter.finish(), "str", Counter.signal_add)' type_mismatch 'signal rejects wrong input'
+reject_handler 'h.update(temporal.UpdateDefinition<Counter, str, i64> { name: "bad" }, Counter.update_set)' type_mismatch 'update rejects wrong input'
+reject_handler 'h.validated_update(Counter.set(), check_text, Counter.update_set)' type_mismatch 'validator must match update input'
+reject_handler 'h.validated_deferred_update(Counter.set(), check_text, later, Counter.apply_deposit)' \
     type_mismatch 'validator must match deferred update input'
-reject_handler 'h.deferred_update_apply("bad", later, Counter.signal_finish)' type_mismatch 'reducer must match deferred result'
-reject_handler 'h.validated_deferred_update("bad", { _, _ => .Ok(()) }, later, Counter.signal_finish)' \
+reject_handler 'h.deferred_update_apply(Counter.set(), later, Counter.signal_finish)' type_mismatch 'reducer must match deferred result'
+reject_handler 'h.validated_deferred_update(Counter.set(), { _, _ => .Ok(()) }, later, Counter.signal_finish)' \
     type_mismatch 'reducer must match validated deferred result'
-reject_handler 'h.deferred_signal("bad", "i64", later, Counter.signal_finish)' type_mismatch 'reducer must match signal result'
-reject_handler 'h.query("bad", { _s => ReviewRoute {} })' trait_impl 'query result must implement Json'
-reject_handler 'h.deferred_update("bad", wrong_context)' type_mismatch 'deferred body requires a workflow context'
-reject_handler 'h.deferred_update("bad", wrong_error)' type_mismatch 'deferred body must return a workflow error'
+reject_handler 'h.deferred_signal(Counter.add(), "i64", later, Counter.signal_finish)' type_mismatch 'reducer must match signal result'
+reject_handler 'h.query(temporal.QueryDefinition<Counter, temporal.Arguments, ReviewRoute> { name: "bad" }, { _s => ReviewRoute {} })' trait_impl 'query result must implement Json'
+reject_handler 'h.deferred_update(Counter.set(), wrong_context)' type_mismatch 'deferred body requires a workflow context'
+reject_handler 'h.deferred_update(Counter.set(), wrong_error)' type_mismatch 'deferred body must return a workflow error'
+reject_handler 'h.query(Reminder.delay(), { s => s.value.to_u64() })' type_mismatch 'query must belong to this workflow'
 reject_handler 'h.run { mut _wf => .Ok(true) }' type_mismatch 'main must return the workflow output type'
 cp "$shop" "$handlers"
 
@@ -187,8 +188,17 @@ cp probe.original "$probe"
 
 approval=pkg/sdk-core/tests/fixtures/approval/main.blood
 cp "$approval" approval.original
-sed 's/review.approve(mut client, "ada")/review.approve(mut client, true)/' approval.original >"$approval"
-reject type_mismatch 'approval client rejects the wrong reviewer type'
+reject_client() {
+    sed "$1" approval.original >"$approval"
+    reject type_mismatch "$2"
+}
+reject_client 's/Approval.definition(), "release"/Approval.definition(), true/' 'start rejects the wrong workflow input'
+reject_client 's/Approval.approve(), "ada"/Approval.approve(), true/' 'update rejects the wrong reviewer type'
+reject_client 's/Approval.withdraw(), temporal.Arguments.new()/Approval.withdraw(), true/' 'signal rejects the wrong argument'
+reject_client 's/Approval.status(), temporal.Arguments.new()/Approval.status(), true/' 'query rejects the wrong argument'
+reject_client 's/Approval.approve(), "ada"/temporal.UpdateDefinition<Workflows, str, str> { name: "approve" }, "ada"/' \
+    'update with identical arguments and output must belong to the workflow'
+reject_client 's/let result = review.get_result/let result: str = review.get_result/' 'workflow result type comes from its definition'
 cp approval.original "$approval"
 
 if [[ -n ${1:-} ]]; then

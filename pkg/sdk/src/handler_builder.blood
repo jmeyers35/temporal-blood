@@ -80,7 +80,7 @@ priv fn HandlerPlan.check<S, O>(d: HandlerPlan<S, O>) fails { WorkflowError } {
     if !d.error.is_empty() { fail WorkflowError.application(d.error.clone()) }
 }
 
-impl<S: Workflow<O> + std.Clone + std.Storable, O: std.Storable> WorkflowDefinition<S, O> for HandlerPlan<S, O> {
+impl<S: Workflow<O> + std.Clone + std.Storable, O: std.Storable> temporal.internal.WorkflowDefinition<S, O> for HandlerPlan<S, O> {
     fn name(d: HandlerPlan<S, O>) -> str { d.name.clone() }
     fn mode(d: HandlerPlan<S, O>) -> StateMode { d.mode }
     fn policy(d: HandlerPlan<S, O>) -> UnfinishedPolicy { d.policy }
@@ -227,42 +227,48 @@ priv fn Handlers.argument<S, O, A: std.Json>(mut h: Handlers<S, O>, expected: st
     }
 }
 
-pub fn Handlers.signal<S: std.Storable, O, A: std.Json>(mut h: Handlers<S, O>, name: str, expected: str,
+pub fn Handlers.signal<S: std.Storable, O, A: std.Json>(
+    mut h: Handlers<S, O>, definition: SignalDefinition<S, A>, expected: str,
     f: (mut S, A) -> ()) {
-    if !h.select(.Signal, name, false) { return }
+    if !h.select(.Signal, definition.name, false) { return }
     let .Some(arg) = h.argument<S, O, A>(expected) else { return }
     h.apply(arg, f)
 }
 
-pub fn Handlers.signal0<S: std.Storable, O>(mut h: Handlers<S, O>, name: str, f: (mut S) -> ()) {
-    if !h.select(.Signal, name, false) { return }
+pub fn Handlers.signal0<S: std.Storable, O>(
+    mut h: Handlers<S, O>, definition: SignalDefinition<S, Arguments>, f: (mut S) -> ()) {
+    if !h.select(.Signal, definition.name, false) { return }
     let .Some(state) = std.mem.replace(mut h.state, .None) else { return }
     f(mut state)
     h.state = .Some(state)
     h.answer = .Some(Answer.json(true))
 }
 
-pub fn Handlers.query<S, O, R: std.Json>(mut h: Handlers<S, O>, name: str, f: S -> R from {}) {
-    if h.select(.Query, name, false) && h.state is .Some(state) {
+pub fn Handlers.query<S, O, R: std.Json>(
+    mut h: Handlers<S, O>, definition: QueryDefinition<S, Arguments, R>, f: S -> R from {}) {
+    if h.select(.Query, definition.name, false) && h.state is .Some(state) {
         h.answer = .Some(Answer.json(f(state)))
     }
 }
 
-pub fn Handlers.query_with<S, O, A: std.Json, R: std.Json>(mut h: Handlers<S, O>, name: str,
+pub fn Handlers.query_with<S, O, A: std.Json, R: std.Json>(
+    mut h: Handlers<S, O>, definition: QueryDefinition<S, A, R>,
     f: (S, A) -> R from {}) {
-    if !h.select(.Query, name, false) { return }
+    if !h.select(.Query, definition.name, false) { return }
     let .Some(arg) = h.argument<S, O, A>() else { return }
     if h.state is .Some(state) { h.answer = .Some(Answer.json(f(state, arg))) }
 }
 
-pub fn Handlers.update<S: std.Storable, O, A: std.Json, R: std.Json>(mut h: Handlers<S, O>, name: str,
+pub fn Handlers.update<S: std.Storable, O, A: std.Json, R: std.Json>(
+    mut h: Handlers<S, O>, definition: UpdateDefinition<S, A, R>,
     f: (mut S, A) -> R from {}) {
-    h.validated_update(name, { _, _ => .Ok(()) }, f)
+    h.validated_update(definition, { _, _ => .Ok(()) }, f)
 }
 
-pub fn Handlers.validated_update<S: std.Storable, O, A: std.Json, R: std.Json>(mut h: Handlers<S, O>, name: str,
+pub fn Handlers.validated_update<S: std.Storable, O, A: std.Json, R: std.Json>(
+    mut h: Handlers<S, O>, definition: UpdateDefinition<S, A, R>,
     check: (S, A) -> Result<(), Failure> from {}, f: (mut S, A) -> R from {}) {
-    if !h.select(.Update, name, false) { return }
+    if !h.select(.Update, definition.name, false) { return }
     let .Some(arg) = h.argument<S, O, A>() else { return }
     let .Some(state) = std.mem.replace(mut h.state, .None) else { return }
     if h.validate && check(state, arg) is .Err(e) { h.rejection = .Some(e); return }
@@ -308,24 +314,28 @@ priv fn Handlers.deferred<S: std.Storable, O, A: std.Json, R: std.Json>(mut h: H
     h.answer = .Some(Answer.deferred())
 }
 
-pub fn Handlers.deferred_signal<S: std.Storable, O, A: std.Json, R: std.Json>(mut h: Handlers<S, O>, name: str,
+pub fn Handlers.deferred_signal<S: std.Storable, O, A: std.Json, R: std.Json>(
+    mut h: Handlers<S, O>, definition: SignalDefinition<S, A>,
     expected: str, body: (mut Context, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
-    h.deferred(.Signal, name, expected, true, { _, _ => .Ok(()) }, body, apply)
+    h.deferred(.Signal, definition.name, expected, true, { _, _ => .Ok(()) }, body, apply)
 }
 
 /// Use when the handler makes its own writes with WorkflowRegistration.modify.
-pub fn Handlers.deferred_update<S: std.Storable, O, A: std.Json, R: std.Json>(mut h: Handlers<S, O>, name: str,
+pub fn Handlers.deferred_update<S: std.Storable, O, A: std.Json, R: std.Json>(
+    mut h: Handlers<S, O>, definition: UpdateDefinition<S, A, R>,
     body: (mut Context, A) -> Result<R, WorkflowError> from {}) {
-    h.deferred(.Update, name, "", false, { _, _ => .Ok(()) }, body, { mut _s, _r => () })
+    h.deferred(.Update, definition.name, "", false, { _, _ => .Ok(()) }, body, { mut _s, _r => () })
 }
 
-pub fn Handlers.deferred_update_apply<S: std.Storable, O, A: std.Json, R: std.Json>(mut h: Handlers<S, O>, name: str,
+pub fn Handlers.deferred_update_apply<S: std.Storable, O, A: std.Json, R: std.Json>(
+    mut h: Handlers<S, O>, definition: UpdateDefinition<S, A, R>,
     body: (mut Context, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
-    h.deferred(.Update, name, "", true, { _, _ => .Ok(()) }, body, apply)
+    h.deferred(.Update, definition.name, "", true, { _, _ => .Ok(()) }, body, apply)
 }
 
-pub fn Handlers.validated_deferred_update<S: std.Storable, O, A: std.Json, R: std.Json>(mut h: Handlers<S, O>, name: str,
+pub fn Handlers.validated_deferred_update<S: std.Storable, O, A: std.Json, R: std.Json>(
+    mut h: Handlers<S, O>, definition: UpdateDefinition<S, A, R>,
     check: (S, A) -> Result<(), Failure> from {},
     body: (mut Context, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
-    h.deferred(.Update, name, "", true, check, body, apply)
+    h.deferred(.Update, definition.name, "", true, check, body, apply)
 }

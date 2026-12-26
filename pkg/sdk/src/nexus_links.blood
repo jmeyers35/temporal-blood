@@ -23,7 +23,7 @@ priv fn nexus_caller(link: NexusLink) -> Option<Link> {
         return .Some(.NexusOperation { ns, operation_id: id, run_id })
     }
     if path[5] != "workflows" || path[8] != "history" { return .None }
-    let run = Run { workflow_id: id, run_id }
+    let run = WorkflowExecutionInfo { workflow_id: id, run_id }
     let reference: Option<EventReference> = .None
     if pieces.len() == 2 {
         let event_id: i64 = 0

@@ -31,7 +31,7 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
         options.api_key = .Some("origin-token")
         let c = temporal.Client.connect_unix_proxy(options, path, .Some(("user", "pass")))?
         defer { c.close() }
-        return c.count("")?.count
+        return c.count_workflows("")?.count
     }
     if mode == "plugin" {
         options.headers.append("x-test-plugin", "yes")?
@@ -39,7 +39,7 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
     }
     let c = temporal.Client.connect(options)?
     defer { c.close() }
-    c.count("")?.count
+    c.count_workflows("")?.count
 }
 
 priv fn mutual(move config: temporal.ConnectionOptions, dir: str) -> u64
@@ -54,7 +54,7 @@ priv fn mutual(move config: temporal.ConnectionOptions, dir: str) -> u64
     }
     let result: u64 = 0
     temporal.Client.with_mtls(config, identity) { mut client =>
-        try { result = client.count("")?.count }
+        try { result = client.count_workflows("")?.count }
     }?
     result
 }
@@ -165,17 +165,17 @@ priv fn check_plugin(options: temporal.ConnectionOptions) -> u64
             let count = c.with_interceptor<Header, u64>(Header { plugin: false }) { mut inner =>
                 try {
                     let retry = temporal.RpcOptions { retry_options: .Some(temporal.RpcRetryOptions { max_retries: 1 }) }
-                    inner.with_rpc<u64>(retry) { mut client => client.count("")?.count }?
+                    inner.with_rpc<u64>(retry) { mut client => client.count_workflows("")?.count }?
                 }
             }?
-            let local = c.with_interceptor<LocalCount, u64>(LocalCount {}) { mut inner => try { inner.count("")?.count } }?
+            let local = c.with_interceptor<LocalCount, u64>(LocalCount {}) { mut inner => try { inner.count_workflows("")?.count } }?
             if local != 42 { fail grpc.Status.internal("expected synthetic reply") }
-            if c.count("")?.count != count { fail grpc.Status.internal("inconsistent count") }
+            if c.count_workflows("")?.count != count { fail grpc.Status.internal("inconsistent count") }
             count
         }
     }?
     let plain = temporal.Client.connect(options)?
     defer { plain.close() }
-    if plain.count("")?.count != result { fail grpc.Status.internal("inconsistent unconfigured count") }
+    if plain.count_workflows("")?.count != result { fail grpc.Status.internal("inconsistent unconfigured count") }
     result
 }

@@ -13,7 +13,7 @@ priv fn run_tally(d: TallyDefinition, mut ctx: Context) -> i64 fails { WorkflowE
     r.wait_until(mut ctx) { n => n >= 10 }?
 }
 
-impl WorkflowDefinition<i64, i64> for TallyDefinition {
+impl temporal.internal.WorkflowDefinition<i64, i64> for TallyDefinition {
     fn name(_d: TallyDefinition) -> str { "Tally" }
     fn mode(d: TallyDefinition) -> StateMode { d.mode }
     fn init(_d: TallyDefinition, wf: WorkflowContext) -> i64 fails { WorkflowError } { wf.argument<i64>()? }
@@ -131,7 +131,7 @@ priv fn wait_for_plain(mut ctx: Context) -> i64 fails { WorkflowError } {
     plain().wait_until(mut ctx) { s => s.value >= 10 }?.value
 }
 
-impl WorkflowDefinition<PlainState, i64> for PlainDefinition {
+impl temporal.internal.WorkflowDefinition<PlainState, i64> for PlainDefinition {
     fn name(_d: PlainDefinition) -> str { "Plain" }
     fn mode(_d: PlainDefinition) -> StateMode { .Inbox }
     fn init(_d: PlainDefinition, wf: WorkflowContext) -> PlainState fails { WorkflowError } {

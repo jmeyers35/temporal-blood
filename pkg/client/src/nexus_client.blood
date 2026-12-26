@@ -13,7 +13,7 @@ pub struct StandaloneNexusOptions {
     pub schedule_to_close_ms: u64 = 0
     pub schedule_to_start_ms: u64 = 0
     pub start_to_close_ms: u64 = 0
-    pub id_reuse_policy: IdReusePolicy = .AllowDuplicate
+    pub id_reuse_policy: WorkflowIdReusePolicy = .AllowDuplicate
     pub id_conflict_policy: NexusIdConflictPolicy = .Fail
     pub search_attributes: PayloadFields = PayloadFields {}
     pub static_summary: str = ""

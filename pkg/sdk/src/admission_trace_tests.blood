@@ -45,7 +45,7 @@ test "trace admission" {
 
 priv fn trace_update<R: Registry + std.Clone>(mut wf: WorkflowContext, r: R, id: str, name: str, amount: i64)
     -> wellknown.Any fails { grpc.Status, proto.Error } {
-    let request = update_request("ns", "me", Run.current("id"), name, payloads(amount), UpdateOptions { update_id: id.clone() })?
+    let request = update_request("ns", "me", WorkflowExecutionInfo.current("id"), name, payloads(amount), WorkflowUpdateOptions { update_id: id.clone() })?
     let task = proto.Writer.new()
     let message = task.begin_message(15)
     task.string(1, "request-$id")

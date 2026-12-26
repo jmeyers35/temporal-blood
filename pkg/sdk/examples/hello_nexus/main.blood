@@ -45,7 +45,7 @@ priv fn shop(task: temporal.NexusTask, queue: str) -> temporal.NexusReply {
         }
         "Discount" => task.sync<str, str> { _ => .Failed("discount expired") }
         "Prepare" | "Hold" => task.workflow<str>("shop-", task.operation, queue,
-            temporal.StartOptions { execution_timeout_seconds: 40 })
+            temporal.WorkflowStartOptions { execution_timeout_seconds: 40 })
         _ => temporal.NexusReply.unknown()
     }
 }

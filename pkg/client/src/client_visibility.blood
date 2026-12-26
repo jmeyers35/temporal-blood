@@ -1,7 +1,7 @@
 namespace temporal
 
 @derive(Copy, Eq, Show)
-pub enum ExecutionStatus {
+pub enum WorkflowExecutionStatus {
     Running
     Completed
     Failed
@@ -13,7 +13,7 @@ pub enum ExecutionStatus {
     Unknown(u64)
 }
 
-priv fn execution_status(code: u64) -> ExecutionStatus {
+priv fn execution_status(code: u64) -> WorkflowExecutionStatus {
     match code {
         1 => .Running
         2 => .Completed
@@ -33,31 +33,31 @@ pub struct ExecutionTime {
     pub nanos: u32
 }
 
-pub struct ExecutionInfo {
-    pub run: Run
+pub struct WorkflowExecution {
+    pub run: WorkflowExecutionInfo
     pub workflow_type: str
     pub task_queue: str
-    pub status: ExecutionStatus
+    pub status: WorkflowExecutionStatus
     pub history_length: u64
     pub history_size_bytes: u64
     pub start_time: Option<ExecutionTime>
     pub execution_time: Option<ExecutionTime>
     pub close_time: Option<ExecutionTime>
-    pub parent: Option<Run>
+    pub parent: Option<WorkflowExecutionInfo>
     pub first_run_id: str
     pub memo: PayloadFields
     pub search_attributes: PayloadFields
 }
 
-pub struct WorkflowDescription {
-    pub info: ExecutionInfo
+pub struct WorkflowExecutionDescription {
+    pub info: WorkflowExecution
     pub static_summary: Option<str>
     pub static_details: Option<str>
     pub raw: Vec<u8>
 }
 
 pub struct WorkflowPage {
-    pub executions: Vec<ExecutionInfo>
+    pub executions: Vec<WorkflowExecution>
     pub next_page_token: Vec<u8>
 }
 
@@ -69,18 +69,18 @@ priv fn execution_time(data: [u8], tag: u32) -> Option<ExecutionTime> fails { gr
     .Some(ExecutionTime { seconds: number_field(times[0], 1)?.to_i64(), nanos: nanos.to_u32() })
 }
 
-priv fn execution_run(data: [u8]) -> Run fails { grpc.Status } {
+priv fn execution_run(data: [u8]) -> WorkflowExecutionInfo fails { grpc.Status } {
     let workflow_id = text_field(data, 1)?
     let run_id = text_field(data, 2)?
     if workflow_id.is_empty() || run_id.is_empty() {
         fail grpc.Status.data_loss("missing execution identifiers")
     }
-    Run { workflow_id, run_id }
+    WorkflowExecutionInfo { workflow_id, run_id }
 }
 
-priv fn execution_info(data: [u8]) -> ExecutionInfo fails { grpc.Status } {
+priv fn execution_info(data: [u8]) -> WorkflowExecution fails { grpc.Status } {
     let parent = bytes_field(data, 8)?
-    ExecutionInfo {
+    WorkflowExecution {
         run: execution_run(bytes_field(data, 1)?)?
         workflow_type: text_field(bytes_field(data, 2)?, 1)?
         task_queue: text_field(data, 13)?
@@ -103,7 +103,7 @@ priv fn metadata_string(metadata: [u8], tag: u32) -> Option<str> fails { grpc.St
     .Some(decode_payload<str>(data)?)
 }
 
-pub fn Client.describe(mut c: Client, run: Run) -> WorkflowDescription
+pub fn Client.describe(mut c: Client, run: WorkflowExecutionInfo) -> WorkflowExecutionDescription
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = run_request(c.ns, run)?
     let raw = call(mut c, "DescribeWorkflowExecution", request)?
@@ -111,10 +111,10 @@ pub fn Client.describe(mut c: Client, run: Run) -> WorkflowDescription
     let info = execution_info(bytes_field(raw, 2)?)?
     let static_summary = metadata_string(metadata, 1)?
     let static_details = metadata_string(metadata, 2)?
-    WorkflowDescription { info, static_summary, static_details, raw }
+    WorkflowExecutionDescription { info, static_summary, static_details, raw }
 }
 
-pub fn Client.list_page(mut c: Client, query: str, page_size: u32, token: [u8]) -> WorkflowPage
+pub fn Client.list_workflows_page(mut c: Client, query: str, page_size: u32, token: [u8]) -> WorkflowPage
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     validate_page_size(page_size)?
     let request = proto.Writer.new()
@@ -123,16 +123,16 @@ pub fn Client.list_page(mut c: Client, query: str, page_size: u32, token: [u8]) 
     request.bytes(3, token)
     request.string(4, query)
     let reply = call(mut c, "ListWorkflowExecutions", request)?
-    let executions: Vec<ExecutionInfo> = []
+    let executions: Vec<WorkflowExecution> = []
     for execution in fields(reply, 1)? { executions.push(execution_info(execution)?) }
     WorkflowPage { executions, next_page_token: bytes_field(reply, 2)? }
 }
 
-pub fn Client.list(mut c: Client, query: str, page_size: u32) -> Vec<ExecutionInfo>
+pub fn Client.list_workflows(mut c: Client, query: str, page_size: u32) -> Vec<WorkflowExecution>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let executions: Vec<ExecutionInfo> = []
+    let executions: Vec<WorkflowExecution> = []
     loop (token: Vec<u8> = []) {
-        let page = c.list_page(query, page_size, token)?
+        let page = c.list_workflows_page(query, page_size, token)?
         executions.append_move(move page.executions)
         if page.next_page_token.is_empty() { break executions }
         continue(page.next_page_token)
@@ -149,7 +149,7 @@ pub struct WorkflowCount {
     pub groups: Vec<CountGroup>
 }
 
-pub fn Client.count(mut c: Client, query: str) -> WorkflowCount
+pub fn Client.count_workflows(mut c: Client, query: str) -> WorkflowCount
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, c.ns)

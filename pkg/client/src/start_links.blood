@@ -7,11 +7,11 @@ pub enum EventReference {
 }
 
 pub enum Link {
-    WorkflowEvent { ns: str, run: Run, reference: Option<EventReference> }
+    WorkflowEvent { ns: str, run: WorkflowExecutionInfo, reference: Option<EventReference> }
     BatchJob(str)
     Activity { ns: str, activity_id: str, run_id: str }
     NexusOperation { ns: str, operation_id: str, run_id: str }
-    Workflow { ns: str, run: Run, reason: str }
+    Workflow { ns: str, run: WorkflowExecutionInfo, reason: str }
     Callback { ns: str, execution_type: i32, business_id: str, run_id: str, component_path: Vec<str>, request_id: str }
 }
 
@@ -84,7 +84,7 @@ priv fn write_link(mut request: proto.Writer, field: proto.FieldNumber, link: Li
     request.end_message(field, mark)
 }
 
-priv fn write_start_links(mut request: proto.Writer, options: StartOptions, with_signal: bool) fails { grpc.Status } {
+priv fn write_start_links(mut request: proto.Writer, options: WorkflowStartOptions, with_signal: bool) fails { grpc.Status } {
     for link in options.links { write_link(mut request, 24, link) }
     for callback in options.completion_callbacks {
         if with_signal { fail grpc.Status.invalid_argument("signal with start does not support completion callbacks") }
