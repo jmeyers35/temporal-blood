@@ -63,8 +63,8 @@ pub fn Approval.approve() -> temporal.UpdateDefinition<Approval, str, str> {
     temporal.UpdateDefinition { name: "approve" }
 }
 
-impl temporal.Workflow<Approval> for Approval {
-    fn handlers(mut h: temporal.Handlers<Approval, Approval>) {
+impl temporal.Workflow<str, Approval> for Approval {
+    fn handlers(mut h: temporal.Handlers<Approval, str, Approval>) {
         h.init(Approval.init)
         h.main_writes()
         h.run { mut wf => try Approval.run(mut wf) }
@@ -76,6 +76,6 @@ impl temporal.Workflow<Approval> for Approval {
     }
 }
 
-pub fn Approval.registry() -> temporal.WorkflowRegistration<Approval, Approval> {
-    temporal.register_workflow(Approval.definition().name)
+pub fn Approval.registry() -> temporal.WorkflowRegistration<Approval, str, Approval> {
+    temporal.register_workflow(Approval.definition())
 }

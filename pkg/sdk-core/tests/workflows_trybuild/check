@@ -64,27 +64,32 @@ priv fn wrong_error(mut _wf: temporal.Context, n: i64) -> Result<i64, temporal.F
 
 @derive(temporal.registry)
 pub struct ProbeRoutes {
-    @temporal.registry(workflow: "Cached")
-    cached: temporal.WorkflowRegistration<Counter, i64> = temporal.register_workflow<Counter, i64>("Cached")
+    @temporal.registry(workflow: "Counter")
+    cached: temporal.WorkflowRegistration<Counter, i64, i64> = temporal.register_workflow(Counter.definition())
     @temporal.registry(workflow: "Reminder")
-    reminder: temporal.Uncached<Reminder, u64> = temporal.uncached("Reminder")
+    reminder: temporal.Uncached<Reminder, temporal.Arguments, u64> = temporal.uncached(Reminder.definition())
 }
 BLOOD
 blood check
 echo 'PASS  external registry with cached and uncached typed handlers'
 cp "$handlers" handlers.original
-sed '/cached: temporal.WorkflowRegistration/s/Counter, i64/Counter, bool/g' handlers.original >"$handlers"
-reject type_mismatch 'registration requires the declared workflow output'
+sed '/cached: temporal.WorkflowRegistration/s/Counter, i64, i64/Reminder, i64, i64/' handlers.original >"$handlers"
+reject type_mismatch 'registration requires the declared workflow identity'
 reject_handler() {
     awk -v stmt="$1" '/h.init\(Counter.init\)/ {print "        " stmt} {print}' handlers.original >"$handlers"
     reject "$2" "$3"
 }
-reject_handler 'h.query(Counter.count(), { mut s => s.value })' convention_mismatch 'query requires immutable state'
-reject_handler 'h.query(Counter.count(), { s => s.value += 1; s.value })' cannot_mutate_immutable_borrow 'query cannot write to state'
+reject_handler 'let _ = temporal.uncached(temporal.WorkflowDefinition<Counter, bool, i64> { name: "Counter" })' \
+    type_mismatch 'uncached registration requires the declared workflow input'
+reject_handler 'let _ = temporal.register_workflow(temporal.WorkflowDefinition<Counter, i64, bool> { name: "Counter" })' \
+    type_mismatch 'registration requires the declared workflow output'
+reject_handler 'h.init { _value: bool => Counter { value: 0 } }' type_mismatch 'initializer requires the declared input'
+reject_handler 'h.query_with(Counter.count(), { mut s, _ => s.value })' convention_mismatch 'query requires immutable state'
+reject_handler 'h.query_with(Counter.count(), { s, _ => s.value += 1; s.value })' cannot_mutate_immutable_borrow 'query cannot write to state'
 reject_handler 'h.validated_update(Counter.set(), { s, n => s.value = n; .Ok(()) }, Counter.update_set)' \
     cannot_mutate_immutable_borrow 'validator cannot write to state'
 for effect in 'std.sys.Env.var("ITEM_PRICE")' 'std.sys.Clock.sleep(std.time.millis(1))' 'Catalog.price("tea")'; do
-    reject_handler "h.query(Counter.count(), { s => let _ = $effect; s.value })" service_wiring "query refuses $effect"
+    reject_handler "h.query_with(Counter.count(), { s, _ => let _ = $effect; s.value })" service_wiring "query refuses $effect"
 done
 reject_handler 'let _ = std.sys.Env.var("ITEM_PRICE")' service_wiring 'declaration cannot read the environment'
 reject_handler 'h.signal(Counter.finish(), "str", Counter.signal_add)' type_mismatch 'signal rejects wrong input'
@@ -188,6 +193,10 @@ cp probe.original "$probe"
 
 approval=pkg/sdk-core/tests/fixtures/approval/main.blood
 cp "$approval" approval.original
+for field in workflow_id task_queue request_id; do
+    sed "/^                $field:/d" approval.original >"$approval"
+    reject "missing_struct_field: $field" "start requires $field"
+done
 reject_client() {
     sed "$1" approval.original >"$approval"
     reject type_mismatch "$2"

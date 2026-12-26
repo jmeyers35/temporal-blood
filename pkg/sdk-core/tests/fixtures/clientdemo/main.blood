@@ -14,7 +14,7 @@ priv fn interact(mut c: temporal.Client, queue: str)
     }
     options.memo.put("origin", "clientdemo")
     let run = c.signal_with_start_workflow(shop.Counter.definition(), 5, shop.Counter.add(), 3, options)?
-    if run.query(mut c, shop.Counter.count(), count_input())? != 8 { fail grpc.Status.internal("missing initial signal") }
+    if run.query(mut c, shop.Counter.count(), 0i64)? != 8 { fail grpc.Status.internal("missing initial signal") }
     let info = c.get_workflow_handle(shop.Counter.definition(), queue).describe(mut c)?
     if info.info.run.run_id != run.info.run_id || info.info.status != .Running ||
         info.info.memo.get<str>("origin")? != "clientdemo" || info.static_summary != .Some("Example counter") ||
@@ -58,7 +58,7 @@ priv fn interact(mut c: temporal.Client, queue: str)
     }
     let rejected = try {
         let condition = temporal.WorkflowQueryOptions { reject_condition: .NotOpen }
-        let _ = existing.query(mut c, shop.Counter.count(), count_input(), condition)?
+        let _ = existing.query(mut c, shop.Counter.count(), 0i64, condition)?
         false
     } catch { grpc.Status { code, .. } => code is .FailedPrecondition }
     if !rejected { fail grpc.Status.internal("expected rejection of query on closed workflow") }
@@ -226,7 +226,7 @@ priv fn check_hooks(mut c: temporal.Client, queue: str, port: u16)
             }?
         }
     }?
-    if value != 166 || run.query(mut c, shop.Counter.count(), count_input())? != 27 {
+    if value != 166 || run.query(mut c, shop.Counter.count(), 0i64)? != 27 {
         fail grpc.Status.internal("expected request 4 to become 27 and result 27 to become 166")
     }
     for i in 0..hooks.len() {
@@ -256,7 +256,7 @@ priv fn check_hooks(mut c: temporal.Client, queue: str, port: u16)
         fail grpc.Status.internal("denial did not unwind entered hooks in reverse order")
     }
     let real = temporal.UpdateWorkflowInput<i64> { run: run.info.clone(), name: shop.Counter.set().name, input: 0, update_id: "bound" }
-    if updates.execute_update<i64, i64, Rewrite>(move real)? != 322 || run.query(mut c, shop.Counter.count(), count_input())? != 13 {
+    if updates.execute_update<i64, i64, Rewrite>(move real)? != 322 || run.query(mut c, shop.Counter.count(), 0i64)? != 13 {
         fail grpc.Status.internal("registered update hooks did not persist")
     }
     if run.execute_update(mut c, shop.Counter.set(), 12, temporal.WorkflowUpdateOptions { update_id: "plain" })? != 12 || rpc[0].attempts.load(.SeqCst) != 2 {
@@ -264,11 +264,4 @@ priv fn check_hooks(mut c: temporal.Client, queue: str, port: u16)
     }
     run.signal(mut c, shop.Counter.finish(), "done", "done")?
     if run.get_result(mut c)? != 12 { fail grpc.Status.internal("unexpected workflow result after hooks") }
-}
-
-// The paired Rust worker expects an unused i64 argument on count.
-priv fn count_input() -> temporal.Arguments {
-    let input = temporal.Arguments.new()
-    input.push(0i64)
-    input
 }

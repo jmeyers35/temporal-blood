@@ -35,11 +35,12 @@ pub enum ActivityIdentifier {
 }
 
 pub struct AsyncActivityHandle {
+    pub ns: str
     pub identifier: ActivityIdentifier
 }
 
-pub fn Client.get_async_activity_handle(_c: Client, move identifier: ActivityIdentifier) -> AsyncActivityHandle {
-    AsyncActivityHandle { identifier }
+pub fn Client.get_async_activity_handle(c: Client, move identifier: ActivityIdentifier) -> AsyncActivityHandle {
+    AsyncActivityHandle { ns: c.ns.clone(), identifier }
 }
 
 pub struct ActivityHandle {
@@ -48,7 +49,7 @@ pub struct ActivityHandle {
 }
 
 pub fn Activity.async_handle(task: Activity) -> AsyncActivityHandle {
-    AsyncActivityHandle { identifier: .Token(task.token.clone()) }
+    AsyncActivityHandle { ns: task.ns.clone(), identifier: .Token(task.token.clone()) }
 }
 
 priv fn activity_failure(error: ActivityFailure) -> Vec<u8> fails { grpc.Status } {
@@ -111,6 +112,7 @@ priv fn activity_rpc(identifier: ActivityIdentifier, kind: ActivityResponse, ns:
 priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: ActivityResponse,
     data: [u8], heartbeat: [u8]) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, handle.ns)?
     let method = match kind {
         .Heartbeat => "RecordActivityTaskHeartbeat"
         .Complete => "RespondActivityTaskCompleted"
@@ -150,7 +152,7 @@ pub fn AsyncActivityHandle.complete<T: std.Json>(handle: AsyncActivityHandle, mu
     let _ = respond_activity(mut c, handle, .Complete, payloads(value), b"")?
 }
 
-pub fn AsyncActivityHandle.r#fail(handle: AsyncActivityHandle, mut c: Client, error: ActivityFailure)
+pub fn AsyncActivityHandle.fail(handle: AsyncActivityHandle, mut c: Client, error: ActivityFailure)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let _ = respond_activity(mut c, handle, .Fail, activity_failure(error)?, error.last_heartbeat_details)?
 }
@@ -172,7 +174,7 @@ pub fn Client.complete_activity<T: std.Json>(mut c: Client, move task: Activity,
 
 pub fn Client.fail_activity_with(mut c: Client, move task: Activity, error: ActivityFailure)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    task.async_handle().r#fail(mut c, error)?
+    task.async_handle().fail(mut c, error)?
 }
 
 pub fn Client.fail_activity(mut c: Client, move task: Activity, message: str)

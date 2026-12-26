@@ -1,8 +1,8 @@
 namespace temporal
 
 /// A successful start retains its run even if processing the first task fails.
-pub struct EagerStart {
-    pub run: WorkflowExecutionInfo
+pub struct EagerStart<W, O> {
+    pub handle: WorkflowHandle<W, O>
     pub dispatch: EagerDispatch
 }
 
@@ -26,7 +26,7 @@ priv fn eager_token(task: [u8], run: WorkflowExecutionInfo, workflow_type: str) 
 pub fn Registered.start_eager<R: Registry, W, I: std.Json, O>(
     worker: Registered<R>, mut c: Client, workflow: WorkflowDefinition<W, I, O>, input: I, options: WorkflowStartOptions,
     local: (LocalActivity) -> LocalActivityOutcome<std.json.Value>
-) -> EagerStart needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> EagerStart<W, O> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = start_request(c.ns, c.identity, workflow.name, payloads(input), options, false)?
     request.bool(17, true)
     let reply = call(mut c, "StartWorkflowExecution", request)?
@@ -45,5 +45,5 @@ pub fn Registered.start_eager<R: Registry, W, I: std.Json, O>(
     } catch {
         grpc.Status { code, message, details_bin } => .Failed(grpc.Status { code, message, details_bin })
     }
-    EagerStart { run, dispatch }
+    EagerStart { handle: WorkflowHandle { ns: c.ns.clone(), info: run }, dispatch }
 }

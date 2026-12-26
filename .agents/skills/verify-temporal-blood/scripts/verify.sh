@@ -80,8 +80,8 @@ pub fn drive(mut client: temporal.Client) -> bool needs { std.sys.Net, std.sys.P
     approved && accepted
 }
 
-impl temporal.Workflow<bool> for Review {
-    fn handlers(mut h: temporal.Handlers<Review, bool>) {
+impl temporal.Workflow<str, bool> for Review {
+    fn handlers(mut h: temporal.Handlers<Review, str, bool>) {
         h.init { name: str => Review { reviewer: name.clone() } }
         h.signal(Review.rename(), "str", { mut review, name: str => review.reviewer = name.clone() })
         h.query(Review.approved(), { review => review.reviewer == "ada" })
@@ -89,14 +89,10 @@ impl temporal.Workflow<bool> for Review {
     }
 }
 
-pub fn Review.registry() -> temporal.WorkflowRegistration<Review, bool> {
-    temporal.register_workflow(Review.definition().name)
-}
-
 @derive(temporal.registry)
 pub struct Workflows {
     @temporal.registry(workflow: "Review")
-    review: temporal.WorkflowRegistration<Review, bool> = Review.registry()
+    review: temporal.WorkflowRegistration<Review, str, bool> = temporal.register_workflow(Review.definition())
 }
 
 test "an external workflow handles a signal and a query" {

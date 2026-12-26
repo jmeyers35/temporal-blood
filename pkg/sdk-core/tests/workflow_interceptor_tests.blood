@@ -90,16 +90,16 @@ test "interceptors project the same inputs on query, update, replay and sticky s
 @derive(Eq, std.Json)
 priv struct Echo { text: str }
 
-priv fn echo_registry() -> WorkflowRegistration<Echo, str> {
-    register_workflow("Echo")
+priv fn echo_registry() -> WorkflowRegistration<Echo, str, str> {
+    register_workflow(WorkflowDefinition { name: "Echo" })
 }
 
 priv fn finish_echo(mut ctx: Context) -> str fails { WorkflowError } {
     echo_registry().wait_until(mut ctx) { echo => echo.text.split("/").len() == 3 }?.text
 }
 
-impl Workflow<str> for Echo {
-    fn handlers(mut h: Handlers<Echo, str>) {
+impl Workflow<str, str> for Echo {
+    fn handlers(mut h: Handlers<Echo, str, str>) {
         h.init { text: str => Echo { text: text.clone() } }
         h.run { mut ctx => try finish_echo(mut ctx) }
         h.signal(SignalDefinition<Echo, str> { name: "send" },
@@ -113,7 +113,7 @@ impl Workflow<str> for Echo {
 @derive(temporal.registry)
 priv struct EchoRoutes {
     @temporal.registry(workflow: "Echo")
-    echo: Intercepted<WorkflowRegistration<Echo, str>, AppendLetter>
+    echo: Intercepted<WorkflowRegistration<Echo, str, str>, AppendLetter>
 }
 
 test "derived typed handlers apply inbound transformations once on dispatch, snapshot and replay" {

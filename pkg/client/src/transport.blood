@@ -12,6 +12,10 @@ pub struct Client {
     priv secure: bool = false
 }
 
+priv fn check_namespace(c: Client, ns: str) fails { grpc.Status } {
+    if ns != c.ns { fail grpc.Status.invalid_argument("handle belongs to another namespace") }
+}
+
 pub fn Client.connect_local(port: u16, ns: str, identity: str) -> Client
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     if ns.is_empty() || identity.is_empty() || port == 0 {

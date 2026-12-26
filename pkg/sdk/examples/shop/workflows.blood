@@ -30,7 +30,7 @@ pub fn Counter.apply_delayed_add(mut counter: Counter, amount: i64) { counter.va
 
 pub fn Counter.signal_add(mut counter: Counter, amount: i64) { counter.value += amount }
 pub fn Counter.signal_finish(mut counter: Counter, _reason: str) { counter.done = true }
-pub fn Counter.query_count(counter: Counter) -> i64 { counter.value }
+pub fn Counter.query_count(counter: Counter, _unused: i64) -> i64 { counter.value }
 
 pub fn Counter.validate_set(_counter: Counter, amount: i64) fails { temporal.Failure } {
     if amount < 0 { fail temporal.Failure { message: "the counter cannot be negative" } }
@@ -125,7 +125,7 @@ pub fn Counter.finish() -> temporal.SignalDefinition<Counter, str> {
     temporal.SignalDefinition { name: "finish" }
 }
 
-pub fn Counter.count() -> temporal.QueryDefinition<Counter, temporal.Arguments, i64> {
+pub fn Counter.count() -> temporal.QueryDefinition<Counter, i64, i64> {
     temporal.QueryDefinition { name: "count" }
 }
 
@@ -149,15 +149,15 @@ pub fn Counter.wait_for() -> temporal.UpdateDefinition<Counter, i64, i64> {
     temporal.UpdateDefinition { name: "wait_for" }
 }
 
-impl temporal.Workflow<i64> for Counter {
-    fn handlers(mut h: temporal.Handlers<Counter, i64>) {
+impl temporal.Workflow<i64, i64> for Counter {
+    fn handlers(mut h: temporal.Handlers<Counter, i64, i64>) {
         h.init(Counter.init)
         h.run { mut wf => try Counter.run(mut wf) }
         h.policy(.Wait)
 
         h.signal(Counter.add(), "i64", Counter.signal_add)
         h.signal(Counter.finish(), "str", Counter.signal_finish)
-        h.query(Counter.count(), Counter.query_count)
+        h.query_with(Counter.count(), Counter.query_count)
         h.validated_update(Counter.set(),
             { s, n => try Counter.validate_set(s, n) },
             Counter.update_set)
@@ -174,8 +174,8 @@ impl temporal.Workflow<i64> for Counter {
     }
 }
 
-pub fn Counter.registry() -> temporal.WorkflowRegistration<Counter, i64> {
-    temporal.register_workflow(Counter.definition().name)
+pub fn Counter.registry() -> temporal.WorkflowRegistration<Counter, i64, i64> {
+    temporal.register_workflow(Counter.definition())
 }
 
 pub fn Reminder.definition() -> temporal.WorkflowDefinition<Reminder, temporal.Arguments, u64> {
@@ -190,8 +190,8 @@ pub fn Reminder.delay() -> temporal.QueryDefinition<Reminder, temporal.Arguments
     temporal.QueryDefinition { name: "delay" }
 }
 
-impl temporal.Workflow<u64> for Reminder {
-    fn handlers(mut h: temporal.Handlers<Reminder, u64>) {
+impl temporal.Workflow<temporal.Arguments, u64> for Reminder {
+    fn handlers(mut h: temporal.Handlers<Reminder, temporal.Arguments, u64>) {
         h.init0 { => Reminder {} }
         h.run { mut wf => try Reminder.run(mut wf) }
         h.signal(Reminder.change(), "u64", Reminder.signal_change)
@@ -199,8 +199,8 @@ impl temporal.Workflow<u64> for Reminder {
     }
 }
 
-pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, u64> {
-    temporal.register_workflow(Reminder.definition().name)
+pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, temporal.Arguments, u64> {
+    temporal.register_workflow(Reminder.definition())
 }
 
 @derive(Copy)

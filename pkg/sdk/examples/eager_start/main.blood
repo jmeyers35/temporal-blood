@@ -34,7 +34,7 @@ priv fn run(port: u16, id: str)
     })
     let rpc = temporal.RpcOptions { timeout_ms: .Some(5000), retry_options: .Some(temporal.RpcRetryOptions {}) }
     rpc.headers.append("x-blood-test", "eager")?
-    let started = client.with_rpc<temporal.EagerStart>(rpc) { mut c =>
+    let started = client.with_rpc(rpc) { mut c =>
         worker.start_eager(mut c, workflow, "tea", start, temporal.unknown_local_activity)?
     }?
     match started.dispatch {
@@ -42,7 +42,7 @@ priv fn run(port: u16, id: str)
         .Failed(error) => fail error
         .Completed => ()
     }
-    if client.get_result<str>(started.run)? != "$id-tea" { fail grpc.Status.internal("wrong result") }
+    if started.handle.get_result(mut client)? != "$id-tea" { fail grpc.Status.internal("wrong result") }
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {

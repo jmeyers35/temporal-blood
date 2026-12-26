@@ -24,10 +24,10 @@ pub struct WorkflowPriority {
 
 /// Zero timeouts defer to Temporal's defaults. Omit a retry policy for one attempt.
 pub struct WorkflowStartOptions {
-    pub workflow_id: str = ""
-    pub task_queue: str = ""
+    pub workflow_id: str
+    pub task_queue: str
     /// Reuse this ID when retrying the same logical start.
-    pub request_id: str = ""
+    pub request_id: str
     pub id_reuse_policy: WorkflowIdReusePolicy = .Default
     pub id_conflict_policy: WorkflowIdConflictPolicy = .Default
     pub execution_timeout_seconds: u64 = 0
@@ -132,7 +132,7 @@ pub fn Client.start_workflow<W, I: std.Json, O>(mut c: Client, workflow: Workflo
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = start_request(c.ns, c.identity, workflow.name, payloads(input), options, false)?
     let info = started_run(options, call(mut c, "StartWorkflowExecution", request)?)?
-    WorkflowHandle { info }
+    WorkflowHandle { ns: c.ns.clone(), info }
 }
 
 pub fn Client.signal_with_start_workflow<W, I: std.Json, O, S: std.Json>(
@@ -144,5 +144,5 @@ pub fn Client.signal_with_start_workflow<W, I: std.Json, O, S: std.Json>(
     request.string(12, signal.name)
     request.message(13, payloads(signal_input))
     let info = started_run(options, call(mut c, "SignalWithStartWorkflowExecution", request)?)?
-    WorkflowHandle { info }
+    WorkflowHandle { ns: c.ns.clone(), info }
 }

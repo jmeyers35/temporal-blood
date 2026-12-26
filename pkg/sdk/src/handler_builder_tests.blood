@@ -15,10 +15,10 @@ priv fn positive(amount: i64) -> Result<(), Failure> {
     .Ok(())
 }
 
-priv fn balance() -> WorkflowRegistration<Balance, i64> { register_workflow("Balance") }
+priv fn balance() -> WorkflowRegistration<Balance, i64, i64> { register_workflow(WorkflowDefinition { name: "Balance" }) }
 
-impl Workflow<i64> for Balance {
-    fn handlers(mut h: Handlers<Balance, i64>) {
+impl Workflow<i64, i64> for Balance {
+    fn handlers(mut h: Handlers<Balance, i64, i64>) {
         h.init(initial_balance)
         h.signal(SignalDefinition<Balance, i64> { name: "amount" }, "i64", credit)
         h.query(QueryDefinition<Balance, Arguments, i64> { name: "amount" }, { b => b.amount })
@@ -36,8 +36,8 @@ priv fn mark_run(mut ctx: Context) -> Result<i64, WorkflowError> {
 @derive(Copy, Eq, std.Json)
 priv struct MissingInit { value: i64 }
 
-impl Workflow<i64> for MissingInit {
-    fn handlers(mut h: Handlers<MissingInit, i64>) {
+impl Workflow<Arguments, i64> for MissingInit {
+    fn handlers(mut h: Handlers<MissingInit, Arguments, i64>) {
         h.run(mark_run)
     }
 }
@@ -45,19 +45,19 @@ impl Workflow<i64> for MissingInit {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateInit { value: i64 }
 
-impl Workflow<i64> for DuplicateInit {
-    fn handlers(mut h: Handlers<DuplicateInit, i64>) {
+impl Workflow<Arguments, i64> for DuplicateInit {
+    fn handlers(mut h: Handlers<DuplicateInit, Arguments, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateInit { value: 0 } }
-        h.init { n: i64 => DuplicateInit { value: n } }
+        h.init0 { => DuplicateInit { value: 1 } }
     }
 }
 
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateRun { value: i64 }
 
-impl Workflow<i64> for DuplicateRun {
-    fn handlers(mut h: Handlers<DuplicateRun, i64>) {
+impl Workflow<Arguments, i64> for DuplicateRun {
+    fn handlers(mut h: Handlers<DuplicateRun, Arguments, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateRun { value: 0 } }
         h.run { mut _ctx => .Ok(1) }
@@ -67,8 +67,8 @@ impl Workflow<i64> for DuplicateRun {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateCancel { value: i64 }
 
-impl Workflow<i64> for DuplicateCancel {
-    fn handlers(mut h: Handlers<DuplicateCancel, i64>) {
+impl Workflow<Arguments, i64> for DuplicateCancel {
+    fn handlers(mut h: Handlers<DuplicateCancel, Arguments, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateCancel { value: 0 } }
         h.on_cancel { mut _ctx => .Ok(()) }
@@ -79,8 +79,8 @@ impl Workflow<i64> for DuplicateCancel {
 @derive(Copy, Eq, std.Json)
 priv struct EmptySignal { value: i64 }
 
-impl Workflow<i64> for EmptySignal {
-    fn handlers(mut h: Handlers<EmptySignal, i64>) {
+impl Workflow<Arguments, i64> for EmptySignal {
+    fn handlers(mut h: Handlers<EmptySignal, Arguments, i64>) {
         h.run(mark_run)
         h.init0 { => EmptySignal { value: 0 } }
         h.signal0(SignalDefinition<EmptySignal, Arguments> { name: "" }, { mut s => s.value += 1 })
@@ -90,8 +90,8 @@ impl Workflow<i64> for EmptySignal {
 @derive(Copy, Eq, std.Json)
 priv struct EmptyQuery { value: i64 }
 
-impl Workflow<i64> for EmptyQuery {
-    fn handlers(mut h: Handlers<EmptyQuery, i64>) {
+impl Workflow<Arguments, i64> for EmptyQuery {
+    fn handlers(mut h: Handlers<EmptyQuery, Arguments, i64>) {
         h.run(mark_run)
         h.init0 { => EmptyQuery { value: 0 } }
         h.query(QueryDefinition<EmptyQuery, Arguments, i64> { name: "" }, { s => s.value })
@@ -101,8 +101,8 @@ impl Workflow<i64> for EmptyQuery {
 @derive(Copy, Eq, std.Json)
 priv struct EmptyUpdate { value: i64 }
 
-impl Workflow<i64> for EmptyUpdate {
-    fn handlers(mut h: Handlers<EmptyUpdate, i64>) {
+impl Workflow<Arguments, i64> for EmptyUpdate {
+    fn handlers(mut h: Handlers<EmptyUpdate, Arguments, i64>) {
         h.run(mark_run)
         h.init0 { => EmptyUpdate { value: 0 } }
         h.update(UpdateDefinition<EmptyUpdate, i64, i64> { name: "" }, { mut s, n: i64 => s.value + n })
@@ -112,8 +112,8 @@ impl Workflow<i64> for EmptyUpdate {
 @derive(Copy, Eq, std.Json)
 priv struct ReservedQuery { value: i64 }
 
-impl Workflow<i64> for ReservedQuery {
-    fn handlers(mut h: Handlers<ReservedQuery, i64>) {
+impl Workflow<Arguments, i64> for ReservedQuery {
+    fn handlers(mut h: Handlers<ReservedQuery, Arguments, i64>) {
         h.run(mark_run)
         h.init0 { => ReservedQuery { value: 0 } }
         h.query(QueryDefinition<ReservedQuery, Arguments, i64> { name: "__temporal_workflow_metadata" },
@@ -124,8 +124,8 @@ impl Workflow<i64> for ReservedQuery {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateSignal { value: i64 }
 
-impl Workflow<i64> for DuplicateSignal {
-    fn handlers(mut h: Handlers<DuplicateSignal, i64>) {
+impl Workflow<Arguments, i64> for DuplicateSignal {
+    fn handlers(mut h: Handlers<DuplicateSignal, Arguments, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateSignal { value: 0 } }
         h.signal0(SignalDefinition<DuplicateSignal, Arguments> { name: "x" }, { mut s => s.value += 1 })
@@ -136,8 +136,8 @@ impl Workflow<i64> for DuplicateSignal {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateQuery { value: i64 }
 
-impl Workflow<i64> for DuplicateQuery {
-    fn handlers(mut h: Handlers<DuplicateQuery, i64>) {
+impl Workflow<Arguments, i64> for DuplicateQuery {
+    fn handlers(mut h: Handlers<DuplicateQuery, Arguments, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateQuery { value: 0 } }
         h.query(QueryDefinition<DuplicateQuery, Arguments, i64> { name: "x" }, { s => s.value })
@@ -148,8 +148,8 @@ impl Workflow<i64> for DuplicateQuery {
 @derive(Copy, Eq, std.Json)
 priv struct DuplicateUpdate { value: i64 }
 
-impl Workflow<i64> for DuplicateUpdate {
-    fn handlers(mut h: Handlers<DuplicateUpdate, i64>) {
+impl Workflow<Arguments, i64> for DuplicateUpdate {
+    fn handlers(mut h: Handlers<DuplicateUpdate, Arguments, i64>) {
         h.run(mark_run)
         h.init0 { => DuplicateUpdate { value: 0 } }
         h.update(UpdateDefinition<DuplicateUpdate, i64, i64> { name: "x" }, { mut s, n: i64 => s.value + n })
@@ -163,10 +163,11 @@ priv fn check_no_run<R: Registry>(r: R) {
     assert result.is_none() && ctx.history().current_details.is_empty()
 }
 
-priv fn check_invalid<S: Workflow<i64> + std.Json + Eq + std.Clone + std.Storable>(expected: str) {
+priv fn check_invalid<S: Workflow<Arguments, i64> + std.Json + Eq + std.Clone + std.Storable>(expected: str) {
     let ctx = Context { workflow: WorkflowContext { name: "Invalid", queue: "q", input: [] } }
-    let cached = register_workflow<S, i64>("Invalid")
-    let plain = uncached<S, i64>("Invalid")
+    let definition = WorkflowDefinition<S, Arguments, i64> { name: "Invalid" }
+    let cached = register_workflow(definition)
+    let plain = uncached(definition)
     assert (try cached.state(ctx)) is .Err(e) && e.failure() is .Some(f) && f.message == expected
     assert (try plain.state(ctx)) is .Err(e) && e.failure() is .Some(f) && f.message == expected
     check_no_run(cached)
@@ -190,8 +191,8 @@ test "invalid handler declarations fail before initialization or execution" {
 @derive(Copy, Eq, std.Json)
 priv struct ChangedBalance { amount: i64 }
 
-impl Workflow<i64> for ChangedBalance {
-    fn handlers(mut h: Handlers<ChangedBalance, i64>) {
+impl Workflow<i64, i64> for ChangedBalance {
+    fn handlers(mut h: Handlers<ChangedBalance, i64, i64>) {
         h.init { n: i64 => ChangedBalance { amount: n } }
         h.update(UpdateDefinition<ChangedBalance, i64, i64> { name: "amount" },
             { mut b, amount: i64 => b.amount += amount; b.amount + 1 })
@@ -201,15 +202,15 @@ impl Workflow<i64> for ChangedBalance {
 @derive(Copy, Eq, std.Json)
 priv struct Savings { amount: i64 }
 
-priv fn savings() -> WorkflowRegistration<Savings, i64> { register_workflow("Balance") }
+priv fn savings() -> WorkflowRegistration<Savings, i64, i64> { register_workflow(WorkflowDefinition { name: "Balance" }) }
 
 priv fn post_interest(mut ctx: Context) -> i64 fails { WorkflowError } {
     savings().modify(mut ctx) { mut b => b.amount += 1 }?
     savings().wait_until(mut ctx) { b => b.amount >= 10 }?.amount
 }
 
-impl Workflow<i64> for Savings {
-    fn handlers(mut h: Handlers<Savings, i64>) {
+impl Workflow<i64, i64> for Savings {
+    fn handlers(mut h: Handlers<Savings, i64, i64>) {
         h.init { n: i64 => Savings { amount: n } }
         h.signal(SignalDefinition<Savings, i64> { name: "amount" }, "i64", { mut b, n: i64 => b.amount += n })
         h.query(QueryDefinition<Savings, Arguments, i64> { name: "amount" }, { b => b.amount })
@@ -248,8 +249,9 @@ test "a workflow without run detects a changed synchronous reply on replay" {
     assert reply == 5
     register(balance()).replay(env.events)?
     let expected = "synchronous update amount result changed at event 6"
-    assert (try register(register_workflow<ChangedBalance, i64>("Balance")).replay(env.events)) is .Err(e) && e.message == expected
-    assert (try register(uncached<ChangedBalance, i64>("Balance")).replay(env.events)) is .Err(e) && e.message == expected
+    let changed = WorkflowDefinition<ChangedBalance, i64, i64> { name: "Balance" }
+    assert (try register(register_workflow(changed)).replay(env.events)) is .Err(e) && e.message == expected
+    assert (try register(uncached(changed)).replay(env.events)) is .Err(e) && e.message == expected
 }
 
 test "main writes project into queries and survive suspension" {
@@ -304,8 +306,8 @@ priv fn decline(mut ctx: Context, amount: i64) -> i64 fails { WorkflowError } {
     fail WorkflowError.application("declined")
 }
 
-impl Workflow<i64> for Later {
-    fn handlers(mut h: Handlers<Later, i64>) {
+impl Workflow<i64, i64> for Later {
+    fn handlers(mut h: Handlers<Later, i64, i64>) {
         h.init { n: i64 => Later { amount: n } }
         h.validated_deferred_update(UpdateDefinition<Later, i64, str> { name: "later" }, { _, n => positive(n) },
             describe_amount, { mut b, s => b.amount += s.len().to_i64() })
@@ -323,8 +325,8 @@ impl Workflow<i64> for Later {
     }
 }
 
-priv fn later_registry() -> WorkflowRegistration<Later, i64> {
-    register_workflow("Later")
+priv fn later_registry() -> WorkflowRegistration<Later, i64, i64> {
+    register_workflow(WorkflowDefinition { name: "Later" })
 }
 
 test "deferred admission validates before accepting and applies only the successful typed result" {
@@ -384,8 +386,8 @@ test "cancellation settles pending updates and preserves the callback's context 
 
 priv struct Notes { text: str = "" }
 
-impl Workflow<str> for Notes {
-    fn handlers(mut h: Handlers<Notes, str>) {
+impl Workflow<Arguments, str> for Notes {
+    fn handlers(mut h: Handlers<Notes, Arguments, str>) {
         h.init0 { => Notes {} }
         h.signal0(SignalDefinition<Notes, Arguments> { name: "append" }, { mut state => state.text.push("!") })
         h.deferred_signal(SignalDefinition<Notes, i64> { name: "double" },
@@ -395,7 +397,7 @@ impl Workflow<str> for Notes {
 }
 
 test "uncached handlers replay zero-argument and deferred signals with non-JSON state" {
-    let r = uncached<Notes, str>("Notes")
+    let r = uncached(WorkflowDefinition<Notes, Arguments, str> { name: "Notes" })
     assert Registry.concurrent(r, "Notes")
     let env = test_workflow(move r, "Notes", true)?
     env.signal("append", true)?

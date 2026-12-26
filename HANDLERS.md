@@ -14,11 +14,11 @@ An uncaught `WorkflowError.application(message)` in a signal fails the entire ex
 
 ## Registering handlers
 
-The [shop Counter](pkg/sdk/examples/shop/workflows.blood) implements `temporal.Workflow<i64>` on `Counter`. Its `handlers` method receives a scoped `temporal.Handlers<Counter, i64>`. The SDK calls the method at registration and again for each operation. Keep registrations deterministic. Run workflow logic inside callbacks.
+The [shop Counter](pkg/sdk/examples/shop/workflows.blood) implements `temporal.Workflow<i64, i64>` on `Counter`. Its `handlers` method receives a scoped `temporal.Handlers<Counter, i64, i64>`. The SDK calls the method at registration and again for each operation. Keep registrations deterministic. Run workflow logic inside callbacks.
 
-Register the workflow with `temporal.register_workflow<Counter, i64>("Counter")`. A field or return type of `temporal.WorkflowRegistration<Counter, i64>` lets you write `temporal.register_workflow("Counter")`. Counter needs snapshots because its `reserve` update calls `modify`.
+Register the workflow with `temporal.register_workflow(Counter.definition())`. The definition fixes the workflow state, input, and output types. Counter needs snapshots because its `reserve` update calls `modify`.
 
-`Uncached` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. The shop Reminder changes state only through its `change` signal, so you can register it with `temporal.Uncached<Reminder, u64>` and `temporal.uncached("Reminder")`.
+`Uncached` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. The shop Reminder changes state only through its `change` signal, so you can register it with `temporal.Uncached<Reminder, temporal.Arguments, u64>` and `temporal.uncached(Reminder.definition())`.
 
 Declare each wire name once in a typed definition. The first type parameter is the state type. For example, `Counter.set()` returns a definition that the worker and [client](pkg/sdk-core/tests/fixtures/clientdemo/main.blood) both use.
 
@@ -58,7 +58,7 @@ Synchronous handlers use inbox state by default. Call `h.main_writes()` to proje
 
 The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. With `WorkflowRegistration`, queries and validators see committed `modify` writes.
 
-If you implement `temporal.internal.WorkflowDefinition<S, O>` directly, you can select `StateMode` and implement routing yourself. Put the definition type `D` last in `WorkflowRegistration<S, O, D>` or `Uncached<S, O, D>`. Both default to `HandlerPlan<S, O>` when you omit `D`.
+If you implement `temporal.internal.WorkflowDefinition<S, O>` directly, you can select `StateMode` and implement routing yourself. Put the definition type `D` last in `WorkflowRegistration<S, I, O, D>` or `Uncached<S, I, O, D>`. Both default to `HandlerPlan<S, I, O>` when you omit `D`.
 
 ## Writing state before a wait
 
