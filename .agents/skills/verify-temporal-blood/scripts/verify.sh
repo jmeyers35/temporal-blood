@@ -89,10 +89,14 @@ impl temporal.Workflow<bool> for Review {
     }
 }
 
+pub fn Review.registry() -> temporal.WorkflowRegistration<Review, bool> {
+    temporal.register_workflow(Review.definition().name)
+}
+
 @derive(temporal.registry)
 pub struct Workflows {
     @temporal.registry(workflow: "Review")
-    review: temporal.WorkflowRegistration<Review, bool> = temporal.register_workflow(Review.definition().name)
+    review: temporal.WorkflowRegistration<Review, bool> = Review.registry()
 }
 
 test "an external workflow handles a signal and a query" {
