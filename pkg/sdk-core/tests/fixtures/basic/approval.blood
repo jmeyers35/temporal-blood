@@ -1,7 +1,7 @@
 namespace example
 
-pub fn approval(mut wf: temporal.WorkflowContext) -> str
-    fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+pub fn approval(mut wf: temporal.BaseWorkflowContext) -> str
+    fails { grpc.Status, temporal.internal.Suspended, temporal.Failure } {
     let change = wf.input<str>()?
     let decision = wf.signal<str>("review")?
     if decision != "yes" {

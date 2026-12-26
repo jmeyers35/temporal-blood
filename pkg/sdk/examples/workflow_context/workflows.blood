@@ -8,13 +8,13 @@ pub struct Observations {
 }
 
 @derive(temporal.workflow)
-pub fn InspectContext(mut wf: temporal.Context) -> Observations fails { temporal.WorkflowError } {
-    if wf.info().task_queue != wf.id() || wf.info().attempt != 1 {
+pub fn InspectContext(mut wf: temporal.WorkflowContext) -> Observations fails { temporal.WorkflowError } {
+    if wf.info().task_queue != wf.workflow_id() || wf.info().attempt != 1 {
         fail temporal.WorkflowError.application("unexpected workflow identity or attempt")
     }
     let suggested = wf.continue_as_new_suggested()
     let first = wf.history_length()
-    let before = wf.now()
+    let before = wf.workflow_time()
     let draw = wf.random_stream_u64("audit")
     let sample = wf.random_u64()
     let other = wf.random_stream_u64("routing")
@@ -29,7 +29,7 @@ pub fn InspectContext(mut wf: temporal.Context) -> Observations fails { temporal
     wf.upsert_search_attributes(search)?
     wf.sleep(1)?
     if wf.history_length() <= first { fail temporal.WorkflowError.application("history did not advance") }
-    if before.seconds >= wf.now().seconds { fail temporal.WorkflowError.application("clock did not advance") }
+    if before.seconds >= wf.workflow_time().seconds { fail temporal.WorkflowError.application("clock did not advance") }
     let next = wf.random_stream_u64("audit")
     Observations {
         memo: wf.memo<str>("audit")?
@@ -39,7 +39,7 @@ pub fn InspectContext(mut wf: temporal.Context) -> Observations fails { temporal
 }
 
 @derive(temporal.workflow)
-pub fn Audit(mut wf: temporal.Context) -> str fails { temporal.WorkflowError } {
+pub fn Audit(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
     let observations = InspectContext(mut wf)?
     observations.memo
 }

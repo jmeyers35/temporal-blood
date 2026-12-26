@@ -1,13 +1,13 @@
 namespace temporal
 
-pub trait ClientOperationInterceptor<I, O> {
+pub trait ClientInterceptor<I, O> {
     fn before_operation(h: Self, mut request: I) -> Option<O> from {} fails { grpc.Status } { .None }
     fn after_operation(h: Self, request: I, mut outcome: Result<O, grpc.Status>) {}
 }
 
 /// One invocation per logical operation. A local reply skips encoding and transport.
 /// Unwind only the entered hooks, including the hook that returned a reply or failed.
-pub fn Client.intercept<I, O, H: ClientOperationInterceptor<I, O>>(
+pub fn Client.intercept<I, O, H: ClientInterceptor<I, O>>(
     mut c: Client, hooks: [H], move request: I, call: (mut Client, I) -> Result<O, grpc.Status> from {}
 ) -> O fails { grpc.Status } {
     let entered: u64 = 0
@@ -15,13 +15,13 @@ pub fn Client.intercept<I, O, H: ClientOperationInterceptor<I, O>>(
         loop {
             if entered == hooks.len() { break call(mut c, request)? }
             entered += 1
-            let early = ClientOperationInterceptor.before_operation(hooks[entered - 1], mut request)?
+            let early = ClientInterceptor.before_operation(hooks[entered - 1], mut request)?
             match move early { .Some(value) => break value, .None => {} }
         }
     }
     while entered > 0 {
         entered -= 1
-        ClientOperationInterceptor.after_operation(hooks[entered], request, mut result)
+        ClientInterceptor.after_operation(hooks[entered], request, mut result)
     }
     result?
 }
@@ -45,7 +45,7 @@ pub fn InterceptedClient.close<H>(move c: InterceptedClient<H>) needs { std.sys.
     c.into_client().close()
 }
 
-pub fn InterceptedClient.call<I, O, H: ClientOperationInterceptor<I, O>>(
+pub fn InterceptedClient.call<I, O, H: ClientInterceptor<I, O>>(
     mut c: InterceptedClient<H>, move request: I, call: (mut Client, I) -> Result<O, grpc.Status> from {}
 ) -> O fails { grpc.Status } {
     c.client.intercept<I, O, H>(c.hooks, move request, call)?
@@ -58,7 +58,7 @@ pub struct QueryWorkflowInput<I> {
     pub options: QueryOptions = QueryOptions {}
 }
 
-pub fn InterceptedClient.query<I: std.Json, O: std.Json, H: ClientOperationInterceptor<QueryWorkflowInput<I>, O>>(
+pub fn InterceptedClient.query<I: std.Json, O: std.Json, H: ClientInterceptor<QueryWorkflowInput<I>, O>>(
     mut c: InterceptedClient<H>, move request: QueryWorkflowInput<I>
 ) -> O needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<QueryWorkflowInput<I>, O, H>(move request) { mut client, q =>
@@ -72,7 +72,7 @@ pub struct StartWorkflowInput<I> {
     pub options: StartOptions = StartOptions {}
 }
 
-pub fn InterceptedClient.start<I: std.Json, H: ClientOperationInterceptor<StartWorkflowInput<I>, Run>>(
+pub fn InterceptedClient.start<I: std.Json, H: ClientInterceptor<StartWorkflowInput<I>, Run>>(
     mut c: InterceptedClient<H>, move request: StartWorkflowInput<I>
 ) -> Run needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<StartWorkflowInput<I>, Run, H>(move request) { mut client, q =>
@@ -89,7 +89,7 @@ pub struct SignalWithStartWorkflowInput<I, S> {
 }
 
 pub fn InterceptedClient.signal_with_start<I: std.Json, S: std.Json,
-    H: ClientOperationInterceptor<SignalWithStartWorkflowInput<I, S>, Run>>(
+    H: ClientInterceptor<SignalWithStartWorkflowInput<I, S>, Run>>(
     mut c: InterceptedClient<H>, move request: SignalWithStartWorkflowInput<I, S>
 ) -> Run needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<SignalWithStartWorkflowInput<I, S>, Run, H>(move request) { mut client, q =>
@@ -105,7 +105,7 @@ pub struct SignalWorkflowInput<I> {
     pub header: PayloadFields = PayloadFields {}
 }
 
-pub fn InterceptedClient.signal<I: std.Json, H: ClientOperationInterceptor<SignalWorkflowInput<I>, ()>>(
+pub fn InterceptedClient.signal<I: std.Json, H: ClientInterceptor<SignalWorkflowInput<I>, ()>>(
     mut c: InterceptedClient<H>, move request: SignalWorkflowInput<I>
 ) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<SignalWorkflowInput<I>, (), H>(move request) { mut client, q =>
@@ -121,7 +121,7 @@ pub struct StartWorkflowUpdateInput<I> {
 }
 
 pub fn InterceptedClient.start_update<I: std.Json,
-    H: ClientOperationInterceptor<StartWorkflowUpdateInput<I>, UpdateHandle>>(
+    H: ClientInterceptor<StartWorkflowUpdateInput<I>, UpdateHandle>>(
     mut c: InterceptedClient<H>, move request: StartWorkflowUpdateInput<I>
 ) -> UpdateHandle needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<StartWorkflowUpdateInput<I>, UpdateHandle, H>(move request) { mut client, q =>
@@ -139,7 +139,7 @@ pub struct UpdateWithStartWorkflowInput<I, U> {
 }
 
 pub fn InterceptedClient.start_update_with_start<I: std.Json, U: std.Json,
-    H: ClientOperationInterceptor<UpdateWithStartWorkflowInput<I, U>, UpdateHandle>>(
+    H: ClientInterceptor<UpdateWithStartWorkflowInput<I, U>, UpdateHandle>>(
     mut c: InterceptedClient<H>, move request: UpdateWithStartWorkflowInput<I, U>
 ) -> UpdateHandle needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<UpdateWithStartWorkflowInput<I, U>, UpdateHandle, H>(move request) { mut client, q =>
@@ -148,7 +148,7 @@ pub fn InterceptedClient.start_update_with_start<I: std.Json, U: std.Json,
 }
 
 pub fn InterceptedClient.update_outcome<O: std.Json,
-    H: ClientOperationInterceptor<UpdateHandle, Result<O, UpdateFailure>>>(
+    H: ClientInterceptor<UpdateHandle, Result<O, UpdateFailure>>>(
     mut c: InterceptedClient<H>, move request: UpdateHandle
 ) -> Result<O, UpdateFailure> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<UpdateHandle, Result<O, UpdateFailure>, H>(move request) { mut client, q =>
@@ -163,7 +163,7 @@ pub struct UpdateWorkflowInput<I> {
     pub update_id: str
 }
 
-pub fn InterceptedClient.update<I: std.Json, O: std.Json, H: ClientOperationInterceptor<UpdateWorkflowInput<I>, O>>(
+pub fn InterceptedClient.update<I: std.Json, O: std.Json, H: ClientInterceptor<UpdateWorkflowInput<I>, O>>(
     mut c: InterceptedClient<H>, move request: UpdateWorkflowInput<I>
 ) -> O needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<UpdateWorkflowInput<I>, O, H>(move request) { mut client, q =>
@@ -172,7 +172,7 @@ pub fn InterceptedClient.update<I: std.Json, O: std.Json, H: ClientOperationInte
 }
 
 pub fn InterceptedClient.update_with_start<I: std.Json, U: std.Json, O: std.Json,
-    H: ClientOperationInterceptor<UpdateWithStartWorkflowInput<I, U>, O>>(
+    H: ClientInterceptor<UpdateWithStartWorkflowInput<I, U>, O>>(
     mut c: InterceptedClient<H>, move request: UpdateWithStartWorkflowInput<I, U>
 ) -> O needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<UpdateWithStartWorkflowInput<I, U>, O, H>(move request) { mut client, q =>
@@ -186,7 +186,7 @@ pub struct CancelWorkflowInput {
     pub reason: str = ""
 }
 
-pub fn InterceptedClient.cancel<H: ClientOperationInterceptor<CancelWorkflowInput, ()>>(
+pub fn InterceptedClient.cancel<H: ClientInterceptor<CancelWorkflowInput, ()>>(
     mut c: InterceptedClient<H>, move request: CancelWorkflowInput
 ) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<CancelWorkflowInput, (), H>(move request) { mut client, q =>
@@ -200,7 +200,7 @@ pub struct TerminateWorkflowInput<I> {
     pub details: Option<I> = .None
 }
 
-pub fn InterceptedClient.terminate<I: std.Json, H: ClientOperationInterceptor<TerminateWorkflowInput<I>, ()>>(
+pub fn InterceptedClient.terminate<I: std.Json, H: ClientInterceptor<TerminateWorkflowInput<I>, ()>>(
     mut c: InterceptedClient<H>, move request: TerminateWorkflowInput<I>
 ) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<TerminateWorkflowInput<I>, (), H>(move request) { mut client, q =>
@@ -211,7 +211,7 @@ pub fn InterceptedClient.terminate<I: std.Json, H: ClientOperationInterceptor<Te
     }?
 }
 
-pub fn InterceptedClient.result<O: std.Json, H: ClientOperationInterceptor<Run, O>>(
+pub fn InterceptedClient.result<O: std.Json, H: ClientInterceptor<Run, O>>(
     mut c: InterceptedClient<H>, move request: Run
 ) -> O needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<Run, O, H>(move request) { mut client, q =>
@@ -219,7 +219,7 @@ pub fn InterceptedClient.result<O: std.Json, H: ClientOperationInterceptor<Run, 
     }?
 }
 
-pub fn InterceptedClient.describe<H: ClientOperationInterceptor<Run, WorkflowDescription>>(
+pub fn InterceptedClient.describe<H: ClientInterceptor<Run, WorkflowDescription>>(
     mut c: InterceptedClient<H>, move request: Run
 ) -> WorkflowDescription needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<Run, WorkflowDescription, H>(move request) { mut client, q =>
@@ -233,7 +233,7 @@ pub struct FetchWorkflowHistoryPageInput {
     pub token: Vec<u8> = []
 }
 
-pub fn InterceptedClient.history_page<H: ClientOperationInterceptor<FetchWorkflowHistoryPageInput, HistoryPage>>(
+pub fn InterceptedClient.history_page<H: ClientInterceptor<FetchWorkflowHistoryPageInput, HistoryPage>>(
     mut c: InterceptedClient<H>, move request: FetchWorkflowHistoryPageInput
 ) -> HistoryPage needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<FetchWorkflowHistoryPageInput, HistoryPage, H>(move request) { mut client, q =>
@@ -247,7 +247,7 @@ pub struct ListWorkflowsPageInput {
     pub token: Vec<u8> = []
 }
 
-pub fn InterceptedClient.list_page<H: ClientOperationInterceptor<ListWorkflowsPageInput, WorkflowPage>>(
+pub fn InterceptedClient.list_page<H: ClientInterceptor<ListWorkflowsPageInput, WorkflowPage>>(
     mut c: InterceptedClient<H>, move request: ListWorkflowsPageInput
 ) -> WorkflowPage needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<ListWorkflowsPageInput, WorkflowPage, H>(move request) { mut client, q =>
@@ -259,7 +259,7 @@ pub struct CountWorkflowsInput {
     pub query: str
 }
 
-pub fn InterceptedClient.count<H: ClientOperationInterceptor<CountWorkflowsInput, WorkflowCount>>(
+pub fn InterceptedClient.count<H: ClientInterceptor<CountWorkflowsInput, WorkflowCount>>(
     mut c: InterceptedClient<H>, move request: CountWorkflowsInput
 ) -> WorkflowCount needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.call<CountWorkflowsInput, WorkflowCount, H>(move request) { mut client, q =>

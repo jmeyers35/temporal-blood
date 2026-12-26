@@ -18,7 +18,7 @@ The [shop Counter](pkg/sdk/examples/shop/workflows.blood) implements `temporal.W
 
 Register the workflow with `temporal.register_workflow<Counter, i64>("Counter")`. A field or return type of `temporal.WorkflowRegistration<Counter, i64>` lets you write `temporal.register_workflow("Counter")`. Counter needs snapshots because its `reserve` update calls `modify`.
 
-`Uncached` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. The shop Reminder changes state only through its `change` signal, so you can register it with `temporal.Uncached<Reminder, u64>` and `temporal.uncached("Reminder")`.
+`temporal.internal.MessageReplayRegistration` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. The SDK tests this internal adapter with non-JSON state. It has no effect on the worker’s sticky cache.
 
 This excerpt pairs each validator with its update. Blood checks that both accept the same input type. For a deferred handler, the completion reducer takes the body's successful result type.
 
@@ -48,14 +48,14 @@ Synchronous handlers use inbox state by default. Call `h.main_writes()` to proje
 
 The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. With `WorkflowRegistration`, queries and validators see committed `modify` writes.
 
-If you implement `WorkflowDefinition<S, O>` directly, you can select `StateMode` and implement routing yourself. Put the definition type `D` last in `WorkflowRegistration<S, O, D>` or `Uncached<S, O, D>`. Both default to `HandlerPlan<S, O>` when you omit `D`.
+The SDK infers `temporal.internal.StateMode` from registered callbacks. Both adapters default to `temporal.internal.HandlerPlan<S, O>`, which implements `temporal.internal.WorkflowDefinition<S, O>`.
 
 ## Writing state before a wait
 
 `Counter.registry()` returns the workflow registration. Call `modify` before a wait to make a change visible to other handlers.
 
 ```rust
-pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
+pub fn Counter.update_reserve(mut wf: temporal.WorkflowContext, amount: i64) -> i64 fails { temporal.WorkflowError } {
     Counter.registry().modify(mut wf) { mut state => state.value += amount }?
     wf.sleep(if amount == 10 { 4 } else { 1 })?
     if amount < 0 { fail temporal.WorkflowError.application("reservation declined") }

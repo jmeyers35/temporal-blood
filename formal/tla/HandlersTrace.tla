@@ -7,9 +7,9 @@ TallyScenario(name) ==
                 [] name = "WrongMode" ->
                        [adapter |-> "WorkflowRegistration", mode |-> "Projected", name |-> "later", delta |-> 4]
                 [] name = "Unsupported" ->
-                       [adapter |-> "Uncached", mode |-> "Concurrent", name |-> "unrecognized", delta |-> 4]
+                       [adapter |-> "MessageReplayRegistration", mode |-> "Concurrent", name |-> "unrecognized", delta |-> 4]
                 [] name = "Resumed" ->
-                       [adapter |-> "Uncached", mode |-> "Concurrent", name |-> "later", delta |-> 4]
+                       [adapter |-> "MessageReplayRegistration", mode |-> "Concurrent", name |-> "later", delta |-> 4]
 
 Scenario(name) ==
     IF name \in {"Together", "Forward", "Reverse", "Canceled"}

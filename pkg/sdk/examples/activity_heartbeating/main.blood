@@ -29,7 +29,7 @@ pub fn Transfer(ctx: temporal.ActivityContext, item: str) -> str
 }
 
 @derive(temporal.workflow)
-pub fn Upload(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+pub fn Upload(mut wf: temporal.WorkflowContext, item: str) -> str fails { temporal.WorkflowError } {
     let handle = Transfer.start(mut wf, item, temporal.ActivityOptions {
         start_to_close_seconds: 10
         heartbeat_seconds: 1

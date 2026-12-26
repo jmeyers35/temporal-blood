@@ -4,7 +4,7 @@ namespace teashop
 fn Pack(item: str, count: i64) -> Vec<u8> { [item.len().to_u8(), count.to_u8(), 255] }
 
 @derive(temporal.workflow)
-fn Bundle(mut wf: temporal.Context, item: str, count: i64)
+fn Bundle(mut wf: temporal.WorkflowContext, item: str, count: i64)
     -> Vec<u8> fails { temporal.WorkflowError } {
     Pack.call(mut wf, item, count, 5)?
 }
@@ -13,7 +13,7 @@ fn Bundle(mut wf: temporal.Context, item: str, count: i64)
 fn EmptyBox() -> Option<Vec<u8>> { .None }
 
 @derive(temporal.workflow)
-fn EmptyOrder(mut wf: temporal.Context) -> Option<Vec<u8>> fails { temporal.WorkflowError } {
+fn EmptyOrder(mut wf: temporal.WorkflowContext) -> Option<Vec<u8>> fails { temporal.WorkflowError } {
     EmptyBox.call(mut wf, 5)?
 }
 

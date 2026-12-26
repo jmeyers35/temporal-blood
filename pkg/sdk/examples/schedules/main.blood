@@ -3,9 +3,9 @@ namespace schedules
 @derive(Copy)
 pub struct Report {}
 
-impl temporal.WorkflowHandler<str> for Report {
-    fn run(_handler: Report, mut wf: temporal.WorkflowContext) -> str
-        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+impl temporal.internal.WorkflowHandler<str> for Report {
+    fn run(_handler: Report, mut wf: temporal.BaseWorkflowContext) -> str
+        fails { grpc.Status, temporal.internal.Suspended, temporal.Failure } {
         let input = wf.input<str>()?
         "sent $input"
     }
@@ -128,7 +128,7 @@ pub fn main() -> u8
 @derive(Copy)
 priv struct ReportDefaults {}
 
-impl temporal.ClientOperationInterceptor<temporal.CreateScheduleOptions, temporal.ScheduleHandle> for ReportDefaults {
+impl temporal.ClientInterceptor<temporal.CreateScheduleOptions, temporal.ScheduleHandle> for ReportDefaults {
     fn before_operation(_h: ReportDefaults, mut request: temporal.CreateScheduleOptions)
         -> Option<temporal.ScheduleHandle> fails { grpc.Status } {
         request.memo.put("owner", "reports")

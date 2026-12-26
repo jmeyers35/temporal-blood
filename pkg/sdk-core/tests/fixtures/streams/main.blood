@@ -10,48 +10,48 @@ impl temporal.Registry for Probe {
         m.name == "issue" || m.name == "pause" || m.name == "draw"
     }
 
-    fn dispatch(_p: Probe, _wf: temporal.WorkflowContext, _m: temporal.WorkflowMessage)
-        -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
-        temporal.Answer.deferred()
+    fn dispatch(_p: Probe, _wf: temporal.BaseWorkflowContext, _m: temporal.WorkflowMessage)
+        -> temporal.internal.Answer fails { temporal.WorkflowError, temporal.Failure } {
+        temporal.internal.Answer.deferred()
     }
 
-    fn resume_handler(_p: Probe, mut ctx: temporal.Context, m: temporal.WorkflowMessage)
-        -> temporal.Answer fails { temporal.WorkflowError } {
-        if ctx.history().name == "Ids" {
+    fn resume_handler(_p: Probe, mut ctx: temporal.WorkflowContext, m: temporal.WorkflowMessage)
+        -> temporal.internal.Answer fails { temporal.WorkflowError } {
+        if ctx.base().name == "Ids" {
             let count = m.argument<u64>()?
             for _i in 0..count { let _ = ctx.uuid4() }
             let id = ctx.uuid4()
-            if m.kind is .Signal { return temporal.Answer.json(id) }
+            if m.kind is .Signal { return temporal.internal.Answer.json(id) }
             // Update results are replayed across SDKs, so expose the invariant.
-            for event in ctx.history().timeline() {
+            for event in ctx.base().timeline() {
                 if event.completed && event.kind is .Signal && event.argument<str>()? == id {
-                    return temporal.Answer.json(false)
+                    return temporal.internal.Answer.json(false)
                 }
             }
-            return temporal.Answer.json(true)
+            return temporal.internal.Answer.json(true)
         }
         let draw = ctx.random_stream_u64("orders")
-        if m.kind is .Signal { return temporal.Answer.json("$draw") }
-        while ctx.history().inbox.len() < 3 || ctx.history_length() < ctx.history().inbox[2].visible_at {
+        if m.kind is .Signal { return temporal.internal.Answer.json("$draw") }
+        while ctx.base().inbox.len() < 3 || ctx.history_length() < ctx.base().inbox[2].visible_at {
             ctx.next_task()?
         }
         let after = ctx.random_stream_u64("orders")
-        temporal.Answer.json("$draw/$after")
+        temporal.internal.Answer.json("$draw/$after")
     }
 
-    fn execute(p: Probe, mut ctx: temporal.Context) -> std.json.Value
+    fn execute(p: Probe, mut ctx: temporal.WorkflowContext) -> std.json.Value
         fails { temporal.WorkflowError, temporal.Failure } {
-        if ctx.history().name == "Ids" {
+        if ctx.base().name == "Ids" {
             let values: Set<str> = Set.new()
             let _ = values.insert(ctx.uuid4())
             let done = false
-            for i in 0..ctx.history().inbox.len() {
-                if ctx.history().inbox[i].name == "finish" { done = true }
+            for i in 0..ctx.base().inbox.len() {
+                if ctx.base().inbox[i].name == "finish" { done = true }
                 else { ctx.run_handler(i, p, .Wait)? }
             }
             ctx.wait_until(done)?
             let issued: u64 = 0
-            for event in ctx.history().timeline() {
+            for event in ctx.base().timeline() {
                 if !event.completed { continue }
                 if event.kind is .Signal { let _ = values.insert(event.argument<str>()?) }
                 else if event.argument<bool>()? { issued += 1 }
@@ -59,24 +59,24 @@ impl temporal.Registry for Probe {
             let _ = values.insert(ctx.uuid4())
             return temporal.output(values.len() + issued)?
         }
-        if ctx.history().name == "Reset" {
+        if ctx.base().name == "Reset" {
             let first = "${ctx.random_stream_u64("orders")}:${ctx.uuid4()}"
             ctx.sleep(1)?
             let next = "${ctx.random_stream_u64("orders")}:${ctx.uuid4()}"
             return temporal.output("$first/$next")?
         }
-        if ctx.history().name == "Continue" {
-            let previous = ctx.history().argument<str>()?
+        if ctx.base().name == "Continue" {
+            let previous = ctx.base().argument<str>()?
             let first = "${ctx.random_stream_u64("orders")}:${ctx.uuid4()}"
             if previous.is_empty() { ctx.continue_as_new("$first", temporal.ContinueAsNewOptions {})? }
             return temporal.output("$previous/$first")?
         }
-        for i in 0..ctx.history().inbox.len() {
-            if ctx.history().inbox[i].name != "finish" { ctx.run_handler(i, p, .Wait)? }
+        for i in 0..ctx.base().inbox.len() {
+            if ctx.base().inbox[i].name != "finish" { ctx.run_handler(i, p, .Wait)? }
         }
         let first = ctx.random_stream_u64("orders")
-        if ctx.history().inbox.is_empty() {
-            let control = ctx.history().to_owned()
+        if ctx.base().inbox.is_empty() {
+            let control = ctx.base().to_owned()
             let values = "$first"
             for _i in 0..4 {
                 let next = control.random_stream_u64("orders")
@@ -84,11 +84,11 @@ impl temporal.Registry for Probe {
             }
             ctx.set_current_details(move values)
         }
-        ctx.wait_until(ctx.history().inbox.len() >= 3)?
+        ctx.wait_until(ctx.base().inbox.len() >= 3)?
         ctx.wait_for_handlers()?
         let update = ""
         let signal = ""
-        for event in ctx.history().timeline() {
+        for event in ctx.base().timeline() {
             if !event.completed { continue }
             if event.kind is .Signal { signal = event.argument<str>()? }
             else { update = event.argument<str>()? }

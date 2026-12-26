@@ -1,6 +1,6 @@
 namespace temporal
 
-priv fn run_local_activities<U: std.Json>(wf: WorkflowContext, mut commands: Vec<Vec<u8>>,
+priv fn run_local_activities<U: std.Json>(wf: BaseWorkflowContext, mut commands: Vec<Vec<u8>>,
     local: (LocalActivity) -> LocalActivityOutcome<U>
 ) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { grpc.Status } {
     with_local_workers<U, bool>(local) { jobs => try run_local_batch(wf, mut commands, jobs, std.sys.Clock.now(), { => .Ok(true) }) }?
@@ -11,8 +11,8 @@ priv struct LocalQuote {
     item: str = "tea"
 }
 
-impl WorkflowHandler<str> for LocalQuote {
-    fn run(h: LocalQuote, mut wf: WorkflowContext) -> str fails { grpc.Status, Suspended, Failure } {
+impl temporal.internal.WorkflowHandler<str> for LocalQuote {
+    fn run(h: LocalQuote, mut wf: BaseWorkflowContext) -> str fails { grpc.Status, temporal.internal.Suspended, Failure } {
         wf.local_activity<str, str>(h.name, h.item, LocalActivityOptions { include_arguments_in_marker: true })?
     }
 }
@@ -78,14 +78,13 @@ test "a canceled local activity invokes no handler and replays its cancellation"
         false
     } catch {
         Failure { .. } => true
-        Suspended { .. } => false
         _ => ?
     }
 }
 
 test "canceled local sequence three never allocates a timer ID and reads old cancellation markers" {
     for legacy in [true, false] {
-        let wf = WorkflowContext { name: "Quote", queue: "q", input: [], activity_sequence: 2 }
+        let wf = BaseWorkflowContext { name: "Quote", queue: "q", input: [], activity_sequence: 2 }
         let h = wf.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
         if legacy { wf.commands[0] = canceled_marker(wf.commands[0], false) }
         else { wf.cancel(h)? }
@@ -113,7 +112,7 @@ test "canceled local sequence three never allocates a timer ID and reads old can
 }
 
 test "local handlers can retry a timeout and ignore a late success" {
-    let wf = WorkflowContext { name: "Quote", queue: "batch", input: [] }
+    let wf = BaseWorkflowContext { name: "Quote", queue: "batch", input: [] }
     let options = LocalActivityOptions {
         start_to_close_ms: 5
         retry_policy: RetryPolicy { maximum_attempts: 2 }
@@ -136,7 +135,7 @@ test "local handlers can retry a timeout and ignore a late success" {
 }
 
 test "a local activity requires a registered handler and respects non-retryable errors" {
-    let wf = WorkflowContext { name: "Quote", queue: "batch", input: [] }
+    let wf = BaseWorkflowContext { name: "Quote", queue: "batch", input: [] }
     let options = LocalActivityOptions {
         retry_policy: RetryPolicy { maximum_attempts: 3, non_retryable_error_types: ["Invalid"] }
     }
@@ -155,7 +154,7 @@ test "a local activity requires a registered handler and respects non-retryable 
 }
 
 test "a local batch keeps timer order and uses the shared activity sequence" {
-    let wf = WorkflowContext { name: "Quote", queue: "batch", input: [] }
+    let wf = BaseWorkflowContext { name: "Quote", queue: "batch", input: [] }
     let _ = wf.start_activity<str, str>("fetch", "tea", ActivityOptions { start_to_close_seconds: 10 })?
     let _ = wf.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
     let _ = wf.timer(1)?
@@ -197,7 +196,7 @@ priv fn local_marker_event(id: u64, command_bytes: [u8]) -> Vec<u8> fails { grpc
 }
 
 priv fn local_retry_trace(threshold: u64, delay: u64) -> bool
-    needs { std.sys.Clock, std.tasks.Tasks } fails { grpc.Status, Suspended, Failure } {
+    needs { std.sys.Clock, std.tasks.Tasks } fails { grpc.Status, temporal.internal.Suspended, Failure } {
     let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
     let options = LocalActivityOptions {
         timer_backoff_threshold_ms: threshold
@@ -296,7 +295,7 @@ test "repeated local retry timers preserve exponential backoff and the original 
 }
 
 test "independent update handlers and main workflow never share local retry timer IDs" {
-    let wf = WorkflowContext { name: "counter", queue: "q", input: [] }
+    let wf = BaseWorkflowContext { name: "counter", queue: "q", input: [] }
     for id in ["a", "b", ""] {
         wf.owner = id.clone()
         wf.activity_sequence = 0
@@ -311,7 +310,7 @@ test "independent update handlers and main workflow never share local retry time
 }
 
 test "attempt deadline interrupts local work and rejects late output" {
-    let wf = WorkflowContext { name: "Quote", queue: "q", input: [] }
+    let wf = BaseWorkflowContext { name: "Quote", queue: "q", input: [] }
     let _ = wf.start_local_activity<str, str>("slow", "tea", LocalActivityOptions { start_to_close_ms: 100 })?
     let commands = std.mem.take(mut wf.commands)
     provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
@@ -328,7 +327,7 @@ test "attempt deadline interrupts local work and rejects late output" {
 }
 
 test "local handlers run concurrently and resolve the right handles" {
-    let wf = WorkflowContext { name: "Quote", queue: "q", input: [] }
+    let wf = BaseWorkflowContext { name: "Quote", queue: "q", input: [] }
     let _ = wf.start_local_activity<str, str>("first", "tea", LocalActivityOptions {})?
     let _ = wf.start_local_activity<str, str>("second", "tea", LocalActivityOptions {})?
     let commands = std.mem.take(mut wf.commands)
@@ -360,7 +359,7 @@ priv fn send_local_result(move job: LocalJob) needs { std.sys.Clock, std.tasks.T
 }
 
 test "local marker order follows resolutions while replay binds the scheduled sequence" {
-    let wf = WorkflowContext { name: "Quote", queue: "q", input: [] }
+    let wf = BaseWorkflowContext { name: "Quote", queue: "q", input: [] }
     let _ = wf.start_local_activity<str, str>("first", "tea", LocalActivityOptions {})?
     let _ = wf.start_local_activity<str, str>("second", "tea", LocalActivityOptions {})?
     let commands = std.mem.take(mut wf.commands)
@@ -400,7 +399,7 @@ test "workflow task heartbeats leave at least a fifth of each task for the compl
 }
 
 test "a local schedule deadline takes precedence over a later attempt timeout and cannot retry" {
-    let wf = WorkflowContext { name: "Quote", queue: "q", input: [] }
+    let wf = BaseWorkflowContext { name: "Quote", queue: "q", input: [] }
     let options = LocalActivityOptions {
         schedule_to_close_ms: 10, start_to_close_ms: 20
         retry_policy: RetryPolicy { maximum_attempts: 3 }
@@ -420,7 +419,7 @@ test "a local schedule deadline takes precedence over a later attempt timeout an
 }
 
 test "a queued local activity expires without calling its handler" {
-    let wf = WorkflowContext { name: "Quote", queue: "q", input: [] }
+    let wf = BaseWorkflowContext { name: "Quote", queue: "q", input: [] }
     let _ = wf.start_local_activity<str, str>("queued", "tea", LocalActivityOptions {
         schedule_to_start_ms: 5
         retry_policy: RetryPolicy { maximum_attempts: 3 }
@@ -445,13 +444,13 @@ test "a local activity marker exposes typed failure details to the workflow" {
         message: "declined", error_type: "CardDeclined", non_retryable: true
     })?)
     let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(5, 25, 25, attrs.view_of())]
-    let ctx = Context { workflow: replay("Checkout", "batch", events)? }
+    let ctx = WorkflowContext { workflow: replay("Checkout", "batch", events)? }
     let h = ctx.start_local_activity<str, str>("Charge", "order", LocalActivityOptions { activity_id: "hold" })?
     let result = try ctx.wait(h)
     assert result is .Err(e) && e.activity() is .Some(a) && a.kind == .Failed && a.non_retryable &&
         a.error_type == "CardDeclined" && a.id == "hold" && a.name == "Charge" && a.message == "declined"
 
-    let old = Context { workflow: replay("Checkout", "batch", [
+    let old = WorkflowContext { workflow: replay("Checkout", "batch", [
         events[0].clone(), runtime_event(3, 6, 11, b""), legacy_activity_task(), events[1].clone()
     ])? }
     let previous = old.start_local_activity<str, str>("Charge", "order", LocalActivityOptions { activity_id: "hold" })?

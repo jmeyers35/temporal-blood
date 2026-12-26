@@ -17,7 +17,7 @@ pub fn LookupPrice(item: str) -> str needs { Catalog } fails { temporal.Failure 
 }
 
 @derive(temporal.workflow)
-pub fn Quote(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+pub fn Quote(mut wf: temporal.WorkflowContext, item: str) -> str fails { temporal.WorkflowError } {
     let price = LookupPrice.call(mut wf, item, 15)?
     wf.sleep(1)?
     "$item costs $price"

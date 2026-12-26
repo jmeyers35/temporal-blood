@@ -2,14 +2,14 @@ namespace temporal
 
 // Previously claimed operations belong to one deterministic turn. Unclaimed
 // operations from this task are consumed in order, never searched by payload.
-priv fn seek_operation(mut wf: WorkflowContext) {
+priv fn seek_operation(mut wf: BaseWorkflowContext) {
     while wf.cursor < wf.records.len() && wf.records[wf.cursor].owner != wf.owner {
         if available(wf, wf.cursor) { break }
         wf.cursor += 1
     }
 }
 
-priv fn available(wf: WorkflowContext, i: u64) -> bool {
+priv fn available(wf: BaseWorkflowContext, i: u64) -> bool {
     wf.staged && !wf.records[i].visited && wf.records[i].owner.is_empty() &&
         wf.records[i].scheduled_at == wf.tasks[wf.tasks.len() - 1].id
 }
@@ -23,10 +23,10 @@ priv struct Completion {
     wrap_application_error: bool = false
 }
 
-pub fn Answer.deferred() -> Answer { Answer { data: [], deferred: true } }
+pub fn temporal.internal.Answer.deferred() -> temporal.internal.Answer { temporal.internal.Answer { data: [], deferred: true } }
 
-pub fn WorkflowMessage.sync_reply<T: std.Json>(m: WorkflowMessage, value: T) -> Answer fails { WorkflowError } {
-    let reply = Answer.json(value)
+pub fn WorkflowMessage.sync_reply<T: std.Json>(m: WorkflowMessage, value: T) -> temporal.internal.Answer fails { WorkflowError } {
+    let reply = temporal.internal.Answer.json(value)
     if m.accepted == 0 { return reply }
     if m.recorded_reply is .Some(expected) && expected == reply.data { return reply }
     fail status_error(grpc.Status.failed_precondition("synchronous update ${m.name} result changed at event ${m.accepted}"))
@@ -68,7 +68,7 @@ priv fn complete_update(mut reply: proto.Writer, m: WorkflowMessage, value: Resu
     send_update(mut reply, m.instance, "${m.instance}/complete", "Response", move response)
 }
 
-priv fn restore_completion(mut wf: WorkflowContext, attrs: [u8]) fails { grpc.Status } {
+priv fn restore_completion(mut wf: BaseWorkflowContext, attrs: [u8]) fails { grpc.Status } {
     let accepted = number_field(attrs, 3)?
     let id = text_field(bytes_field(attrs, 1)?, 1)?
     let outcome = bytes_field(attrs, 2)?
@@ -93,7 +93,7 @@ priv fn restore_completion(mut wf: WorkflowContext, attrs: [u8]) fails { grpc.St
 }
 
 /// Merge accepted messages and completed results in history order for completion reducers.
-pub fn WorkflowContext.timeline(wf: WorkflowContext) -> Vec<WorkflowMessage> {
+pub fn BaseWorkflowContext.timeline(wf: BaseWorkflowContext) -> Vec<WorkflowMessage> {
     let out: Vec<WorkflowMessage> = []
     let n: u64 = 0
     for i in 0..wf.inbox.len() {
@@ -121,7 +121,7 @@ pub fn WorkflowContext.timeline(wf: WorkflowContext) -> Vec<WorkflowMessage> {
     out
 }
 
-pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: R, policy: UnfinishedPolicy)
+pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index: u64, registry: R, policy: UnfinishedPolicy)
     fails { WorkflowError } {
     active(ctx)?
     if index >= ctx.workflow.inbox.len() || ctx.workflow.tasks.is_empty() || ctx.workflow.inbox[index].visible_at == 0 ||
@@ -142,7 +142,7 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
     advance(mut ctx.workflow, m.visible_at - 1)
     seek_operation(mut ctx.workflow)
     let resumed = try registry.resume_handler(mut ctx, m)
-    let result: Result<Answer, Cause> = match resumed {
+    let result: Result<temporal.internal.Answer, Cause> = match resumed {
         .Ok(answer) => .Ok(answer)
         .Err(error) => .Err(error.cause)
     }
@@ -160,7 +160,7 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
     seek_operation(mut ctx.workflow)
     if leftover { fail block(mut ctx, .Status(mismatch(cursor))) }
     let blocked = std.mem.take(mut ctx.blocked)
-    let checked: Result<Answer, Cause> = match blocked {
+    let checked: Result<temporal.internal.Answer, Cause> = match blocked {
         .None => result
         .Some(reason) => .Err(reason)
     }
@@ -223,7 +223,7 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
 // A replay can already contain update responses for this task. A signal
 // has no wire response. Insert it at its actual turn, leaving all recorded
 // responses in their original relative order.
-priv fn record_settlement(mut wf: WorkflowContext, move result: Completion) {
+priv fn record_settlement(mut wf: BaseWorkflowContext, move result: Completion) {
     if !result.send {
         for i in 0..wf.completions.len() {
             let saved = wf.completions[i]

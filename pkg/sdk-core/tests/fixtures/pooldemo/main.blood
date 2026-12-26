@@ -3,9 +3,9 @@ namespace pooldemo
 @derive(Copy)
 pub struct Greeter {}
 
-impl temporal.WorkflowHandler<str> for Greeter {
-    fn run(_h: Greeter, mut wf: temporal.WorkflowContext) -> str
-        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+impl temporal.internal.WorkflowHandler<str> for Greeter {
+    fn run(_h: Greeter, mut wf: temporal.BaseWorkflowContext) -> str
+        fails { grpc.Status, temporal.internal.Suspended, temporal.Failure } {
         let input = wf.input<str>()?
         if input == "pair" || input == "opt-out" {
             let options = temporal.ActivityOptions { start_to_close_seconds: 10, do_not_eagerly_execute: input == "opt-out" }

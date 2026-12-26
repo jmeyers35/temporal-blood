@@ -3,25 +3,25 @@ namespace temporal
 @derive(Copy)
 priv struct EchoCalls {}
 
-priv fn echo_inputs(wf: WorkflowContext) -> str fails { WorkflowError } {
+priv fn echo_inputs(wf: BaseWorkflowContext) -> str fails { WorkflowError } {
     let text = wf.argument<str>()?
     for message in wf.inbox { text = "$text/${message.argument<str>()?}" }
     text
 }
 
 impl Registry for EchoCalls {
-    fn snapshot(_r: EchoCalls, wf: WorkflowContext) -> Option<WorkflowSnapshot> {
+    fn snapshot(_r: EchoCalls, wf: BaseWorkflowContext) -> Option<WorkflowSnapshot> {
         let text: Option<str> = try echo_inputs(wf)
         WorkflowSnapshot.new(text?, wf.inbox.len())
     }
 
-    fn execute(_r: EchoCalls, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
-        ctx.wait_until(ctx.history().inbox.len() == 2)?
-        output(echo_inputs(ctx.history())?)?
+    fn execute(_r: EchoCalls, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
+        ctx.wait_until(ctx.base().inbox.len() == 2)?
+        output(echo_inputs(ctx.base())?)?
     }
 
-    fn dispatch(_r: EchoCalls, wf: WorkflowContext, m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
-        Answer.json("${echo_inputs(wf)?}/${m.argument<str>()?}")
+    fn dispatch(_r: EchoCalls, wf: BaseWorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
+        temporal.internal.Answer.json("${echo_inputs(wf)?}/${m.argument<str>()?}")
     }
 }
 
@@ -74,7 +74,7 @@ test "interceptors project the same inputs on query, update, replay and sticky s
     let rejected: Option<str> = try env.update("deny", "bad")
     assert rejected.is_none()
     let wf = offline_workflow(env.events)?
-    let .Some(saved) = WorkflowHandler.snapshot(worker, wf) else { assert false; return }
+    let .Some(saved) = temporal.internal.WorkflowHandler.snapshot(worker, wf) else { assert false; return }
     assert saved.data == std.json.encode("startab/signalab")
     assert wf.input<str>()? == "start" && wf.inbox[0].input<str>()? == "signal"
     let projected = registry_inputs(worker.registry, wf)?
@@ -94,7 +94,7 @@ priv fn echo_registry() -> WorkflowRegistration<Echo, str> {
     register_workflow("Echo")
 }
 
-priv fn finish_echo(mut ctx: Context) -> str fails { WorkflowError } {
+priv fn finish_echo(mut ctx: WorkflowContext) -> str fails { WorkflowError } {
     echo_registry().wait_until(mut ctx) { echo => echo.text.split("/").len() == 3 }?.text
 }
 
@@ -124,7 +124,7 @@ test "derived typed handlers apply inbound transformations once on dispatch, sna
     let query: str = env.query("read", args)?
     assert query == "start!/signal!/query!"
     let wf = offline_workflow(env.events)?
-    let .Some(saved) = WorkflowHandler.snapshot(worker, wf) else { assert false; return }
+    let .Some(saved) = temporal.internal.WorkflowHandler.snapshot(worker, wf) else { assert false; return }
     assert saved.data == std.json.encode(Echo { text: "start!/signal!" })
     let reply: str = env.update("write", "update")?
     let result: str = env.result()?

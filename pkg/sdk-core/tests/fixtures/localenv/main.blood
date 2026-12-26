@@ -3,8 +3,8 @@ namespace localenv
 @derive(Copy)
 priv struct Double {}
 
-impl temporal.WorkflowHandler<i64> for Double {
-    fn run(_h: Double, mut wf: temporal.WorkflowContext) -> i64 fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+impl temporal.internal.WorkflowHandler<i64> for Double {
+    fn run(_h: Double, mut wf: temporal.BaseWorkflowContext) -> i64 fails { grpc.Status, temporal.internal.Suspended, temporal.Failure } {
         wf.input<i64>()? * 2
     }
 }

@@ -3,9 +3,9 @@ namespace nexusdemo
 @derive(Copy)
 pub struct Orders {}
 
-impl temporal.WorkflowHandler<str> for Orders {
-    fn run(_worker: Orders, mut wf: temporal.WorkflowContext) -> str
-        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+impl temporal.internal.WorkflowHandler<str> for Orders {
+    fn run(_worker: Orders, mut wf: temporal.BaseWorkflowContext) -> str
+        fails { grpc.Status, temporal.internal.Suspended, temporal.Failure } {
         let input = wf.input<str>()?
         match wf.name {
             "Order" => order(mut wf, input)?
@@ -16,28 +16,28 @@ impl temporal.WorkflowHandler<str> for Orders {
     }
 }
 
-priv fn order(mut wf: temporal.WorkflowContext, endpoint: str) -> str
-    fails { grpc.Status, temporal.Suspended, temporal.Failure } {
-    let options = temporal.NexusOptions {
+priv fn order(mut wf: temporal.BaseWorkflowContext, endpoint: str) -> str
+    fails { grpc.Status, temporal.internal.Suspended, temporal.Failure } {
+    let options = temporal.NexusOperationOptions {
         endpoint: endpoint.clone()
         service: "Shop"
         schedule_to_close_seconds: 30
     }
     options.headers.insert("shop-zone", "east")
-    let item = wf.start_nexus<str, str>("Select", "tea", options)?
+    let item = wf.start_nexus_operation<str, str>("Select", "tea", options)?
     let selected = wf.wait(item)?
-    let discount = wf.start_nexus<str, str>("Discount", selected, options)?
+    let discount = wf.start_nexus_operation<str, str>("Discount", selected, options)?
     let .Failed(_) = wf.nexus_result(discount)? else { fail temporal.Failure { message: "expected expired discount" } }
-    let package = wf.start_nexus<str, str>("Prepare", selected, options)?
+    let package = wf.start_nexus_operation<str, str>("Prepare", selected, options)?
     let receipt = wf.wait(package)?
-    let hold = wf.start_nexus<str, str>("Hold", receipt, options)?
+    let hold = wf.start_nexus_operation<str, str>("Hold", receipt, options)?
     let .Some(_) = wf.nexus_token(hold)? else { fail temporal.Failure { message: "expected async hold" } }
     wf.cancel(hold)?
     let .Canceled(_) = wf.nexus_result(hold)? else { fail temporal.Failure { message: "hold was not canceled" } }
     "$receipt, hold canceled"
 }
 
-priv fn shop(task: temporal.NexusTask, queue: str) -> temporal.NexusReply {
+priv fn shop(task: temporal.NexusTask, queue: str) -> temporal.nexus.TemporalOperationResult {
     match task.operation {
         "Select" => task.sync<str, str> { item =>
             let zone = task.headers.lookup("shop-zone") ?? "unknown"
@@ -46,7 +46,7 @@ priv fn shop(task: temporal.NexusTask, queue: str) -> temporal.NexusReply {
         "Discount" => task.sync<str, str> { _ => .Failed("discount expired") }
         "Prepare" | "Hold" => task.workflow<str>("shop-", task.operation, queue,
             temporal.StartOptions { execution_timeout_seconds: 40 })
-        _ => temporal.NexusReply.unknown()
+        _ => temporal.nexus.TemporalOperationResult.unknown()
     }
 }
 
