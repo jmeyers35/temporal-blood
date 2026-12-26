@@ -52,14 +52,22 @@ test "ordinary activity metadata uses the same ID and attempt fields locally and
     wire.string(6, "job")
     wire.message(5, named("Notify"))
     wire.uint32(13, 3)
+    wire.string(20, "standalone-1")
     let .Some(remote) = activity_task(wire.view_of(), "default", "q")? else { assert false; return }
     let local = LocalActivity {
-        name: "Notify", id: "job", attempt: 3, workflow: WorkflowInfo { workflow_id: "test" },
+        name: "Notify", id: "job", attempt: 3, workflow: WorkflowInfo { workflow_id: "test", task_queue: "local-q" },
         input_payloads: [], seq: 1
     }
     let a = remote.info()
     let b = local.info()
     assert a.attempt == 3 && b.attempt == 3
-    assert !a.local && b.local && b.workflow_id == "test"
-    assert a.id == b.id && a.name == b.name
+    assert !a.is_local && b.is_local && b.workflow_id == "test"
+    assert a.activity_id == b.activity_id && a.activity_type == b.activity_type
+    assert a.workflow_id.is_empty() && a.workflow_run_id.is_empty() && a.activity_run_id == "standalone-1"
+    assert a.heartbeat_timeout.is_none() && a.deadline.is_none()
+    assert b.task_queue == "local-q" && b.workflow_run_id.is_empty() && b.workflow_type.is_empty()
+    assert b.r#namespace.is_empty() && b.ns.is_empty() && b.activity_run_id.is_empty()
+    assert b.scheduled_time.is_none() && b.current_attempt_scheduled_time.is_none() && b.started_time.is_none()
+    assert b.deadline.is_none() && b.heartbeat_timeout.is_none() && b.retry_policy.is_none()
+    assert b.priority.key == 0 && b.headers.is_empty()
 }

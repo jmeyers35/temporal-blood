@@ -3,12 +3,12 @@ namespace priority
 @derive(Copy)
 priv struct Order {}
 
-impl temporal.WorkflowHandler<str> for Order {
-    fn run(_w: Order, mut wf: temporal.WorkflowContext) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+impl temporal.internal.WorkflowHandler<str> for Order {
+    fn run(_w: Order, mut wf: temporal.BaseWorkflowContext) -> str fails { grpc.Status, temporal.internal.Suspended, temporal.Failure } {
         let key = wf.input<i32>()?
         let task = wf.start_activity<i32, str>("Pick", key, temporal.ActivityOptions {
             start_to_close_seconds: 15
-            priority: temporal.ActivityPriority { key }
+            priority: temporal.Priority { key }
         })?
         wf.wait(task)?
     }
@@ -25,7 +25,7 @@ priv fn step(port: u16, queue: str, action: str)
             let workflow = temporal.WorkflowDefinition<Order, i32, str> { name: "Order" }
             let _ = c.start_workflow(workflow, 5 - key, temporal.WorkflowStartOptions {
                 workflow_id: id.clone(), task_queue: queue.clone(), request_id: id.clone()
-                priority: .Some(temporal.WorkflowPriority { key })
+                priority: .Some(temporal.Priority { key })
                 execution_timeout_seconds: 45
             })?
         }

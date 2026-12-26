@@ -1,8 +1,8 @@
 namespace temporal
 
 /// The deterministic capabilities available to workflow code.
-pub struct Context {
-    priv workflow: WorkflowContext
+pub struct WorkflowContext {
+    priv workflow: BaseWorkflowContext
     priv event_groups: Vec<EventGroup> = []
     priv handlers: Vec<u64> = []
     priv response_cursor: u64 = 0
@@ -18,10 +18,10 @@ pub struct WorkflowError {
 
 priv enum Cause {
     Status(grpc.Status)
-    Waiting(Suspended)
+    Waiting(temporal.internal.Suspended)
     Application(Failure)
     Retryable(Failure)
-    Activity(ActivityError)
+    Activity(ActivityExecutionError)
 }
 
 /// Fail the execution without retry, even from a signal handler. An update fails only its request.
@@ -51,11 +51,12 @@ priv fn status_error(move status: grpc.Status) -> WorkflowError {
 }
 
 // A catch-all in application code must never turn suspension or an SDK error into success.
-priv fn block(mut ctx: Context, move reason: Cause) -> WorkflowError {
+priv fn block(mut ctx: WorkflowContext, move reason: Cause) -> WorkflowError {
     let cause: Cause = match move reason {
         .Waiting(pause) if !ctx.event_groups.is_empty() && !pause.pending.is_empty() => {
-            pause.pending.append_move(group_markers(ctx.event_groups))
-            .Waiting(pause)
+            let pending = move pause.pending
+            pending.append_move(group_markers(ctx.event_groups))
+            .Waiting(suspend(move pending))
         }
         other => other
     }
@@ -63,37 +64,37 @@ priv fn block(mut ctx: Context, move reason: Cause) -> WorkflowError {
     WorkflowError { cause }
 }
 
-priv fn active(ctx: Context) fails { WorkflowError } {
+priv fn active(ctx: WorkflowContext) fails { WorkflowError } {
     if ctx.blocked is .Some(cause) { fail WorkflowError { cause: cause.clone() } }
 }
 
-pub fn Context.id(ctx: Context) -> str { ctx.workflow.info.workflow_id.clone() }
-pub fn Context.now(ctx: Context) -> WorkflowTime { ctx.workflow.now() }
-pub fn Context.random_u64(mut ctx: Context) -> u64 { ctx.workflow.random_u64() }
+pub fn WorkflowContext.workflow_id(ctx: WorkflowContext) -> str { ctx.workflow.info.workflow_id.clone() }
+pub fn WorkflowContext.workflow_time(ctx: WorkflowContext) -> WorkflowTime { ctx.workflow.workflow_time() }
+pub fn WorkflowContext.random_u64(mut ctx: WorkflowContext) -> u64 { ctx.workflow.random_u64() }
 
 /// The workflow and its handlers draw from the same named stream. Other names advance independently.
-pub fn Context.random_stream_u64(mut ctx: Context, name: str) -> u64 { ctx.workflow.random_stream_u64(name) }
+pub fn WorkflowContext.random_stream_u64(mut ctx: WorkflowContext, name: str) -> u64 { ctx.workflow.random_stream_u64(name) }
 
 /// Set the details returned by __temporal_workflow_metadata. An empty string clears them.
-pub fn Context.set_current_details(mut ctx: Context, move details: str) {
+pub fn WorkflowContext.set_current_details(mut ctx: WorkflowContext, move details: str) {
     ctx.workflow.current_details = move details
 }
 
-pub fn Context.wait_until(mut ctx: Context, ready: bool) fails { WorkflowError } {
+pub fn WorkflowContext.wait_until(mut ctx: WorkflowContext, ready: bool) fails { WorkflowError } {
     if !ready {
         ctx.has_state_waiter = true
-        fail block(mut ctx, .Waiting(Suspended { pending: [] }))
+        fail block(mut ctx, .Waiting(suspend([])))
     }
 }
 
-pub fn Context.timer(mut ctx: Context, seconds: u64) -> Handle<bool> fails { WorkflowError } {
+pub fn WorkflowContext.timer(mut ctx: WorkflowContext, seconds: u64) -> CancellableFuture<bool> fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.timer(seconds) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.sleep(mut ctx: Context, seconds: u64) fails { WorkflowError } {
+pub fn WorkflowContext.sleep(mut ctx: WorkflowContext, seconds: u64) fails { WorkflowError } {
     let timer = ctx.timer(seconds)?
     let _ = ctx.wait(timer)?
 }
@@ -101,62 +102,62 @@ pub fn Context.sleep(mut ctx: Context, seconds: u64) fails { WorkflowError } {
 /// A timer can race a signal or update without advancing past either one.
 /// Inspect only this activation's prefix, even during full-history replay.
 /// A canceled timer never counts as a firing.
-pub fn Context.timer_fired(ctx: Context, timer: Handle<bool>) -> bool {
+pub fn WorkflowContext.timer_fired(ctx: WorkflowContext, timer: CancellableFuture<bool>) -> bool {
     let record = ctx.workflow.records[timer.index]
     record.kind == .Timer && record.completion_id != 0 &&
         record.completion_id <= ctx.history_length() && record.outcome is .Returned(_)
 }
 
-pub fn Context.wait<T: std.Json>(mut ctx: Context, handle: Handle<T>) -> T fails { WorkflowError } {
+pub fn WorkflowContext.wait<T: std.Json>(mut ctx: WorkflowContext, handle: CancellableFuture<T>) -> T fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.wait(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
-        Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
         Failure { message } => {
             if ctx.workflow.records[handle.index].error is .Some(error) {
                 fail WorkflowError { cause: .Activity(error.clone()) }
             }
             fail operation_error(ctx.workflow.records[handle.index], message)
         }
+        pause => fail block(mut ctx, .Waiting(pause))
     }
 }
 
-pub fn Context.cancel<T>(mut ctx: Context, handle: Handle<T>) fails { WorkflowError } {
+pub fn WorkflowContext.cancel<T>(mut ctx: WorkflowContext, handle: CancellableFuture<T>) fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.cancel(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.race<A, B>(mut ctx: Context, a: Handle<A>, b: Handle<B>) -> Winner fails { WorkflowError } {
+pub fn WorkflowContext.race<A, B>(mut ctx: WorkflowContext, a: CancellableFuture<A>, b: CancellableFuture<B>) -> Winner fails { WorkflowError } {
     active(ctx)?
-    ctx.workflow.race(a, b) catch { Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending })) }
+    ctx.workflow.race(a, b) catch { pause => fail block(mut ctx, .Waiting(pause)) }
 }
 
-pub fn Context.start_activity<I: std.Json, O: std.Json>(mut ctx: Context, name: str, input: I, options: ActivityOptions)
-    -> Handle<O> fails { WorkflowError } {
+pub fn WorkflowContext.start_activity<I: std.Json, O: std.Json>(mut ctx: WorkflowContext, name: str, input: I, options: ActivityOptions)
+    -> CancellableFuture<O> fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.start_activity<I, O>(name, input, options) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.start_child<I: std.Json, O: std.Json>(mut ctx: Context, name: str, input: I, options: ChildWorkflowOptions)
-    -> Handle<O> fails { WorkflowError } {
+pub fn WorkflowContext.start_child_workflow<I: std.Json, O: std.Json>(mut ctx: WorkflowContext, name: str, input: I, options: ChildWorkflowOptions)
+    -> CancellableFuture<O> fails { WorkflowError } {
     active(ctx)?
-    ctx.workflow.start_child<I, O>(name, input, options) catch {
+    ctx.workflow.start_child_workflow<I, O>(name, input, options) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.patched(mut ctx: Context, id: str) -> bool fails { WorkflowError } {
+pub fn WorkflowContext.patched(mut ctx: WorkflowContext, id: str) -> bool fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.patched(id) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.continue_as_new<T: std.Json>(mut ctx: Context, input: T, options: ContinueAsNewOptions)
+pub fn WorkflowContext.continue_as_new<T: std.Json>(mut ctx: WorkflowContext, input: T, options: ContinueAsNewOptions)
     fails { WorkflowError } {
     active(ctx)?
     if !ctx.workflow.owner.is_empty() {
@@ -164,98 +165,98 @@ pub fn Context.continue_as_new<T: std.Json>(mut ctx: Context, input: T, options:
     }
     finish_handlers(mut ctx)?
     ctx.workflow.continue_as_new(input, options) catch {
-        Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+        pause => fail block(mut ctx, .Waiting(pause))
     }
 }
 
 /// Advance a wait predicate to the next recorded workflow task.
-pub fn Context.next_task(mut ctx: Context) fails { WorkflowError } {
+pub fn WorkflowContext.next_task(mut ctx: WorkflowContext) fails { WorkflowError } {
     active(ctx)?
     if ctx.workflow.epoch + 1 == ctx.workflow.tasks.len() || ctx.workflow.tasks.is_empty() {
         ctx.has_state_waiter = true
-        fail block(mut ctx, .Waiting(Suspended { pending: [] }))
+        fail block(mut ctx, .Waiting(suspend([])))
     }
     ctx.workflow.epoch += 1
     restore_metadata(mut ctx.workflow)
 }
 
-pub fn Context.start_local_activity<I: std.Json, O: std.Json>(
-    mut ctx: Context, name: str, input: I, options: LocalActivityOptions
-) -> Handle<O> fails { WorkflowError } {
+pub fn WorkflowContext.start_local_activity<I: std.Json, O: std.Json>(
+    mut ctx: WorkflowContext, name: str, input: I, options: LocalActivityOptions
+) -> CancellableFuture<O> fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.start_local_activity<I, O>(name, input, options) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.info(ctx: Context) -> view WorkflowInfo { ctx.workflow.info }
-pub fn Context.is_replaying(ctx: Context) -> bool { ctx.workflow.is_replaying() }
-pub fn Context.history_length(ctx: Context) -> u64 { ctx.workflow.history_length() }
-pub fn Context.history_size_bytes(ctx: Context) -> u64 { ctx.workflow.history_size_bytes() }
-pub fn Context.continue_as_new_suggested(ctx: Context) -> bool { ctx.workflow.continue_as_new_suggested() }
+pub fn WorkflowContext.info(ctx: WorkflowContext) -> view WorkflowInfo { ctx.workflow.info }
+pub fn WorkflowContext.is_replaying(ctx: WorkflowContext) -> bool { ctx.workflow.is_replaying() }
+pub fn WorkflowContext.history_length(ctx: WorkflowContext) -> u64 { ctx.workflow.history_length() }
+pub fn WorkflowContext.history_size_bytes(ctx: WorkflowContext) -> u64 { ctx.workflow.history_size_bytes() }
+pub fn WorkflowContext.continue_as_new_suggested(ctx: WorkflowContext) -> bool { ctx.workflow.continue_as_new_suggested() }
 
-pub fn Context.header<T: std.Json>(ctx: Context, key: str) -> T fails { WorkflowError } {
+pub fn WorkflowContext.header<T: std.Json>(ctx: WorkflowContext, key: str) -> T fails { WorkflowError } {
     ctx.workflow.info.header.get<T>(key) catch {
         grpc.Status { message, .. } => fail WorkflowError.application(message)
     }
 }
 
-pub fn Context.memo<T: std.Json>(ctx: Context, key: str) -> T fails { WorkflowError } {
+pub fn WorkflowContext.memo<T: std.Json>(ctx: WorkflowContext, key: str) -> T fails { WorkflowError } {
     ctx.workflow.info.memo.get<T>(key) catch {
         grpc.Status { message, .. } => fail WorkflowError.application(message)
     }
 }
 
-pub fn Context.upsert_memo(mut ctx: Context, changes: PayloadFields) fails { WorkflowError } {
+pub fn WorkflowContext.upsert_memo(mut ctx: WorkflowContext, changes: PayloadFields) fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.upsert_memo(changes) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.upsert_search_attributes(mut ctx: Context, changes: PayloadFields) fails { WorkflowError } {
+pub fn WorkflowContext.upsert_search_attributes(mut ctx: WorkflowContext, changes: PayloadFields) fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.upsert_search_attributes(changes) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.deprecate_patch(mut ctx: Context, id: str) fails { WorkflowError } {
+pub fn WorkflowContext.deprecate_patch(mut ctx: WorkflowContext, id: str) fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.deprecate_patch(id) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.signal_external<T: std.Json>(mut ctx: Context, target: WorkflowExecutionInfo, name: str, input: T)
-    -> Handle<bool> fails { WorkflowError } {
+pub fn WorkflowContext.signal_workflow<T: std.Json>(mut ctx: WorkflowContext, target: WorkflowExecutionInfo, name: str, input: T)
+    -> CancellableFuture<bool> fails { WorkflowError } {
     active(ctx)?
-    ctx.workflow.signal_external(target, name, input) catch {
+    ctx.workflow.signal_workflow(target, name, input) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.cancel_external(mut ctx: Context, target: WorkflowExecutionInfo, reason: str)
-    -> Handle<bool> fails { WorkflowError } {
+pub fn WorkflowContext.cancel_external_workflow(mut ctx: WorkflowContext, target: WorkflowExecutionInfo, reason: str)
+    -> CancellableFuture<bool> fails { WorkflowError } {
     active(ctx)?
-    ctx.workflow.cancel_external(target, reason) catch {
+    ctx.workflow.cancel_external_workflow(target, reason) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.child_run<T>(mut ctx: Context, handle: Handle<T>) -> WorkflowExecutionInfo fails { WorkflowError } {
+pub fn WorkflowContext.child_run<T>(mut ctx: WorkflowContext, handle: CancellableFuture<T>) -> WorkflowExecutionInfo fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.child_run(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
-        Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
         Failure { message } => fail operation_error(ctx.workflow.records[handle.index], message)
+        pause => fail block(mut ctx, .Waiting(pause))
     }
 }
 
 /// Request cancellation for unfinished work created in this scope on return or
 /// application failure. Suspension leaves it running until the next activation.
-pub fn Context.scoped<T>(mut ctx: Context, body: (mut Context) -> T from {} fails E)
+pub fn WorkflowContext.scoped<T>(mut ctx: WorkflowContext, body: (mut WorkflowContext) -> T from {} fails E)
     -> T fails { WorkflowError, E } {
     active(ctx)?
     let first = ctx.workflow.cursor
@@ -266,7 +267,7 @@ pub fn Context.scoped<T>(mut ctx: Context, body: (mut Context) -> T from {} fail
                 if record.owner != ctx.workflow.owner || !record.visited ||
                     record.kind == .SignalExternal || record.kind == .CancelExternal { continue }
                 // cancel latches any SDK error on the context for the registry.
-                let _ = try ctx.cancel(Handle<bool> { index: i })
+                let _ = try ctx.cancel(CancellableFuture<bool> { index: i })
             }
         }
     }
@@ -275,7 +276,7 @@ pub fn Context.scoped<T>(mut ctx: Context, body: (mut Context) -> T from {} fail
 
 /// Test the predicate first at each activation, including the deadline task.
 /// A zero timeout is a nonblocking check. No wall clock or polling is involved.
-pub fn Context.wait_for(mut ctx: Context, seconds: u64, ready: Context -> bool from {} fails E)
+pub fn WorkflowContext.wait_condition(mut ctx: WorkflowContext, seconds: u64, ready: WorkflowContext -> bool from {} fails E)
     -> bool fails { WorkflowError, E } {
     active(ctx)?
     if ready(ctx)? { return true }

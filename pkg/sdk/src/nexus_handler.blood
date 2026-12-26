@@ -7,7 +7,7 @@ pub enum NexusOutcome<T> {
     Rejected { error_type: str, message: str, retryable: bool }
 }
 
-pub struct NexusReply {
+pub struct temporal.nexus.TemporalOperationResult {
     priv action: NexusAction
 }
 
@@ -20,19 +20,23 @@ priv enum NexusAction {
     Acknowledge
 }
 
-pub fn NexusReply.reject(error_type: str, message: str, retryable: bool) -> NexusReply {
-    NexusReply { action: .Reject { error_type: error_type.clone(), message: message.clone(), retryable } }
+priv fn temporal.nexus.TemporalOperationResult.new(move action: NexusAction) -> temporal.nexus.TemporalOperationResult {
+    temporal.nexus.TemporalOperationResult { action }
 }
 
-pub fn NexusReply.unknown() -> NexusReply {
-    NexusReply.reject("NOT_FOUND", "unknown Nexus service or operation", false)
+pub fn temporal.nexus.TemporalOperationResult.reject(error_type: str, message: str, retryable: bool) -> temporal.nexus.TemporalOperationResult {
+    temporal.nexus.TemporalOperationResult { action: .Reject { error_type: error_type.clone(), message: message.clone(), retryable } }
+}
+
+pub fn temporal.nexus.TemporalOperationResult.unknown() -> temporal.nexus.TemporalOperationResult {
+    temporal.nexus.TemporalOperationResult.reject("NOT_FOUND", "unknown Nexus service or operation", false)
 }
 
 /// Decode a start and encode its result. Canceling a synchronous operation is a no-op.
-pub fn NexusTask.sync<I: std.Json, O: std.Json>(task: NexusTask, handler: (I) -> NexusOutcome<O>) -> NexusReply {
-    if task.request is .Cancel(_) { return NexusReply { action: .Acknowledge } }
+pub fn NexusTask.sync<I: std.Json, O: std.Json>(task: NexusTask, handler: (I) -> NexusOutcome<O>) -> temporal.nexus.TemporalOperationResult {
+    if task.request is .Cancel(_) { return temporal.nexus.TemporalOperationResult.new(.Acknowledge) }
     let input = task.input<I>() catch {
-        grpc.Status { message, .. } => return NexusReply.reject("BAD_REQUEST", message, false)
+        grpc.Status { message, .. } => return temporal.nexus.TemporalOperationResult.reject("BAD_REQUEST", message, false)
     }
     let action: NexusAction = match handler(input) {
         .Completed(value) => .Complete(payload(value))
@@ -40,26 +44,28 @@ pub fn NexusTask.sync<I: std.Json, O: std.Json>(task: NexusTask, handler: (I) ->
         .Canceled(message) => .Fail { kind: .Canceled, message }
         .Rejected { error_type, message, retryable } => .Reject { error_type, message, retryable }
     }
-    NexusReply { action }
+    temporal.nexus.TemporalOperationResult.new(move action)
 }
 
 /// Use a stable ID per request, including retries. Route cancellations to that workflow.
 pub fn NexusTask.workflow<I: std.Json>(task: NexusTask, id_prefix: str, name: str, queue: str, options: WorkflowStartOptions)
-    -> NexusReply {
-    let .Start(start) = task.request else { return NexusReply { action: .CancelWorkflow } }
+    -> temporal.nexus.TemporalOperationResult {
+    let .Start(start) = task.request else { return temporal.nexus.TemporalOperationResult.new(.CancelWorkflow) }
     let input = task.input<I>() catch {
-        grpc.Status { message, .. } => return NexusReply.reject("BAD_REQUEST", message, false)
+        grpc.Status { message, .. } => return temporal.nexus.TemporalOperationResult.reject("BAD_REQUEST", message, false)
     }
     let id = "$id_prefix${start.request_id}"
-    NexusReply { action: .Workflow { id, name: name.clone(), queue: queue.clone(), input: payloads(input), options: options.clone() } }
+    temporal.nexus.TemporalOperationResult.new(.Workflow {
+        id, name: name.clone(), queue: queue.clone(), input: payloads(input), options: options.clone()
+    })
 }
 
-priv fn nexus_dispatch(task: NexusTask, service: str, handle: (NexusTask) -> NexusReply from {})
-    -> Option<NexusReply> needs { std.tasks.Tasks, std.sys.Clock } {
-    if task.service != service { return .Some(NexusReply.unknown()) }
+priv fn nexus_dispatch(task: NexusTask, service: str, handle: (NexusTask) -> temporal.nexus.TemporalOperationResult from {})
+    -> Option<temporal.nexus.TemporalOperationResult> needs { std.tasks.Tasks, std.sys.Clock } {
+    if task.service != service { return .Some(temporal.nexus.TemporalOperationResult.unknown()) }
     let .Some(ns) = task.remaining_ns() else { return .Some(handle(task)) }
     if ns == 0 { return .None }
-    let result: Option<NexusReply> = .None
+    let result: Option<temporal.nexus.TemporalOperationResult> = .None
     scope {
         let token = std.tasks.scope_token()
         scope {
@@ -76,7 +82,7 @@ priv fn nexus_dispatch(task: NexusTask, service: str, handle: (NexusTask) -> Nex
 
 /// Poll and dispatch one request. A local timeout cancels the handler and suppresses a late reply.
 /// Use a concurrent task provider and cancellation-aware waits for interruptible work.
-pub fn Client.work_nexus_once(mut c: Client, queue: str, service: str, handle: (NexusTask) -> NexusReply from {})
+pub fn Client.work_nexus_once(mut c: Client, queue: str, service: str, handle: (NexusTask) -> temporal.nexus.TemporalOperationResult from {})
     -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let .Some(task) = c.poll_nexus(queue)? else { return false }
     let .Some(reply) = nexus_dispatch(task, service, handle) else { return true }

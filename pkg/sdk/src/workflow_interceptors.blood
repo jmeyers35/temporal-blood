@@ -65,21 +65,21 @@ impl<R: Registry, I: WorkflowInterceptor> Registry for Intercepted<R, I> {
 
     fn concurrent(r: Intercepted<R, I>, name: str) -> bool { Registry.concurrent(r.inner, name) }
     fn deferred(r: Intercepted<R, I>, name: str, m: WorkflowMessage) -> bool { Registry.deferred(r.inner, name, m) }
-    fn snapshot(r: Intercepted<R, I>, wf: WorkflowContext) -> Option<WorkflowSnapshot> { Registry.snapshot(r.inner, wf) }
+    fn snapshot(r: Intercepted<R, I>, wf: BaseWorkflowContext) -> Option<WorkflowSnapshot> { Registry.snapshot(r.inner, wf) }
 
-    fn resume_handler(r: Intercepted<R, I>, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+    fn resume_handler(r: Intercepted<R, I>, mut ctx: WorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
         Registry.resume_handler(r.inner, mut ctx, m)?
     }
 
-    fn on_cancel(r: Intercepted<R, I>, mut ctx: Context) fails { WorkflowError, Failure } {
+    fn on_cancel(r: Intercepted<R, I>, mut ctx: WorkflowContext) fails { WorkflowError, Failure } {
         Registry.on_cancel(r.inner, mut ctx)?
     }
 
-    fn execute(r: Intercepted<R, I>, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+    fn execute(r: Intercepted<R, I>, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
         r.inner.execute(mut ctx)?
     }
 
-    fn dispatch(r: Intercepted<R, I>, wf: WorkflowContext, request: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(r: Intercepted<R, I>, wf: BaseWorkflowContext, request: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
         r.inner.dispatch(wf, request)?
     }
 }
@@ -102,14 +102,14 @@ priv fn intercept_message<R: Registry>(r: R, name: str, mut m: WorkflowMessage) 
     m.args = intercept_args(r, name, call, m.args)?
 }
 
-priv fn intercept_inputs<R: Registry>(r: R, mut wf: WorkflowContext) fails { WorkflowError } {
+priv fn intercept_inputs<R: Registry>(r: R, mut wf: BaseWorkflowContext) fails { WorkflowError } {
     wf.input = intercept_args(r, wf.name, .Execute, wf.input)?
     for i in 0..wf.inbox.len() {
         intercept_message(r, wf.name, mut wf.inbox[i])?
     }
 }
 
-priv fn registry_inputs<R: Registry>(r: R, wf: WorkflowContext) -> WorkflowContext fails { WorkflowError } {
+priv fn registry_inputs<R: Registry>(r: R, wf: BaseWorkflowContext) -> BaseWorkflowContext fails { WorkflowError } {
     let projection = wf.clone()
     if Registry.intercepted(r) && !wf.evaluated { intercept_inputs(r, mut projection)? }
     projection

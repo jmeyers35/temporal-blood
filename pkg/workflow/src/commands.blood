@@ -49,7 +49,7 @@ pub enum ActivityCancellationType {
 pub struct ActivityOptions {
     pub cancellation_type: ActivityCancellationType = .WaitCancellationCompleted
     pub do_not_eagerly_execute: bool = false
-    pub priority: ActivityPriority = ActivityPriority {}
+    pub priority: Priority = Priority {}
     pub headers: PayloadFields = PayloadFields {}
     pub use_workflow_build_id: Option<bool> = .None
     pub activity_id: str = ""
@@ -163,8 +163,8 @@ priv fn child_command(name: str, id: str, queue: str, input: [u8], options: Chil
     command(11, 12, attrs)
 }
 
-pub fn WorkflowContext.continue_as_new<T: std.Json>(wf: WorkflowContext, input: T, options: ContinueAsNewOptions)
-    fails { grpc.Status, Suspended } {
+pub fn BaseWorkflowContext.continue_as_new<T: std.Json>(wf: BaseWorkflowContext, input: T, options: ContinueAsNewOptions)
+    fails { grpc.Status, temporal.internal.Suspended } {
     let attrs = proto.Writer.new()
     attrs.message(1, named(if options.workflow_type.is_empty() { wf.name } else { options.workflow_type }))
     attrs.message(2, named(if options.task_queue.is_empty() { wf.queue } else { options.task_queue }))
@@ -180,7 +180,7 @@ pub fn WorkflowContext.continue_as_new<T: std.Json>(wf: WorkflowContext, input: 
     if options.search_attributes is .Some(fields) { attrs.message(14, fields.encode()) }
     else if !wf.info.search_attributes.is_empty() { attrs.message(14, wf.info.search_attributes.encode()) }
     attrs.bool(15, options.inherit_build_id ?? (options.task_queue.is_empty() || options.task_queue == wf.queue))
-    fail Suspended { pending: command(10, 11, attrs) }
+    fail suspend(command(10, 11, attrs))
 }
 
 priv fn external_cancel(target: WorkflowExecutionInfo, reason: str, child_only: bool) -> Vec<u8> {

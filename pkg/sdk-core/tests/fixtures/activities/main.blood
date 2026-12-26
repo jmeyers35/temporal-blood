@@ -73,7 +73,7 @@ pub fn main() -> u8
 @derive(Copy)
 priv struct Catalog {}
 
-impl temporal.ActivityInterceptor<str> for Catalog {
+impl temporal.ActivityInboundInterceptor<str> for Catalog {
     fn before(_h: Catalog, mut task: temporal.Activity) -> Option<temporal.ActivityOutcome<str>> {
         task.headers.put("catalog", "fruit")
         .None

@@ -1,7 +1,7 @@
 namespace parity
 
 @derive(temporal.workflow)
-pub fn Lifecycle(mut wf: temporal.Context, scenario: str) -> str fails { temporal.WorkflowError } {
+pub fn Lifecycle(mut wf: temporal.WorkflowContext, scenario: str) -> str fails { temporal.WorkflowError } {
     match scenario {
         _ if scenario.starts_with("nexus-") => order(mut wf, scenario)?
         "continue" => {
@@ -14,7 +14,7 @@ pub fn Lifecycle(mut wf: temporal.Context, scenario: str) -> str fails { tempora
         "blocked" => { wf.sleep(60)?; "expired" }
         "cancel" => { wf.wait_until(false)?; "unreachable" }
         "intercept" => {
-            let value = for message in wf.history().inbox {
+            let value = for message in wf.base().inbox {
                 if message.kind == .Signal && message.name == "stamp" { break message.argument<str>()? }
             } else { "" }
             wf.wait_until(!value.is_empty())?
@@ -85,21 +85,21 @@ pub fn Transfer(ctx: temporal.ActivityContext, scenario: str) -> str
     "resumed $checkpoint"
 }
 
-priv fn order(mut wf: temporal.Context, endpoint: str) -> str
+priv fn order(mut wf: temporal.WorkflowContext, endpoint: str) -> str
     fails { temporal.WorkflowError } {
-    let options = temporal.NexusOptions {
+    let options = temporal.NexusOperationOptions {
         endpoint: endpoint.clone()
         service: "Shop"
         schedule_to_close_seconds: 30
     }
     options.headers.insert("shop-zone", "east")
-    let item = wf.start_nexus<str, str>("Select", "tea", options)?
+    let item = wf.start_nexus_operation<str, str>("Select", "tea", options)?
     let selected = wf.wait(item)?
-    let discount = wf.start_nexus<str, str>("Discount", selected, options)?
+    let discount = wf.start_nexus_operation<str, str>("Discount", selected, options)?
     let .Failed(_) = wf.nexus_result(discount)? else { fail temporal.WorkflowError.application("expected expired discount") }
-    let package = wf.start_nexus<str, str>("Prepare", selected, options)?
+    let package = wf.start_nexus_operation<str, str>("Prepare", selected, options)?
     let receipt = wf.wait(package)?
-    let hold = wf.start_nexus<str, str>("Hold", receipt, options)?
+    let hold = wf.start_nexus_operation<str, str>("Hold", receipt, options)?
     let .Some(_) = wf.nexus_token(hold)? else { fail temporal.WorkflowError.application("expected async hold") }
     wf.cancel(hold)?
     let .Canceled(_) = wf.nexus_result(hold)? else { fail temporal.WorkflowError.application("hold was not canceled") }

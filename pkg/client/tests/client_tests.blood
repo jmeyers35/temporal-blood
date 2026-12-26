@@ -35,7 +35,7 @@ test "signal with start shifts retry, memo and priority fields but retains timeo
         execution_timeout_seconds: 30
         retry_policy: .Some(RetryPolicy { maximum_attempts: 3 })
         id_conflict_policy: .UseExisting
-        priority: .Some(WorkflowPriority { key: 4 })
+        priority: .Some(Priority { key: 4 })
     }
     opts.memo.put("id", "key")
     let normal = start_request("ns", "me", "order", payloads("x"), opts, false)?.finish()

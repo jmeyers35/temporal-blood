@@ -1,7 +1,7 @@
 namespace deployment
 
 @derive(temporal.workflow)
-pub fn Route(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+pub fn Route(mut wf: temporal.WorkflowContext, item: str) -> str fails { temporal.WorkflowError } {
     ReportBuild.call(mut wf, item, 10)?
 }
 

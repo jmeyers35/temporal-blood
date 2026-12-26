@@ -35,7 +35,7 @@ pub fn Remind(info: temporal.ActivityInfo, item: str) -> str needs { std.sys.Clo
 
 priv fn decided(s: Approval) -> bool { s.withdrawn || !s.reviewer.is_empty() }
 
-pub fn Approval.run(mut wf: temporal.Context) -> Approval fails { temporal.WorkflowError } {
+pub fn Approval.run(mut wf: temporal.WorkflowContext) -> Approval fails { temporal.WorkflowError } {
     let item = Approval.registry().state(wf)?.item
     let seconds: u64 = if item == "urgent" || item == "slow" { 3 } else { 30 }
     if !Approval.registry().wait_for(mut wf, seconds, decided)? {

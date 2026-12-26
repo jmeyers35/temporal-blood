@@ -42,12 +42,12 @@ priv fn task_history(mut c: Client, task: [u8]) -> Vec<Vec<u8>>
 }
 
 /// Poll and answer one workflow task. A long poll with no task returns false.
-pub fn Client.work_once<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut c: Client, queue: str, handler: H) -> bool
+pub fn Client.work_once<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>>(mut c: Client, queue: str, handler: H) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.work_with_messages<T, H, NoMessages>(queue, handler, NoMessages {})?
 }
 
-pub fn Client.work_with_messages<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: ?Discard + MessageHandler>(
+pub fn Client.work_with_messages<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: ?Discard + temporal.internal.MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
@@ -63,7 +63,7 @@ pub fn Client.work_with_messages<T: std.Json, H: ?Discard + WorkflowHandler<T>, 
     true
 }
 
-priv fn respond_with_local_activities<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
+priv fn respond_with_local_activities<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: temporal.internal.MessageHandler, U: std.Json>(
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
     local: (LocalActivity) -> LocalActivityOutcome<U>
 ) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
@@ -126,16 +126,16 @@ priv fn task_metadata(concurrent: bool = false, cleanup: bool = false, failed_st
     metadata.finish()
 }
 
-priv fn needs_task_metadata(wf: WorkflowContext, concurrent: bool, cleanup: bool) -> bool {
+priv fn needs_task_metadata(wf: BaseWorkflowContext, concurrent: bool, cleanup: bool) -> bool {
     first_workflow_task(wf) || wf.shared_random_from == std.u64.MAX || cleanup ||
         (concurrent && wf.legacy_metadata) || !wf.failed_child_starts.is_empty()
 }
 
-priv fn first_workflow_task(wf: WorkflowContext) -> bool {
+priv fn first_workflow_task(wf: BaseWorkflowContext) -> bool {
     wf.tasks.len() == 1 && !wf.tasks[0].recorded
 }
 
-priv fn respond_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: ?Discard + MessageHandler>(
+priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: ?Discard + temporal.internal.MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
     jobs: std.sync.Channel<LocalJob>, eager: EagerPool, move history: TaskHistory, move reply: proto.Writer
 ) -> Option<ExecutionState> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
@@ -145,7 +145,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: ?Disc
     }
     let saved: Option<ExecutionState> = .None
     let name = text_field(bytes_field(task, 3)?, 1)?
-    let concurrent = WorkflowHandler.concurrent(handler, name)
+    let concurrent = temporal.internal.WorkflowHandler.concurrent(handler, name)
     history.concurrent = concurrent
     let closed = false
     let started = std.sys.Clock.now()
@@ -187,7 +187,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: ?Disc
         }
         if !wf.locals.is_empty() {
             for pending in mut wf.locals {
-                pending.task.binary_result = WorkflowHandler.binary_result(handler, pending.task.name, true)
+                pending.task.binary_result = temporal.internal.WorkflowHandler.binary_result(handler, pending.task.name, true)
             }
             let initial = number_field(task, 5)?
             let wake = run_local_batch(wf, mut next, jobs, started) {
@@ -232,8 +232,8 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: ?Disc
     if !closed && current == token && number_field(response, 3)? == 0 { saved } else { .None }
 }
 
-priv fn renew_workflow_task<M: ?Discard + MessageHandler>(mut c: Client, mut token: Vec<u8>, mut reply: proto.Writer,
-    wf: WorkflowContext, messages: M, previous: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+priv fn renew_workflow_task<M: ?Discard + temporal.internal.MessageHandler>(mut c: Client, mut token: Vec<u8>, mut reply: proto.Writer,
+    wf: BaseWorkflowContext, messages: M, previous: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let heartbeat = std.mem.replace(mut reply, proto.Writer.new())
     let sticky = bytes_field(heartbeat.view_of(), 4)?
     if !sticky.is_empty() { reply.message(4, sticky) }
@@ -285,7 +285,7 @@ pub struct Activity {
     pub start_to_close_ms: u64
     pub heartbeat_timeout_ms: u64
     pub retry_policy: Option<RetryPolicy>
-    pub priority: ActivityPriority
+    pub priority: Priority
     pub headers: PayloadFields
     pub heartbeat_payloads: Vec<u8>
     pub input_payloads: Vec<u8>

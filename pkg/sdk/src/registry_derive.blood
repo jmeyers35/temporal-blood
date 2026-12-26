@@ -12,9 +12,9 @@ pub struct RegistryAttrs {
         temporal.internal.unknown_handler, temporal.internal.unknown_workflow, temporal.internal.unknown_message])
 pub trait registry {}
 
-pub fn temporal.internal.matches_workflow(ctx: Context, name: str) -> bool { ctx.history().name == name }
-pub fn temporal.internal.unknown_workflow(ctx: Context) -> std.json.Value fails { Failure } {
-    fail Failure { message: "unknown workflow ${ctx.history().name}" }
+pub fn temporal.internal.matches_workflow(ctx: WorkflowContext, name: str) -> bool { ctx.base().name == name }
+pub fn temporal.internal.unknown_workflow(ctx: WorkflowContext) -> std.json.Value fails { Failure } {
+    fail Failure { message: "unknown workflow ${ctx.base().name}" }
 }
 
 priv fn registry_method(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>,

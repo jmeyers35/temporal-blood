@@ -194,13 +194,13 @@ pub fn Client.execute_activity<T: std.Json>(mut c: Client, move task: Activity,
     c.finish_activity(move task, move outcome)?
 }
 
-pub trait ActivityInterceptor<T> {
+pub trait ActivityInboundInterceptor<T> {
     fn before(h: Self, mut task: Activity) -> Option<ActivityOutcome<T>> from {}
     fn after(h: Self, task: Activity, move outcome: ActivityOutcome<T>) -> ActivityOutcome<T> from {}
 }
 
 /// The interceptor may rewrite input or headers and return an outcome to skip the handler.
-pub fn Client.execute_intercepted_activity<T: std.Json, I: ActivityInterceptor<T>>(
+pub fn Client.execute_intercepted_activity<T: std.Json, I: ActivityInboundInterceptor<T>>(
     mut c: Client, move task: Activity, interceptor: I, handler: (mut Client, Activity) -> ActivityOutcome<T> fails E)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, E } {
     let outcome = match interceptor.before(mut task) {
@@ -231,21 +231,63 @@ pub fn ActivityFailure.permanent(move message: str) -> ActivityFailure {
     ActivityFailure { message, non_retryable: true }
 }
 
-/// Metadata common to local and remote attempts. Does not start heartbeats.
+/// Activity attempt metadata. Timestamps are Unix milliseconds and timeouts are
+/// milliseconds. Local attempts supply the activity ID, type, workflow ID, task
+/// queue and attempt. Other fields keep their empty, zero or None defaults.
 pub struct ActivityInfo {
-    pub id: str
-    pub name: str
+    pub activity_id: str
+    pub activity_type: str
     pub workflow_id: str
+    pub workflow_type: str = ""
+    pub workflow_run_id: str = ""
+    /// Workflow namespace from the activity task, as in Rust ActivityInfo.
+    pub r#namespace: str = ""
+    /// Namespace in which the worker polled for this task.
+    pub ns: str = ""
+    pub activity_run_id: str = ""
+    pub task_queue: str = ""
     pub attempt: u64
-    pub local: bool
+    pub is_local: bool
+    pub scheduled_event_id: u64 = 0
+    pub scheduled_time: Option<u64> = .None
+    pub current_attempt_scheduled_time: Option<u64> = .None
+    pub started_time: Option<u64> = .None
+    pub deadline: Option<u64> = .None
+    pub schedule_to_close_ms: u64 = 0
+    pub start_to_close_ms: u64 = 0
+    pub heartbeat_timeout: Option<u64> = .None
+    pub retry_policy: Option<RetryPolicy> = .None
+    pub priority: Priority = Priority {}
+    pub headers: PayloadFields = PayloadFields {}
+}
+
+priv fn activity_info_ms(ms: u64) -> Option<u64> {
+    if ms == 0 { .None } else { .Some(ms) }
 }
 
 pub fn Activity.info(task: Activity) -> ActivityInfo {
-    ActivityInfo { id: task.id.clone(), name: task.name.clone(), workflow_id: task.run.workflow_id.clone(),
-        attempt: task.attempt, local: false }
+    ActivityInfo {
+        activity_id: task.id.clone(), activity_type: task.name.clone()
+        workflow_id: task.run.workflow_id.clone(), workflow_type: task.workflow_type.clone()
+        workflow_run_id: task.run.run_id.clone()
+        r#namespace: task.workflow_namespace.clone(), ns: task.ns.clone()
+        activity_run_id: task.activity_run_id.clone(), task_queue: task.task_queue.clone()
+        attempt: task.attempt, is_local: false
+        scheduled_event_id: task.scheduled_event_id
+        scheduled_time: activity_info_ms(task.scheduled_ms)
+        current_attempt_scheduled_time: activity_info_ms(task.attempt_scheduled_ms)
+        started_time: activity_info_ms(task.started_ms)
+        deadline: task.deadline_ms()
+        schedule_to_close_ms: task.schedule_to_close_ms, start_to_close_ms: task.start_to_close_ms
+        heartbeat_timeout: activity_info_ms(task.heartbeat_timeout_ms)
+        retry_policy: task.retry_policy.clone(), priority: task.priority.clone(), headers: task.headers.clone()
+    }
 }
 
 pub fn LocalActivity.info(task: LocalActivity) -> ActivityInfo {
-    ActivityInfo { id: task.id.clone(), name: task.name.clone(), workflow_id: task.workflow.workflow_id.clone(),
-        attempt: task.attempt.to_u64(), local: true }
+    ActivityInfo {
+        activity_id: task.id.clone(), activity_type: task.name.clone()
+        workflow_id: task.workflow.workflow_id.clone(), task_queue: task.workflow.task_queue.clone()
+        attempt: task.attempt.to_u64(), is_local: true
+    }
 }

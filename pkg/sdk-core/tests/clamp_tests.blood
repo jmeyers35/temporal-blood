@@ -4,8 +4,8 @@ priv struct GreetWithTimeout {
     options: ActivityOptions
 }
 
-impl WorkflowHandler<str> for GreetWithTimeout {
-    fn run(h: GreetWithTimeout, mut wf: WorkflowContext) -> str fails { grpc.Status, Suspended, Failure } {
+impl temporal.internal.WorkflowHandler<str> for GreetWithTimeout {
+    fn run(h: GreetWithTimeout, mut wf: BaseWorkflowContext) -> str fails { grpc.Status, temporal.internal.Suspended, Failure } {
         let task = wf.start_activity<str, str>("Greet", "Ada", h.options)?
         wf.wait(task)?
     }
@@ -81,8 +81,8 @@ test "child replay compares effective timeouts and still rejects a shorter task"
         task_timeout_seconds: 20
     }
     let wf = replay("Manifest", "jobs", events)?
-    let _ = wf.start_child<str, str>("Export", "region", options)?
+    let _ = wf.start_child_workflow<str, str>("Export", "region", options)?
     let changed = replay("Manifest", "jobs", events)?
     options.task_timeout_seconds = 12
-    assert (try changed.start_child<str, str>("Export", "region", options)) is .Err(e) && e.code is .FailedPrecondition
+    assert (try changed.start_child_workflow<str, str>("Export", "region", options)) is .Err(e) && e.code is .FailedPrecondition
 }

@@ -120,8 +120,8 @@ priv fn worker_backoff(stop: std.tasks.CancelSource, mut delay_ms: u64) needs { 
     delay_ms = std.num.min(delay_ms * 2, 10_000)
 }
 
-priv fn worker_session<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
-    M: MessageHandler + std.Shareable, U: std.Json>(
+priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
+    M: temporal.internal.MessageHandler + std.Shareable, U: std.Json>(
     w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, index: u64,
     stop: std.tasks.CancelSource, parent: std.tasks.CancelToken, mut delay_ms: u64,
@@ -189,7 +189,7 @@ priv fn worker_session<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Share
                         fail grpc.Status.data_loss("missing activity token")
                     }
                     let outcome = activity(mut c, a)
-                    if outcome is .Complete(value) && WorkflowHandler.binary_result(handler, a.name, true) {
+                    if outcome is .Complete(value) && temporal.internal.WorkflowHandler.binary_result(handler, a.name, true) {
                         let data = result_payloads(value, true)?
                         let _ = respond_activity(mut c, a.async_handle(), .Complete, data, b"")?
                     } else { c.finish_activity(move a, move outcome)? }
@@ -211,8 +211,8 @@ priv fn worker_session<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Share
     }
 }
 
-priv fn worker_slot<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
-    M: MessageHandler + std.Shareable, U: std.Json>(
+priv fn worker_slot<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
+    M: temporal.internal.MessageHandler + std.Shareable, U: std.Json>(
     w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, index: u64,
     stop: std.tasks.CancelSource,
@@ -253,9 +253,9 @@ priv fn worker_slot<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareabl
     .None
 }
 
-priv fn run_pool<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
-    M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
-    w: WorkerOptions, tuner: ResourceTuner, stop: std.tasks.CancelSource,
+priv fn run_pool<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
+    M: temporal.internal.MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    w: WorkerOptions, tuner: ResourceBasedTuner, stop: std.tasks.CancelSource,
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>,
     jobs: std.sync.Channel<LocalJob>, handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
@@ -310,8 +310,8 @@ priv fn run_pool<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
     if error is .Some(status) { fail status }
 }
 
-pub fn WorkerOptions.run_with_local_activities<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
-    M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+pub fn WorkerOptions.run_with_local_activities<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
+    M: temporal.internal.MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
     w: WorkerOptions, stop: std.tasks.CancelSource,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
@@ -320,13 +320,13 @@ pub fn WorkerOptions.run_with_local_activities<T: std.Json, H: ?Discard + Workfl
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     provide { std.Log.Null } {
-        w.run_tuned<T, H, M, U, V>(ResourceTuner {}, stop, handler, messages, activity, local, observe)?
+        w.run_tuned<T, H, M, U, V>(ResourceBasedTuner {}, stop, handler, messages, activity, local, observe)?
     }
 }
 
-pub fn WorkerOptions.run_tuned<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable,
-    M: MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
-    w: WorkerOptions, tuner: ResourceTuner, stop: std.tasks.CancelSource,
+pub fn WorkerOptions.run_tuned<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
+    M: temporal.internal.MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    w: WorkerOptions, tuner: ResourceBasedTuner, stop: std.tasks.CancelSource,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     local: (LocalActivity) -> LocalActivityOutcome<V>,
@@ -352,7 +352,7 @@ pub fn WorkerOptions.run_tuned<T: std.Json, H: ?Discard + WorkflowHandler<T> + s
     run_pool<T, H, M, U, V>(w, tuner, stop, instance, histories, jobs, handler, messages, activity, local, observe)?
 }
 
-pub fn WorkerOptions.run<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable, U: std.Json>(
+pub fn WorkerOptions.run<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable, U: std.Json>(
     w: WorkerOptions, stop: std.tasks.CancelSource, handler: H,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     observe: (WorkerEvent) -> ())
@@ -361,7 +361,7 @@ pub fn WorkerOptions.run<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Sha
     w.run_with_messages<T, H, NoMessages, U>(stop, handler, NoMessages {}, activity, observe)?
 }
 
-pub fn WorkerOptions.run_with_messages<T: std.Json, H: ?Discard + WorkflowHandler<T> + std.Shareable, M: MessageHandler + std.Shareable, U: std.Json>(
+pub fn WorkerOptions.run_with_messages<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable, M: temporal.internal.MessageHandler + std.Shareable, U: std.Json>(
     w: WorkerOptions, stop: std.tasks.CancelSource, handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     observe: (WorkerEvent) -> ())

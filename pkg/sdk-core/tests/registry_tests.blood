@@ -4,18 +4,18 @@ namespace temporal
 priv struct CatchAll {}
 
 impl Registry for CatchAll {
-    fn execute(_h: CatchAll, mut wf: Context) -> std.json.Value fails { WorkflowError, Failure } {
+    fn execute(_h: CatchAll, mut wf: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
         wf.sleep(1) catch {
             _ => {
-                let _: Option<Handle<bool>> = try wf.timer(300)
+                let _: Option<CancellableFuture<bool>> = try wf.timer(300)
                 return output("caught")?
             }
         }
         output("done")?
     }
 
-    fn dispatch(_h: CatchAll, _wf: WorkflowContext, _request: WorkflowMessage)
-        -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_h: CatchAll, _wf: BaseWorkflowContext, _request: WorkflowMessage)
+        -> temporal.internal.Answer fails { WorkflowError, Failure } {
         fail Failure { message: "no messages" }
     }
 }
@@ -40,7 +40,7 @@ test "a catch-all cannot complete a suspended workflow or schedule later work" {
 }
 
 test "timer_fired hides future firings and ignores cancellations" {
-    let ctx = Context { workflow: WorkflowContext {
+    let ctx = WorkflowContext { workflow: BaseWorkflowContext {
         name: "Incident", queue: "queue", input: []
         tasks: [Activation { id: 3 }, Activation { id: 7 }, Activation { id: 11 }]
         records: [
@@ -48,8 +48,8 @@ test "timer_fired hides future firings and ignores cancellations" {
             Record { event_id: 6, kind: .Timer, attrs: [] }
         ]
     } }
-    let first = Handle<bool> { index: 0 }
-    let second = Handle<bool> { index: 1 }
+    let first = CancellableFuture<bool> { index: 0 }
+    let second = CancellableFuture<bool> { index: 1 }
     assert !ctx.timer_fired(first) && ctx.history_length() == 3
     ctx.next_task()?
     assert !ctx.timer_fired(first) && ctx.history_length() == 7
@@ -61,9 +61,9 @@ test "timer_fired hides future firings and ignores cancellations" {
 }
 
 test "a timed wait checks a ready predicate and polls zero deadlines without a timer" {
-    let ctx = Context { workflow: WorkflowContext { name: "Ready", queue: "queue", input: [] } }
-    let ready = ctx.wait_for(60) { _wf => true }?
-    let expired = ctx.wait_for(0) { _wf => false }?
+    let ctx = WorkflowContext { workflow: BaseWorkflowContext { name: "Ready", queue: "queue", input: [] } }
+    let ready = ctx.wait_condition(60) { _wf => true }?
+    let expired = ctx.wait_condition(0) { _wf => false }?
     assert ready && !expired && ctx.workflow.commands.is_empty()
 }
 
@@ -71,20 +71,20 @@ test "a timed wait checks a ready predicate and polls zero deadlines without a t
 priv struct StreamProbe {}
 
 impl Registry for StreamProbe {
-    fn execute(r: StreamProbe, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+    fn execute(r: StreamProbe, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
         let first = ctx.random_stream_u64("orders")
-        for i in 0..ctx.history().inbox.len() { ctx.run_handler(i, r, .Wait)? }
+        for i in 0..ctx.base().inbox.len() { ctx.run_handler(i, r, .Wait)? }
         let next = ctx.random_stream_u64("orders")
         output("$first/$next")?
     }
 
-    fn resume_handler(_r: StreamProbe, mut ctx: Context, _m: WorkflowMessage) -> Answer fails { WorkflowError } {
+    fn resume_handler(_r: StreamProbe, mut ctx: WorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
         let draw = ctx.random_stream_u64("orders")
         ctx.set_current_details("$draw")
-        Answer.json(true)
+        temporal.internal.Answer.json(true)
     }
 
-    fn dispatch(_r: StreamProbe, _wf: WorkflowContext, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_r: StreamProbe, _wf: BaseWorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
         fail Failure { message: "unexpected dispatch" }
     }
 }
@@ -112,7 +112,7 @@ test "the workflow and a handler share a named stream in call order" {
 }
 
 @derive(temporal.workflow)
-fn LabelBytes(mut _ctx: Context, exists: bool) -> Option<Vec<u8>> {
+fn LabelBytes(mut _ctx: WorkflowContext, exists: bool) -> Option<Vec<u8>> {
     if exists { .Some([255, 0]) } else { .None }
 }
 

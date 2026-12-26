@@ -6,20 +6,20 @@ priv struct HandlerProbe {
 }
 
 impl Registry for HandlerProbe {
-    fn resume_handler(_r: HandlerProbe, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+    fn resume_handler(_r: HandlerProbe, mut ctx: WorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
         if ctx.all_handlers_finished() { fail WorkflowError.application("missing current handler") }
         ctx.sleep(if m.kind is .Signal { 1 } else { 2 })?
-        Answer.json(m.kind is .Signal)
+        temporal.internal.Answer.json(m.kind is .Signal)
     }
 
-    fn execute(r: HandlerProbe, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
-        for i in 0..ctx.history().inbox.len() { ctx.run_handler(i, r, r.policy)? }
+    fn execute(r: HandlerProbe, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
+        for i in 0..ctx.base().inbox.len() { ctx.run_handler(i, r, r.policy)? }
         ctx.next_task()?
         output(ctx.all_handlers_finished())?
     }
 
-    fn dispatch(_r: HandlerProbe, _wf: WorkflowContext, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
-        Answer.deferred()
+    fn dispatch(_r: HandlerProbe, _wf: BaseWorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
+        temporal.internal.Answer.deferred()
     }
 }
 
@@ -133,7 +133,7 @@ test "every timer ordering and close policy respects handler ownership" {
 
 test "all_handlers_finished ignores future starts and future completions" {
     verify.property(name: "handlers.visibility", seed: 742, trials: 256) { mut t =>
-        let wf = WorkflowContext { name: "HandlerProbe", queue: "q", input: [] }
+        let wf = BaseWorkflowContext { name: "HandlerProbe", queue: "q", input: [] }
         let now = t.pick(20) + 1
         wf.tasks.push(Activation { id: now })
         let active: Vec<u64> = []
@@ -150,13 +150,13 @@ test "all_handlers_finished ignores future starts and future completions" {
                 if end <= now { count -= 1 }
             }
         }
-        let ctx = Context { workflow: wf, handlers: active }
+        let ctx = WorkflowContext { workflow: wf, handlers: active }
         ctx.all_handlers_finished() == (count == 0)
     }
 }
 
 test "a markerless signal settles in its turn among already recorded updates" {
-    let wf = WorkflowContext { name: "Counter", queue: "q", input: [], staged: true }
+    let wf = BaseWorkflowContext { name: "Counter", queue: "q", input: [], staged: true }
     for i in 0..4 {
         let kind: MessageKind = if i == 1 { .Signal } else { .Update }
         wf.inbox.push(WorkflowMessage { kind, id: "$i", visible_at: i + 1, name: "change", args: [] })
@@ -203,11 +203,11 @@ priv struct Promotion {}
 impl Registry for Promotion {
     fn concurrent(_p: Promotion, _name: str) -> bool { true }
     fn deferred(_p: Promotion, _name: str, _m: WorkflowMessage) -> bool { true }
-    fn dispatch(_p: Promotion, _wf: WorkflowContext, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
-        Answer.deferred()
+    fn dispatch(_p: Promotion, _wf: BaseWorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
+        temporal.internal.Answer.deferred()
     }
 
-    fn resume_handler(_p: Promotion, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+    fn resume_handler(_p: Promotion, mut ctx: WorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
         if m.name == "task" { fail WorkflowError.task("task") }
         if m.name == "retry" { fail WorkflowError.retryable("retry") }
         if m.name == "stop" { fail WorkflowError.application("stop") }
@@ -221,11 +221,11 @@ impl Registry for Promotion {
         fields.put("stage", if delayed { 50u64 } else { 10u64 })
         ctx.upsert_memo(fields)?
         ctx.upsert_search_attributes(fields)?
-        Answer.json(true)
+        temporal.internal.Answer.json(true)
     }
 
-    fn execute(p: Promotion, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
-        for i in 0..ctx.history().inbox.len() { ctx.run_handler(i, p, .Wait)? }
+    fn execute(p: Promotion, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
+        for i in 0..ctx.base().inbox.len() { ctx.run_handler(i, p, .Wait)? }
         ctx.wait_for_handlers()?
         output(ctx.memo<u64>("stage")?)?
     }
@@ -301,20 +301,20 @@ priv struct LocalHandler {
 impl Registry for LocalHandler {
     fn concurrent(_r: LocalHandler, _name: str) -> bool { true }
     fn deferred(_r: LocalHandler, _name: str, _m: WorkflowMessage) -> bool { true }
-    fn dispatch(_r: LocalHandler, _wf: WorkflowContext, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
-        Answer.deferred()
+    fn dispatch(_r: LocalHandler, _wf: BaseWorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
+        temporal.internal.Answer.deferred()
     }
 
-    fn resume_handler(r: LocalHandler, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+    fn resume_handler(r: LocalHandler, mut ctx: WorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
         let h = ctx.start_local_activity<str, str>(m.name, "tea", LocalActivityOptions {})?
         if r.extra_timer { let _ = ctx.timer(1)? }
-        Answer.json(ctx.wait(h)?)
+        temporal.internal.Answer.json(ctx.wait(h)?)
     }
 
-    fn execute(r: LocalHandler, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+    fn execute(r: LocalHandler, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
         ctx.run_handler(0, r, .Wait)?
         ctx.wait_for_handlers()?
-        for event in ctx.history().timeline() {
+        for event in ctx.base().timeline() {
             if event.completed { return output(event.argument<str>()?)? }
         }
         fail Failure { message: "missing signal result" }

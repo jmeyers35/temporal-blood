@@ -5,19 +5,19 @@ pub struct WasmWorkflows {
 }
 
 priv struct WasmTask {
-    wf: WorkflowContext
+    wf: BaseWorkflowContext
     reply: std.sync.Sink<WasmResult>
     request: Option<WorkflowMessage>
 }
 
 priv struct WasmResult {
-    wf: WorkflowContext
+    wf: BaseWorkflowContext
     decision: WasmDecision
 }
 
 priv enum WasmDecision {
     Completed(Arguments)
-    Pending(Suspended)
+    Pending(temporal.internal.Suspended)
     Rejected(grpc.Status)
 }
 
@@ -40,8 +40,8 @@ pub fn with_wasm_workflows<T>(ns: str, component: [u8], body: (WasmWorkflows) ->
                 let decision: WasmDecision = try {
                     .Completed(run_wasm(id, ns, mut wf, request)?)
                 } catch {
-                    Suspended { pending } => .Pending(Suspended { pending })
                     grpc.Status { code, message, .. } => .Rejected(grpc.Status.new(code, message))
+                    pause => .Pending(pause)
                 }
                 let _ = reply.send(WasmResult { wf, decision })
             }
@@ -67,8 +67,8 @@ priv fn discard_wasm(move task: WasmTask) {
     reply.release()
 }
 
-impl WorkflowHandler<Arguments> for WasmWorkflows {
-    fn run(h: WasmWorkflows, mut wf: WorkflowContext) -> Arguments fails { grpc.Status, Suspended, Failure } {
+impl temporal.internal.WorkflowHandler<Arguments> for WasmWorkflows {
+    fn run(h: WasmWorkflows, mut wf: BaseWorkflowContext) -> Arguments fails { grpc.Status, temporal.internal.Suspended, Failure } {
         let response = dispatch_wasm(h, mut wf, .None)?
         wf = move response.wf
         match response.decision {
@@ -79,11 +79,11 @@ impl WorkflowHandler<Arguments> for WasmWorkflows {
     }
 }
 
-priv fn dispatch_wasm(h: WasmWorkflows, mut wf: WorkflowContext, move request: Option<WorkflowMessage>)
+priv fn dispatch_wasm(h: WasmWorkflows, mut wf: BaseWorkflowContext, move request: Option<WorkflowMessage>)
     -> WasmResult fails { grpc.Status } {
     let replies = std.sync.Channel.new<WasmResult>(1)
     defer { replies.release() }
-    let empty = WorkflowContext { name: "", queue: "", input: [] }
+    let empty = BaseWorkflowContext { name: "", queue: "", input: [] }
     let task = WasmTask { wf: std.mem.replace(mut wf, empty), reply: replies.sink(), request }
     if h.tasks.send(move task) is .Err(error) {
         match error {
@@ -94,7 +94,7 @@ priv fn dispatch_wasm(h: WasmWorkflows, mut wf: WorkflowContext, move request: O
     replies.recv() ?? fail grpc.Status.unavailable("component closed")
 }
 
-priv fn committed_replay_copy(wf: WorkflowContext) -> WorkflowContext {
+priv fn committed_replay_copy(wf: BaseWorkflowContext) -> BaseWorkflowContext {
     let copy = wf.clone()
     copy.cursor = 0
     copy.epoch = 0
@@ -105,19 +105,23 @@ priv fn committed_replay_copy(wf: WorkflowContext) -> WorkflowContext {
     copy
 }
 
-impl MessageHandler for WasmWorkflows {
-    fn handle(h: WasmWorkflows, wf: WorkflowContext, m: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
+priv fn temporal.internal.Answer.encoded(args: Arguments) -> temporal.internal.Answer {
+    temporal.internal.Answer { data: args.encode() }
+}
+
+impl temporal.internal.MessageHandler for WasmWorkflows {
+    fn handle(h: WasmWorkflows, wf: BaseWorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { Failure, grpc.Status } {
         let copy = committed_replay_copy(wf)
         let response = dispatch_wasm(h, mut copy, .Some(m.clone()))?
         match response.decision {
-            .Completed(args) => Answer { data: args.encode() }
-            .Pending(_) => Answer.deferred()
+            .Completed(args) => temporal.internal.Answer.encoded(args)
+            .Pending(_) => temporal.internal.Answer.deferred()
             .Rejected(status) => fail status
         }
     }
 }
 
-priv fn wasm_init(wf: WorkflowContext) -> Vec<u8> needs { wasmtime.Native } fails { grpc.Status } {
+priv fn wasm_init(wf: BaseWorkflowContext) -> Vec<u8> needs { wasmtime.Native } fails { grpc.Status } {
     let init = proto.Writer.new()
     init.string(1, wf.name)
     init.string(2, wf.info.workflow_id)
@@ -157,10 +161,10 @@ priv fn wasm_timestamp(now: WorkflowTime) -> Vec<u8> {
     stamp.finish()
 }
 
-priv fn wasm_activation(wf: WorkflowContext) -> proto.Writer {
+priv fn wasm_activation(wf: BaseWorkflowContext) -> proto.Writer {
     let activation = proto.Writer.new()
     activation.string(1, wf.info.original_run_id)
-    activation.message(2, wasm_timestamp(wf.now()))
+    activation.message(2, wasm_timestamp(wf.workflow_time()))
     activation.bool(3, wf.is_replaying())
     activation.uint64(4, wf.history_length())
     activation.uint64(7, wf.history_size_bytes())
@@ -229,7 +233,7 @@ priv fn wasm_resolution(mut activation: proto.Writer, r: Record, seq: u64) fails
     wasm_job(mut activation, 8, job.view_of())
 }
 
-priv fn wasm_activity(mut wf: WorkflowContext, data: [u8]) fails { grpc.Status } {
+priv fn wasm_activity(mut wf: BaseWorkflowContext, data: [u8]) fails { grpc.Status } {
     let attrs = proto.Writer.new()
     let id = text_field(data, 2)?
     let queue = text_field(data, 5)?
@@ -254,7 +258,7 @@ priv fn wasm_activity(mut wf: WorkflowContext, data: [u8]) fails { grpc.Status }
     let _ = start_operation<bool>(mut wf, .Activity, command(1, 2, attrs))?
 }
 
-priv fn wasm_commands(mut wf: WorkflowContext, mut sequences: Vec<u64>, reply: [u8]) fails { grpc.Status } {
+priv fn wasm_commands(mut wf: BaseWorkflowContext, mut sequences: Vec<u64>, reply: [u8]) fails { grpc.Status } {
     for data in fields(reply, 1)? {
         let patch = bytes_field(data, 10)?
         if !patch.is_empty() {
@@ -281,7 +285,7 @@ priv fn wasm_commands(mut wf: WorkflowContext, mut sequences: Vec<u64>, reply: [
     }
 }
 
-priv fn wasm_update(mut wf: WorkflowContext, result: [u8]) fails { grpc.Status } {
+priv fn wasm_update(mut wf: BaseWorkflowContext, result: [u8]) fails { grpc.Status } {
     let instance = text_field(result, 1)?
     let index = for i in 0..wf.inbox.len() {
         if wf.inbox[i].kind is .Update && wf.inbox[i].instance == instance { break i }
@@ -313,8 +317,8 @@ priv fn wasm_call(id: u64, activation: proto.Writer, mut output: std.bytes.Bytes
     std.slice.to_vec(data)
 }
 
-priv fn run_wasm(id: u64, ns: str, mut wf: WorkflowContext, request: Option<WorkflowMessage>) -> Arguments
-    needs { wasmtime.Native } fails { grpc.Status, Suspended } {
+priv fn run_wasm(id: u64, ns: str, mut wf: BaseWorkflowContext, request: Option<WorkflowMessage>) -> Arguments
+    needs { wasmtime.Native } fails { grpc.Status, temporal.internal.Suspended } {
     let init = wasm_init(wf)?
     if !wasmtime.Native.start(id, wf.name, ns, wf.info.task_queue, wf.info.original_run_id, init) {
         fail grpc.Status.failed_precondition("cannot instantiate workflow ${wf.name}")
@@ -357,7 +361,7 @@ priv fn run_wasm(id: u64, ns: str, mut wf: WorkflowContext, request: Option<Work
         reply = wasm_call(id, activation, mut output)?
         // Validation must have no side effects.
         if validating_update {
-            fail Suspended { pending: [] }
+            fail suspend([])
         }
         wasm_commands(mut wf, mut sequences, reply)?
         let updates = fields(reply, 4)?
@@ -389,7 +393,7 @@ priv fn run_wasm(id: u64, ns: str, mut wf: WorkflowContext, request: Option<Work
     if !failure.is_empty() {
         let attrs = proto.Writer.new()
         attrs.message(1, failure)
-        fail Suspended { pending: command(5, 5, attrs) }
+        fail suspend(command(5, 5, attrs))
     }
-    fail Suspended { pending: [] }
+    fail suspend([])
 }

@@ -1,6 +1,6 @@
 namespace calls
 
 @derive(temporal.workflow)
-pub fn Receipt(mut wf: temporal.Context, item: str) -> str {
-    "${wf.id()}-$item"
+pub fn Receipt(mut wf: temporal.WorkflowContext, item: str) -> str {
+    "${wf.workflow_id()}-$item"
 }

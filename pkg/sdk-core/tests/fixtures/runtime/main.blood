@@ -3,9 +3,9 @@ namespace batchdemo
 @derive(Copy)
 pub struct BatchWorker {}
 
-impl temporal.WorkflowHandler<str> for BatchWorker {
-    fn run(_worker: BatchWorker, mut wf: temporal.WorkflowContext) -> str
-        fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+impl temporal.internal.WorkflowHandler<str> for BatchWorker {
+    fn run(_worker: BatchWorker, mut wf: temporal.BaseWorkflowContext) -> str
+        fails { grpc.Status, temporal.internal.Suspended, temporal.Failure } {
         let input = wf.input<str>()?
         match wf.name {
             "ReviewBatch" => {
@@ -14,7 +14,7 @@ impl temporal.WorkflowHandler<str> for BatchWorker {
             }
             "StopReview" => {
                 let replaying = wf.is_replaying()
-                let request = wf.cancel_external(temporal.WorkflowExecutionInfo.current(input), "no review needed")?
+                let request = wf.cancel_external_workflow(temporal.WorkflowExecutionInfo.current(input), "no review needed")?
                 if !wf.wait(request)? { fail temporal.Failure { message: "cancellation was not acknowledged" } }
                 if !replaying || wf.is_replaying() {
                     fail temporal.Failure { message: "expected replay followed by a live cancellation acknowledgment" }
@@ -28,8 +28,8 @@ impl temporal.WorkflowHandler<str> for BatchWorker {
     }
 }
 
-priv fn batch(mut wf: temporal.WorkflowContext, queue: str) -> str
-    fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+priv fn batch(mut wf: temporal.BaseWorkflowContext, queue: str) -> str
+    fails { grpc.Status, temporal.internal.Suspended, temporal.Failure } {
     let options = temporal.ActivityOptions {
         start_to_close_seconds: 15
         schedule_to_close_seconds: 45
@@ -52,12 +52,12 @@ priv fn batch(mut wf: temporal.WorkflowContext, queue: str) -> str
     wf.cancel(deadline)?
     let winner = if wf.race(first, second)? is .First { wf.wait(first)? } else { wf.wait(second)? }
     let ordered = "${wf.wait(first)?} ${wf.wait(second)?}, winner $winner"
-    let child = wf.start_child<str, str>("ReviewBatch", ordered, temporal.ChildWorkflowOptions {
+    let child = wf.start_child_workflow<str, str>("ReviewBatch", ordered, temporal.ChildWorkflowOptions {
         workflow_id: "$queue-review"
         run_timeout_seconds: 45
     })?
     let target = wf.child_run(child)?
-    let approval = wf.signal_external(target, "approve", "approved")?
+    let approval = wf.signal_workflow(target, "approve", "approved")?
     let _ = wf.wait(approval)?
     let result = wf.wait(child)?
     wf.continue_as_new(result, temporal.ContinueAsNewOptions { workflow_type: "BatchResult" })?

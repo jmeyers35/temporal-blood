@@ -41,7 +41,7 @@ BLOOD
 namespace reviewapp
 
 @derive(temporal.workflow)
-pub fn Approve(mut _wf: temporal.Context, reviewer: str) -> bool { reviewer == "ada" }
+pub fn Approve(mut _wf: temporal.WorkflowContext, reviewer: str) -> bool { reviewer == "ada" }
 
 test "the external workflow accepts Ada" {
     let env = temporal.test_workflow(Approve.Registry {}, "Approve", "ada")?

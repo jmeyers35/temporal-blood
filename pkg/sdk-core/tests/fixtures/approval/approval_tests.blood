@@ -56,7 +56,7 @@ test "virtual activity retries respect backoff and stop at the attempt limit" {
     let attempt: u64 = 1
     for delay in [500i64, 1000, 2000] {
         let info = env.activity_info(0)?
-        assert info.attempt == attempt && info.name == "Remind" && !info.local
+        assert info.attempt == attempt && info.activity_type == "Remind" && !info.is_local
         env.fail_activity_attempt(0, busy)?
         env.advance(std.time.millis(delay - 1))?
         assert (try env.activity_info(0)) is .Err(e) && e.code is .FailedPrecondition

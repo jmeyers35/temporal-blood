@@ -16,12 +16,6 @@ pub enum WorkflowIdConflictPolicy {
     TerminateExisting
 }
 
-pub struct WorkflowPriority {
-    pub key: i32 = 0
-    pub fairness_key: str = ""
-    pub fairness_weight: f32 = 0.0
-}
-
 /// Zero timeouts defer to Temporal's defaults. Omit a retry policy for one attempt.
 pub struct WorkflowStartOptions {
     pub workflow_id: str
@@ -46,7 +40,7 @@ pub struct WorkflowStartOptions {
     pub static_summary: str = ""
     pub static_details: str = ""
     pub versioning_override: Option<VersioningOverride> = .None
-    pub priority: Option<WorkflowPriority> = .None
+    pub priority: Option<Priority> = .None
     pub links: Vec<Link> = []
     pub completion_callbacks: Vec<CompletionCallback> = []
 }

@@ -8,7 +8,10 @@ pub linear struct ActivityContext {
     priv cancelled: std.tasks.CancelSource
 }
 
-pub fn ActivityContext.info(ctx: ActivityContext) -> view Activity { ctx.task }
+pub fn ActivityContext.info(ctx: ActivityContext) -> ActivityInfo { ctx.task.info() }
+
+/// The heartbeat derive decodes arguments from the original task.
+priv fn heartbeat_input(ctx: ActivityContext) -> view Activity { ctx.task }
 
 /// The checkpoint received when this attempt started.
 pub fn ActivityContext.heartbeat_details<T: std.Json>(ctx: ActivityContext) -> Option<T> fails { Failure } {

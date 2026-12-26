@@ -11,7 +11,7 @@ priv const REDUCE_SLOTS: u64 = 1
 priv const HOLD_SLOTS: u64 = 2
 priv const ADD_SLOT: u64 = 3
 
-pub struct ResourceTuner {
+pub struct ResourceBasedTuner {
     pub start_at_min: bool = false
     pub target_cpu: f64 = 0.8
     pub min_workflows: u64 = 1
@@ -20,9 +20,9 @@ pub struct ResourceTuner {
     priv pressure: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
 }
 
-pub fn ResourceTuner.new() -> ResourceTuner { ResourceTuner {} }
+pub fn ResourceBasedTuner.new() -> ResourceBasedTuner { ResourceBasedTuner {} }
 
-pub fn ResourceTuner.validate(t: ResourceTuner) fails { grpc.Status } {
+pub fn ResourceBasedTuner.validate(t: ResourceBasedTuner) fails { grpc.Status } {
     if !t.target_cpu.is_finite() || t.target_cpu <= 0.0 || t.target_cpu > 1.0 ||
         t.min_workflows == 0 || t.min_activities == 0 || t.interval_ms == 0 ||
         t.interval_ms > 60_000 {
@@ -30,7 +30,7 @@ pub fn ResourceTuner.validate(t: ResourceTuner) fails { grpc.Status } {
     }
 }
 
-pub fn ResourceTuner.record(t: ResourceTuner, cpu: f64, memory_pressure: bool) {
+pub fn ResourceBasedTuner.record(t: ResourceBasedTuner, cpu: f64, memory_pressure: bool) {
     let level: u64 = if memory_pressure || !cpu.is_finite() || cpu < 0.0 || cpu >= t.target_cpu {
         REDUCE_SLOTS
     } else if cpu < t.target_cpu * 0.9 {
@@ -42,7 +42,7 @@ pub fn ResourceTuner.record(t: ResourceTuner, cpu: f64, memory_pressure: bool) {
 }
 
 /// Sample on the host thread. The worker needs no new host effects.
-pub fn ResourceTuner.sample(t: ResourceTuner, before: std.sys.TelemetrySnapshot, after: std.sys.TelemetrySnapshot) {
+pub fn ResourceBasedTuner.sample(t: ResourceBasedTuner, before: std.sys.TelemetrySnapshot, after: std.sys.TelemetrySnapshot) {
     if after.mem_pressure_high {
         t.record(0.0, true)
         return
@@ -133,11 +133,11 @@ priv struct WorkerInstance {
     eager: EagerPool
 }
 
-priv fn workflow_floor(w: WorkerOptions, tuner: ResourceTuner) -> u64 {
+priv fn workflow_floor(w: WorkerOptions, tuner: ResourceBasedTuner) -> u64 {
     if w.sticky.is_some() { std.num.max(tuner.min_workflows, 2) } else { tuner.min_workflows }
 }
 
-priv fn new_worker_instance(w: WorkerOptions, tuner: ResourceTuner) -> WorkerInstance needs { std.sys.Random } fails { grpc.Status } {
+priv fn new_worker_instance(w: WorkerOptions, tuner: ResourceBasedTuner) -> WorkerInstance needs { std.sys.Random } fails { grpc.Status } {
     let key = std.Uuid.v4() catch { std.os.Errno { .. } => fail grpc.Status.internal("cannot generate worker ID") }
     let workflows = if tuner.start_at_min { std.num.min(workflow_floor(w, tuner), w.workflows.slots) } else { w.workflows.slots }
     let activities = if tuner.start_at_min { std.num.min(tuner.min_activities, w.activities.slots) } else { w.activities.slots }
@@ -159,7 +159,7 @@ priv fn release_instance(move instance: WorkerInstance) {
     close_eager_pool(move eager)
 }
 
-priv fn tune_slots(i: WorkerInstance, w: WorkerOptions, tuner: ResourceTuner, observe: (WorkerEvent) -> ()) {
+priv fn tune_slots(i: WorkerInstance, w: WorkerOptions, tuner: ResourceBasedTuner, observe: (WorkerEvent) -> ()) {
     let pressure = tuner.pressure.swap(0, .AcqRel)
     if pressure == 0 { return }
     let wf = i.workflows.load(.Relaxed)
@@ -248,7 +248,7 @@ priv fn sticky_history(move cached: Option<ExecutionState>, move delta: Vec<Vec<
     history
 }
 
-priv fn pooled_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: MessageHandler>(
+priv fn pooled_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: temporal.internal.MessageHandler>(
     mut c: Client, w: WorkerOptions, instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, handler: H, messages: M, task: [u8],
     token: Vec<u8>, jobs: std.sync.Channel<LocalJob>, observe: (WorkerEvent) -> ())
     needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
@@ -289,7 +289,7 @@ priv fn pooled_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: Messag
 }
 
 pub fn Registered.run_tuned<R: Registry + std.Shareable>(h: Registered<R>, options: WorkerOptions,
-    tuner: ResourceTuner, stop: std.tasks.CancelSource,
+    tuner: ResourceBasedTuner, stop: std.tasks.CancelSource,
     activity: (mut Client, Activity) -> ActivityOutcome<std.json.Value>,
     local: (LocalActivity) -> LocalActivityOutcome<std.json.Value>, observe: (WorkerEvent) -> ())
     needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }

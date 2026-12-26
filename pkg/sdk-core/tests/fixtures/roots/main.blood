@@ -114,7 +114,7 @@ impl temporal.ClientPlugin for Header {
     }
 }
 
-impl temporal.ClientInterceptor for Header {
+impl temporal.RpcInterceptor for Header {
     fn before_rpc(h: Header, mut request: temporal.RpcRequest) -> Option<grpc.UnaryReply> fails { grpc.Status } {
         if h.setup { return .None }
         if !request.path.ends_with("/CountWorkflowExecutions") {
@@ -146,7 +146,7 @@ impl temporal.ClientInterceptor for Header {
 @derive(Copy)
 priv struct LocalCount {}
 
-impl temporal.ClientInterceptor for LocalCount {
+impl temporal.RpcInterceptor for LocalCount {
     fn before_rpc(_h: LocalCount, mut _request: temporal.RpcRequest) -> Option<grpc.UnaryReply> fails { grpc.Status } {
         .Some(grpc.UnaryReply { payload: [8, 42], headers: grpc.Metadata.new(), trailers: grpc.Metadata.new() })
     }

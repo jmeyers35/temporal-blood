@@ -12,9 +12,9 @@ priv struct HandlerKey {
 }
 
 /// Registration metadata for a workflow and its input and output types.
-pub struct HandlerPlan<S, I, O> {
+pub struct temporal.internal.HandlerPlan<S, I, O> {
     priv name: str
-    priv mode: StateMode
+    priv mode: temporal.internal.StateMode
     priv policy: UnfinishedPolicy
     priv has_run: bool
     priv keys: Vec<HandlerKey>
@@ -31,14 +31,14 @@ priv enum HandlerOp {
     Cancel
 }
 
-priv fn empty_context() -> Context {
-    Context { workflow: WorkflowContext { name: "", queue: "", input: [] } }
+priv fn empty_context() -> WorkflowContext {
+    WorkflowContext { workflow: BaseWorkflowContext { name: "", queue: "", input: [] } }
 }
 
 /// A scoped pass over a declaration. No callback or mutable borrow escapes the pass.
 pub struct Handlers<S, I, O> {
     priv op: HandlerOp
-    priv mode: StateMode = .Inbox
+    priv mode: temporal.internal.StateMode = .Inbox
     priv policy: UnfinishedPolicy = .Abandon
     priv keys: Vec<HandlerKey> = []
     priv has_init: bool = false
@@ -46,21 +46,26 @@ pub struct Handlers<S, I, O> {
     priv has_cancel: bool = false
     priv config_error: str = ""
 
-    priv ctx: Context = empty_context()
+    priv ctx: WorkflowContext = empty_context()
     priv message: WorkflowMessage = WorkflowMessage { kind: .Query, name: "", args: [] }
     priv validate: bool = false
     priv state: Option<S> = .None
     priv result: Option<Result<O, WorkflowError>> = .None
-    priv answer: Option<Answer> = .None
+    priv answer: Option<temporal.internal.Answer> = .None
     priv error: Option<WorkflowError> = .None
     priv rejection: Option<Failure> = .None
 }
 
-priv fn handler_plan<S: Workflow<I, O>, I, O>(definition: WorkflowDefinition<S, I, O>) -> HandlerPlan<S, I, O> {
+priv fn handler_plan<S: Workflow<I, O>, I, O>(definition: WorkflowDefinition<S, I, O>) -> temporal.internal.HandlerPlan<S, I, O> {
     let h = Handlers<S, I, O> { op: .Describe }
     Workflow.handlers(mut h)
     if !h.has_init && h.config_error.is_empty() { h.config_error = "missing init" }
-    HandlerPlan { name: definition.name.clone(), mode: h.mode, policy: h.policy,
+    temporal.internal.HandlerPlan.from_handlers(definition.name, move h)
+}
+
+priv fn temporal.internal.HandlerPlan.from_handlers<S, I, O>(name: str, move h: Handlers<S, I, O>)
+    -> temporal.internal.HandlerPlan<S, I, O> {
+    temporal.internal.HandlerPlan { name: name.clone(), mode: h.mode, policy: h.policy,
         has_run: h.has_run, keys: h.keys, error: h.config_error }
 }
 
@@ -71,22 +76,22 @@ pub fn register_workflow<S: Workflow<I, O> + std.Json + Eq + std.Clone, I, O: st
 }
 
 /// Build a workflow registration that replays visible messages without requiring JSON state.
-pub fn uncached<S: Workflow<I, O> + std.Clone, I, O: std.Json>(
-    definition: WorkflowDefinition<S, I, O>) -> Uncached<S, I, O> {
-    Uncached { definition: handler_plan(definition) }
+pub fn temporal.internal.register_message_replay<S: Workflow<I, O> + std.Clone, I, O: std.Json>(
+    definition: WorkflowDefinition<S, I, O>) -> temporal.internal.MessageReplayRegistration<S, I, O> {
+    temporal.internal.MessageReplayRegistration { definition: handler_plan(definition) }
 }
 
-priv fn HandlerPlan.check<S, I, O>(d: HandlerPlan<S, I, O>) fails { WorkflowError } {
+priv fn temporal.internal.HandlerPlan.check<S, I, O>(d: temporal.internal.HandlerPlan<S, I, O>) fails { WorkflowError } {
     if !d.error.is_empty() { fail WorkflowError.application(d.error.clone()) }
 }
 
-impl<S: Workflow<I, O> + std.Clone + std.Storable, I: std.Storable, O: std.Storable> temporal.internal.WorkflowDefinition<S, O> for HandlerPlan<S, I, O> {
-    fn name(d: HandlerPlan<S, I, O>) -> str { d.name.clone() }
-    fn mode(d: HandlerPlan<S, I, O>) -> StateMode { d.mode }
-    fn policy(d: HandlerPlan<S, I, O>) -> UnfinishedPolicy { d.policy }
-    fn has_run(d: HandlerPlan<S, I, O>) -> bool { d.has_run }
+impl<S: Workflow<I, O> + std.Clone + std.Storable, I: std.Storable, O: std.Storable> temporal.internal.WorkflowDefinition<S, O> for temporal.internal.HandlerPlan<S, I, O> {
+    fn name(d: temporal.internal.HandlerPlan<S, I, O>) -> str { d.name.clone() }
+    fn mode(d: temporal.internal.HandlerPlan<S, I, O>) -> temporal.internal.StateMode { d.mode }
+    fn policy(d: temporal.internal.HandlerPlan<S, I, O>) -> UnfinishedPolicy { d.policy }
+    fn has_run(d: temporal.internal.HandlerPlan<S, I, O>) -> bool { d.has_run }
 
-    fn init(d: HandlerPlan<S, I, O>, wf: WorkflowContext) -> S fails { WorkflowError } {
+    fn init(d: temporal.internal.HandlerPlan<S, I, O>, wf: BaseWorkflowContext) -> S fails { WorkflowError } {
         d.check()?
         let h = Handlers<S, I, O> { op: .Init }
         h.ctx.workflow.input = wf.input.clone()
@@ -96,7 +101,7 @@ impl<S: Workflow<I, O> + std.Clone + std.Storable, I: std.Storable, O: std.Stora
         state
     }
 
-    fn run(d: HandlerPlan<S, I, O>, mut ctx: Context) -> O fails { WorkflowError } {
+    fn run(d: temporal.internal.HandlerPlan<S, I, O>, mut ctx: WorkflowContext) -> O fails { WorkflowError } {
         d.check()?
         let h = Handlers<S, I, O> { op: .Run, ctx: std.mem.replace(mut ctx, empty_context()) }
         defer { ctx = move h.ctx }
@@ -105,7 +110,7 @@ impl<S: Workflow<I, O> + std.Clone + std.Storable, I: std.Storable, O: std.Stora
         result?
     }
 
-    fn on_cancel(d: HandlerPlan<S, I, O>, mut ctx: Context) fails { WorkflowError, Failure } {
+    fn on_cancel(d: temporal.internal.HandlerPlan<S, I, O>, mut ctx: WorkflowContext) fails { WorkflowError, Failure } {
         d.check()?
         let h = Handlers<S, I, O> { op: .Cancel, ctx: std.mem.replace(mut ctx, empty_context()) }
         defer { ctx = move h.ctx }
@@ -113,8 +118,8 @@ impl<S: Workflow<I, O> + std.Clone + std.Storable, I: std.Storable, O: std.Stora
         if h.error is .Some(e) { fail e }
     }
 
-    fn route(d: HandlerPlan<S, I, O>, mut state: S, m: WorkflowMessage, validate: bool)
-        -> Answer fails { WorkflowError, Failure } {
+    fn route(d: temporal.internal.HandlerPlan<S, I, O>, mut state: S, m: WorkflowMessage, validate: bool)
+        -> temporal.internal.Answer fails { WorkflowError, Failure } {
         d.check()?
         let h = Handlers<S, I, O> { op: .Route, message: m.clone(), validate }
         let current = state.clone()
@@ -124,12 +129,12 @@ impl<S: Workflow<I, O> + std.Clone + std.Storable, I: std.Storable, O: std.Stora
         if h.rejection is .Some(e) { fail e }
         if std.mem.replace(mut h.state, .None) is .Some(next) { state = next }
         if h.answer is .Some(answer) { return answer }
-        if m.completed { return Answer.json(true) }
-        if m.kind is .Signal { return Answer.json(false) }
+        if m.completed { return temporal.internal.Answer.json(true) }
+        if m.kind is .Signal { return temporal.internal.Answer.json(false) }
         temporal.internal.unknown_message(m)?
     }
 
-    fn deferred(d: HandlerPlan<S, I, O>, m: WorkflowMessage) -> bool {
+    fn deferred(d: temporal.internal.HandlerPlan<S, I, O>, m: WorkflowMessage) -> bool {
         if !d.error.is_empty() { return false }
         for key in d.keys {
             if key.kind == m.kind && key.name == m.name { return key.deferred }
@@ -137,7 +142,7 @@ impl<S: Workflow<I, O> + std.Clone + std.Storable, I: std.Storable, O: std.Stora
         false
     }
 
-    fn resume(d: HandlerPlan<S, I, O>, mut ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
+    fn resume(d: temporal.internal.HandlerPlan<S, I, O>, mut ctx: WorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
         d.check()?
         let h = Handlers<S, I, O> { op: .Resume, message: m.clone(), ctx: std.mem.replace(mut ctx, empty_context()) }
         defer { ctx = move h.ctx }
@@ -170,7 +175,7 @@ pub fn Handlers.init0<S, O>(mut h: Handlers<S, Arguments, O>, f: () -> S from {}
 }
 
 /// Omit run to wait indefinitely for messages.
-pub fn Handlers.run<S, I, O>(mut h: Handlers<S, I, O>, f: (mut Context) -> Result<O, WorkflowError> from {}) {
+pub fn Handlers.run<S, I, O>(mut h: Handlers<S, I, O>, f: (mut WorkflowContext) -> Result<O, WorkflowError> from {}) {
     if h.op is .Describe {
         if h.has_run { h.config_error = "duplicate run" }
         h.has_run = true
@@ -178,7 +183,7 @@ pub fn Handlers.run<S, I, O>(mut h: Handlers<S, I, O>, f: (mut Context) -> Resul
     if h.op is .Run { h.result = .Some(f(mut h.ctx)) }
 }
 
-pub fn Handlers.on_cancel<S, I, O>(mut h: Handlers<S, I, O>, f: (mut Context) -> Result<(), WorkflowError> from {}) {
+pub fn Handlers.on_cancel<S, I, O>(mut h: Handlers<S, I, O>, f: (mut WorkflowContext) -> Result<(), WorkflowError> from {}) {
     if h.op is .Describe {
         if h.has_cancel { h.config_error = "duplicate on_cancel" }
         h.has_cancel = true
@@ -241,13 +246,13 @@ pub fn Handlers.signal0<S: std.Storable, I, O>(
     let .Some(state) = std.mem.replace(mut h.state, .None) else { return }
     f(mut state)
     h.state = .Some(state)
-    h.answer = .Some(Answer.json(true))
+    h.answer = .Some(temporal.internal.Answer.json(true))
 }
 
 pub fn Handlers.query<S, I, O, R: std.Json>(
     mut h: Handlers<S, I, O>, definition: QueryDefinition<S, Arguments, R>, f: S -> R from {}) {
     if h.select(.Query, definition.name, false) && h.state is .Some(state) {
-        h.answer = .Some(Answer.json(f(state)))
+        h.answer = .Some(temporal.internal.Answer.json(f(state)))
     }
 }
 
@@ -256,7 +261,7 @@ pub fn Handlers.query_with<S, I, O, A: std.Json, R: std.Json>(
     f: (S, A) -> R from {}) {
     if !h.select(.Query, definition.name, false) { return }
     let .Some(arg) = h.argument<S, I, O, A>() else { return }
-    if h.state is .Some(state) { h.answer = .Some(Answer.json(f(state, arg))) }
+    if h.state is .Some(state) { h.answer = .Some(temporal.internal.Answer.json(f(state, arg))) }
 }
 
 pub fn Handlers.update<S: std.Storable, I, O, A: std.Json, R: std.Json>(
@@ -284,13 +289,13 @@ priv fn Handlers.apply<S: std.Storable, I, O, A>(mut h: Handlers<S, I, O>, arg: 
     let .Some(state) = std.mem.replace(mut h.state, .None) else { return }
     f(mut state, arg)
     h.state = .Some(state)
-    h.answer = .Some(Answer.json(true))
+    h.answer = .Some(temporal.internal.Answer.json(true))
 }
 
 priv fn Handlers.deferred<S: std.Storable, I, O, A: std.Json, R: std.Json>(mut h: Handlers<S, I, O>,
     kind: MessageKind, name: str, expected: str, reduce: bool,
     check: (S, A) -> Result<(), Failure> from {},
-    body: (mut Context, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
+    body: (mut WorkflowContext, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
     if !h.select(kind, name, true) { return }
     if h.message.completed {
         if reduce {
@@ -302,7 +307,7 @@ priv fn Handlers.deferred<S: std.Storable, I, O, A: std.Json, R: std.Json>(mut h
     let .Some(arg) = h.argument<S, I, O, A>(expected) else { return }
     if h.op is .Resume {
         match body(mut h.ctx, arg) {
-            .Ok(value) => h.answer = .Some(Answer.json(value))
+            .Ok(value) => h.answer = .Some(temporal.internal.Answer.json(value))
             .Err(e) => h.error = .Some(e)
         }
         return
@@ -311,31 +316,31 @@ priv fn Handlers.deferred<S: std.Storable, I, O, A: std.Json, R: std.Json>(mut h
         h.rejection = .Some(e)
         return
     }
-    h.answer = .Some(Answer.deferred())
+    h.answer = .Some(temporal.internal.Answer.deferred())
 }
 
 pub fn Handlers.deferred_signal<S: std.Storable, I, O, A: std.Json, R: std.Json>(
     mut h: Handlers<S, I, O>, definition: SignalDefinition<S, A>,
-    expected: str, body: (mut Context, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
+    expected: str, body: (mut WorkflowContext, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
     h.deferred(.Signal, definition.name, expected, true, { _, _ => .Ok(()) }, body, apply)
 }
 
 /// Use when the handler makes its own writes with WorkflowRegistration.modify.
 pub fn Handlers.deferred_update<S: std.Storable, I, O, A: std.Json, R: std.Json>(
     mut h: Handlers<S, I, O>, definition: UpdateDefinition<S, A, R>,
-    body: (mut Context, A) -> Result<R, WorkflowError> from {}) {
+    body: (mut WorkflowContext, A) -> Result<R, WorkflowError> from {}) {
     h.deferred(.Update, definition.name, "", false, { _, _ => .Ok(()) }, body, { mut _s, _r => () })
 }
 
 pub fn Handlers.deferred_update_apply<S: std.Storable, I, O, A: std.Json, R: std.Json>(
     mut h: Handlers<S, I, O>, definition: UpdateDefinition<S, A, R>,
-    body: (mut Context, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
+    body: (mut WorkflowContext, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
     h.deferred(.Update, definition.name, "", true, { _, _ => .Ok(()) }, body, apply)
 }
 
 pub fn Handlers.validated_deferred_update<S: std.Storable, I, O, A: std.Json, R: std.Json>(
     mut h: Handlers<S, I, O>, definition: UpdateDefinition<S, A, R>,
     check: (S, A) -> Result<(), Failure> from {},
-    body: (mut Context, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
+    body: (mut WorkflowContext, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
     h.deferred(.Update, definition.name, "", true, check, body, apply)
 }

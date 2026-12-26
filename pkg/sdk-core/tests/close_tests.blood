@@ -5,8 +5,8 @@ priv struct PendingTimer {
     seconds: u64
 }
 
-impl WorkflowHandler<str> for PendingTimer {
-    fn run(h: PendingTimer, mut wf: WorkflowContext) -> str fails { grpc.Status, Suspended, Failure } {
+impl temporal.internal.WorkflowHandler<str> for PendingTimer {
+    fn run(h: PendingTimer, mut wf: BaseWorkflowContext) -> str fails { grpc.Status, temporal.internal.Suspended, Failure } {
         wf.sleep(h.seconds)?
         "finished"
     }
@@ -80,7 +80,7 @@ test "offline worker metadata selects the timer sequence without accepting arbit
 }
 
 test "a nested scope preserves outer operations and leaves suspension pending" {
-    let ctx = Context { workflow: WorkflowContext { name: "Scopes", queue: "q", input: [] } }
+    let ctx = WorkflowContext { workflow: BaseWorkflowContext { name: "Scopes", queue: "q", input: [] } }
     let _ = ctx.timer(1)?
     let _ = ctx.scoped<bool> { mut group =>
         let _ = group.timer(2)?
@@ -98,7 +98,7 @@ test "a nested scope preserves outer operations and leaves suspension pending" {
 }
 
 test "patch visibility is sorted, idempotent and bounded" {
-    let wf = WorkflowContext { name: "Patch", queue: "q", input: [] }
+    let wf = BaseWorkflowContext { name: "Patch", queue: "q", input: [] }
     assert wf.patched("z")?
     assert wf.patched("a")?
     assert wf.patched("a")?
@@ -145,7 +145,7 @@ test "numeric timers ignore activity slots and continue across sticky replay" {
 }
 
 test "a canceled timer consumes an ordinal even before submission" {
-    let first = WorkflowContext { name: "Timers", queue: "batch", input: [] }
+    let first = BaseWorkflowContext { name: "Timers", queue: "batch", input: [] }
     let pending = first.timer(2)?
     first.cancel(pending)?
     let _ = first.timer(3)?
@@ -183,12 +183,12 @@ test "the first completed task pins timer IDs for upgraded runs" {
 @derive(Copy)
 priv struct CancelProbe {}
 
-impl WorkflowHandler<str> for CancelProbe {
-    fn run(_h: CancelProbe, mut wf: WorkflowContext) -> str fails { grpc.Status, Suspended, Failure } {
+impl temporal.internal.WorkflowHandler<str> for CancelProbe {
+    fn run(_h: CancelProbe, mut wf: BaseWorkflowContext) -> str fails { grpc.Status, temporal.internal.Suspended, Failure } {
         wf.sleep(60)?
         "done"
     }
-    fn on_cancel(_h: CancelProbe, mut wf: WorkflowContext) fails { grpc.Status, Suspended, Failure } {
+    fn on_cancel(_h: CancelProbe, mut wf: BaseWorkflowContext) fails { grpc.Status, temporal.internal.Suspended, Failure } {
         let changes = PayloadFields {}
         changes.put("before", wf.info.memo.get<str>("phase")?)
         changes.put("phase", "withdrawn")
@@ -241,7 +241,7 @@ test "cleanup reads earlier memo writes and has distinct replayable random draws
 }
 
 test "patch indexes appear on their first call and never reveal a later patch" {
-    let original = WorkflowContext { name: "Price", queue: "q", input: [] }
+    let original = BaseWorkflowContext { name: "Price", queue: "q", input: [] }
     assert original.patched("z")?
     assert original.patched("a")?
     let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
@@ -274,7 +274,7 @@ test "remote activity cancellation distinguishes request, immediate resolution a
     attrs.message(2, named("Transfer"))
     for mode in [ActivityCancellationType.Abandon, .TryCancel, .WaitCancellationCompleted] {
         for late in [false, true] {
-            let wf = WorkflowContext { name: "Transfer", queue: "q", input: [], tasks: [Activation { id: 8 }, Activation { id: 12 }] }
+            let wf = BaseWorkflowContext { name: "Transfer", queue: "q", input: [], tasks: [Activation { id: 8 }, Activation { id: 12 }] }
             let record = Record { kind: .Activity, attrs: std.slice.to_vec(attrs.view_of()), event_id: 5, cancellation_type: mode }
             if late {
                 record.completion_id = 10
@@ -282,7 +282,7 @@ test "remote activity cancellation distinguishes request, immediate resolution a
                 record.cancel_requested = mode != .Abandon
             }
             wf.records.push(record)
-            let handle = Handle<str> { index: 0 }
+            let handle = CancellableFuture<str> { index: 0 }
             wf.cancel(handle)?
             wf.cancel(handle)?
             assert wf.commands.len() == (if mode == .Abandon || late { 0 } else { 1 })
@@ -317,7 +317,7 @@ test "immediate activity cancellation before dispatch stays typed through marker
     let opts = ActivityOptions { activity_id: "segment", start_to_close_seconds: 7, cancellation_type: .TryCancel }
     let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(3, 6, 11, b"")]
     for i in 0..2 {
-        let ctx = Context { workflow: replay("Transfer", "q", events)? }
+        let ctx = WorkflowContext { workflow: replay("Transfer", "q", events)? }
         let handle = ctx.start_activity<str, str>("Copy", "x", opts)?
         ctx.cancel(handle)?
         assert (try ctx.wait(handle)) is .Err(e) && e.activity() is .Some(a) &&

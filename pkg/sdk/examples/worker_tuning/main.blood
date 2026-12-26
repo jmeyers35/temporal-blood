@@ -14,7 +14,7 @@ priv fn run(port: u16, queue: str) -> u8
     options.activities = temporal.WorkerLimits { slots: 0, pollers: 0 }
     options.poll_timeout_ms = 3000
     options.sticky = .Some(temporal.StickyOptions { max_cached_workflows: 1 })
-    let tuner = temporal.ResourceTuner.new()
+    let tuner = temporal.ResourceBasedTuner.new()
     tuner.start_at_min = true
     let watcher = std.sys.Signals.open([.Int, .Term]) catch {
         std.sys.IoError { .. } => return 1

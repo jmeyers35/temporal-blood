@@ -24,7 +24,7 @@ priv fn write_timeout(mut attrs: proto.Writer, tag: proto.FieldNumber, seconds: 
     if value.seconds != 0 || value.nanos != 0 { attrs.message(tag, encode_timeout(value)) }
 }
 
-priv fn schedule_timer(mut wf: WorkflowContext, value: ReplayTimeout) -> Handle<bool> fails { grpc.Status } {
+priv fn schedule_timer(mut wf: BaseWorkflowContext, value: ReplayTimeout) -> CancellableFuture<bool> fails { grpc.Status } {
     if value.seconds == 0 && value.nanos == 0 { fail grpc.Status.invalid_argument("invalid timer duration") }
     let attrs = proto.Writer.new()
     let ordinal = if wf.cursor < wf.records.len() {
@@ -38,31 +38,31 @@ priv fn schedule_timer(mut wf: WorkflowContext, value: ReplayTimeout) -> Handle<
     start_operation<bool>(mut wf, .Timer, command(3, 3, attrs))?
 }
 
-pub fn WorkflowContext.timer_for(mut wf: WorkflowContext, delay: std.time.Duration) -> Handle<bool> fails { grpc.Status } {
+pub fn BaseWorkflowContext.timer_for(mut wf: BaseWorkflowContext, delay: std.time.Duration) -> CancellableFuture<bool> fails { grpc.Status } {
     schedule_timer(mut wf, timeout_value(0, .Some(delay))?)?
 }
 
-pub fn WorkflowContext.sleep_for(mut wf: WorkflowContext, delay: std.time.Duration) fails { grpc.Status, Suspended } {
+pub fn BaseWorkflowContext.sleep_for(mut wf: BaseWorkflowContext, delay: std.time.Duration) fails { grpc.Status, temporal.internal.Suspended } {
     let timer = wf.timer_for(delay)?
     wait_timer(mut wf, timer)?
 }
 
-pub fn Context.timer_for(mut ctx: Context, delay: std.time.Duration) -> Handle<bool> fails { WorkflowError } {
+pub fn WorkflowContext.timer_for(mut ctx: WorkflowContext, delay: std.time.Duration) -> CancellableFuture<bool> fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.timer_for(delay) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.sleep_for(mut ctx: Context, delay: std.time.Duration) fails { WorkflowError } {
+pub fn WorkflowContext.sleep_for(mut ctx: WorkflowContext, delay: std.time.Duration) fails { WorkflowError } {
     let timer = ctx.timer_for(delay)?
     let _ = ctx.wait(timer)?
 }
 
-pub fn WorkflowContext.uuid4(mut wf: WorkflowContext) -> str {
+pub fn BaseWorkflowContext.uuid4(mut wf: BaseWorkflowContext) -> str {
     let hi = (wf.random_u64() & 0xffffffffffff0fff) | 0x4000
     let lo = (wf.random_u64() & 0x3fffffffffffffff) | 0x8000000000000000
     std.Uuid { hi, lo }.text()
 }
 
-pub fn Context.uuid4(mut ctx: Context) -> str { ctx.workflow.uuid4() }
+pub fn WorkflowContext.uuid4(mut ctx: WorkflowContext) -> str { ctx.workflow.uuid4() }

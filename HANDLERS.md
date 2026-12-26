@@ -18,7 +18,7 @@ The [shop Counter](pkg/sdk/examples/shop/workflows.blood) implements `temporal.W
 
 Register the workflow with `temporal.register_workflow(Counter.definition())`. The definition fixes the workflow state, input, and output types. Counter needs snapshots because its `reserve` update calls `modify`.
 
-`Uncached` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. The shop Reminder changes state only through its `change` signal, so you can register it with `temporal.Uncached<Reminder, temporal.Arguments, u64>` and `temporal.uncached(Reminder.definition())`.
+`temporal.internal.MessageReplayRegistration` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. This internal adapter supports non-JSON state and has no effect on the worker's sticky cache. The shop Reminder changes state only through its `change` signal, so `temporal.internal.register_message_replay(Reminder.definition())` can rebuild its state without snapshots. Both registration functions require `std.Clone` for state and `std.Json` for output.
 
 Declare each wire name once in a typed definition. The first type parameter is the state type. For example, `Counter.set()` returns a definition that the worker and [client](pkg/sdk-core/tests/fixtures/clientdemo/main.blood) both use.
 
@@ -58,14 +58,14 @@ Synchronous handlers use inbox state by default. Call `h.main_writes()` to proje
 
 The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. With `WorkflowRegistration`, queries and validators see committed `modify` writes.
 
-If you implement `temporal.internal.WorkflowDefinition<S, O>` directly, you can select `StateMode` and implement routing yourself. Put the definition type `D` last in `WorkflowRegistration<S, I, O, D>` or `Uncached<S, I, O, D>`. Both default to `HandlerPlan<S, I, O>` when you omit `D`.
+The SDK infers `temporal.internal.StateMode` from registered callbacks. Both adapters default to `temporal.internal.HandlerPlan<S, I, O>`. To select the mode and route messages yourself, implement the internal trait `temporal.internal.WorkflowDefinition<S, O>` on a type `D`. Supply it as the last type parameter in `WorkflowRegistration<S, I, O, D>` or `temporal.internal.MessageReplayRegistration<S, I, O, D>`.
 
 ## Writing state before a wait
 
 `Counter.registry()` returns the workflow registration. Call `modify` before a wait to make a change visible to other handlers.
 
 ```rust
-pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
+pub fn Counter.update_reserve(mut wf: temporal.WorkflowContext, amount: i64) -> i64 fails { temporal.WorkflowError } {
     Counter.registry().modify(mut wf) { mut state => state.value += amount }?
     wf.sleep(if amount == 10 { 4 } else { 1 })?
     if amount < 0 { fail temporal.WorkflowError.application("reservation declined") }

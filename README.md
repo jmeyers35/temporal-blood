@@ -26,7 +26,7 @@ Mark a function with `@derive(temporal.workflow)`. The `Quote` workflow calls `L
 
 ```rust
 @derive(temporal.workflow)
-pub fn Quote(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+pub fn Quote(mut wf: temporal.WorkflowContext, item: str) -> str fails { temporal.WorkflowError } {
 	let price = LookupPrice.call(mut wf, item, 15)?
 	wf.sleep(1)?
 	"$item costs $price"
@@ -101,7 +101,11 @@ temporal.register(Workflows {}).worker(options, LookupPrice.remote, LookupPrice.
 
 Use `worker_with_observer` to receive worker events. Call `event.task_error()` for retry and task error messages. The [shop worker](pkg/sdk/examples/shop/main.blood) writes them to stderr. This keeps the `.Stdio` capability in the application.
 
-For a remote activity that records heartbeats, use `@derive(temporal.heartbeat_activity)` and take a `temporal.ActivityContext` first. Pass `temporal.unknown_local_activity` when the worker has no local activities. See the [upload worker](pkg/sdk/examples/activity_heartbeating/main.blood).
+For a remote activity that records heartbeats, use `@derive(temporal.heartbeat_activity)` and take a `temporal.ActivityContext` first. Call `ctx.info()` for the same [`ActivityInfo`](pkg/sdk/src/activity.blood) that ordinary activities receive. See the [upload worker](pkg/sdk/examples/activity_heartbeating/main.blood).
+
+Every attempt reports `activity_id`, `activity_type`, `workflow_id`, `task_queue`, `attempt`, and `is_local`. Remote attempts also report the workflow type, run IDs, headers, retry policy, priority, scheduling and start times, deadline, and timeouts. Read the workflow namespace as `info.r#namespace` and the worker's polling namespace as `info.ns`. Timestamps use Unix milliseconds. Timeouts, including `heartbeat_timeout`, use milliseconds. The task token stays private.
+
+Local activities use the workflow's task queue. Fields unavailable on `LocalActivity` default to empty strings or headers, zero, `.None`, or the default priority. Pass `temporal.unknown_local_activity` when the worker has no local activities.
 
 ### Registering workflow handlers
 
@@ -148,7 +152,7 @@ pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, temporal.A
 
 Blood infers the state, input, and output types from the definition. Use `init` with the declared input type or `init0` with `temporal.Arguments`.
 
-Use `temporal.WorkflowRegistration<S, I, O>` for snapshots. The state must implement `std.Json` and `Eq`. To rebuild state by replaying messages, use `temporal.Uncached<S, I, O>` with `temporal.uncached(Reminder.definition())`. Both require cloneable state and JSON output.
+`temporal.WorkflowRegistration<S, I, O>` restores state from snapshots and visible messages. State must implement `std.Json`, `Eq`, and `std.Clone`. The output must implement `std.Json`. The internal [message replay adapter](HANDLERS.md#registering-handlers) accepts the same typed workflow definition and can rebuild non-JSON state without snapshots.
 
 Call `h.main_writes()` when the main workflow uses `modify`, as in [Approval](pkg/sdk-core/tests/fixtures/approval/workflows.blood). A deferred signal or update automatically enables concurrent execution. See [handler registration and replay](HANDLERS.md#registering-handlers) for validation and completion rules.
 
@@ -176,7 +180,19 @@ Use `client.create_schedule` or `client.get_schedule_handle` to obtain a [schedu
 
 ### Workflow context
 
-Workflow functions and deferred handlers receive `temporal.Context`. Call `wf.info()` to read `temporal.WorkflowInfo`, including the workflow ID, run IDs, and task queue. If you implement `temporal.WorkflowHandler` directly, its `run` method takes the low-level `temporal.WorkflowContext`. The same metadata is available in `wf.info`.
+Workflow functions and deferred handlers receive `temporal.WorkflowContext`. Call `wf.info()` to read `temporal.WorkflowInfo`, including the workflow ID, run IDs, and task queue. Use `wf.workflow_id()` for the ID and `wf.workflow_time()` for the deterministic clock. `wf.base()` borrows the low-level `temporal.BaseWorkflowContext` for this activation.
+
+`wf.wait_condition(seconds, predicate)` checks the predicate on each activation through the deadline. It returns false on timeout. Zero seconds checks once.
+
+Use `wf.signal_workflow` and `wf.cancel_external_workflow` to contact another execution. Pass the returned `CancellableFuture<bool>` to `wf.wait` or `wf.race`. Before dispatch, `wf.cancel` replaces the request with a cancellation marker. Canceling a sent request that still awaits acknowledgment fails the workflow task with `external request already sent`. Canceling a completed request has no effect.
+
+### Failure and retry behavior
+
+`WorkflowError.application(message)` fails the workflow without retry. Use `WorkflowError.retryable(message)` to let the workflow retry policy decide. If an accepted update returns either error, only that request fails. `WorkflowError.task(message)` fails the current workflow task even inside an accepted update. Temporal can retry the task with the same input.
+
+Inspect `WorkflowError.child()` for a `ChildWorkflowExecutionError`, including the `StartChildWorkflowExecutionFailedCause` when startup fails.
+
+A derived activity converts a message-only `Failure` to a permanent `ActivityFailure`. Use `ActivityFailure.retryable` to allow retries. Activity failures can carry a retry delay and last heartbeat details. Converters use `ApplicationFailure` to preserve nested causes and unknown wire fields. `ApplicationFailure.new` defaults to retryable.
 
 ### Checking history compatibility
 
@@ -191,7 +207,7 @@ bin/shop replay path/to/history.json
 - Derived workflow and activity results declared as `Vec<u8>` or `Option<Vec<u8>>` now use Temporal's binary encoding. An absent value uses `binary/null`. Update consumers that expect JSON arrays. Replay accepts the old JSON encoding for matching byte results.
 - The builder checks synchronous update replies during replay. If you implement `temporal.internal.WorkflowDefinition` directly, call `WorkflowMessage.sync_reply` for this check. Keep handlers compatible with the replies in existing histories, even when the final workflow result stays the same.
 - A malformed signal fails its workflow task. Use the signal name, history event ID, zero-based argument index and expected type in the error to find the incompatible sender. Deploy a handler that accepts both payload shapes, replay the history and route the workflow to the compatible worker. Sending another signal leaves the original event in history.
-- Use `Inspection.start_child_with_options(mut wf, input, options)` to pass [child timeouts](pkg/sdk/examples/timer_examples/workflows.blood). The existing `start_child` helper still takes a workflow ID.
+- Use `Inspection.start_child_workflow_with_options(mut wf, input, options)` to pass [child timeouts](pkg/sdk/examples/timer_examples/workflows.blood). Use `Inspection.start_child_workflow(mut wf, input, id)` to supply only the child workflow ID.
 
 ### Replaying existing workflows
 
@@ -205,7 +221,7 @@ Overlapping handlers replay memo and search attribute writes in task order. Use 
 
 Continue-as-new inherits the current memo, search attributes and workflow retry policy. Set `ContinueAsNewOptions.memo` or `.search_attributes` to `.Some(fields)` to replace the map. Set `.retry_policy` to override the inherited policy. Headers are opt-in. Pass `headers: ctx.info().header.clone()` to forward them.
 
-Local races follow marker completion order. The worker still waits for its local batch before replying. Local activity failures now expose `ActivityError` through `WorkflowError.activity()`. A local marker has no server retry state, so `retry_state` is zero. Server failures now populate `non_retryable` too. Runs whose first completed task came from an earlier Blood worker keep the previous failure details so their decisions stay consistent.
+Local races follow marker completion order. The worker still waits for its local batch before replying. Local activity failures now expose `ActivityExecutionError` through `WorkflowError.activity()`. A local marker has no server retry state, so `retry_state` is zero. Server failures now populate `non_retryable` too. Runs whose first completed task came from an earlier Blood worker keep the previous failure details so their decisions stay consistent.
 
 ## Activity dispatch
 
@@ -262,9 +278,9 @@ Read `options.codec` for the optional `codec.endpoint` and `codec.auth` settings
 
 ## Client hooks and transport
 
-Use [client plugins and interceptors](pkg/sdk-core/tests/fixtures/roots/main.blood) to configure a client or change individual RPC attempts. `Client.with_plugins` runs all connection hooks, then all client hooks. Requests visit the plugins in registration order and replies return in reverse order. A nested `with_interceptor` runs first. Retry attempts run the hooks again.
+Use [client plugins and interceptors](pkg/sdk-core/tests/fixtures/roots/main.blood) to configure a client or change individual RPC attempts. `Client.with_plugins` runs all connection hooks, then all client hooks. Requests visit the plugins in registration order and replies return in reverse order. Implement `RpcInterceptor` for raw RPC hooks. A nested `with_interceptor` runs first. Retry attempts run the hooks again.
 
-Register [typed interceptors](pkg/client/src/workflow_operations.blood) once with `client.intercepted<Hook>(move hooks)`. The returned `InterceptedClient<Hook>` takes ownership of the client. Its workflow methods take typed requests. Implement `ClientOperationInterceptor<I, O>` for each input and result pair you use. Call `into_client()` to recover the ordinary client or `close()` to close the connection.
+Register [typed interceptors](pkg/client/src/workflow_operations.blood) once with `client.intercepted<Hook>(move hooks)`. The returned `InterceptedClient<Hook>` takes ownership of the client. Its workflow methods take typed requests. Implement `ClientInterceptor<I, O>` for each input and result pair you use. Call `into_client()` to recover the ordinary client or `close()` to close the connection.
 
 `before_operation` runs in registration order before encoding. It can change arguments and options, return a local result or fail. Each hook that ran receives the decoded result or error in reverse order through `after_operation`. The [counter client](pkg/sdk-core/tests/fixtures/clientdemo/main.blood) checks that retries repeat the RPC hooks and run the typed hooks once.
 
