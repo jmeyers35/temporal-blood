@@ -1,6 +1,6 @@
 namespace temporal
 
-/// A stateless workflow. Keep the name stable across worker releases and replay.
+/// A workflow with a single run method. Keep the name stable across worker releases and replay.
 pub trait WorkflowImplementation<I, O> {
     fn name(definition: Self) -> str from {}
     fn run(definition: Self, mut ctx: Context, input: I) -> O from {} fails { WorkflowError }
@@ -21,7 +21,7 @@ impl<W: WorkflowImplementation<I, O>, I: std.Json, O: std.Json> Registry for Sin
         output(WorkflowImplementation.run(r.definition, mut ctx, input)?)?
     }
 
-    fn dispatch(_r: SingleWorkflow<W, I, O>, _wf: Workflow, m: WorkflowMessage)
+    fn dispatch(_r: SingleWorkflow<W, I, O>, _wf: WorkflowContext, m: WorkflowMessage)
         -> Answer fails { WorkflowError, Failure } {
         temporal.internal.unknown_message(m)?
     }
@@ -79,7 +79,7 @@ pub trait ActivityMetadata {
     uses: [Context, Handle, Arguments, Arguments.new, Arguments.push, output,
         WorkflowError, Registry, temporal.internal.check_workflow, temporal.internal.unknown_message,
         temporal.internal.workflow_bytes, temporal.internal.empty_snapshot, temporal.internal.unknown_handler,
-        Context.history, Workflow.argument, Workflow.argument_at, ChildWorkflowOptions,
+        Context.history, WorkflowContext.argument, WorkflowContext.argument_at, ChildWorkflowOptions,
         temporal.internal.start_child, Context.start_child])
 pub trait workflow {}
 
@@ -224,7 +224,7 @@ pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DeriveP
         std.meta.read_arg(std.meta.str_lit(mut b, d.name)), std.meta.read_arg(ctx)
     ])
     let history = forward(mut b, binding(s, "Context.history")?, [], [std.meta.read_arg(ctx)], false)
-    let execute = invoke_binding(mut b, s, sig, history, "Workflow", [std.meta.inout_arg(ctx)])?
+    let execute = invoke_binding(mut b, s, sig, history, "WorkflowContext", [std.meta.inout_arg(ctx)])?
     let binary = forward(mut b, binding(s, "internal.workflow_bytes")?, [sig.return_type],
         [std.meta.read_arg(std.meta.param(mut b, 2))], false)
     let dispatch = forward(mut b, binding(s, "internal.unknown_message")?, [], [std.meta.read_arg(std.meta.param(mut b, 2))])

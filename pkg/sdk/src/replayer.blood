@@ -27,7 +27,7 @@ priv fn committed_prefix(events: Vec<Vec<u8>>, end: u64) -> u64 fails { grpc.Sta
     through
 }
 
-priv fn trim_pending_input(mut wf: Workflow) fails { grpc.Status } {
+priv fn trim_pending_input(mut wf: WorkflowContext) fails { grpc.Status } {
     let events = wf.history_events
     if events.is_empty() { return }
     match number_field(events[events.len() - 1], 3)? {
@@ -53,7 +53,7 @@ priv fn replay_committed<T: std.Json, H: ?Discard + WorkflowHandler<T>>(events: 
 
 // Renewal completes a workflow task without sending the local placeholders.
 // External closure can preempt the batch before any result marker exists.
-priv fn has_unrecorded_commands(wf: Workflow, pending: Vec<Vec<u8>>) -> bool {
+priv fn has_unrecorded_commands(wf: WorkflowContext, pending: Vec<Vec<u8>>) -> bool {
     let placeholders: u64 = 0
     for item in wf.locals {
         let record = wf.records[item.index]
@@ -66,7 +66,7 @@ priv fn has_unrecorded_commands(wf: Workflow, pending: Vec<Vec<u8>>) -> bool {
 
 // Rust also numbers activities separately. Use that convention only for
 // offline histories explicitly identified by their first worker.
-priv fn offline_workflow(events: Vec<Vec<u8>>) -> Workflow fails { grpc.Status } {
+priv fn offline_workflow(events: Vec<Vec<u8>>) -> WorkflowContext fails { grpc.Status } {
     let start = bytes_field(events[0], 6)?
     let name = text_field(bytes_field(start, 1)?, 1)?
     let queue = text_field(bytes_field(start, 5)?, 1)?

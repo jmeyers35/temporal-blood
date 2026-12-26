@@ -19,40 +19,16 @@ pub fn Sum.run(mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError }
     state.value
 }
 
-@derive(Copy)
-pub struct SumDef {}
-
-priv fn Sum.registry() -> temporal.Stateful<SumDef, Sum, i64> {
-    temporal.Stateful { definition: SumDef {} }
+impl temporal.Workflow<i64> for Sum {
+    fn handlers(mut h: temporal.Handlers<Sum, i64>) {
+        h.init(Sum.init)
+        h.run { mut wf => try Sum.run(mut wf) }
+        h.signal("add", "i64", Sum.signal_add)
+        h.signal0("finish", Sum.signal_finish)
+        h.query("value", Sum.query_value)
+    }
 }
 
-impl temporal.WorkflowDefinition<Sum, i64> for SumDef {
-    fn name(_d: SumDef) -> str { "Sum" }
-    fn mode(_d: SumDef) -> temporal.StateMode { .Inbox }
-
-    fn init(_d: SumDef, wf: temporal.Workflow) -> Sum fails { temporal.WorkflowError } {
-        Sum.init(wf.argument<i64>()?)
-    }
-
-    fn run(_d: SumDef, mut wf: temporal.Context) -> i64 fails { temporal.WorkflowError } {
-        Sum.run(mut wf)?
-    }
-
-    fn route(_d: SumDef, mut state: Sum, m: temporal.WorkflowMessage, _validate: bool)
-        -> temporal.Answer fails { temporal.WorkflowError, temporal.Failure } {
-        if m.kind is .Query && m.name == "value" {
-            return temporal.Answer.json(Sum.query_value(state))
-        }
-        if m.kind is .Signal && m.name == "add" {
-            let delta = m.signal_argument<i64>(0, 1, "i64")?
-            Sum.signal_add(mut state, delta)
-            return temporal.Answer.json(true)
-        }
-        if m.kind is .Signal && m.name == "finish" {
-            Sum.signal_finish(mut state)
-            return temporal.Answer.json(true)
-        }
-        if m.kind is .Signal { return temporal.Answer.json(false) }
-        fail temporal.Failure { message: "unknown message ${m.name}" }
-    }
+pub fn Sum.registry() -> temporal.WorkflowRegistration<Sum, i64> {
+    temporal.register_workflow("Sum")
 }

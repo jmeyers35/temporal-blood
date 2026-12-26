@@ -31,7 +31,7 @@ priv struct Parallel {
 }
 
 impl WorkflowHandler<str> for Parallel {
-    fn run(h: Parallel, mut wf: Workflow) -> str fails { grpc.Status, Suspended, Failure } {
+    fn run(h: Parallel, mut wf: WorkflowContext) -> str fails { grpc.Status, Suspended, Failure } {
         let options = ActivityOptions { start_to_close_seconds: h.timeout }
         let a = wf.start_activity<str, str>("One", "item", options)?
         let b = wf.start_activity<str, str>("Two", "item", options)?
@@ -236,7 +236,7 @@ test "an external cancellation waits for the acknowledgment and matches its targ
 }
 
 test "continue as new inherits the current memo or replaces it explicitly" {
-    let wf = Workflow { name: "Backfill", queue: "jobs", input: [] }
+    let wf = WorkflowContext { name: "Backfill", queue: "jobs", input: [] }
     let changed = PayloadFields {}
     changed.put("tenant", "acme")
     wf.upsert_memo(changed)?

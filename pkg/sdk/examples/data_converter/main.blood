@@ -31,7 +31,7 @@ impl http.Handler for Store {
 priv struct Echo {}
 
 impl temporal.WorkflowHandler<Vec<u8>> for Echo {
-    fn run(_echo: Echo, mut wf: temporal.Workflow) -> Vec<u8>
+    fn run(_echo: Echo, mut wf: temporal.WorkflowContext) -> Vec<u8>
         fails { grpc.Status, temporal.Suspended, temporal.Failure } {
         let args = wf.arguments()?
         if args.len() != 3 || args.get<str>(0)? != "echo" || args.get<Option<Vec<u8>>>(1)?.is_some() {

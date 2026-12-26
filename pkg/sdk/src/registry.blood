@@ -1,5 +1,7 @@
 namespace temporal
 
+priv const WORKFLOW_METADATA_QUERY: str = "__temporal_workflow_metadata"
+
 /// A workflow registry supplies execution, message routing and replay metadata.
 pub trait Registry {
     fn binary_result(_r: Self, _name: str, _activity: bool) -> bool { false }
@@ -8,18 +10,18 @@ pub trait Registry {
     fn before_send(_r: Self, _name: str, _kind: WorkflowCommand, mut _metadata: CommandMetadata) {}
     fn concurrent(_r: Self, _name: str) -> bool { false }
     fn deferred(_r: Self, _name: str, _m: WorkflowMessage) -> bool { false }
-    fn snapshot(_r: Self, _wf: Workflow) -> Option<WorkflowSnapshot> { .None }
+    fn snapshot(_r: Self, _wf: WorkflowContext) -> Option<WorkflowSnapshot> { .None }
     fn resume_handler(_r: Self, mut _ctx: Context, _m: WorkflowMessage) -> Answer fails { WorkflowError } {
         fail WorkflowError.application("unknown deferred handler")
     }
     fn on_cancel(_r: Self, mut _ctx: Context) fails { WorkflowError, Failure } {}
     fn execute(r: Self, mut ctx: Context) -> std.json.Value from {} fails { WorkflowError, Failure }
-    fn dispatch(r: Self, wf: Workflow, request: WorkflowMessage) -> Answer from {} fails { WorkflowError, Failure }
+    fn dispatch(r: Self, wf: WorkflowContext, request: WorkflowMessage) -> Answer from {} fails { WorkflowError, Failure }
 }
 
-pub fn Context.history(ctx: Context) -> view Workflow { ctx.workflow }
+pub fn Context.history(ctx: Context) -> view WorkflowContext { ctx.workflow }
 
-pub fn Workflow.argument<T: std.Json>(wf: Workflow) -> T fails { WorkflowError } {
+pub fn WorkflowContext.argument<T: std.Json>(wf: WorkflowContext) -> T fails { WorkflowError } {
     wf.input<T>() catch {
         grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
     }
@@ -59,18 +61,18 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
         Registry.deferred(h.registry, name, m)
     }
 
-    fn snapshot(h: Registered<R>, wf: Workflow) -> Option<WorkflowSnapshot> {
+    fn snapshot(h: Registered<R>, wf: WorkflowContext) -> Option<WorkflowSnapshot> {
         if !Registry.intercepted(h.registry) { return Registry.snapshot(h.registry, wf) }
         let working = registry_inputs(h.registry, wf) ?? return .None
         Registry.snapshot(h.registry, working)
     }
 
-    fn on_cancel(h: Registered<R>, mut wf: Workflow) fails { grpc.Status, Suspended, Failure } {
+    fn on_cancel(h: Registered<R>, mut wf: WorkflowContext) fails { grpc.Status, Suspended, Failure } {
         let _ = WorkflowHandler.run(h, mut wf)?
     }
 
-    fn run(h: Registered<R>, mut wf: Workflow) -> std.json.Value fails { grpc.Status, Suspended, Failure } {
-        let empty = Workflow { name: "", queue: "", input: [] }
+    fn run(h: Registered<R>, mut wf: WorkflowContext) -> std.json.Value fails { grpc.Status, Suspended, Failure } {
+        let empty = WorkflowContext { name: "", queue: "", input: [] }
         let ctx = Context { workflow: std.mem.replace(mut wf, empty) }
         defer { wf = move ctx.workflow }
         let outcome: Result<std.json.Value, Cause> = try {
@@ -123,9 +125,9 @@ impl<R: Registry> WorkflowHandler<std.json.Value> for Registered<R> {
 }
 
 impl<R: Registry> MessageHandler for Registered<R> {
-    fn handle(h: Registered<R>, wf: Workflow, m: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
+    fn handle(h: Registered<R>, wf: WorkflowContext, m: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
         try {
-            if m.kind is .Query && m.name == "__temporal_workflow_metadata" {
+            if m.kind is .Query && m.name == WORKFLOW_METADATA_QUERY {
                 let details = if wf.evaluated { wf.current_details.clone() } else { project_registered(wf, h)?.current_details }
                 let metadata: Map<str, str> = Map.new()
                 if !details.is_empty() { metadata.insert("currentDetails", move details) }

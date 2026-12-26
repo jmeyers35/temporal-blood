@@ -31,7 +31,7 @@ priv fn signal_event(id: u64, value: i64) -> Vec<u8> {
     runtime_event(id, 26, 26, attrs.view_of())
 }
 
-priv fn sum_signals(wf: Workflow, through: u64) -> i64 fails { grpc.Status } {
+priv fn sum_signals(wf: WorkflowContext, through: u64) -> i64 fails { grpc.Status } {
     wf.reduce<i64>(through, wf.inbox, { => 0i64 }) { move sum, m =>
         sum + m.input<i64>()?
     }?
@@ -41,12 +41,12 @@ priv fn sum_signals(wf: Workflow, through: u64) -> i64 fails { grpc.Status } {
 priv struct StickySum {}
 
 impl WorkflowHandler<i64> for StickySum {
-    fn snapshot(_h: Self, wf: Workflow) -> Option<WorkflowSnapshot> {
+    fn snapshot(_h: Self, wf: WorkflowContext) -> Option<WorkflowSnapshot> {
         let .Ok(total) = try sum_signals(wf, std.u64.MAX) else { return .None }
         WorkflowSnapshot.new(total, wf.inbox.len())
     }
 
-    fn run(_h: Self, mut wf: Workflow) -> i64 fails { grpc.Status, Suspended, Failure } {
+    fn run(_h: Self, mut wf: WorkflowContext) -> i64 fails { grpc.Status, Suspended, Failure } {
         sum_signals(wf, std.u64.MAX)?
     }
 }
@@ -141,7 +141,7 @@ priv fn check_cache(mut tape: std.Tape) -> bool {
         if cached_input(move claim.1) != expected { return false }
         let data = tape.bytes(20)
         data.push(1)
-        let wf = Workflow { name: "Sum", queue: "q", input: data.clone() }
+        let wf = WorkflowContext { name: "Sum", queue: "q", input: data.clone() }
         let evicted = save_history(mut cache, limit, run, claim.0, ExecutionState { wf, bytes: data.len() })
         let count: u64 = 0
         if data.len() <= limit.max_history_bytes {
@@ -272,7 +272,7 @@ impl verify.Model<CacheOrder, CacheStep> for CacheModel {
             let ticket = if rank == s.first { first } else { second }
             let discard = if rank == s.first { s.discard_first } else { s.discard_second }
             if !discard {
-                let wf = Workflow { name: "$ticket", queue: "q", input: [] }
+                let wf = WorkflowContext { name: "$ticket", queue: "q", input: [] }
                 let _ = save_history(mut cache, limits, "run", ticket, ExecutionState { wf, bytes: 1 })
             }
             release_checkout(mut cache, "run", ticket)
@@ -303,7 +303,7 @@ test "a state wait stops at the first matching task and folds only uncached mess
         let cached = t.uint_span(1, count)
         let target = t.uint_span(1, count)
         let with_results = t.bool()
-        let state = ExecutionState { wf: Workflow { name: "Sum", queue: "q", input: [] } }
+        let state = ExecutionState { wf: WorkflowContext { name: "Sum", queue: "q", input: [] } }
         let total: i64 = 0
         let expected: i64 = 0
         for i in 1..=count {
@@ -339,7 +339,7 @@ test "a state wait stops at the first matching task and folds only uncached mess
 }
 
 test "a late completion visible before a signal keeps its original reduction order" {
-    let wf = Workflow { name: "Counter", queue: "q", input: [] }
+    let wf = WorkflowContext { name: "Counter", queue: "q", input: [] }
     wf.tasks.push(Activation { id: 3 })
     wf.tasks.push(Activation { id: 7 })
     wf.inbox.push(WorkflowMessage { kind: .Update, name: "set", visible_at: 3, args: payloads(1i64) })

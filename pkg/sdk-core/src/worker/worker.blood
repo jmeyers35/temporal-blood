@@ -126,12 +126,12 @@ priv fn task_metadata(concurrent: bool = false, cleanup: bool = false, failed_st
     metadata.finish()
 }
 
-priv fn needs_task_metadata(wf: Workflow, concurrent: bool, cleanup: bool) -> bool {
+priv fn needs_task_metadata(wf: WorkflowContext, concurrent: bool, cleanup: bool) -> bool {
     first_workflow_task(wf) || wf.shared_random_from == std.u64.MAX || cleanup ||
         (concurrent && wf.legacy_metadata) || !wf.failed_child_starts.is_empty()
 }
 
-priv fn first_workflow_task(wf: Workflow) -> bool {
+priv fn first_workflow_task(wf: WorkflowContext) -> bool {
     wf.tasks.len() == 1 && !wf.tasks[0].recorded
 }
 
@@ -233,7 +233,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: ?Disc
 }
 
 priv fn renew_workflow_task<M: ?Discard + MessageHandler>(mut c: Client, mut token: Vec<u8>, mut reply: proto.Writer,
-    wf: Workflow, messages: M, previous: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    wf: WorkflowContext, messages: M, previous: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let heartbeat = std.mem.replace(mut reply, proto.Writer.new())
     let sticky = bytes_field(heartbeat.view_of(), 4)?
     if !sticky.is_empty() { reply.message(4, sticky) }

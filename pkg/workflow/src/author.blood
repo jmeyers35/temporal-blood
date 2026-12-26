@@ -2,7 +2,7 @@ namespace temporal
 
 /// The deterministic capabilities available to workflow code.
 pub struct Context {
-    priv workflow: Workflow
+    priv workflow: WorkflowContext
     priv event_groups: Vec<EventGroup> = []
     priv handlers: Vec<u64> = []
     priv response_cursor: u64 = 0

@@ -18,7 +18,7 @@ impl Registry for HandlerProbe {
         output(ctx.all_handlers_finished())?
     }
 
-    fn dispatch(_r: HandlerProbe, _wf: Workflow, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_r: HandlerProbe, _wf: WorkflowContext, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
         Answer.deferred()
     }
 }
@@ -133,7 +133,7 @@ test "every timer ordering and close policy respects handler ownership" {
 
 test "all_handlers_finished ignores future starts and future completions" {
     verify.property(name: "handlers.visibility", seed: 742, trials: 256) { mut t =>
-        let wf = Workflow { name: "HandlerProbe", queue: "q", input: [] }
+        let wf = WorkflowContext { name: "HandlerProbe", queue: "q", input: [] }
         let now = t.pick(20) + 1
         wf.tasks.push(Activation { id: now })
         let active: Vec<u64> = []
@@ -156,7 +156,7 @@ test "all_handlers_finished ignores future starts and future completions" {
 }
 
 test "a markerless signal settles in its turn among already recorded updates" {
-    let wf = Workflow { name: "Counter", queue: "q", input: [], staged: true }
+    let wf = WorkflowContext { name: "Counter", queue: "q", input: [], staged: true }
     for i in 0..4 {
         let kind: MessageKind = if i == 1 { .Signal } else { .Update }
         wf.inbox.push(WorkflowMessage { kind, id: "$i", visible_at: i + 1, name: "change", args: [] })
@@ -203,7 +203,7 @@ priv struct Promotion {}
 impl Registry for Promotion {
     fn concurrent(_p: Promotion, _name: str) -> bool { true }
     fn deferred(_p: Promotion, _name: str, _m: WorkflowMessage) -> bool { true }
-    fn dispatch(_p: Promotion, _wf: Workflow, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_p: Promotion, _wf: WorkflowContext, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
         Answer.deferred()
     }
 
@@ -301,7 +301,7 @@ priv struct LocalHandler {
 impl Registry for LocalHandler {
     fn concurrent(_r: LocalHandler, _name: str) -> bool { true }
     fn deferred(_r: LocalHandler, _name: str, _m: WorkflowMessage) -> bool { true }
-    fn dispatch(_r: LocalHandler, _wf: Workflow, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_r: LocalHandler, _wf: WorkflowContext, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
         Answer.deferred()
     }
 

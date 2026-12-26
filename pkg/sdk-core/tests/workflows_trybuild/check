@@ -46,7 +46,61 @@ sed 's/{ counter.value }/{ counter.value += 1; counter.value }/' "$shop" >pkg/sd
 reject cannot_mutate_immutable_borrow 'query cannot modify workflow state'
 sed 's/state.value += amount/let _ = std.sys.Env.var("ITEM_PRICE"); state.value += amount/' "$shop" >pkg/sdk/examples/shop/workflows.blood
 reject service_wiring 'handler mutation cannot read the environment'
-cp "$shop" pkg/sdk/examples/shop/workflows.blood
+handlers=pkg/sdk/examples/shop/workflows.blood
+sed '/h.init(Counter.init)/a\
+        h.signal0("reset") { mut s => s.value = 0 }\
+        h.signal<Counter, i64, i64>("increment", "i64", Counter.signal_add)
+' "$shop" >"$handlers"
+cat >>"$handlers" <<'BLOOD'
+
+priv fn check_text(_s: Counter, _text: str) -> Result<(), temporal.Failure> { .Ok(()) }
+priv fn later(mut wf: temporal.Context, n: i64) -> Result<i64, temporal.WorkflowError> {
+    try Counter.update_deposit(mut wf, n)
+}
+priv fn wrong_context(mut s: Counter, n: i64) -> Result<i64, temporal.WorkflowError> {
+    .Ok(Counter.update_set(mut s, n))
+}
+priv fn wrong_error(mut _wf: temporal.Context, n: i64) -> Result<i64, temporal.Failure> { .Ok(n) }
+
+@derive(temporal.registry)
+pub struct ProbeRoutes {
+    @temporal.registry(workflow: "Cached")
+    cached: temporal.WorkflowRegistration<Counter, i64> = temporal.register_workflow<Counter, i64>("Cached")
+    @temporal.registry(workflow: "Reminder")
+    reminder: temporal.Uncached<Reminder, u64> = temporal.uncached("Reminder")
+}
+BLOOD
+blood check
+echo 'PASS  external registry with cached and uncached typed handlers'
+cp "$handlers" handlers.original
+sed '/cached: temporal.WorkflowRegistration/s/Counter, i64/Counter, bool/g' handlers.original >"$handlers"
+reject type_mismatch 'registration requires the declared workflow output'
+reject_handler() {
+    awk -v stmt="$1" '/h.init\(Counter.init\)/ {print "        " stmt} {print}' handlers.original >"$handlers"
+    reject "$2" "$3"
+}
+reject_handler 'h.query("bad", { mut s => s.value })' convention_mismatch 'query requires immutable state'
+reject_handler 'h.query("bad", { s => s.value += 1; s.value })' cannot_mutate_immutable_borrow 'query cannot write to state'
+reject_handler 'h.validated_update("bad", { s, n => s.value = n; .Ok(()) }, Counter.update_set)' \
+    cannot_mutate_immutable_borrow 'validator cannot write to state'
+for effect in 'std.sys.Env.var("ITEM_PRICE")' 'std.sys.Clock.sleep(std.time.millis(1))' 'Catalog.price("tea")'; do
+    reject_handler "h.query(\"bad\", { s => let _ = $effect; s.value })" service_wiring "query refuses $effect"
+done
+reject_handler 'let _ = std.sys.Env.var("ITEM_PRICE")' service_wiring 'declaration cannot read the environment'
+reject_handler 'h.signal<Counter, i64, str>("bad", "str", Counter.signal_add)' type_mismatch 'signal rejects wrong input'
+reject_handler 'h.update<Counter, i64, str, i64>("bad", Counter.update_set)' type_mismatch 'update rejects wrong input'
+reject_handler 'h.validated_update("bad", check_text, Counter.update_set)' type_mismatch 'validator must match update input'
+reject_handler 'h.validated_deferred_update("bad", check_text, later, Counter.apply_deposit)' \
+    type_mismatch 'validator must match deferred update input'
+reject_handler 'h.deferred_update_apply("bad", later, Counter.signal_finish)' type_mismatch 'reducer must match deferred result'
+reject_handler 'h.validated_deferred_update("bad", { _, _ => .Ok(()) }, later, Counter.signal_finish)' \
+    type_mismatch 'reducer must match validated deferred result'
+reject_handler 'h.deferred_signal("bad", "i64", later, Counter.signal_finish)' type_mismatch 'reducer must match signal result'
+reject_handler 'h.query("bad", { _s => ReviewRoute {} })' trait_impl 'query result must implement Json'
+reject_handler 'h.deferred_update("bad", wrong_context)' type_mismatch 'deferred body requires a workflow context'
+reject_handler 'h.deferred_update("bad", wrong_error)' type_mismatch 'deferred body must return a workflow error'
+reject_handler 'h.run { mut _wf => .Ok(true) }' type_mismatch 'main must return the workflow output type'
+cp "$shop" "$handlers"
 
 native=pkg/sdk/examples/teashop/main.blood
 cp "$native" native.original

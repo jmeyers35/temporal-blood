@@ -119,7 +119,7 @@ test "positional accessors validate positional count before invoking workflow co
     let args = Arguments.new()
     args.push("tea")
     args.push<i64>(5)
-    let wf = Workflow { name: "Brew", queue: "q", input: args.encode() }
+    let wf = WorkflowContext { name: "Brew", queue: "q", input: args.encode() }
     assert wf.argument_at<str>(0, 2)? == "tea"
     assert wf.argument_at<i64>(1, 2)? == 5
     assert (try wf.argument_at<str>(0, 1)).is_err()

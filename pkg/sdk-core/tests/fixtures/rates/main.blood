@@ -4,7 +4,7 @@ namespace rates
 priv struct Batch {}
 
 impl temporal.WorkflowHandler<str> for Batch {
-    fn run(_b: Batch, mut wf: temporal.Workflow) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    fn run(_b: Batch, mut wf: temporal.WorkflowContext) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
         let tasks = Vec.new<temporal.Handle<str>>()
         for i in 0..16 {
             tasks.push(wf.start_activity<u64, str>("Item", i, temporal.ActivityOptions { start_to_close_seconds: 10 })?)

@@ -185,7 +185,7 @@ pub fn decode_payload<T: std.Json>(data: [u8]) -> T fails { grpc.Status } {
     }
 }
 
-pub fn Workflow.arguments(wf: Workflow) -> Arguments fails { grpc.Status } { Arguments.decode(wf.input)? }
+pub fn WorkflowContext.arguments(wf: WorkflowContext) -> Arguments fails { grpc.Status } { Arguments.decode(wf.input)? }
 pub fn WorkflowMessage.arguments(m: WorkflowMessage) -> Arguments fails { grpc.Status } { Arguments.decode(m.args)? }
 pub fn Activity.arguments(task: Activity) -> Arguments fails { grpc.Status } { Arguments.decode(task.input_payloads)? }
 pub fn LocalActivity.arguments(task: LocalActivity) -> Arguments fails { grpc.Status } { Arguments.decode(task.input_payloads)? }
@@ -197,7 +197,7 @@ priv fn positional<T: std.Json>(args: Arguments, index: u64, expected_count: u64
     args.get<T>(index)?
 }
 
-pub fn Workflow.argument_at<T: std.Json>(wf: Workflow, index: u64, expected_count: u64 = 0) -> T fails { WorkflowError } {
+pub fn WorkflowContext.argument_at<T: std.Json>(wf: WorkflowContext, index: u64, expected_count: u64 = 0) -> T fails { WorkflowError } {
     try { positional<T>(wf.arguments()?, index, expected_count)? } catch {
         grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
     }

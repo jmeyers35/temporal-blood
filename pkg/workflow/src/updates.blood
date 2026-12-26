@@ -2,14 +2,14 @@ namespace temporal
 
 // Previously claimed operations belong to one deterministic turn. Unclaimed
 // operations from this task are consumed in order, never searched by payload.
-priv fn seek_operation(mut wf: Workflow) {
+priv fn seek_operation(mut wf: WorkflowContext) {
     while wf.cursor < wf.records.len() && wf.records[wf.cursor].owner != wf.owner {
         if available(wf, wf.cursor) { break }
         wf.cursor += 1
     }
 }
 
-priv fn available(wf: Workflow, i: u64) -> bool {
+priv fn available(wf: WorkflowContext, i: u64) -> bool {
     wf.staged && !wf.records[i].visited && wf.records[i].owner.is_empty() &&
         wf.records[i].scheduled_at == wf.tasks[wf.tasks.len() - 1].id
 }
@@ -68,7 +68,7 @@ priv fn complete_update(mut reply: proto.Writer, m: WorkflowMessage, value: Resu
     send_update(mut reply, m.instance, "${m.instance}/complete", "Response", move response)
 }
 
-priv fn restore_completion(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } {
+priv fn restore_completion(mut wf: WorkflowContext, attrs: [u8]) fails { grpc.Status } {
     let accepted = number_field(attrs, 3)?
     let id = text_field(bytes_field(attrs, 1)?, 1)?
     let outcome = bytes_field(attrs, 2)?
@@ -93,7 +93,7 @@ priv fn restore_completion(mut wf: Workflow, attrs: [u8]) fails { grpc.Status } 
 }
 
 /// Merge accepted messages and completed results in history order for completion reducers.
-pub fn Workflow.timeline(wf: Workflow) -> Vec<WorkflowMessage> {
+pub fn WorkflowContext.timeline(wf: WorkflowContext) -> Vec<WorkflowMessage> {
     let out: Vec<WorkflowMessage> = []
     let n: u64 = 0
     for i in 0..wf.inbox.len() {
@@ -223,7 +223,7 @@ pub fn Context.run_handler<R: Registry>(mut ctx: Context, index: u64, registry: 
 // A replay can already contain update responses for this task. A signal
 // has no wire response. Insert it at its actual turn, leaving all recorded
 // responses in their original relative order.
-priv fn record_settlement(mut wf: Workflow, move result: Completion) {
+priv fn record_settlement(mut wf: WorkflowContext, move result: Completion) {
     if !result.send {
         for i in 0..wf.completions.len() {
             let saved = wf.completions[i]

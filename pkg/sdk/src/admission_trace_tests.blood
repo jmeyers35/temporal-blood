@@ -1,6 +1,6 @@
 namespace temporal
 
-priv fn observe_admission<R: Registry>(prefix: str, r: R, wf: Workflow, reason: str)
+priv fn observe_admission<R: Registry>(prefix: str, r: R, wf: WorkflowContext, reason: str)
     needs { std.sys.Stdio } fails { grpc.Status, Failure, WorkflowError, std.sys.IoError } {
     let query = WorkflowMessage { kind: .Query, name: "count", args: [] }
     let view = wf.clone()
@@ -12,7 +12,7 @@ priv fn observe_admission<R: Registry>(prefix: str, r: R, wf: Workflow, reason: 
 
 priv fn trace_admission<R: Registry + std.Clone>(scenario: str, adapter: str, mode: str, r: R, name: str, amount: i64)
     needs { std.sys.Stdio } fails { grpc.Status, Failure, WorkflowError, std.sys.IoError, proto.Error } {
-    let wf = Workflow { name: "Tally", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    let wf = WorkflowContext { name: "Tally", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
     let prefix = "TRACE $scenario <<\"$adapter\", \"$mode\", \"$name\", $amount"
     observe_admission(prefix, r, wf, "none")?
     let response = trace_update(mut wf, r, "u", name, amount)?
@@ -35,15 +35,15 @@ priv fn trace_admission<R: Registry + std.Clone>(scenario: str, adapter: str, mo
 
 test "trace admission" {
     provide { std.sys.SystemStdio } {
-        trace_admission("Validator", "Stateful", "Inbox", tally(.Inbox), "add", -1)?
-        trace_admission("WrongMode", "Stateful", "Projected", tally(.Projected), "later", 4)?
-        let uncached: Uncached<TallyDefinition, i64, i64> = Uncached { definition: TallyDefinition { mode: .Concurrent } }
+        trace_admission("Validator", "WorkflowRegistration", "Inbox", tally(.Inbox), "add", -1)?
+        trace_admission("WrongMode", "WorkflowRegistration", "Projected", tally(.Projected), "later", 4)?
+        let uncached: Uncached<i64, i64, TallyDefinition> = Uncached { definition: TallyDefinition { mode: .Concurrent } }
         trace_admission("Unsupported", "Uncached", "Concurrent", uncached, "unrecognized", 4)?
         trace_admission("Resumed", "Uncached", "Concurrent", uncached, "later", 4)?
     }
 }
 
-priv fn trace_update<R: Registry + std.Clone>(mut wf: Workflow, r: R, id: str, name: str, amount: i64)
+priv fn trace_update<R: Registry + std.Clone>(mut wf: WorkflowContext, r: R, id: str, name: str, amount: i64)
     -> wellknown.Any fails { grpc.Status, proto.Error } {
     let request = update_request("ns", "me", Run.current("id"), name, payloads(amount), UpdateOptions { update_id: id.clone() })?
     let task = proto.Writer.new()

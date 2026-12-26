@@ -4,7 +4,7 @@ namespace priority
 priv struct Order {}
 
 impl temporal.WorkflowHandler<str> for Order {
-    fn run(_w: Order, mut wf: temporal.Workflow) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    fn run(_w: Order, mut wf: temporal.WorkflowContext) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
         let key = wf.input<i32>()?
         let task = wf.start_activity<i32, str>("Pick", key, temporal.ActivityOptions {
             start_to_close_seconds: 15

@@ -12,7 +12,7 @@ priv fn replay_groups(bytes: [u8]) -> str fails { grpc.Status } {
     "<<$groups>>"
 }
 
-priv fn replay_observation(wf: Workflow, active: [EventGroup], pending: [u8], timers: u64, sent: u64)
+priv fn replay_observation(wf: WorkflowContext, active: [EventGroup], pending: [u8], timers: u64, sent: u64)
     -> str fails { grpc.Status } {
     let groups = replay_groups(group_markers(active))?
     let commands = ""

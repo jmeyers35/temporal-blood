@@ -3,14 +3,14 @@ namespace temporal
 @derive(Copy)
 priv struct EchoCalls {}
 
-priv fn echo_inputs(wf: Workflow) -> str fails { WorkflowError } {
+priv fn echo_inputs(wf: WorkflowContext) -> str fails { WorkflowError } {
     let text = wf.argument<str>()?
     for message in wf.inbox { text = "$text/${message.argument<str>()?}" }
     text
 }
 
 impl Registry for EchoCalls {
-    fn snapshot(_r: EchoCalls, wf: Workflow) -> Option<WorkflowSnapshot> {
+    fn snapshot(_r: EchoCalls, wf: WorkflowContext) -> Option<WorkflowSnapshot> {
         let text: Option<str> = try echo_inputs(wf)
         WorkflowSnapshot.new(text?, wf.inbox.len())
     }
@@ -20,7 +20,7 @@ impl Registry for EchoCalls {
         output(echo_inputs(ctx.history())?)?
     }
 
-    fn dispatch(_r: EchoCalls, wf: Workflow, m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_r: EchoCalls, wf: WorkflowContext, m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
         Answer.json("${echo_inputs(wf)?}/${m.argument<str>()?}")
     }
 }
@@ -84,5 +84,50 @@ test "interceptors project the same inputs on query, update, replay and sticky s
     let accepted: str = env.update("write", "update")?
     let result: str = env.result()?
     assert accepted == "startab/signalab/updateab" && result == accepted
+    worker.replay(env.events)?
+}
+
+@derive(Eq, std.Json)
+priv struct Echo { text: str }
+
+priv fn echo_registry() -> WorkflowRegistration<Echo, str> {
+    register_workflow("Echo")
+}
+
+priv fn finish_echo(mut ctx: Context) -> str fails { WorkflowError } {
+    echo_registry().wait_until(mut ctx) { echo => echo.text.split("/").len() == 3 }?.text
+}
+
+impl Workflow<str> for Echo {
+    fn handlers(mut h: Handlers<Echo, str>) {
+        h.init { text: str => Echo { text: text.clone() } }
+        h.run { mut ctx => try finish_echo(mut ctx) }
+        h.signal("send", "str", { mut echo, value: str => echo.text.push("/$value") })
+        h.query_with("read", { echo, value: str => "${echo.text}/$value" })
+        h.update("write", { mut echo, value: str => echo.text.push("/$value"); echo.text.clone() })
+    }
+}
+
+@derive(temporal.registry)
+priv struct EchoRoutes {
+    @temporal.registry(workflow: "Echo")
+    echo: Intercepted<WorkflowRegistration<Echo, str>, AppendLetter>
+}
+
+test "derived typed handlers apply inbound transformations once on dispatch, snapshot and replay" {
+    let echo = register(echo_registry()).intercept(AppendLetter { letter: "!" })
+    let worker = register(EchoRoutes { echo: echo.registry })
+    let env = test_workflow(worker.registry.clone(), "Echo", "start")?
+    env.signal("send", "signal")?
+    let args = Arguments.new()
+    args.push("query")
+    let query: str = env.query("read", args)?
+    assert query == "start!/signal!/query!"
+    let wf = offline_workflow(env.events)?
+    let .Some(saved) = WorkflowHandler.snapshot(worker, wf) else { assert false; return }
+    assert saved.data == std.json.encode(Echo { text: "start!/signal!" })
+    let reply: str = env.update("write", "update")?
+    let result: str = env.result()?
+    assert reply == "start!/signal!/update!" && result == reply
     worker.replay(env.events)?
 }

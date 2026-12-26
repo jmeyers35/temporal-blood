@@ -3,9 +3,9 @@ EXTENDS Handlers
 
 TallyScenario(name) ==
     request = CASE name = "Validator" ->
-                       [adapter |-> "Stateful", mode |-> "Inbox", name |-> "add", delta |-> -1]
+                       [adapter |-> "WorkflowRegistration", mode |-> "Inbox", name |-> "add", delta |-> -1]
                 [] name = "WrongMode" ->
-                       [adapter |-> "Stateful", mode |-> "Projected", name |-> "later", delta |-> 4]
+                       [adapter |-> "WorkflowRegistration", mode |-> "Projected", name |-> "later", delta |-> 4]
                 [] name = "Unsupported" ->
                        [adapter |-> "Uncached", mode |-> "Concurrent", name |-> "unrecognized", delta |-> 4]
                 [] name = "Resumed" ->

@@ -1,6 +1,6 @@
 namespace temporal
 
-priv fn reconstruct<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: Workflow, handler: H) fails { grpc.Status } {
+priv fn reconstruct<T: std.Json, H: ?Discard + WorkflowHandler<T>>(mut wf: WorkflowContext, handler: H) fails { grpc.Status } {
     wf.staged = true
     wf.turn = std.u64.MAX - 1
     let events = std.mem.take(mut wf.history_events)

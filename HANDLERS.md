@@ -12,23 +12,47 @@ A signal has no response channel. For an expected business rejection, record the
 
 An uncaught `WorkflowError.application(message)` in a signal fails the entire execution without retry. `WorkflowError.retryable(message)` allows the workflow retry policy to start another run. An accepted update that returns either error fails its own request. `WorkflowError.task(message)` fails the current workflow task, so Temporal can retry it against the same input. Reserve that for a worker problem that a retry or deployment can resolve.
 
-## Application change
+## Registering handlers
 
-Both examples start with the shop’s `@derive(Copy, Eq, std.Json)` Counter. Before, a direct call to `Counter.modify` failed with `no trait impl providing modify for shop.Counter`. The closest one-timer implementation used two methods.
+The [shop Counter](pkg/sdk/examples/shop/workflows.blood) implements `temporal.Workflow<i64>` on `Counter`. Its `handlers` method receives a scoped `temporal.Handlers<Counter, i64>`. The SDK calls the method at registration and again for each operation. Keep registrations deterministic. Run workflow logic inside callbacks.
+
+Register the workflow with `temporal.register_workflow<Counter, i64>("Counter")`. A field or return type of `temporal.WorkflowRegistration<Counter, i64>` lets you write `temporal.register_workflow("Counter")`. Counter needs snapshots because its `reserve` update calls `modify`.
+
+`Uncached` rebuilds state from initialization, visible messages, and handler completions. It skips the snapshots that record explicit `modify` writes. The shop Reminder changes state only through its `change` signal, so you can register it with `temporal.Uncached<Reminder, u64>` and `temporal.uncached("Reminder")`.
+
+This excerpt pairs each validator with its update. Blood checks that both accept the same input type. For a deferred handler, the completion reducer takes the body's successful result type.
 
 ```rust
-pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
-    wf.sleep(if amount == 10 { 4 } else { 1 })?
-    if amount < 0 { fail temporal.WorkflowError.application("reservation declined") }
-    Counter.state(wf)?.value + amount + 1
-}
-
-pub fn Counter.apply_reserve(mut counter: Counter, balance: i64) { counter.value = balance }
+h.validated_update("set",
+    { s, n => try Counter.validate_set(s, n) },
+    Counter.update_set)
+h.validated_deferred_update("deposit",
+    { s, n => try Counter.validate_deposit(s, n) },
+    { mut wf, n => try Counter.update_deposit(mut wf, n) },
+    Counter.apply_deposit)
+h.deferred_update("reserve", { mut wf, n => try Counter.update_reserve(mut wf, n) })
 ```
 
-The shop registers `temporal.Stateful<CounterDef, Counter, i64>` under the wire name `Counter`. Its `WorkflowDefinition` selects `.Concurrent` so handlers can suspend. Use `.Inbox` for message-only changes such as `Reminder`. Use `.Projected` for main-workflow writes with synchronous handlers such as `Approval`.
+Register exactly one `init` or `init0` and at most one `run` and `on_cancel` each. If you omit `run`, the workflow folds visible messages on each task and waits indefinitely. Handler names must be nonempty and unique within each message kind. A query and a signal can share a name. The SDK reserves the query name `__temporal_workflow_metadata`. Invalid registrations fail before callbacks run.
 
-`Counter.registry()` returns the state adapter. Call `modify` before a wait to make a change visible to other handlers.
+| Registration | Behavior |
+| --- | --- |
+| `signal`, `signal0` | Mutate state synchronously. Supply the expected type name to `signal` for malformed payload errors. |
+| `query`, `query_with` | Read immutable state. Use `query_with` for a query with an argument. |
+| `update`, `validated_update` | Return a synchronous reply. Validators read immutable state before admission. |
+| `deferred_signal`, `deferred_update_apply`, `validated_deferred_update` | Run with a workflow context. Apply the reducer only on success. |
+| `deferred_update` | Return the result without a reducer. Use `modify` for explicit writes. |
+| `on_cancel` | Run cleanup with the workflow context on cancellation. |
+
+Synchronous handlers use inbox state by default. Call `h.main_writes()` to project main workflow writes, as in Approval. Any deferred handler selects concurrent execution regardless of registration order. Counter sets `h.policy(.Wait)` and calls `wf.wait_for_handlers()?`. The default policy is `.Abandon`.
+
+The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. With `WorkflowRegistration`, queries and validators see committed `modify` writes.
+
+If you implement `WorkflowDefinition<S, O>` directly, you can select `StateMode` and implement routing yourself. Put the definition type `D` last in `WorkflowRegistration<S, O, D>` or `Uncached<S, O, D>`. Both default to `HandlerPlan<S, O>` when you omit `D`.
+
+## Writing state before a wait
+
+`Counter.registry()` returns the workflow registration. Call `modify` before a wait to make a change visible to other handlers.
 
 ```rust
 pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fails { temporal.WorkflowError } {
@@ -40,11 +64,9 @@ pub fn Counter.update_reserve(mut wf: temporal.Context, amount: i64) -> i64 fail
 }
 ```
 
-These are the minimal comparison programs. The [checked-in version](pkg/sdk/examples/shop/workflows.blood) adds a second one-second wait for amount 10 to distinguish interleavings. The mutation closure has a short mutable borrow, no service capabilities and no suspension point. The adapter reads the latest typed state, applies the closure and checkpoints it with the current timeline position in memory. State must round-trip through JSON and compare equal. A query borrows immutable state. Compile-fail tests reject query mutation and environment access inside the closure.
+The [checked-in version](pkg/sdk/examples/shop/workflows.blood) adds a second one-second wait for amount 10 to distinguish interleavings. The mutation closure has a short mutable borrow, no service capabilities and no suspension point. The registration reads the latest typed state, applies the closure and checkpoints it with the current timeline position in memory. State must round-trip through JSON and compare equal. A query borrows immutable state. Compile-fail tests reject query mutation and environment access inside the closure.
 
 Keep `apply_*` for success-only changes, as in `apply_deposit`. Adding both a pre-wait increment and a reducer for that increment will double it.
-
-In `CounterDef.route`, decode inputs and run validators only when admitting a request. During restoration, decode recorded messages again without revalidating them. Use `sync_reply` to check synchronous update results against history. Mark suspending calls in `deferred` and dispatch their bodies in `resume`. The SDK resumes them in inbox order and folds successful completions into the timeline. Queries and validators see committed writes.
 
 ## Experiments
 

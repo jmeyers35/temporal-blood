@@ -34,7 +34,7 @@ Read the [feature index](features/README.md). Run all entry points affected by t
 "$v" replay
 ```
 
-The consumer resolves committed HEAD through local Git. Its lock step can fetch Blood packages and write the package cache. Run it only on a trusted checkout. The offline and replay drives include working tree changes present at launch.
+The consumer tests both `@derive(temporal.workflow)` and `impl temporal.Workflow<bool> for Review`. It resolves committed HEAD through local Git. Its lock step can fetch Blood packages and write the package cache. Run it only on a trusted checkout. The offline and replay drives include working tree changes present at launch.
 
 For live or parity runs use a fresh run per feature so the fixed `bin/` paths and test IDs cannot collide. After Doctor, run these commands from the root. The integration action keeps Git history for upgrade tests and replaces `pkg`, `etc`, `docs`, `workspace.blood`, and `package.lock` with the working tree snapshot taken at launch.
 

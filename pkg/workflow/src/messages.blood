@@ -40,14 +40,14 @@ pub fn Answer.json<T: std.Json>(value: T) -> Answer {
 
 /// A successful update appends its request to wf.inbox. Queries never change history.
 pub trait MessageHandler {
-    fn handle(h: Self, wf: Workflow, message: WorkflowMessage) -> Answer from {} fails { Failure, grpc.Status }
+    fn handle(h: Self, wf: WorkflowContext, message: WorkflowMessage) -> Answer from {} fails { Failure, grpc.Status }
 }
 
 @derive(Copy)
 priv struct NoMessages {}
 
 impl MessageHandler for NoMessages {
-    fn handle(_h: NoMessages, _wf: Workflow, message: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
+    fn handle(_h: NoMessages, _wf: WorkflowContext, message: WorkflowMessage) -> Answer fails { Failure, grpc.Status } {
         fail Failure { message: "no handler for ${message.name}" }
     }
 }
@@ -65,7 +65,7 @@ priv fn incoming_update(request: [u8]) -> WorkflowMessage fails { grpc.Status } 
     }
 }
 
-priv fn handle_message<M: ?Discard + MessageHandler>(handler: M, wf: Workflow, m: WorkflowMessage) -> Result<Answer, str> {
+priv fn handle_message<M: ?Discard + MessageHandler>(handler: M, wf: WorkflowContext, m: WorkflowMessage) -> Result<Answer, str> {
     try {
         .Ok(handler.handle(wf, m)?)
     } catch {
@@ -73,7 +73,7 @@ priv fn handle_message<M: ?Discard + MessageHandler>(handler: M, wf: Workflow, m
     }
 }
 
-priv fn answer_query<M: ?Discard + MessageHandler>(handler: M, wf: Workflow, query: [u8]) -> Result<Answer, str>
+priv fn answer_query<M: ?Discard + MessageHandler>(handler: M, wf: WorkflowContext, query: [u8]) -> Result<Answer, str>
     fails { grpc.Status } {
     let message = WorkflowMessage {
         kind: .Query, name: text_field(query, 1)?, args: bytes_field(query, 2)?
@@ -82,7 +82,7 @@ priv fn answer_query<M: ?Discard + MessageHandler>(handler: M, wf: Workflow, que
     handle_message(handler, wf, message)
 }
 
-priv fn legacy_query<M: ?Discard + MessageHandler>(mut c: Client, token: [u8], handler: M, wf: Workflow, query: [u8])
+priv fn legacy_query<M: ?Discard + MessageHandler>(mut c: Client, token: [u8], handler: M, wf: WorkflowContext, query: [u8])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let response = proto.Writer.new()
     response.bytes(1, token)
@@ -100,7 +100,7 @@ priv fn legacy_query<M: ?Discard + MessageHandler>(mut c: Client, token: [u8], h
     let _ = call(mut c, "RespondQueryTaskCompleted", response)?
 }
 
-priv fn answer_queries<M: ?Discard + MessageHandler>(mut response: proto.Writer, handler: M, wf: Workflow, task: [u8])
+priv fn answer_queries<M: ?Discard + MessageHandler>(mut response: proto.Writer, handler: M, wf: WorkflowContext, task: [u8])
     fails { grpc.Status } {
     for entry in fields(task, 14)? {
         let pair = response.begin_message(8)
@@ -133,7 +133,7 @@ priv fn send_update(mut reply: proto.Writer, instance: str, id: str, kind: str, 
     reply.end_message(11, message)
 }
 
-priv fn handle_updates<M: ?Discard + MessageHandler>(mut reply: proto.Writer, handler: M, mut wf: Workflow, task: [u8])
+priv fn handle_updates<M: ?Discard + MessageHandler>(mut reply: proto.Writer, handler: M, mut wf: WorkflowContext, task: [u8])
     fails { grpc.Status } {
     for message in fields(task, 15)? {
         let request_id = text_field(message, 1)?

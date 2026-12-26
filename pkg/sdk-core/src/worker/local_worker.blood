@@ -221,7 +221,7 @@ priv fn with_local_workers<U: std.Json, R>(local: (LocalActivity) -> LocalActivi
     }
 }
 
-priv fn run_local_batch(wf: Workflow, mut commands: Vec<Vec<u8>>, jobs: std.sync.Channel<LocalJob>,
+priv fn run_local_batch(wf: WorkflowContext, mut commands: Vec<Vec<u8>>, jobs: std.sync.Channel<LocalJob>,
     started: u64, heartbeat: () -> Result<bool, grpc.Status>)
     -> bool needs { std.sys.Clock } fails { grpc.Status } {
     let scheduled = std.sys.Clock.now()

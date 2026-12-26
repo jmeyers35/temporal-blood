@@ -4,7 +4,7 @@ namespace batchdemo
 pub struct BatchWorker {}
 
 impl temporal.WorkflowHandler<str> for BatchWorker {
-    fn run(_worker: BatchWorker, mut wf: temporal.Workflow) -> str
+    fn run(_worker: BatchWorker, mut wf: temporal.WorkflowContext) -> str
         fails { grpc.Status, temporal.Suspended, temporal.Failure } {
         let input = wf.input<str>()?
         match wf.name {
@@ -28,7 +28,7 @@ impl temporal.WorkflowHandler<str> for BatchWorker {
     }
 }
 
-priv fn batch(mut wf: temporal.Workflow, queue: str) -> str
+priv fn batch(mut wf: temporal.WorkflowContext, queue: str) -> str
     fails { grpc.Status, temporal.Suspended, temporal.Failure } {
     let options = temporal.ActivityOptions {
         start_to_close_seconds: 15

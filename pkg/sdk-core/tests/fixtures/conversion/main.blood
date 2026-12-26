@@ -4,7 +4,7 @@ namespace conversion
 priv struct Echo {}
 
 impl temporal.WorkflowHandler<str> for Echo {
-    fn run(_h: Echo, mut wf: temporal.Workflow) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
+    fn run(_h: Echo, mut wf: temporal.WorkflowContext) -> str fails { grpc.Status, temporal.Suspended, temporal.Failure } {
         let input = wf.input<str>()?
         wf.activity<str, str>("Echo", input, 10)? catch {
             temporal.Failure { message } => message
