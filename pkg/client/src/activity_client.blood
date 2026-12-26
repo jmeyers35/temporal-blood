@@ -24,7 +24,7 @@ pub struct StandaloneActivityOptions {
     pub heartbeat_timeout_ms: u64 = 0
     pub start_delay_ms: u64 = 0
     pub retry_policy: Option<RetryPolicy> = .None
-    pub priority: ActivityPriority = ActivityPriority {}
+    pub priority: Priority = Priority {}
     pub id_reuse_policy: ActivityIdReusePolicy = .AllowDuplicate
     pub id_conflict_policy: ActivityIdConflictPolicy = .Fail
     pub headers: PayloadFields = PayloadFields {}
@@ -249,7 +249,7 @@ pub struct ActivityDescription {
     pub current_retry_interval_ms: u64
     pub last_attempt_complete_ms: u64
     pub next_attempt_schedule_ms: u64
-    pub priority: ActivityPriority
+    pub priority: Priority
     pub headers: PayloadFields
     pub canceled_reason: str
     pub start_delay_ms: u64

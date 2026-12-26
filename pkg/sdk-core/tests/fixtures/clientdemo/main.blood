@@ -79,7 +79,7 @@ priv fn interact(mut c: temporal.Client, queue: str)
     }
     let cron = c.start_with_options<i64>(scheduled, 0, temporal.StartOptions {
         cron_schedule: "0 0 * * *"
-        priority: .Some(temporal.WorkflowPriority { key: 3 })
+        priority: .Some(temporal.Priority { key: 3 })
         retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 2 })
     })?
     c.terminate(cron, "test complete")?
@@ -166,7 +166,7 @@ priv struct RetryOnce {
     attempts: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
 }
 
-impl temporal.ClientInterceptor for RetryOnce {
+impl temporal.RpcInterceptor for RetryOnce {
     fn after_rpc(h: RetryOnce, request: temporal.RpcRequest, move outcome: Result<grpc.UnaryReply, grpc.Status>)
         -> Result<grpc.UnaryReply, grpc.Status> {
         if request.path.ends_with("/UpdateWorkflowExecution") && outcome.is_ok() &&
@@ -183,7 +183,7 @@ priv struct Rewrite {
     returned: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
 }
 
-impl temporal.ClientOperationInterceptor<temporal.UpdateWorkflowInput<i64>, i64> for Rewrite {
+impl temporal.ClientInterceptor<temporal.UpdateWorkflowInput<i64>, i64> for Rewrite {
     fn before_operation(h: Rewrite, mut q: temporal.UpdateWorkflowInput<i64>) -> Option<i64> fails { grpc.Status } {
         let _ = h.entered.fetch_add(1, .SeqCst)
         if h.factor == 2 && q.name == "cached" { return .Some(40) }
@@ -204,7 +204,7 @@ impl temporal.ClientOperationInterceptor<temporal.UpdateWorkflowInput<i64>, i64>
 @derive(Copy)
 priv struct QueryFallback {}
 
-impl temporal.ClientOperationInterceptor<temporal.QueryWorkflowInput<i64>, str> for QueryFallback {
+impl temporal.ClientInterceptor<temporal.QueryWorkflowInput<i64>, str> for QueryFallback {
     fn after_operation(_h: QueryFallback, _q: temporal.QueryWorkflowInput<i64>, mut result: Result<str, grpc.Status>) {
         if result is .Err(error) && error.code is .InvalidArgument { result = .Ok("wrong result type") }
     }

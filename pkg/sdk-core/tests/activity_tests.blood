@@ -5,8 +5,12 @@ test "activity retries recover the checkpoint and choose the earlier deadline" {
     wire.bytes(1, "task")
     wire.string(2, "tenant")
     wire.message(3, named("Invoice"))
+    wire.message(4, execution_data(Run { workflow_id: "invoice-12", run_id: "run-13" })?)
     wire.message(5, named("Index"))
     wire.string(6, "index-1")
+    let headers = PayloadFields {}
+    headers.put("source", "billing")
+    wire.message(7, headers.encode())
     wire.message(8, payloads("orders"))
     wire.message(9, payloads("page-2"))
     wire.message(10, duration(100))
@@ -35,6 +39,24 @@ test "activity retries recover the checkpoint and choose the earlier deadline" {
         assert task.priority.key == 4 && task.priority.fairness_key == "pro"
         assert task.retry_policy is .Some(policy) && policy.maximum_attempts == 8 &&
             policy.non_retryable_error_types.contains("Invalid")
+
+        let ctx = ActivityContext {
+            task: task.clone()
+            checkpoint: std.sync.Shared.new_mutex(task.heartbeat_payloads.clone())
+            cancelled: std.tasks.CancelSource.new()
+        }
+        defer { close_activity_context(move ctx) }
+        let info: ActivityInfo = ctx.info()
+        assert info.activity_id == "index-1" && info.activity_type == "Index" && info.attempt == 2 && !info.is_local
+        assert info.workflow_id == "invoice-12" && info.workflow_run_id == "run-13" && info.workflow_type == "Invoice"
+        assert info.r#namespace == "tenant" && info.ns == "worker" && info.task_queue == "catalog"
+        assert info.activity_run_id.is_empty() && info.scheduled_event_id == 23
+        assert info.scheduled_time == .Some(100000) && info.current_attempt_scheduled_time == .Some(102000)
+        assert info.started_time == .Some(103000) && info.deadline == .Some(105000)
+        assert info.schedule_to_close_ms == 5000 && info.start_to_close_ms == 4000 && info.heartbeat_timeout == .Some(500)
+        assert info.retry_policy is .Some(retry) && retry.maximum_attempts == 8
+        assert info.priority.key == 4 && info.priority.fairness_key == "pro"
+        assert info.headers.get<str>("source")? == "billing"
     }
     assert activity_task(b"", "default", "q")?.is_none()
 }
@@ -87,7 +109,7 @@ test "standalone activity options require a close timeout and encode independent
         error.code is .InvalidArgument
     options.schedule_to_close_ms = 7000
     options.headers.put("source", "timer")
-    options.priority = ActivityPriority { key: 3, fairness_key: "catalog", fairness_weight: 0.5 }
+    options.priority = Priority { key: 3, fairness_key: "catalog", fairness_weight: 0.5 }
     options.start_delay_ms = 2000
     let request = activity_start_request("ns", "worker", options, payloads("input"))?
     let data = request.view_of()
@@ -104,15 +126,15 @@ test "standalone activity options require a close timeout and encode independent
 priv struct PriorityProbe {}
 
 impl Registry for PriorityProbe {
-    fn execute(_r: PriorityProbe, mut ctx: Context) -> std.json.Value fails { WorkflowError, Failure } {
+    fn execute(_r: PriorityProbe, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
         let options = ActivityOptions { start_to_close_seconds: 10 }
         let first = ctx.start_activity<str, str>("Sync", "first", options)?
-        options.priority = ActivityPriority { key: 2, fairness_key: "orders", fairness_weight: 1.5 }
+        options.priority = Priority { key: 2, fairness_key: "orders", fairness_weight: 1.5 }
         let _ = ctx.start_activity<str, str>("Sync", "second", options)?
         output(ctx.wait(first)?)?
     }
 
-    fn dispatch(_r: PriorityProbe, _wf: WorkflowContext, _m: WorkflowMessage) -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_r: PriorityProbe, _wf: BaseWorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
         fail Failure { message: "unexpected dispatch" }
     }
 }
@@ -149,14 +171,14 @@ test "workflow sees a server's non-retryable flag independently of retry exhaust
         let events: Vec<Vec<u8>> = [
             runtime_event(1, 1, 6, b""), recorded_activity(5, "Print", "label"), runtime_event(7, 13, 18, attrs.view_of())
         ]
-        let ctx = Context { workflow: replay("Fulfill", "batch", events)? }
+        let ctx = WorkflowContext { workflow: replay("Fulfill", "batch", events)? }
         let handle = ctx.start_activity<str, str>("Print", "item", ActivityOptions {
             activity_id: "label", start_to_close_seconds: 8
         })?
         let result = try ctx.wait(handle)
         assert result is .Err(e) && e.activity() is .Some(a) && a.non_retryable == permanent && a.message == "too large"
 
-        let old = Context { workflow: replay("Fulfill", "batch", [
+        let old = WorkflowContext { workflow: replay("Fulfill", "batch", [
             events[0].clone(), runtime_event(3, 6, 11, b""), legacy_activity_task(), events[1].clone(), events[2].clone()
         ])? }
         let previous = old.start_activity<str, str>("Print", "item", ActivityOptions {

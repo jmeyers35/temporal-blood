@@ -1,38 +1,38 @@
 namespace temporal
 
 @derive(Copy)
-priv struct TallyDefinition { mode: StateMode }
+priv struct TallyDefinition { mode: temporal.internal.StateMode }
 
-priv fn tally(mode: StateMode) -> WorkflowRegistration<i64, i64, TallyDefinition> {
+priv fn tally(mode: temporal.internal.StateMode) -> WorkflowRegistration<i64, i64, TallyDefinition> {
     WorkflowRegistration { definition: TallyDefinition { mode } }
 }
 
-priv fn run_tally(d: TallyDefinition, mut ctx: Context) -> i64 fails { WorkflowError } {
+priv fn run_tally(d: TallyDefinition, mut ctx: WorkflowContext) -> i64 fails { WorkflowError } {
     let r = tally(d.mode)
     if !(d.mode is .Inbox) { r.modify(mut ctx) { mut n => n += 1 }? }
     r.wait_until(mut ctx) { n => n >= 10 }?
 }
 
-impl WorkflowDefinition<i64, i64> for TallyDefinition {
+impl temporal.internal.WorkflowDefinition<i64, i64> for TallyDefinition {
     fn name(_d: TallyDefinition) -> str { "Tally" }
-    fn mode(d: TallyDefinition) -> StateMode { d.mode }
-    fn init(_d: TallyDefinition, wf: WorkflowContext) -> i64 fails { WorkflowError } { wf.argument<i64>()? }
+    fn mode(d: TallyDefinition) -> temporal.internal.StateMode { d.mode }
+    fn init(_d: TallyDefinition, wf: BaseWorkflowContext) -> i64 fails { WorkflowError } { wf.argument<i64>()? }
 
-    fn run(d: TallyDefinition, mut ctx: Context) -> i64 fails { WorkflowError } {
+    fn run(d: TallyDefinition, mut ctx: WorkflowContext) -> i64 fails { WorkflowError } {
         run_tally(d, mut ctx)?
     }
 
     fn deferred(_d: TallyDefinition, m: WorkflowMessage) -> bool { m.name == "later" }
 
-    fn resume(_d: TallyDefinition, mut _ctx: Context, m: WorkflowMessage) -> Answer fails { WorkflowError } {
-        Answer.json(m.argument<i64>()? * 2)
+    fn resume(_d: TallyDefinition, mut _ctx: WorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
+        temporal.internal.Answer.json(m.argument<i64>()? * 2)
     }
 
     fn route(_d: TallyDefinition, mut state: i64, m: WorkflowMessage, validate: bool)
-        -> Answer fails { WorkflowError, Failure } {
-        if m.kind is .Query { return Answer.json(state) }
+        -> temporal.internal.Answer fails { WorkflowError, Failure } {
+        if m.kind is .Query { return temporal.internal.Answer.json(state) }
         let delta = m.argument<i64>()?
-        if (m.name == "later" || m.name == "unrecognized") && !m.completed { return Answer.deferred() }
+        if (m.name == "later" || m.name == "unrecognized") && !m.completed { return temporal.internal.Answer.deferred() }
         if validate && delta < 0 { fail Failure { message: "negative" } }
         state += delta
         m.sync_reply(state)?
@@ -41,7 +41,7 @@ impl WorkflowDefinition<i64, i64> for TallyDefinition {
 
 test "inbox state folds accepted messages and refuses direct writes" {
     let r = tally(.Inbox)
-    let ctx = Context { workflow: WorkflowContext { name: "Tally", queue: "q", input: payloads(1i64) } }
+    let ctx = WorkflowContext { workflow: BaseWorkflowContext { name: "Tally", queue: "q", input: payloads(1i64) } }
     assert (try r.modify(mut ctx) { mut n => n += 1 }) is .Err(_)
     let env = test_workflow(r, "Tally", 2i64)?
     env.signal("add", 3i64)?
@@ -67,7 +67,7 @@ test "projected queries include committed writes and replay applies each message
 }
 
 priv fn check_deferred_update<R: Registry>(r: R, name: str, allowed: bool) fails { WorkflowError } {
-    let wf = WorkflowContext { name: "Tally", queue: "q", input: payloads(1i64) }
+    let wf = BaseWorkflowContext { name: "Tally", queue: "q", input: payloads(1i64) }
     let request = WorkflowMessage { kind: .Update, name: name.clone(), args: payloads(4i64) }
     let answer = Registry.dispatch(r, wf, request) catch {
         Failure { .. } => {
@@ -80,14 +80,14 @@ priv fn check_deferred_update<R: Registry>(r: R, name: str, allowed: bool) fails
 }
 
 test "state adapters admit only deferred updates with a concurrent handler" {
-    let modes: Vec<StateMode> = [.Inbox, .Projected, .Concurrent]
+    let modes: Vec<temporal.internal.StateMode> = [.Inbox, .Projected, .Concurrent]
     for mode in modes {
         let cached = tally(mode)
-        let uncached: Uncached<i64, i64, TallyDefinition> = Uncached { definition: cached.definition }
+        let replay: temporal.internal.MessageReplayRegistration<i64, i64, TallyDefinition> = temporal.internal.MessageReplayRegistration { definition: cached.definition }
         check_deferred_update(cached, "later", mode is .Concurrent)?
-        check_deferred_update(uncached, "later", mode is .Concurrent)?
+        check_deferred_update(replay, "later", mode is .Concurrent)?
         check_deferred_update(cached, "unrecognized", false)?
-        check_deferred_update(uncached, "unrecognized", false)?
+        check_deferred_update(replay, "unrecognized", false)?
     }
 }
 
@@ -107,13 +107,13 @@ test "snapshots skip admission checks and reject changed synchronous replies" {
         kind: .Update, name: "add", args: payloads(-1i64), accepted: 4,
         recorded_reply: .Some(payloads(3i64))
     }
-    let wf = WorkflowContext { name: "Tally", queue: "q", input: payloads(4i64), inbox: [prior] }
+    let wf = BaseWorkflowContext { name: "Tally", queue: "q", input: payloads(4i64), inbox: [prior] }
     let query = WorkflowMessage { kind: .Query, name: "count", args: [] }
     assert decode_payloads<i64>(Registry.dispatch(r, wf, query)?.data)? == 3
     assert Registry.snapshot(r, wf).is_some()
     wf.inbox[0].recorded_reply = .Some(payloads(5i64))
     assert Registry.snapshot(r, wf).is_none()
-    let answer: Option<Answer> = try Registry.dispatch(r, wf, query)
+    let answer: Option<temporal.internal.Answer> = try Registry.dispatch(r, wf, query)
     assert answer.is_none()
 }
 
@@ -123,34 +123,34 @@ priv struct PlainDefinition {}
 @derive(Copy)
 priv struct PlainState { value: i64 }
 
-priv fn plain() -> Uncached<PlainState, i64, PlainDefinition> {
-    Uncached { definition: PlainDefinition {} }
+priv fn plain() -> temporal.internal.MessageReplayRegistration<PlainState, i64, PlainDefinition> {
+    temporal.internal.MessageReplayRegistration { definition: PlainDefinition {} }
 }
 
-priv fn wait_for_plain(mut ctx: Context) -> i64 fails { WorkflowError } {
+priv fn wait_for_plain(mut ctx: WorkflowContext) -> i64 fails { WorkflowError } {
     plain().wait_until(mut ctx) { s => s.value >= 10 }?.value
 }
 
-impl WorkflowDefinition<PlainState, i64> for PlainDefinition {
+impl temporal.internal.WorkflowDefinition<PlainState, i64> for PlainDefinition {
     fn name(_d: PlainDefinition) -> str { "Plain" }
-    fn mode(_d: PlainDefinition) -> StateMode { .Inbox }
-    fn init(_d: PlainDefinition, wf: WorkflowContext) -> PlainState fails { WorkflowError } {
+    fn mode(_d: PlainDefinition) -> temporal.internal.StateMode { .Inbox }
+    fn init(_d: PlainDefinition, wf: BaseWorkflowContext) -> PlainState fails { WorkflowError } {
         PlainState { value: wf.argument_at<i64>(0, 2)? + wf.argument_at<i64>(1, 2)? }
     }
-    fn run(_d: PlainDefinition, mut ctx: Context) -> i64 fails { WorkflowError } { wait_for_plain(mut ctx)? }
+    fn run(_d: PlainDefinition, mut ctx: WorkflowContext) -> i64 fails { WorkflowError } { wait_for_plain(mut ctx)? }
     fn route(_d: PlainDefinition, mut state: PlainState, m: WorkflowMessage, _validate: bool)
-        -> Answer fails { WorkflowError, Failure } {
+        -> temporal.internal.Answer fails { WorkflowError, Failure } {
         if m.kind is .Update && m.name == "finish" {
             state.value = 10
             return m.sync_reply(state.value)?
         }
         let sum = m.argument_at<i64>(0, 2)? + m.argument_at<i64>(1, 2)?
         if m.kind is .Signal { state.value += sum }
-        Answer.json(state.value + sum)
+        temporal.internal.Answer.json(state.value + sum)
     }
 }
 
-test "uncached workflows fold only visible messages without requiring JSON state" {
+test "workflows without snapshots fold only visible messages without requiring JSON state" {
     let pair = Arguments.new()
     pair.push(1i64)
     pair.push(2i64)

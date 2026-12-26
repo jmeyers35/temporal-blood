@@ -1,6 +1,6 @@
 namespace temporal
 
-pub fn Client.work_with_local_activities<T: std.Json, H: ?Discard + WorkflowHandler<T>, M: MessageHandler, U: std.Json>(
+pub fn Client.work_with_local_activities<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: temporal.internal.MessageHandler, U: std.Json>(
     mut c: Client, queue: str, handler: H, messages: M, local: (LocalActivity) -> LocalActivityOutcome<U>
 ) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
@@ -10,7 +10,7 @@ pub fn Client.work_with_local_activities<T: std.Json, H: ?Discard + WorkflowHand
     true
 }
 
-pub fn Client.work_with_local<T: std.Json, H: ?Discard + WorkflowHandler<T>, U: std.Json>(
+pub fn Client.work_with_local<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, U: std.Json>(
     mut c: Client, queue: str, handler: H, local: (LocalActivity) -> LocalActivityOutcome<U>
 ) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.work_with_local_activities<T, H, NoMessages, U>(queue, handler, NoMessages {}, local)?
@@ -221,12 +221,12 @@ priv fn with_local_workers<U: std.Json, R>(local: (LocalActivity) -> LocalActivi
     }
 }
 
-priv fn run_local_batch(wf: WorkflowContext, mut commands: Vec<Vec<u8>>, jobs: std.sync.Channel<LocalJob>,
+priv fn run_local_batch(wf: BaseWorkflowContext, mut commands: Vec<Vec<u8>>, jobs: std.sync.Channel<LocalJob>,
     started: u64, heartbeat: () -> Result<bool, grpc.Status>)
     -> bool needs { std.sys.Clock } fails { grpc.Status } {
     let scheduled = std.sys.Clock.now()
     let wall = std.sys.Clock.wall().ns.to_u64()
-    let now = if wf.tasks.is_empty() { wf.now() } else { wf.tasks[wf.tasks.len() - 1].time }
+    let now = if wf.tasks.is_empty() { wf.workflow_time() } else { wf.tasks[wf.tasks.len() - 1].time }
     let cancelled = std.tasks.CancelSource.new()
     defer { cancelled.cancel(); cancelled.close() }
     let completions = std.sync.Channel.unbounded<LocalCompletion>()

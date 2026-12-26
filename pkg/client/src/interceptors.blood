@@ -7,7 +7,7 @@ pub struct RpcRequest {
 }
 
 /// A reply from before_rpc skips the network. Each retry runs both hooks.
-pub trait ClientInterceptor {
+pub trait RpcInterceptor {
     fn before_rpc(h: Self, mut request: RpcRequest) -> Option<grpc.UnaryReply> fails { grpc.Status } { .None }
     fn after_rpc(h: Self, request: RpcRequest, move outcome: Result<grpc.UnaryReply, grpc.Status>)
         -> Result<grpc.UnaryReply, grpc.Status> { move outcome }
@@ -38,7 +38,7 @@ priv fn intercept_rpc(ch: InterceptedRpc, path: str, payload: [u8], move options
     ch.replies.recv() ?? .Err(grpc.Status.unavailable("interceptor closed"))
 }
 
-priv fn invoke_interceptors<I: ClientInterceptor>(hooks: [I], move request: RpcRequest, secure: bool,
+priv fn invoke_interceptors<I: RpcInterceptor>(hooks: [I], move request: RpcRequest, secure: bool,
     prior: std.sync.Mutex<Transport>) -> Result<grpc.UnaryReply, grpc.Status>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let entered: u64 = 0
@@ -46,7 +46,7 @@ priv fn invoke_interceptors<I: ClientInterceptor>(hooks: [I], move request: RpcR
         let early: Option<grpc.UnaryReply> = .None
         while entered < hooks.len() && early.is_none() {
             entered += 1
-            early = ClientInterceptor.before_rpc(hooks[entered - 1], mut request)?
+            early = RpcInterceptor.before_rpc(hooks[entered - 1], mut request)?
         }
         if early is .Some(reply) {
             reply.clone()
@@ -59,18 +59,18 @@ priv fn invoke_interceptors<I: ClientInterceptor>(hooks: [I], move request: RpcR
     }
     while entered > 0 {
         entered -= 1
-        result = ClientInterceptor.after_rpc(hooks[entered], request, move result)
+        result = RpcInterceptor.after_rpc(hooks[entered], request, move result)
     }
     move result
 }
 
-pub fn Client.with_interceptor<I: ClientInterceptor + std.Shareable, T>(mut c: Client, move interceptor: I,
+pub fn Client.with_interceptor<I: RpcInterceptor + std.Shareable, T>(mut c: Client, move interceptor: I,
     body: (mut Client) -> Result<T, grpc.Status> from {}) -> T
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     c.with_interceptors<I, T>([interceptor], body)?
 }
 
-pub fn Client.with_interceptors<I: ClientInterceptor + std.Shareable, T>(mut c: Client, hooks: [I],
+pub fn Client.with_interceptors<I: RpcInterceptor + std.Shareable, T>(mut c: Client, hooks: [I],
     body: (mut Client) -> Result<T, grpc.Status> from {}) -> T
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let calls = std.sync.Channel.new<RpcRequest>(1)
@@ -97,7 +97,7 @@ pub fn Client.with_interceptors<I: ClientInterceptor + std.Shareable, T>(mut c: 
     }
 }
 
-pub fn Client.with_plugins<P: ClientPlugin + ClientInterceptor + std.Shareable, T>(options: ConnectionOptions, plugins: [P],
+pub fn Client.with_plugins<P: ClientPlugin + RpcInterceptor + std.Shareable, T>(options: ConnectionOptions, plugins: [P],
     body: (mut Client) -> Result<T, grpc.Status> from {}) -> T
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {

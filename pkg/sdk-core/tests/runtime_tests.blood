@@ -30,8 +30,8 @@ priv struct Parallel {
     timeout: u64 = 8
 }
 
-impl WorkflowHandler<str> for Parallel {
-    fn run(h: Parallel, mut wf: WorkflowContext) -> str fails { grpc.Status, Suspended, Failure } {
+impl temporal.internal.WorkflowHandler<str> for Parallel {
+    fn run(h: Parallel, mut wf: BaseWorkflowContext) -> str fails { grpc.Status, temporal.internal.Suspended, Failure } {
         let options = ActivityOptions { start_to_close_seconds: h.timeout }
         let a = wf.start_activity<str, str>("One", "item", options)?
         let b = wf.start_activity<str, str>("Two", "item", options)?
@@ -151,8 +151,8 @@ test "a child start failure resumes both start and result waiters" {
         runtime_event(6, 30, 35, b"\x20\x01\x30\x05")
         runtime_event(8, 6, 11, b"")
     ]
-    let ctx = Context { workflow: replay("Batch", "batch", events)? }
-    let handle = ctx.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+    let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+    let handle = ctx.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
     assert ctx.history_length() == 3
     let result = try ctx.child_run(handle)
     assert result is .Err(e) && e.child() is .Some(c) && c.kind == .StartFailed(.WorkflowAlreadyExists) &&
@@ -163,21 +163,21 @@ test "a child start failure resumes both start and result waiters" {
         if flagged { completed.message(6, task_metadata(false, false, true)) }
         let history = events.clone()
         history.push(runtime_event(9, 7, 12, completed.view_of()))
-        let old = Context { workflow: replay("Batch", "batch", history)? }
-        let h = old.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+        let old = WorkflowContext { workflow: replay("Batch", "batch", history)? }
+        let h = old.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
         assert (try old.child_run(h)).is_err()
         let expected: u64 = if flagged { 8 } else { 3 }
         assert old.history_length() == expected
         assert (try old.wait(h)).is_err() && old.history_length() == 8
         // Rust histories never carry Blood's SDK language flags.
-        let rust = Context { workflow: replay("Batch", "batch", history)? }
+        let rust = WorkflowContext { workflow: replay("Batch", "batch", history)? }
         rust.workflow.rust_replay = true
-        let child = rust.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+        let child = rust.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
         assert (try rust.child_run(child)).is_err() && rust.history_length() == 8
     }
     assert (try ctx.wait(handle)) is .Err(err) && err.failure() is .Some(f) && f.message == "child start failed (1)"
     let wf = replay("Batch", "batch", events)?
-    let child = wf.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+    let child = wf.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
     assert try {
         let _ = wf.child_run(child)?
         false
@@ -228,15 +228,15 @@ test "an external cancellation waits for the acknowledgment and matches its targ
         runtime_event(8, 24, 32, b"\x08\x05")
     ]
     let wf = replay("Stop", "batch", events)?
-    let request = wf.cancel_external(target, "shutdown")?
+    let request = wf.cancel_external_workflow(target, "shutdown")?
     assert wf.wait(request)?
     assert wf.commands.is_empty()
     let changed = replay("Stop", "batch", events)?
-    assert (try changed.cancel_external(target, "other")).is_err()
+    assert (try changed.cancel_external_workflow(target, "other")).is_err()
 }
 
 test "continue as new inherits the current memo or replaces it explicitly" {
-    let wf = WorkflowContext { name: "Backfill", queue: "jobs", input: [] }
+    let wf = BaseWorkflowContext { name: "Backfill", queue: "jobs", input: [] }
     let changed = PayloadFields {}
     changed.put("tenant", "acme")
     wf.upsert_memo(changed)?
@@ -249,8 +249,8 @@ test "continue as new inherits the current memo or replaces it explicitly" {
             wf.continue_as_new(2u64, options)?
             []
         } catch {
-            Suspended { pending } => bytes_field(pending, 11)?
-            _ => ?
+            grpc.Status { code, message, details_bin } => fail grpc.Status { code, message, details_bin }
+            pause => bytes_field(pause.pending, 11)?
         }
         let memo = PayloadFields.decode(bytes_field(attrs, 13)?)?
         let expected = if replace { "new" } else { "acme" }
@@ -293,8 +293,8 @@ test "rollover carries retry policy and latest search values, headers require op
             wf.continue_as_new(2u64, options)?
             []
         } catch {
-            Suspended { pending } => bytes_field(pending, 11)?
-            _ => ?
+            grpc.Status { code, message, details_bin } => fail grpc.Status { code, message, details_bin }
+            pause => bytes_field(pause.pending, 11)?
         }
         let search = PayloadFields.decode(bytes_field(attrs, 14)?)?
         let headers = PayloadFields.decode(bytes_field(attrs, 12)?)?
@@ -321,13 +321,13 @@ test "child failure and timeout with identical messages retain distinct kinds an
         failed.uint64(7, 2)
         let last = if timed_out { runtime_event(7, 35, 40, b"\x20\x05\x30\x03") }
             else { runtime_event(7, 33, 38, failed.view_of()) }
-        let ctx = Context { workflow: replay("Batch", "batch", [
+        let ctx = WorkflowContext { workflow: replay("Batch", "batch", [
             runtime_event(1, 1, 6, b"")
             review_initiated()
             runtime_event(6, 31, 36, started.view_of())
             last
         ])? }
-        let handle = ctx.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+        let handle = ctx.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
         let result = try ctx.wait(handle)
         assert result is .Err(e) && e.failure() is .Some(f) && f.message == "child timed out"
         if timed_out {
@@ -347,7 +347,7 @@ test "external signal and cancellation failures retain the missing target cause"
     attrs.message(5, payloads("done"))
     let cancel = proto.Writer.new()
     cancel.message(3, named("recipient"))
-    let ctx = Context { workflow: replay("Batch", "batch", [
+    let ctx = WorkflowContext { workflow: replay("Batch", "batch", [
         runtime_event(1, 1, 6, b"")
         runtime_event(5, 37, 42, attrs.view_of())
         runtime_event(6, 22, 30, cancel.view_of())
@@ -355,8 +355,8 @@ test "external signal and cancellation failures retain the missing target cause"
         runtime_event(8, 23, 31, b"\x08\x01\x28\x06")
     ])? }
     let target = Run.current("recipient")
-    let signal = ctx.signal_external(target, "notify", "done")?
-    let request = ctx.cancel_external(target, "")?
+    let signal = ctx.signal_workflow(target, "notify", "done")?
+    let request = ctx.cancel_external_workflow(target, "")?
     assert (try ctx.wait(signal)) is .Err(e) && e.external() is .Some(s) && s.kind == .Signal && s.cause == .NotFound
     assert (try ctx.wait(request)) is .Err(err) && err.external() is .Some(c) && c.kind == .Cancel && c.cause == .NotFound
 }
@@ -364,8 +364,8 @@ test "external signal and cancellation failures retain the missing target cause"
 test "a child canceled before dispatch carries its identity on live execution and replay" {
     let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
     for live in [true, false] {
-        let ctx = Context { workflow: replay("Batch", "batch", events)? }
-        let handle = ctx.start_child<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+        let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+        let handle = ctx.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
         ctx.cancel(handle)?
         assert (try ctx.child_run(handle)) is .Err(e) && e.child() is .Some(c) &&
             c.kind == .Canceled && c.workflow_id == "child" && c.run_id.is_empty()

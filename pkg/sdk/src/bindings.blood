@@ -3,7 +3,7 @@ namespace temporal
 /// A workflow with a single run method. Keep the name stable across worker releases and replay.
 pub trait WorkflowImplementation<I, O> {
     fn name(definition: Self) -> str from {}
-    fn run(definition: Self, mut ctx: Context, input: I) -> O from {} fails { WorkflowError }
+    fn run(definition: Self, mut ctx: WorkflowContext, input: I) -> O from {} fails { WorkflowError }
 }
 
 /// Registers one workflow with JSON input and output and no message handlers.
@@ -15,52 +15,52 @@ impl<W: WorkflowImplementation<I, O>, I: std.Json, O: std.Json> Registry for Sin
         !activity && byte_result<O>()
     }
 
-    fn execute(r: SingleWorkflow<W, I, O>, mut ctx: Context) -> std.json.Value
+    fn execute(r: SingleWorkflow<W, I, O>, mut ctx: WorkflowContext) -> std.json.Value
         fails { WorkflowError, Failure } {
         let input = temporal.internal.workflow_input<I>(WorkflowImplementation.name(r.definition), ctx)?
         output(WorkflowImplementation.run(r.definition, mut ctx, input)?)?
     }
 
-    fn dispatch(_r: SingleWorkflow<W, I, O>, _wf: WorkflowContext, m: WorkflowMessage)
-        -> Answer fails { WorkflowError, Failure } {
+    fn dispatch(_r: SingleWorkflow<W, I, O>, _wf: BaseWorkflowContext, m: WorkflowMessage)
+        -> temporal.internal.Answer fails { WorkflowError, Failure } {
         temporal.internal.unknown_message(m)?
     }
 }
 
-pub fn temporal.internal.workflow_input<I: std.Json>(name: str, ctx: Context) -> I fails { WorkflowError, Failure } {
+pub fn temporal.internal.workflow_input<I: std.Json>(name: str, ctx: WorkflowContext) -> I fails { WorkflowError, Failure } {
     temporal.internal.check_workflow(name, ctx)?
-    ctx.history().argument<I>()?
+    ctx.base().argument<I>()?
 }
 
-pub fn temporal.internal.unknown_message(m: WorkflowMessage) -> Answer fails { Failure } {
+pub fn temporal.internal.unknown_message(m: WorkflowMessage) -> temporal.internal.Answer fails { Failure } {
     fail Failure { message: "unknown message ${m.name}" }
 }
 
-pub fn temporal.internal.call_activity<I: std.Json, O: std.Json>(mut wf: Context, name: str, input: I, seconds: u64)
+pub fn temporal.internal.call_activity<I: std.Json, O: std.Json>(mut wf: WorkflowContext, name: str, input: I, seconds: u64)
     -> O fails { WorkflowError } {
     let handle = wf.start_activity<I, O>(name, input, ActivityOptions { start_to_close_seconds: seconds })?
     wf.wait(handle)?
 }
 
-pub fn temporal.internal.call_local<I: std.Json, O: std.Json>(mut wf: Context, name: str, input: I, options: LocalActivityOptions)
+pub fn temporal.internal.call_local<I: std.Json, O: std.Json>(mut wf: WorkflowContext, name: str, input: I, options: LocalActivityOptions)
     -> O fails { WorkflowError } {
     let handle = wf.start_local_activity<I, O>(name, input, options)?
     wf.wait(handle)?
 }
 
-pub fn temporal.internal.start_child<I: std.Json, O: std.Json>(mut wf: Context, name: str, input: I, move id: str)
-    -> Handle<O> fails { WorkflowError } {
-    wf.start_child<I, O>(name, input, ChildWorkflowOptions { workflow_id: id })?
+pub fn temporal.internal.start_child_workflow<I: std.Json, O: std.Json>(mut wf: WorkflowContext, name: str, input: I, move id: str)
+    -> CancellableFuture<O> fails { WorkflowError } {
+    wf.start_child_workflow<I, O>(name, input, ChildWorkflowOptions { workflow_id: id })?
 }
 
 pub fn temporal.internal.empty_snapshot() -> Option<WorkflowSnapshot> { .None }
 
-pub fn temporal.internal.unknown_handler() -> Answer fails { WorkflowError } {
+pub fn temporal.internal.unknown_handler() -> temporal.internal.Answer fails { WorkflowError } {
     fail WorkflowError.application("unknown deferred handler")
 }
 
-pub fn temporal.internal.check_workflow(name: str, ctx: Context) fails { Failure } {
-    if ctx.history().name != name { fail Failure { message: "unknown workflow ${ctx.history().name}" } }
+pub fn temporal.internal.check_workflow(name: str, ctx: WorkflowContext) fails { Failure } {
+    if ctx.base().name != name { fail Failure { message: "unknown workflow ${ctx.base().name}" } }
 }
 
 pub fn temporal.internal.check_activity(name: str, actual: str) fails { Failure } {
@@ -75,36 +75,36 @@ pub trait ActivityMetadata {
 
 /// The function name is the workflow type on the wire. Keep it stable across releases and replay.
 @deriver(temporal.internal.derive_workflow,
-    outputs: ["struct {T}.Registry", "impl temporal.Registry for {T}.Registry", "fn {T}.start_child", "fn {T}.start_child_with_options"],
-    uses: [Context, Handle, Arguments, Arguments.new, Arguments.push, output,
+    outputs: ["struct {T}.Registry", "impl temporal.Registry for {T}.Registry", "fn {T}.start_child_workflow", "fn {T}.start_child_workflow_with_options"],
+    uses: [WorkflowContext, CancellableFuture, Arguments, Arguments.new, Arguments.push, output,
         WorkflowError, Registry, temporal.internal.check_workflow, temporal.internal.unknown_message,
         temporal.internal.workflow_bytes, temporal.internal.empty_snapshot, temporal.internal.unknown_handler,
-        Context.history, WorkflowContext.argument, WorkflowContext.argument_at, ChildWorkflowOptions,
-        temporal.internal.start_child, Context.start_child])
+        WorkflowContext.base, BaseWorkflowContext.argument, BaseWorkflowContext.argument_at, ChildWorkflowOptions,
+        temporal.internal.start_child_workflow, WorkflowContext.start_child_workflow])
 pub trait workflow {}
 
 /// Generates typed remote and local calls. Only the worker callbacks require the function's services.
 @deriver(temporal.internal.derive_activity,
     outputs: ["struct {T}.Metadata", "impl temporal.ActivityMetadata for {T}.Metadata", "fn {T}.start", "fn {T}.call",
         "fn {T}.start_local", "fn {T}.local", "fn {T}.invoke", "fn {T}.invoke_local", "fn {T}.remote", "fn {T}.local_outcome"],
-    uses: [Context, Handle, Arguments, Arguments.new, Arguments.push, output,
-        ActivityOptions, Context.start_activity, temporal.internal.call_activity,
+    uses: [WorkflowContext, CancellableFuture, Arguments, Arguments.new, Arguments.push, output,
+        ActivityOptions, WorkflowContext.start_activity, temporal.internal.call_activity,
         ActivityMetadata, temporal.internal.activity_bytes, Failure, ActivityFailure, ActivityInfo, ActivityContext,
         Client, Activity, Activity.argument, Activity.argument_at, std.json.Value, ActivityOutcome,
         temporal.internal.check_activity, ActivityFailure.permanent,
-        LocalActivityOptions, Context.start_local_activity, temporal.internal.call_local,
+        LocalActivityOptions, WorkflowContext.start_local_activity, temporal.internal.call_local,
         LocalActivity, LocalActivity.argument, LocalActivity.argument_at, LocalActivityOutcome, Activity.info, LocalActivity.info])
 pub trait activity {}
 
 /// Generates remote calls for a function whose first parameter borrows an ActivityContext.
 @deriver(temporal.internal.derive_heartbeat_activity,
     outputs: ["struct {T}.Metadata", "impl temporal.ActivityMetadata for {T}.Metadata", "fn {T}.start", "fn {T}.call", "fn {T}.invoke_heartbeat", "fn {T}.remote"],
-    uses: [Context, Handle, Arguments, Arguments.new, Arguments.push, output,
-        ActivityOptions, Context.start_activity, temporal.internal.call_activity,
+    uses: [WorkflowContext, CancellableFuture, Arguments, Arguments.new, Arguments.push, output,
+        ActivityOptions, WorkflowContext.start_activity, temporal.internal.call_activity,
         ActivityMetadata, temporal.internal.activity_bytes, Failure, ActivityFailure, ActivityInfo, ActivityContext,
         Client, Activity, Activity.argument, Activity.argument_at, std.json.Value, ActivityOutcome,
         temporal.internal.check_activity, ActivityFailure.permanent,
-        std.Result, Client.with_heartbeat_failure, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, ActivityContext.info])
+        std.Result, Client.with_heartbeat_failure, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, heartbeat_input])
 pub trait heartbeat_activity {}
 
 priv fn param(name: str, ty: std.meta.Ty, mode: std.meta.Convention) -> std.meta.ParamSig {
@@ -137,7 +137,7 @@ priv fn binding_ty(mut b: std.meta.Builder, s: std.meta.Schema, name: str, move 
 priv fn binding_call(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.FnSig, offset: u64,
     suffix: str, callee: std.meta.Def, option_name: str, option_type: std.meta.Ty, wait: bool = false)
     -> std.meta.Item fails { std.meta.Refused } {
-    let params: Vec<std.meta.ParamSig> = [param("wf", binding_ty(mut b, s, "Context")?, .Inout)]
+    let params: Vec<std.meta.ParamSig> = [param("wf", binding_ty(mut b, s, "WorkflowContext")?, .Inout)]
     let count = sig.params.len() - offset
     for i in 0..count {
         params.push(param("arg$i", sig.params[offset + i].ty, .Read))
@@ -164,7 +164,7 @@ priv fn binding_call(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.
         let init = forward(mut b, binding(s, "Arguments.new")?, [], [], false)
         body = std.meta.let_expr(mut b, "input", input, init, std.meta.block_tail(mut b, stmts, body))
     }
-    let result = if wait { sig.return_type } else { binding_ty(mut b, s, "Handle", [sig.return_type])? }
+    let result = if wait { sig.return_type } else { binding_ty(mut b, s, "CancellableFuture", [sig.return_type])? }
     .Fn { name: "$name.$suffix", params, return_type: result, needs: [], overflow: .Default, body }
 }
 
@@ -204,11 +204,11 @@ priv fn first_is(s: std.meta.Schema, sig: std.meta.FnSig, ty: std.meta.Def) -> b
 pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let d = s.defs[s.target.id]
     let .Fn { sig, .. } = d.shape else { return .Refuse { field: "", reason: "expected a workflow function" } }
-    let valid = first_is(s, sig, binding(s, "Context")?) && sig.params[0].convention is .Inout
+    let valid = first_is(s, sig, binding(s, "WorkflowContext")?) && sig.params[0].convention is .Inout
     for i in 1..sig.params.len() {
         if !(sig.params[i].convention is .Read) { valid = false }
     }
-    if !valid { return .Refuse { field: "", reason: "expected mut temporal.Context and borrowed JSON arguments" } }
+    if !valid { return .Refuse { field: "", reason: "expected mut temporal.WorkflowContext and borrowed JSON arguments" } }
     if sig.needs.len() != 0 {
         return .Refuse { field: "", reason: "a workflow cannot require services" }
     }
@@ -223,8 +223,8 @@ pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DeriveP
     let check = forward(mut b, binding(s, "internal.check_workflow")?, [], [
         std.meta.read_arg(std.meta.str_lit(mut b, d.name)), std.meta.read_arg(ctx)
     ])
-    let history = forward(mut b, binding(s, "Context.history")?, [], [std.meta.read_arg(ctx)], false)
-    let execute = invoke_binding(mut b, s, sig, history, "WorkflowContext", [std.meta.inout_arg(ctx)])?
+    let base = forward(mut b, binding(s, "WorkflowContext.base")?, [], [std.meta.read_arg(ctx)], false)
+    let execute = invoke_binding(mut b, s, sig, base, "BaseWorkflowContext", [std.meta.inout_arg(ctx)])?
     let binary = forward(mut b, binding(s, "internal.workflow_bytes")?, [sig.return_type],
         [std.meta.read_arg(std.meta.param(mut b, 2))], false)
     let dispatch = forward(mut b, binding(s, "internal.unknown_message")?, [], [std.meta.read_arg(std.meta.param(mut b, 2))])
@@ -247,8 +247,8 @@ pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DeriveP
             binding_method("execute", std.meta.block_tail(mut b, [check], execute))
             binding_method("dispatch", dispatch)
         ] }
-        binding_call(mut b, s, sig, 1, "start_child", binding(s, "internal.start_child")?, "id", id)?
-        binding_call(mut b, s, sig, 1, "start_child_with_options", binding(s, "Context.start_child")?, "options", options)?
+        binding_call(mut b, s, sig, 1, "start_child_workflow", binding(s, "internal.start_child_workflow")?, "id", id)?
+        binding_call(mut b, s, sig, 1, "start_child_workflow_with_options", binding(s, "WorkflowContext.start_child_workflow")?, "options", options)?
     ]
     std.meta.items(b, items)
 }
@@ -288,12 +288,12 @@ priv fn activity_plan(s: std.meta.Schema, heartbeat: bool) -> std.meta.DerivePla
     let items: Vec<std.meta.Item> = [
         .Struct { name: "${d.name}.Metadata", fields: [] }
         .Impl { trait_def: binding(s, "ActivityMetadata")?, self_type: metadata, fns: [binding_method("binary_result", binary)] }
-        binding_call(mut b, s, sig, offset, "start", binding(s, "Context.start_activity")?, "options", options)?
+        binding_call(mut b, s, sig, offset, "start", binding(s, "WorkflowContext.start_activity")?, "options", options)?
         binding_call(mut b, s, sig, offset, "call", binding(s, "internal.call_activity")?, "seconds", seconds, true)?
     ]
     if !heartbeat {
         let local = binding_ty(mut b, s, "LocalActivityOptions")?
-        items.push(binding_call(mut b, s, sig, offset, "start_local", binding(s, "Context.start_local_activity")?, "options", local)?)
+        items.push(binding_call(mut b, s, sig, offset, "start_local", binding(s, "WorkflowContext.start_local_activity")?, "options", local)?)
         items.push(binding_call(mut b, s, sig, offset, "local", binding(s, "internal.call_local")?, "options", local, true)?)
     }
     let json = binding_ty(mut b, s, "std.json.Value")?
@@ -312,7 +312,7 @@ priv fn activity_plan(s: std.meta.Schema, heartbeat: bool) -> std.meta.DerivePla
         }
         let input = std.meta.param(mut b, 0)
         if heartbeat {
-            input = forward(mut b, binding(s, "ActivityContext.info")?, [], [std.meta.read_arg(input)], false)
+            input = forward(mut b, binding(s, "heartbeat_input")?, [], [std.meta.read_arg(input)], false)
         }
         let check = forward(mut b, binding(s, "internal.check_activity")?, [], [std.meta.read_arg(std.meta.str_lit(mut b, d.name)),
             std.meta.read_arg(std.meta.field_expr(mut b, input, "name"))])

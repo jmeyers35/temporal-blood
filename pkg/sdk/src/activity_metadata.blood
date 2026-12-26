@@ -1,12 +1,12 @@
 namespace temporal
 
-pub struct ActivityPriority {
+pub struct Priority {
     pub key: i32 = 0
     pub fairness_key: str = ""
     pub fairness_weight: f32 = 0.0
 }
 
-priv fn write_activity_priority(mut out: proto.Writer, tag: proto.FieldNumber, priority: ActivityPriority) {
+priv fn write_activity_priority(mut out: proto.Writer, tag: proto.FieldNumber, priority: Priority) {
     if priority.key == 0 && priority.fairness_key.is_empty() && priority.fairness_weight == 0.0 { return }
     let field = out.begin_message(tag)
     out.int32(1, priority.key)
@@ -70,8 +70,8 @@ priv fn activity_retry(data: [u8]) -> Option<RetryPolicy> fails { grpc.Status } 
     .Some(policy)
 }
 
-priv fn activity_priority(data: [u8]) -> ActivityPriority fails { grpc.Status } {
-    let priority = ActivityPriority {}
+priv fn activity_priority(data: [u8]) -> Priority fails { grpc.Status } {
+    let priority = Priority {}
     try {
         let r = proto.Reader.new(data, proto.Options.standard())?
         while r.next(data)? is .Some(f) {

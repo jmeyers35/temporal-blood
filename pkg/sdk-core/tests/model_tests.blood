@@ -125,17 +125,17 @@ priv struct RaceSdk {
     fault: RaceFault = .None
 }
 
-priv fn observe_wait(mut wf: WorkflowContext, handle: Handle<str>, pending: Phase, value: str) -> Phase fails { grpc.Status } {
+priv fn observe_wait(mut wf: BaseWorkflowContext, handle: CancellableFuture<str>, pending: Phase, value: str) -> Phase fails { grpc.Status } {
     try {
         if wf.wait(handle)? == value { .Succeeded } else { .Invalid }
     } catch {
-        Suspended { .. } => pending
+        grpc.Status { code, message, details_bin } => fail grpc.Status { code, message, details_bin }
         Failure { message } => match message {
             "error" => .Failed
             "activity canceled" => .Canceled
             _ => .Invalid
         }
-        _ => ?
+        pause => if pause.pending.is_empty() { pending } else { .Invalid }
     }
 }
 
@@ -160,10 +160,10 @@ priv fn observe_race(h: RaceHistory, fault: RaceFault) -> RaceState fails { grpc
             _ => return RaceState { left: .Invalid }
         }
     }
-    let winner: Option<Lane> = try {
+    let winner: Option<Lane> = (try {
         let first = if fault == .SwapHandles { wf.race(b, a)? } else { wf.race(a, b)? }
-        if first is .First { .Some(.Left) } else { .Some(.Right) }
-    } catch { Suspended { .. } => .None }
+        if first is .First { Lane.Left } else { Lane.Right }
+    }).ok()
     let l = observe_wait(mut wf, a, left, "A")?
     let r = observe_wait(mut wf, b, right, "B")?
     if (left == .Requesting && l != left) || (right == .Requesting && r != right) {

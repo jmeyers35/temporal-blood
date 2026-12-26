@@ -28,7 +28,7 @@ impl Workflow<i64> for Balance {
     }
 }
 
-priv fn mark_run(mut ctx: Context) -> Result<i64, WorkflowError> {
+priv fn mark_run(mut ctx: WorkflowContext) -> Result<i64, WorkflowError> {
     ctx.set_current_details("ran")
     .Ok(0)
 }
@@ -157,15 +157,15 @@ impl Workflow<i64> for DuplicateUpdate {
 }
 
 priv fn check_no_run<R: Registry>(r: R) {
-    let ctx = Context { workflow: WorkflowContext { name: "Invalid", queue: "q", input: [] } }
+    let ctx = WorkflowContext { workflow: BaseWorkflowContext { name: "Invalid", queue: "q", input: [] } }
     let result: Option<std.json.Value> = try Registry.execute(r, mut ctx)
-    assert result.is_none() && ctx.history().current_details.is_empty()
+    assert result.is_none() && ctx.base().current_details.is_empty()
 }
 
 priv fn check_invalid<S: Workflow<i64> + std.Json + Eq + std.Clone + std.Storable>(expected: str) {
-    let ctx = Context { workflow: WorkflowContext { name: "Invalid", queue: "q", input: [] } }
+    let ctx = WorkflowContext { workflow: BaseWorkflowContext { name: "Invalid", queue: "q", input: [] } }
     let cached = register_workflow<S, i64>("Invalid")
-    let plain = uncached<S, i64>("Invalid")
+    let plain = temporal.internal.register_message_replay<S, i64>("Invalid")
     assert (try cached.state(ctx)) is .Err(e) && e.failure() is .Some(f) && f.message == expected
     assert (try plain.state(ctx)) is .Err(e) && e.failure() is .Some(f) && f.message == expected
     check_no_run(cached)
@@ -201,7 +201,7 @@ priv struct Savings { amount: i64 }
 
 priv fn savings() -> WorkflowRegistration<Savings, i64> { register_workflow("Balance") }
 
-priv fn post_interest(mut ctx: Context) -> i64 fails { WorkflowError } {
+priv fn post_interest(mut ctx: WorkflowContext) -> i64 fails { WorkflowError } {
     savings().modify(mut ctx) { mut b => b.amount += 1 }?
     savings().wait_until(mut ctx) { b => b.amount >= 10 }?.amount
 }
@@ -218,7 +218,7 @@ impl Workflow<i64> for Savings {
 
 test "an inbox workflow without a main function accepts the same name across kinds" {
     let r = balance()
-    let ctx = Context { workflow: WorkflowContext { name: "Balance", queue: "q", input: payloads(2i64) } }
+    let ctx = WorkflowContext { workflow: BaseWorkflowContext { name: "Balance", queue: "q", input: payloads(2i64) } }
     assert (try r.modify(mut ctx) { mut b => b.amount += 1 }) is .Err(_)
     let env = test_workflow(move r, "Balance", 2i64)?
     env.signal("amount", 3i64)?
@@ -247,7 +247,7 @@ test "a workflow without run detects a changed synchronous reply on replay" {
     register(balance()).replay(env.events)?
     let expected = "synchronous update amount result changed at event 6"
     assert (try register(register_workflow<ChangedBalance, i64>("Balance")).replay(env.events)) is .Err(e) && e.message == expected
-    assert (try register(uncached<ChangedBalance, i64>("Balance")).replay(env.events)) is .Err(e) && e.message == expected
+    assert (try register(temporal.internal.register_message_replay<ChangedBalance, i64>("Balance")).replay(env.events)) is .Err(e) && e.message == expected
 }
 
 test "main writes project into queries and survive suspension" {
@@ -267,7 +267,7 @@ test "restoration skips validation and checks the recorded synchronous reply" {
         kind: .Update, name: "deposit", args: payloads(-1i64), accepted: 4,
         recorded_reply: .Some(payloads(3i64))
     }
-    let wf = WorkflowContext { name: "Balance", queue: "q", input: payloads(4i64), inbox: [m] }
+    let wf = BaseWorkflowContext { name: "Balance", queue: "q", input: payloads(4i64), inbox: [m] }
     let query = WorkflowMessage { kind: .Query, name: "amount", args: [] }
     assert decode_payloads<i64>(Registry.dispatch(r, wf, query)?.data)? == 3
     assert Registry.snapshot(r, wf).is_some()
@@ -279,7 +279,7 @@ test "restoration skips validation and checks the recorded synchronous reply" {
 
 test "signal diagnostics retain event and type while unknown signals are ignored" {
     let worker = register(balance())
-    let wf = WorkflowContext { name: "Balance", queue: "q", input: payloads(1i64) }
+    let wf = BaseWorkflowContext { name: "Balance", queue: "q", input: payloads(1i64) }
     let m = WorkflowMessage { kind: .Signal, name: "amount", visible_at: 7, args: payloads("wrong") }
     assert handle_message(worker, wf, m) is .Err(reason) &&
         reason == "signal amount at event 7, argument 0 expected i64: Invalid JSON for requested payload type"
@@ -294,10 +294,10 @@ test "signal diagnostics retain event and type while unknown signals are ignored
 @derive(Copy, Eq, std.Json)
 priv struct Later { amount: i64 }
 
-priv fn double_later(mut _ctx: Context, amount: i64) -> Result<i64, WorkflowError> { .Ok(amount * 2) }
-priv fn describe_amount(mut _ctx: Context, amount: i64) -> Result<str, WorkflowError> { .Ok("$amount") }
+priv fn double_later(mut _ctx: WorkflowContext, amount: i64) -> Result<i64, WorkflowError> { .Ok(amount * 2) }
+priv fn describe_amount(mut _ctx: WorkflowContext, amount: i64) -> Result<str, WorkflowError> { .Ok("$amount") }
 
-priv fn decline(mut ctx: Context, amount: i64) -> i64 fails { WorkflowError } {
+priv fn decline(mut ctx: WorkflowContext, amount: i64) -> i64 fails { WorkflowError } {
     later_registry().modify(mut ctx) { mut b => b.amount += amount }?
     fail WorkflowError.application("declined")
 }
@@ -326,7 +326,7 @@ priv fn later_registry() -> WorkflowRegistration<Later, i64> {
 test "deferred admission validates before accepting and applies only the successful typed result" {
     let r = later_registry()
     assert Registry.concurrent(r, "Later")
-    let wf = WorkflowContext { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    let wf = BaseWorkflowContext { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
     let rejected = trace_update(mut wf, r, "bad", "later", -1)?
     assert rejected.matches("temporal.api.update.v1.Rejection")
     assert text_field(bytes_field(rejected.value, 4)?, 1)? == "positive amount required"
@@ -334,46 +334,46 @@ test "deferred admission validates before accepting and applies only the success
     let accepted = trace_update(mut wf, r, "good", "later", 123)?
     assert accepted.matches("temporal.api.update.v1.Acceptance")
     assert wf.inbox.len() == 1 && wf.completions.is_empty()
-    let ctx = Context { workflow: wf }
+    let ctx = WorkflowContext { workflow: wf }
     assert r.state(ctx)?.amount == 5
     ctx.run_handler(0, r, .Wait)?
-    assert ctx.history().completions[0].value is .Ok(data) && decode_payloads<str>(data)? == "123"
+    assert ctx.base().completions[0].value is .Ok(data) && decode_payloads<str>(data)? == "123"
     assert r.state(ctx)?.amount == 8
     ctx.run_handler(0, r, .Wait)?
-    assert ctx.history().completions.len() == 1 && r.state(ctx)?.amount == 8
+    assert ctx.base().completions.len() == 1 && r.state(ctx)?.amount == 8
 }
 
 test "only matching deferred handlers resume and updates may omit the reducer" {
     let r = later_registry()
-    let wf = WorkflowContext { name: "Later", queue: "q", input: payloads(1i64), tasks: [Activation { id: 1 }] }
+    let wf = BaseWorkflowContext { name: "Later", queue: "q", input: payloads(1i64), tasks: [Activation { id: 1 }] }
     let m = WorkflowMessage { kind: .Signal, name: "double", args: payloads(3i64), visible_at: 1 }
     assert !Registry.deferred(r, "Later", m)
     wf.inbox.push(WorkflowMessage { kind: .Update, name: "double", args: payloads(4i64), id: "a", visible_at: 1 })
     wf.inbox.push(WorkflowMessage { kind: .Update, name: "echo", args: payloads(5i64), id: "b", visible_at: 1 })
-    let ctx = Context { workflow: wf }
+    let ctx = WorkflowContext { workflow: wf }
     let suspended: Option<std.json.Value> = try Registry.execute(r, mut ctx)
     assert suspended.is_none() && ctx.policy == .Wait
-    assert ctx.history().completions.len() == 2 && r.state(ctx)?.amount == 9
-    assert ctx.history().completions[1].value is .Ok(data) && decode_payloads<i64>(data)? == 10
+    assert ctx.base().completions.len() == 2 && r.state(ctx)?.amount == 9
+    assert ctx.base().completions[1].value is .Ok(data) && decode_payloads<i64>(data)? == 10
 }
 
 test "an accepted failure keeps earlier writes and skips the completion reducer" {
     let r = later_registry()
-    let wf = WorkflowContext { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    let wf = BaseWorkflowContext { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
     assert trace_update(mut wf, r, "a", "decline", -1)?.matches("temporal.api.update.v1.Acceptance")
     wf.staged = true
-    let ctx = Context { workflow: wf }
+    let ctx = WorkflowContext { workflow: wf }
     ctx.run_handler(0, r, .Wait)?
-    assert ctx.history().completions[0].value == .Err("declined")
+    assert ctx.base().completions[0].value == .Err("declined")
     assert r.state(ctx)?.amount == 4
 }
 
 test "cancellation settles pending updates and preserves the callback's context changes" {
     let m = WorkflowMessage { kind: .Update, name: "later", args: payloads(2i64), id: "a", visible_at: 1 }
-    let wf = WorkflowContext {
+    let wf = BaseWorkflowContext {
         name: "Later", queue: "q", input: payloads(1i64), tasks: [Activation { id: 1 }], canceled: true, inbox: [m]
     }
-    WorkflowHandler.on_cancel(register(later_registry()), mut wf)?
+    temporal.internal.WorkflowHandler.on_cancel(register(later_registry()), mut wf)?
     assert wf.current_details == "cleaned up"
     assert wf.completions.len() == 1 && wf.completions[0].value == .Err("handler canceled")
 }
@@ -389,8 +389,8 @@ impl Workflow<str> for Notes {
     }
 }
 
-test "uncached handlers replay zero-argument and deferred signals with non-JSON state" {
-    let r = uncached<Notes, str>("Notes")
+test "handlers without snapshots replay zero-argument and deferred signals with non-JSON state" {
+    let r = temporal.internal.register_message_replay<Notes, str>("Notes")
     assert Registry.concurrent(r, "Notes")
     let env = test_workflow(move r, "Notes", true)?
     env.signal("append", true)?

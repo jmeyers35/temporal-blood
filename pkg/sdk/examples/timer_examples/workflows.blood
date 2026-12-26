@@ -4,15 +4,15 @@ namespace timing
 pub fn Confirm(item: str) -> str { "confirmed $item" }
 
 @derive(temporal.workflow)
-pub fn Inspection(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+pub fn Inspection(mut wf: temporal.WorkflowContext, item: str) -> str fails { temporal.WorkflowError } {
     wf.sleep_for(std.time.millis(45))?
-    "$item by ${wf.id()}"
+    "$item by ${wf.workflow_id()}"
 }
 
 @derive(temporal.workflow)
-pub fn Timing(mut wf: temporal.Context, item: str) -> str fails { temporal.WorkflowError } {
+pub fn Timing(mut wf: temporal.WorkflowContext, item: str) -> str fails { temporal.WorkflowError } {
     let options = temporal.ActivityOptions {
-        priority: temporal.ActivityPriority { key: 2, fairness_key: "orders", fairness_weight: 1.5 }
+        priority: temporal.Priority { key: 2, fairness_key: "orders", fairness_weight: 1.5 }
         start_to_close: .Some(std.time.millis(1750))
         schedule_to_close: .Some(std.time.millis(5500))
         schedule_to_start: .Some(std.time.millis(2250))
@@ -27,7 +27,7 @@ pub fn Timing(mut wf: temporal.Context, item: str) -> str fails { temporal.Workf
     let task = Confirm.start(mut wf, item, options)?
     let result = wf.wait(task)?
     let _ = wf.wait(timer)?
-    let child = Inspection.start_child_with_options(mut wf, result, temporal.ChildWorkflowOptions {
+    let child = Inspection.start_child_workflow_with_options(mut wf, result, temporal.ChildWorkflowOptions {
         execution_timeout_seconds: 15
         run_timeout_seconds: 30
         task_timeout_seconds: 20

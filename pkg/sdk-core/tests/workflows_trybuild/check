@@ -23,6 +23,16 @@ reject 'cannot declare `needs`' 'worker implementation cannot add host effects'
 cp "$source_dir/main.blood" pkg/sdk-core/tests/fixtures/basic/
 
 sed '/let item = wf/i\
+    let _ = temporal.internal.Suspended { pending: [1] }
+' "$original" > pkg/sdk-core/tests/fixtures/basic/quote.blood
+reject privacy_violation 'external workflows cannot forge pending commands'
+
+sed '/let item = wf/i\
+    let _ = temporal.internal.Answer.encoded([1])
+' "$original" > pkg/sdk-core/tests/fixtures/basic/quote.blood
+reject 'no trait impl providing `encoded`' 'external workflows cannot forge encoded replies'
+
+sed '/let item = wf/i\
     let _ = std.sys.Env.var("ITEM_PRICE")
 ' "$original" > pkg/sdk-core/tests/fixtures/basic/quote.blood
 reject service_wiring 'workflow cannot read the environment directly'
@@ -54,24 +64,24 @@ sed '/h.init(Counter.init)/a\
 cat >>"$handlers" <<'BLOOD'
 
 priv fn check_text(_s: Counter, _text: str) -> Result<(), temporal.Failure> { .Ok(()) }
-priv fn later(mut wf: temporal.Context, n: i64) -> Result<i64, temporal.WorkflowError> {
+priv fn later(mut wf: temporal.WorkflowContext, n: i64) -> Result<i64, temporal.WorkflowError> {
     try Counter.update_deposit(mut wf, n)
 }
 priv fn wrong_context(mut s: Counter, n: i64) -> Result<i64, temporal.WorkflowError> {
     .Ok(Counter.update_set(mut s, n))
 }
-priv fn wrong_error(mut _wf: temporal.Context, n: i64) -> Result<i64, temporal.Failure> { .Ok(n) }
+priv fn wrong_error(mut _wf: temporal.WorkflowContext, n: i64) -> Result<i64, temporal.Failure> { .Ok(n) }
 
 @derive(temporal.registry)
 pub struct ProbeRoutes {
     @temporal.registry(workflow: "Cached")
     cached: temporal.WorkflowRegistration<Counter, i64> = temporal.register_workflow<Counter, i64>("Cached")
     @temporal.registry(workflow: "Reminder")
-    reminder: temporal.Uncached<Reminder, u64> = temporal.uncached("Reminder")
+    reminder: temporal.internal.MessageReplayRegistration<Reminder, u64> = temporal.internal.register_message_replay("Reminder")
 }
 BLOOD
 blood check
-echo 'PASS  external registry with cached and uncached typed handlers'
+echo 'PASS  external registry accepts handlers with and without snapshots'
 cp "$handlers" handlers.original
 sed '/cached: temporal.WorkflowRegistration/s/Counter, i64/Counter, bool/g' handlers.original >"$handlers"
 reject type_mismatch 'registration requires the declared workflow output'
@@ -118,12 +128,12 @@ reject_workflow() {
     printf '\n@derive(temporal.workflow)\nfn Invalid(%s) -> str %s { "invalid" }\n' "$1" "$2" >>"$native"
     reject "$3" "$4"
 }
-signature='mut _wf: temporal.Context, _item: str'
-expected='expected mut temporal.Context and borrowed JSON arguments'
-reject_workflow '_wf: temporal.Context, _item: str' '' "$expected" 'workflow requires a mutable context'
+signature='mut _wf: temporal.WorkflowContext, _item: str'
+expected='expected mut temporal.WorkflowContext and borrowed JSON arguments'
+reject_workflow '_wf: temporal.WorkflowContext, _item: str' '' "$expected" 'workflow requires a mutable context'
 reject_workflow 'mut _wf: str, _item: str' '' "$expected" 'workflow requires a Temporal context'
 reject_workflow '' '' "$expected" 'workflow requires a context'
-reject_workflow 'mut _wf: temporal.Context, move _item: str' '' "$expected" 'workflow borrows its input'
+reject_workflow 'mut _wf: temporal.WorkflowContext, move _item: str' '' "$expected" 'workflow borrows its input'
 reject_workflow "$signature" 'needs { Catalog }' 'a workflow cannot require services' 'workflow rejects host services'
 reject_workflow "$signature" 'fails { temporal.Failure }' 'a workflow can only fail with temporal.WorkflowError' 'workflow rejects activity errors'
 cp native.original "$native"
@@ -133,7 +143,7 @@ cat >"$probe" <<'BLOOD'
 namespace teashop
 
 @derive(temporal.workflow)
-pub fn Ping(mut _wf: temporal.Context) -> str { "pong" }
+pub fn Ping(mut _wf: temporal.WorkflowContext) -> str { "pong" }
 
 @derive(temporal.heartbeat_activity)
 pub fn Transfer(_ctx: temporal.ActivityContext, item: str) -> str { item.clone() }
@@ -176,7 +186,7 @@ reject unbound_name 'removing a workflow invalidates its registration'
 cp probe.original "$probe"
 cat >>"$probe" <<'BLOOD'
 
-fn invalid(mut wf: temporal.Context) -> str fails { temporal.WorkflowError } {
+fn invalid(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
     Transfer.local(mut wf, "tea", temporal.LocalActivityOptions {})?
 }
 BLOOD

@@ -8,7 +8,7 @@ pub enum NexusCancellation {
     WaitCancellationRequested
 }
 
-pub struct NexusOptions {
+pub struct NexusOperationOptions {
     pub endpoint: str
     pub service: str
     pub headers: Map<str, str> = Map.new()
@@ -59,8 +59,8 @@ priv fn write_nexus_headers(mut out: proto.Writer, tag: proto.FieldNumber, heade
     }
 }
 
-pub fn WorkflowContext.start_nexus<I: std.Json, O: std.Json>(mut wf: WorkflowContext, operation: str, input: I, options: NexusOptions)
-    -> Handle<O> fails { grpc.Status } {
+pub fn BaseWorkflowContext.start_nexus_operation<I: std.Json, O: std.Json>(mut wf: BaseWorkflowContext, operation: str, input: I, options: NexusOperationOptions)
+    -> CancellableFuture<O> fails { grpc.Status } {
     if options.endpoint.is_empty() || options.service.is_empty() || operation.is_empty() {
         fail grpc.Status.invalid_argument("expected Nexus endpoint, service and operation")
     }
@@ -79,8 +79,8 @@ pub fn WorkflowContext.start_nexus<I: std.Json, O: std.Json>(mut wf: WorkflowCon
 }
 
 /// Suspend until the operation starts. Synchronous operations have no token.
-pub fn WorkflowContext.nexus_token<T>(mut wf: WorkflowContext, handle: Handle<T>) -> Option<str>
-    fails { grpc.Status, Suspended, Failure } {
+pub fn BaseWorkflowContext.nexus_token<T>(mut wf: BaseWorkflowContext, handle: CancellableFuture<T>) -> Option<str>
+    fails { grpc.Status, temporal.internal.Suspended, Failure } {
     let started = wf.records[handle.index].nexus.started
     let completion = wf.records[handle.index].completion_id
     advance(mut wf, if started == 0 { completion } else { started })
@@ -89,14 +89,14 @@ pub fn WorkflowContext.nexus_token<T>(mut wf: WorkflowContext, handle: Handle<T>
     if record.kind != .Nexus { fail grpc.Status.invalid_argument("expected Nexus handle") }
     if !record.nexus.token.is_empty() { return .Some(record.nexus.token.clone()) }
     match record.outcome {
-        .Pending => fail Suspended { pending: [] }
+        .Pending => fail suspend([])
         .Failed(message) => fail Failure { message: message.clone() }
         .Returned(_) => .None
     }
 }
 
-pub fn WorkflowContext.nexus_result<T: std.Json>(mut wf: WorkflowContext, handle: Handle<T>) -> NexusResult<T>
-    fails { grpc.Status, Suspended } {
+pub fn BaseWorkflowContext.nexus_result<T: std.Json>(mut wf: BaseWorkflowContext, handle: CancellableFuture<T>) -> NexusResult<T>
+    fails { grpc.Status, temporal.internal.Suspended } {
     let kind = wf.records[handle.index].kind
     if kind != .Nexus && kind != .CanceledBeforeStart {
         fail grpc.Status.invalid_argument("expected Nexus handle")
@@ -225,27 +225,27 @@ priv fn apply_nexus(mut records: Vec<Record>, mut ids: Map<u64, u64>, kind: u64,
     }
 }
 
-pub fn Context.start_nexus<I: std.Json, O: std.Json>(mut ctx: Context, operation: str, input: I, options: NexusOptions)
-    -> Handle<O> fails { WorkflowError } {
+pub fn WorkflowContext.start_nexus_operation<I: std.Json, O: std.Json>(mut ctx: WorkflowContext, operation: str, input: I, options: NexusOperationOptions)
+    -> CancellableFuture<O> fails { WorkflowError } {
     active(ctx)?
-    ctx.workflow.start_nexus<I, O>(operation, input, options) catch {
+    ctx.workflow.start_nexus_operation<I, O>(operation, input, options) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
 
-pub fn Context.nexus_token<T>(mut ctx: Context, handle: Handle<T>) -> Option<str> fails { WorkflowError } {
+pub fn WorkflowContext.nexus_token<T>(mut ctx: WorkflowContext, handle: CancellableFuture<T>) -> Option<str> fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.nexus_token(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
-        Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
         Failure { message } => fail WorkflowError.application(message)
+        pause => fail block(mut ctx, .Waiting(pause))
     }
 }
 
-pub fn Context.nexus_result<T: std.Json>(mut ctx: Context, handle: Handle<T>) -> NexusResult<T> fails { WorkflowError } {
+pub fn WorkflowContext.nexus_result<T: std.Json>(mut ctx: WorkflowContext, handle: CancellableFuture<T>) -> NexusResult<T> fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.nexus_result(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
-        Suspended { pending } => fail block(mut ctx, .Waiting(Suspended { pending }))
+        pause => fail block(mut ctx, .Waiting(pause))
     }
 }

@@ -10,7 +10,7 @@ Inbox == 1..2
 LastTask == IF 3 \in {firedAt[i] : i \in Inbox} THEN 3 ELSE 2
 
 \* TallyDefinition uses the same admission rules in both adapters and all StateModes.
-Tally == [adapter : {"WorkflowRegistration", "Uncached"}, mode : {"Inbox", "Projected", "Concurrent"},
+Tally == [adapter : {"WorkflowRegistration", "MessageReplayRegistration"}, mode : {"Inbox", "Projected", "Concurrent"},
           name : {"add", "later", "unrecognized"}, delta : {-1,4}]
 
 Init ==
@@ -50,7 +50,7 @@ ResumeTally ==
     /\ status' = "completed" /\ pc' = "settled"
     /\ UNCHANGED <<inputs, accepted, task, turn, writes, timers, query>>
 
-\* WorkflowContext.saved_state after run_handler has cleared the previous local copy.
+\* BaseWorkflowContext.saved_state after run_handler has cleared the previous local copy.
 SavedState(t, i) ==
     LET visible == {k \in DOMAIN writes :
             writes[k].through < t \/ (writes[k].through = t /\ writes[k].turn < i)}

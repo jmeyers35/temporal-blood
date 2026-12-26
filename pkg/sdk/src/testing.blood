@@ -57,7 +57,7 @@ pub fn TestEnvironment.is_closed<R>(env: TestEnvironment<R>) -> bool { env.close
 pub fn TestEnvironment.activity_count<R>(env: TestEnvironment<R>, name: str) -> u64 {
     let count: u64 = 0
     for task in env.activities {
-        if task.info.name == name { count += 1 }
+        if task.info.activity_type == name { count += 1 }
     }
     count
 }
@@ -176,8 +176,8 @@ pub fn TestEnvironment.query<R: Registry + std.Clone, O: std.Json>(
     decode_payloads<O>(response.data)?
 }
 
-priv fn TestEnvironment.answer<R: Registry + std.Clone>(env: TestEnvironment<R>, wf: WorkflowContext,
-    message: WorkflowMessage) -> Answer fails { grpc.Status } {
+priv fn TestEnvironment.answer<R: Registry + std.Clone>(env: TestEnvironment<R>, wf: BaseWorkflowContext,
+    message: WorkflowMessage) -> temporal.internal.Answer fails { grpc.Status } {
     match handle_message(register(env.registry.clone()), wf, message) {
         .Err(reason) => fail grpc.Status.failed_precondition(reason)
         .Ok(answer) if answer.deferred => fail grpc.Status.unimplemented("deferred test update")
@@ -253,8 +253,8 @@ priv fn TestEnvironment.apply_command<R>(mut env: TestEnvironment<R>, cmd: [u8])
             env.record(10, 15, scheduled.view_of())
             env.activities.push(TestActivity {
                 info: ActivityInfo {
-                    id: text_field(attrs, 1)?, name: text_field(bytes_field(attrs, 2)?, 1)?
-                    workflow_id: text_field(bytes_field(env.events[0], 6)?, 28)?, attempt: 1, local: false
+                    activity_id: text_field(attrs, 1)?, activity_type: text_field(bytes_field(attrs, 2)?, 1)?
+                    workflow_id: text_field(bytes_field(env.events[0], 6)?, 28)?, attempt: 1, is_local: false
                 }
                 input: bytes_field(attrs, 6)?, scheduled: env.events.len(), ready_at: .Some(env.clock_ns)
             })

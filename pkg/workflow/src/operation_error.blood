@@ -1,7 +1,7 @@
 namespace temporal
 
 @derive(Copy, Eq)
-pub enum ChildStartCause {
+pub enum StartChildWorkflowExecutionFailedCause {
     Unspecified
     WorkflowAlreadyExists
     NamespaceNotFound
@@ -9,7 +9,7 @@ pub enum ChildStartCause {
     Unknown(u64)
 }
 
-priv fn child_start_cause(code: u64) -> ChildStartCause {
+priv fn child_start_cause(code: u64) -> StartChildWorkflowExecutionFailedCause {
     match code {
         0 => .Unspecified
         1 => .WorkflowAlreadyExists
@@ -20,9 +20,9 @@ priv fn child_start_cause(code: u64) -> ChildStartCause {
 }
 
 @derive(Copy, Eq)
-pub enum ChildExit { StartFailed(ChildStartCause), Failed, TimedOut, Canceled, Terminated }
+pub enum ChildExit { StartFailed(StartChildWorkflowExecutionFailedCause), Failed, TimedOut, Canceled, Terminated }
 
-pub struct ChildError {
+pub struct ChildWorkflowExecutionError {
     pub kind: ChildExit
     pub workflow_id: str
     pub workflow_type: str
@@ -48,9 +48,9 @@ pub struct ExternalError {
 
 // Retain the operation detail alongside the existing application error. Uncaught
 // failures and callers of failure() keep the same messages as earlier releases.
-priv enum OperationFailure { Child(ChildError), External(ExternalError) }
+priv enum OperationFailure { Child(ChildWorkflowExecutionError), External(ExternalError) }
 
-pub fn WorkflowError.child(error: WorkflowError) -> Option<ChildError> {
+pub fn WorkflowError.child(error: WorkflowError) -> Option<ChildWorkflowExecutionError> {
     if error.operation_failure is .Some(.Child(child)) { .Some(child.clone()) } else { .None }
 }
 
@@ -75,8 +75,8 @@ priv fn external_failure(kind: ExternalOperation, code: u64) -> OperationFailure
     .External(ExternalError { kind, cause })
 }
 
-priv fn child_error(start: [u8], run: str, kind: ChildExit, move message: str) -> ChildError fails { grpc.Status } {
-    ChildError {
+priv fn child_error(start: [u8], run: str, kind: ChildExit, move message: str) -> ChildWorkflowExecutionError fails { grpc.Status } {
+    ChildWorkflowExecutionError {
         kind, message
         workflow_id: text_field(start, 2)?
         workflow_type: text_field(bytes_field(start, 3)?, 1)?
@@ -84,7 +84,7 @@ priv fn child_error(start: [u8], run: str, kind: ChildExit, move message: str) -
     }
 }
 
-priv fn child_execution_error(record: Record, attrs: [u8], event: u64) -> ChildError fails { grpc.Status } {
+priv fn child_execution_error(record: Record, attrs: [u8], event: u64) -> ChildWorkflowExecutionError fails { grpc.Status } {
     let start = record.attrs
     let run = record.child_run_id
     match event {

@@ -20,7 +20,7 @@ priv fn group_markers(groups: [EventGroup]) -> Vec<u8> {
 }
 
 /// Group the commands issued by the body, including commands before a suspension.
-pub fn Context.with_event_group<T>(mut ctx: Context, group: EventGroup, body: (mut Context) -> T from {} fails E)
+pub fn WorkflowContext.with_event_group<T>(mut ctx: WorkflowContext, group: EventGroup, body: (mut WorkflowContext) -> T from {} fails E)
     -> T fails { WorkflowError, E } {
     active(ctx)?
     if group.id.is_empty() || group.label is .Some(label) && label.is_empty() {

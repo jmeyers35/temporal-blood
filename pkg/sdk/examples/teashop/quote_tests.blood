@@ -16,7 +16,7 @@ test "Quote schedules one lookup and replays its result after the timer" {
 fn IsTea(item: str) -> bool { item == "tea" }
 
 @derive(temporal.workflow)
-fn CheckItem(mut wf: temporal.Context, item: str) -> bool fails { temporal.WorkflowError } {
+fn CheckItem(mut wf: temporal.WorkflowContext, item: str) -> bool fails { temporal.WorkflowError } {
     IsTea.call(mut wf, item, 15)?
 }
 
@@ -30,7 +30,7 @@ test "an infallible activity takes a string and returns a boolean" {
 }
 
 @derive(temporal.workflow)
-fn InStock(mut _wf: temporal.Context, count: u64) -> bool { count > 0 }
+fn InStock(mut _wf: temporal.WorkflowContext, count: u64) -> bool { count > 0 }
 
 test "an infallible workflow decodes a number and returns a boolean" {
     let env = temporal.test_workflow(InStock.Registry {}, "InStock", 3u64)?

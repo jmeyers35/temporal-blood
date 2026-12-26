@@ -16,7 +16,7 @@ pub fn WorkflowSnapshot.new<T: std.Json + Eq>(state: T, count: u64) -> Option<Wo
 }
 
 /// A deferred handler sees its own prefix, which can end before the main timeline.
-priv fn WorkflowContext.saved_state<T: std.Json>(wf: WorkflowContext, through: u64) -> Option<(T, u64)> {
+priv fn BaseWorkflowContext.saved_state<T: std.Json>(wf: BaseWorkflowContext, through: u64) -> Option<(T, u64)> {
     if wf.staged {
         // A replayed turn must see the writes of earlier turns, but never its
         // own future. The local copy covers multiple writes in a single turn.
@@ -53,8 +53,8 @@ priv fn WorkflowContext.saved_state<T: std.Json>(wf: WorkflowContext, through: u
 }
 
 /// Scan a single timeline across task boundaries until the predicate first succeeds.
-pub fn Context.wait_state<T: std.Json + Eq>(mut ctx: Context, include_results: bool,
-    init: WorkflowContext -> T from {} fails E, apply: (move T, WorkflowMessage) -> T from {} fails E,
+pub fn WorkflowContext.wait_state<T: std.Json + Eq>(mut ctx: WorkflowContext, include_results: bool,
+    init: BaseWorkflowContext -> T from {} fails E, apply: (move T, WorkflowMessage) -> T from {} fails E,
     ready: T -> bool) -> T fails { WorkflowError, E } {
     active(ctx)?
     // Handler visibility depends on its turn within each task. Rebuild that
@@ -95,7 +95,7 @@ pub fn Context.wait_state<T: std.Json + Eq>(mut ctx: Context, include_results: b
 }
 
 /// Restore workflow state through one activation boundary.
-pub fn WorkflowContext.reduce<T: std.Json + Eq>(wf: WorkflowContext, through: u64, events: Vec<WorkflowMessage>,
+pub fn BaseWorkflowContext.reduce<T: std.Json + Eq>(wf: BaseWorkflowContext, through: u64, events: Vec<WorkflowMessage>,
     init: () -> T from {} fails E, apply: (move T, WorkflowMessage) -> T from {} fails E) -> T fails { E } {
     let previous = wf.saved_state<T>(through) ?? (init()?, 0u64)
     let state = previous.0
@@ -105,10 +105,10 @@ pub fn WorkflowContext.reduce<T: std.Json + Eq>(wf: WorkflowContext, through: u6
     state
 }
 
-priv fn checkpoint<T, H: ?Discard + WorkflowHandler<T>>(mut state: ExecutionState, handler: H, budget: u64) {
+priv fn checkpoint<T, H: ?Discard + temporal.internal.WorkflowHandler<T>>(mut state: ExecutionState, handler: H, budget: u64) {
     let n = state.wf.snapshots.len()
     if n > 0 && state.wf.snapshots[n - 1].through >= state.last { return }
-    let .Some(snapshot) = WorkflowHandler.snapshot(handler, state.wf) else { return }
+    let .Some(snapshot) = temporal.internal.WorkflowHandler.snapshot(handler, state.wf) else { return }
     if n > 0 && state.wf.snapshots[n - 1].count == snapshot.count { return }
     if snapshot.data.len() > budget - state.bytes { return }
     state.bytes += snapshot.data.len()
@@ -118,7 +118,7 @@ priv fn checkpoint<T, H: ?Discard + WorkflowHandler<T>>(mut state: ExecutionStat
 
 /// Synchronous reducers apply writes after messages in this task.
 /// Only the working copy gets these snapshots. A cold replay rebuilds them.
-pub fn Context.store_state<T: std.Json + Eq>(mut ctx: Context, state: T, include_results: bool = false)
+pub fn WorkflowContext.store_state<T: std.Json + Eq>(mut ctx: WorkflowContext, state: T, include_results: bool = false)
     fails { WorkflowError } {
     active(ctx)?
     if !ctx.workflow.staged && !ctx.workflow.owner.is_empty() {
@@ -147,11 +147,11 @@ pub fn Context.store_state<T: std.Json + Eq>(mut ctx: Context, state: T, include
 /// Legacy queries and update validation can arrive before decide. Replay on
 /// a private copy, discarding commands. A validator sees only prior committed
 /// writes plus the messages already present in the current task.
-pub fn WorkflowContext.project<R: Registry + std.Clone>(wf: WorkflowContext, registry: R) -> WorkflowContext fails { WorkflowError } {
+pub fn BaseWorkflowContext.project<R: Registry + std.Clone>(wf: BaseWorkflowContext, registry: R) -> BaseWorkflowContext fails { WorkflowError } {
     project_registered(wf, register(registry.clone()))?
 }
 
-priv fn project_registered<R: Registry>(wf: WorkflowContext, handler: Registered<R>) -> WorkflowContext fails { WorkflowError } {
+priv fn project_registered<R: Registry>(wf: BaseWorkflowContext, handler: Registered<R>) -> BaseWorkflowContext fails { WorkflowError } {
     // Versionless handlers persisted their reducer inputs. A standalone
     // query can include a timer firing awaiting its next workflow task.
     // Re-running such a handler would invent an uncommitted completion.
