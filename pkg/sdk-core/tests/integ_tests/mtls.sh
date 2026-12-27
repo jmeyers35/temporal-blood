@@ -193,3 +193,7 @@ for rpc in PollWorkflowTaskQueue PollActivityTaskQueue RespondWorkflowTaskComple
     grep -qx "$rpc" "$dir/worker-rpcs" || { echo "missing mTLS RPC $rpc" >&2; exit 1; }
 done
 echo 'PASS  mTLS worker rejects missing and untrusted certificates, runs a sticky workflow and heartbeating activity, and shuts down'
+
+leaf harness blood-harness root clientAuth
+blood build --dev features_harness.main -o bin/features-harness
+python3 pkg/sdk-core/tests/integ_tests/mtls_harness.py "$dir" "$port"

@@ -18,18 +18,23 @@ const upstream = connect(`http://127.0.0.1:${port}`)
 const attempts = new WeakMap()
 server.on('stream', (stream, headers) => {
   const socket = stream.session.socket
-  if (!socket.authorized || socket.getPeerCertificate().subject.CN !== 'blood-client' ||
-      socket.servername !== 'temporal.test' || headers[':scheme'] !== 'https' ||
+  if (!socket.authorized || socket.servername !== 'temporal.test' || headers[':scheme'] !== 'https' ||
       headers['temporal-namespace'] !== 'default' || !headers['grpc-timeout']) {
     throw Error('unexpected mTLS request')
-  }
-  if (headers.authorization !== 'Bearer test-token') {
-    stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '16' }, { endStream: true })
-    return
   }
   assert.equal(headers['proxy-authorization'], undefined)
   const service = '/temporal.api.workflowservice.v1.WorkflowService/'
   assert.ok(headers[':path'].startsWith(service))
+  const identity = socket.getPeerCertificate().subject.CN
+  if (identity === 'blood-harness') {
+    assert.equal(headers.authorization, undefined)
+    return forward(stream, headers)
+  }
+  assert.equal(identity, 'blood-client')
+  if (headers.authorization !== 'Bearer test-token') {
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '16' }, { endStream: true })
+    return
+  }
   const method = headers[':path'].slice(service.length)
   if (method !== 'CountWorkflowExecutions') {
     assert.equal(headers['x-blood-client'], 'example')
