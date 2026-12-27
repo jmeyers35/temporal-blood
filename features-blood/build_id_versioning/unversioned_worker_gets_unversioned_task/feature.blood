@@ -7,11 +7,11 @@ priv fn unversioned_task(ctx: FeatureContext, mut client: temporal.Client, optio
     let _ = with_build(options, "") { _ => try { run = wait_for_build(ctx, mut client)? } }?
     client.reset_sticky_task_queue(run)?
     add_versions(mut client, ctx.task_queue)?
-    let received = with_build(options, "") { _ =>
+    let tasks = with_build(options, "") { _ =>
         try {
             client.signal(run, "unblocker", temporal.Arguments.new())?
             finish_build(mut client, run)?
         }
     }?
-    if !received { fail grpc.Status.failed_precondition("new unversioned worker received no task") }
+    if tasks.received == 0 { fail grpc.Status.failed_precondition("new unversioned worker received no task") }
 }

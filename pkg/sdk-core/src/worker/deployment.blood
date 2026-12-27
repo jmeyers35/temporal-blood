@@ -61,6 +61,20 @@ pub fn Client.set_worker_versioning_strategy(mut c: Client, move strategy: Worke
     c.versioning_strategy = strategy
 }
 
+// Matching checks the set when the poll starts. Promotion can leave an outstanding poll on the old build.
+priv fn check_workflow_build(mut c: Client, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let .LegacyBuildIdBased(id) = c.versioning_strategy else { return }
+    if c.build_id_based_versioning != .Some(true) { return }
+    let id = id.clone()
+    for set in c.get_worker_build_id_compatibility(queue)? {
+        let latest = set.build_ids[set.build_ids.len() - 1]
+        if latest != id && set.build_ids.contains(id) {
+            fail grpc.Status.out_of_range("build $id superseded by $latest")
+        }
+    }
+}
+
 @derive(Copy)
 priv enum BuildIdField {
     Capabilities(proto.FieldNumber)

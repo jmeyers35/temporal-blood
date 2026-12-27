@@ -219,3 +219,40 @@ test "a missing GetSystemInfo method falls back to checksums but other errors pr
         assert sent_id(calls, "PollWorkflowTaskQueue", 4)? == "1.0"
     }
 }
+
+test "a legacy poll overtaken by a promotion fails the task without running the workflow" {
+    provide { std.sys.Host } {
+        let task = proto.Writer.new()
+        task.bytes(1, b"token")
+        task.message(3, named("Sum"))
+        let history = task.begin_message(8)
+        task.message(1, runtime_event(1, 1, 6, b""))
+        task.message(1, signal_event(2, 1))
+        task.message(1, runtime_event(3, 6, 11, b""))
+        task.end_message(8, history)
+        let sets = proto.Writer.new()
+        let versions = sets.begin_message(1)
+        sets.string(1, "1.1")
+        sets.string(1, "1.2")
+        sets.end_message(1, versions)
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+        assert replies.send(worker_reply(task.view_of())).is_ok()
+        assert replies.send(worker_reply(sets.view_of())).is_ok()
+        assert replies.send(worker_reply(b"")).is_ok()
+        replies.close()
+        let c = Client {
+            ns: "ns", identity: "worker", build_id_based_versioning: .Some(true)
+            channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies })
+        }
+        defer { c.close() }
+        c.set_worker_versioning_strategy(.LegacyBuildIdBased { build_id: "1.1" })?
+        assert (try c.work_once<i64, StickySum>("orders", StickySum {})) is .Err(e) && e.code is .OutOfRange
+        let _ = sent_payload(calls, "PollWorkflowTaskQueue")?
+        assert sent_id(calls, "GetWorkerBuildIdCompatibility", 2)? == "orders"
+        let failed = sent_payload(calls, "RespondWorkflowTaskFailed")?
+        assert bytes_field(failed, 1)? == b"token" && number_field(failed, 2)? == 14
+        assert text_field(bytes_field(failed, 8)?, 1)? == "1.1"
+    }
+}
