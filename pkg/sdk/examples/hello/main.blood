@@ -1,0 +1,51 @@
+namespace hello
+
+@derive(temporal.activity)
+pub fn greet(name: str) -> str {
+    "Hello, $name!"
+}
+
+@derive(temporal.workflow)
+pub fn GreetingWorkflow(mut wf: temporal.WorkflowContext, name: str) -> str fails { temporal.WorkflowError } {
+    greet.call(mut wf, name, 10)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 3 || args[2].is_empty() { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        try {
+            match args[1] {
+                "worker" if args.len() == 3 => {
+                    let options = temporal.WorkerOptions.local(port.to_u16(), args[2])
+                    let registered = temporal.register(GreetingWorkflow.Registry {})
+                    registered.worker(options, greet.remote, temporal.unknown_local_activity)?
+                }
+                "client" if args.len() == 4 => {
+                    let client = temporal.Client.connect_local(port.to_u16(), "default", "hello-client")?
+                    defer { client.close() }
+                    let workflow = temporal.WorkflowDefinition<GreetingWorkflow.Registry, str, str> {
+                        name: "GreetingWorkflow"
+                    }
+                    let handle = client.start_workflow(workflow, args[3], temporal.WorkflowStartOptions {
+                        workflow_id: temporal.request_id()?
+                        task_queue: args[2].clone()
+                        request_id: temporal.request_id()?
+                    })?
+                    let result = handle.get_result(mut client)?
+                    std.sys.Stdio.write_out("$result\n")?
+                }
+                _ => return 2
+            }
+            0
+        } catch {
+            temporal.Failure { message } | grpc.Status { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

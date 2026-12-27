@@ -2,24 +2,24 @@
 
 ## Worker registration
 
-The [tea shop worker](../pkg/sdk/examples/teashop/main.blood) registers one workflow with `temporal.register(Quote.Registry {})`. The [shop registry](../pkg/sdk/examples/shop/main.blood) combines several workflows and message handlers.
+The [hello worker](../pkg/sdk/examples/hello/main.blood) registers one workflow with `temporal.register(GreetingWorkflow.Registry {})`. The [shop registry](../pkg/sdk/examples/shop/main.blood) combines several workflows and message handlers.
 
-Give each workflow a registry field and each activity a metadata field. Derived workflows and activities use their function names as wire names. Temporal records these names in history. Keep the function names and the matching registry strings stable across deployments.
+To define a custom registry, give each workflow a registry field and each activity a metadata field. Derived workflows and activities use their function names as wire names. Temporal records these names in history. Keep the function names and the matching registry strings stable across deployments.
 
 ```blood
 @derive(temporal.registry)
 pub struct Workflows {
-	@temporal.registry(workflow: "Quote")
-	quote: Quote.Registry = Quote.Registry {}
-	@temporal.registry(activity: "LookupPrice")
-	lookup: LookupPrice.Metadata = LookupPrice.Metadata {}
+	@temporal.registry(workflow: "GreetingWorkflow")
+	greeting: GreetingWorkflow.Registry = GreetingWorkflow.Registry {}
+	@temporal.registry(activity: "greet")
+	greet: greet.Metadata = greet.Metadata {}
 }
 ```
 
-Pass `Workflows {}` to `temporal.register`. `@derive(temporal.registry)` rejects empty names and duplicates within each category. Metadata selects the result encoding. Supply the activity callbacks separately so only worker code needs the catalog service.
+Pass `Workflows {}` to `temporal.register`. `@derive(temporal.registry)` rejects empty names and duplicates within each category. Metadata selects the result encoding. Pass the remote and local activity callbacks to `worker`.
 
 ```blood
-temporal.register(Workflows {}).worker(options, LookupPrice.remote, LookupPrice.local_outcome)?
+temporal.register(Workflows {}).worker(options, greet.remote, greet.local_outcome)?
 ```
 
 Use `worker_with_observer` to receive worker events. Call `event.task_error()` for retry and task error messages. The [shop worker](../pkg/sdk/examples/shop/main.blood) writes them to stderr. This keeps the `.Stdio` capability in the application.

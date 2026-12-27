@@ -8,102 +8,104 @@ The [Rust SDK 1.4.0 comparison](docs/parity.md) covers 159 behaviors. Blood supp
 
 ## Quick start
 
-Run the [tea shop](pkg/sdk/examples/teashop/) to get a price quote. The worker supplies the catalog.
+The [hello example](pkg/sdk/examples/hello/) runs a workflow that greets someone by name.
 
 ### Activities
 
-Mark the price lookup with `@derive(temporal.activity)`. The activity reads the price from `Catalog`.
+Use `@derive(temporal.activity)` to make `greet` an activity.
 
 ```blood
 @derive(temporal.activity)
-pub fn LookupPrice(item: str) -> str needs { Catalog } fails { temporal.Failure } {
-	let .Some(price) = Catalog.price(item) else {
-		fail temporal.Failure { message: "unknown product" }
-	}
-	price
+pub fn greet(name: str) -> str {
+	"Hello, $name!"
 }
 ```
 
 ### Workflows
 
-Define `Quote` with `@derive(temporal.workflow)`. The workflow gives `LookupPrice.call` a 15-second start-to-close timeout and waits one second before returning the quote.
+`GreetingWorkflow` calls `greet` with a 10-second start-to-close timeout and returns the greeting.
 
 ```blood
 @derive(temporal.workflow)
-pub fn Quote(mut wf: temporal.WorkflowContext, item: str) -> str fails { temporal.WorkflowError } {
-	let price = LookupPrice.call(mut wf, item, 15)?
-	wf.sleep(1)?
-	"$item costs $price"
+pub fn GreetingWorkflow(mut wf: temporal.WorkflowContext, name: str) -> str fails { temporal.WorkflowError } {
+	greet.call(mut wf, name, 10)?
 }
 ```
 
-If the worker restarts during the wait, the workflow replays the recorded price even if the catalog has changed.
+Temporal records the function names `GreetingWorkflow` and `greet` in the workflow history.
 
 ### Run a worker
 
-This excerpt registers `Quote.Registry` and polls the `quotes` task queue. The [complete worker](pkg/sdk/examples/teashop/main.blood) defines the `activities` callback that calls `LookupPrice.invoke` with access to the catalog.
+The [worker](pkg/sdk/examples/hello/main.blood) polls the `greetings` task queue. The SDK generates the `greet.remote` callback that runs the activity.
 
 ```blood
-let options = temporal.WorkerOptions.local(7233, "quotes")
-let stop = std.tasks.CancelSource.new()
-defer { stop.close() }
-let tea = std.sys.Env.var("ITEM_PRICE") ?? "10"
-provide { Catalog.Fixed(move tea) } {
-	let worker = temporal.register(Quote.Registry {})
-	worker.run(options, stop, activities, { _ => {} })?
-}
+let options = temporal.WorkerOptions.local(7233, "greetings")
+let registered = temporal.register(GreetingWorkflow.Registry {})
+registered.worker(options, greet.remote, temporal.unknown_local_activity)?
 ```
 
 ### Start a workflow
 
-In this excerpt, `Client.start_workflow` returns a `WorkflowHandle<Quote.Registry, str>` for the new run. Pass the client to `get_result` to wait for the quote.
+The client starts `GreetingWorkflow` on the same queue. `Client.start_workflow` returns a `WorkflowHandle<GreetingWorkflow.Registry, str>`. Call `get_result` to wait for the greeting.
 
 ```blood
-let client = temporal.Client.connect_local(7233, "default", "tea-client")?
+let client = temporal.Client.connect_local(7233, "default", "hello-client")?
 defer { client.close() }
-let workflow = temporal.WorkflowDefinition<Quote.Registry, str, str> { name: "Quote" }
-let handle = client.start_workflow(workflow, "tea", temporal.WorkflowStartOptions {
-	workflow_id: "tea-quote"
-	task_queue: "quotes"
+let workflow = temporal.WorkflowDefinition<GreetingWorkflow.Registry, str, str> {
+	name: "GreetingWorkflow"
+}
+let handle = client.start_workflow(workflow, "Ada", temporal.WorkflowStartOptions {
+	workflow_id: temporal.request_id()?
+	task_queue: "greetings"
 	request_id: temporal.request_id()?
 })?
 let result = handle.get_result(mut client)?
+std.sys.Stdio.write_out("$result\n")?
 ```
-
-The [approval client](pkg/sdk-core/tests/fixtures/approval/main.blood) shows how to query a workflow and send an update.
 
 ### Run locally
 
-Run these commands from the repository root in three terminals. Start the development server first.
+Open three terminals at the repository root. Start the Temporal development server in the first.
 
 ```sh
 temporal server start-dev --headless --ip 127.0.0.1 --port 7233
 ```
 
-In the second terminal, build and run the tea shop worker.
+In the second terminal, build `hello` and start the worker.
 
 ```sh
 blood pkg fetch
 mkdir -p bin
-blood build --dev teashop.main -o bin/teashop
-ITEM_PRICE=10 bin/teashop 7233 quotes
+blood build --dev hello.main -o bin/hello
+bin/hello 7233 worker greetings
 ```
 
-In the third terminal, use the CLI to start the same workflow without writing a client.
+In the third terminal, run the client with a name.
 
 ```sh
-temporal workflow execute --type Quote --task-queue quotes \
-	--workflow-id tea-quote --input '"tea"'
+bin/hello 7233 client greetings Ada
 ```
 
-The CLI shows `"tea costs 10"` as the result. Press Ctrl+C in the worker and server terminals to stop them.
+The client prints `Hello, Ada!`. Press Ctrl+C in the worker and server terminals to stop them.
 
 ### Testing
 
-The [quote test](pkg/sdk/examples/teashop/quote_tests.blood) uses `temporal.test_workflow` to supply the activity result and advance the clock without a server.
+The [workflow test](pkg/sdk/examples/hello/hello_tests.blood) uses `temporal.test_workflow` to supply the activity result without a server.
+
+```blood
+test "GreetingWorkflow greets the supplied name" {
+	let env = temporal.test_workflow(GreetingWorkflow.Registry {}, "GreetingWorkflow", "Ada")?
+	assert env.activity_count("greet") == 1
+	let name: str = env.activity_input(0)?
+	assert name == "Ada"
+	env.complete_activity(0, greet(name))?
+	let result: str = env.result()?
+	assert result == "Hello, Ada!"
+}
+```
 
 ```sh
-blood test pkg/sdk/examples/teashop/
+blood test pkg/sdk/examples/hello/
 ```
 
 For integration tests, [`LocalWorkflowEnvironment.with_client`](pkg/sdk-core/tests/fixtures/localenv/main.blood) starts a fresh CLI server and stops it when the callback returns.
@@ -119,7 +121,9 @@ For integration tests, [`LocalWorkflowEnvironment.with_client`](pkg/sdk-core/tes
 
 ## Examples
 
-The [counter workflow](pkg/sdk/examples/shop/workflows.blood) changes the count on signals and updates. A query reads the count.
+- [Hello](pkg/sdk/examples/hello/) runs one workflow and one activity.
+- [Counter](pkg/sdk/examples/shop/workflows.blood) changes the count on signals and updates. A query reads the count.
+- [Approval](pkg/sdk-core/tests/fixtures/approval/main.blood) shows how to query a workflow and send an update.
 
 Browse [all examples](pkg/sdk/examples/) or see the [SDK reference](docs/reference.md).
 
