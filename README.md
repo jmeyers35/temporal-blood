@@ -55,9 +55,8 @@ let workflow = temporal.WorkflowDefinition<GreetingWorkflow.Registry, str, str> 
 	name: "GreetingWorkflow"
 }
 let handle = client.start_workflow(workflow, "Ada", temporal.WorkflowStartOptions {
-	workflow_id: temporal.request_id()?
+	workflow_id: "greeting-1"
 	task_queue: "greetings"
-	request_id: temporal.request_id()?
 })?
 let result = handle.get_result(mut client)?
 std.sys.Stdio.write_out("$result\n")?

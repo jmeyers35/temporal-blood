@@ -13,12 +13,11 @@ priv fn version(name: str, build_id: str) -> temporal.WorkerDeploymentVersion {
 }
 
 priv fn run(mut c: temporal.Client, name: str, label: str, routing: Option<temporal.VersioningOverride>, expected: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let workflow = temporal.WorkflowDefinition<Route.Registry, str, str> { name: "Route" }
     let options = temporal.WorkflowStartOptions {
         workflow_id: "$name-$label"
         task_queue: name.clone()
-        request_id: "$name-$label"
         versioning_override: routing.clone()
         execution_timeout_seconds: 15
     }

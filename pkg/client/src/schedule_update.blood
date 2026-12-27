@@ -82,7 +82,7 @@ pub fn ScheduleHandle.send_update(handle: ScheduleHandle, mut c: Client, descrip
     request.message(3, updated_schedule(bytes_field(description.raw, 1)?, update)?)
     request.bytes(4, description.conflict_token)
     request.string(5, c.identity)
-    request.string(6, schedule_request_id()?)
+    request.string(6, request_id()?)
     let _ = call(mut c, "UpdateSchedule", request)?
 }
 

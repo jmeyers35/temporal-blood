@@ -83,7 +83,7 @@ priv fn nexus_dispatch(task: NexusTask, service: str, handle: (NexusTask) -> tem
 /// Poll and dispatch one request. A local timeout cancels the handler and suppresses a late reply.
 /// Use a concurrent task provider and cancellation-aware waits for interruptible work.
 pub fn Client.work_nexus_once(mut c: Client, queue: str, service: str, handle: (NexusTask) -> temporal.nexus.TemporalOperationResult from {})
-    -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let .Some(task) = c.poll_nexus(queue)? else { return false }
     let .Some(reply) = nexus_dispatch(task, service, handle) else { return true }
     match reply.action {

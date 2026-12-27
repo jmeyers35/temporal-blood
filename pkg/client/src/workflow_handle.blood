@@ -18,10 +18,16 @@ pub fn Client.get_workflow_handle<W, I, O>(c: Client, _workflow: WorkflowDefinit
 }
 
 pub fn WorkflowHandle.signal<W, O, I: std.Json>(h: WorkflowHandle<W, O>, mut c: Client,
-    signal: SignalDefinition<W, I>, input: I, request_id: str, header: PayloadFields = PayloadFields {})
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    signal: SignalDefinition<W, I>, input: I, request_id: str = "", header: PayloadFields = PayloadFields {})
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     check_namespace(c, h.ns)?
     c.signal_with_header(h.info, signal.name, input, request_id, header)?
+}
+
+pub fn WorkflowHandle.signal_with_header<W, O, I: std.Json>(h: WorkflowHandle<W, O>, mut c: Client,
+    signal: SignalDefinition<W, I>, input: I, header: PayloadFields, request_id: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    h.signal(mut c, signal, input, request_id, header)?
 }
 
 pub fn WorkflowHandle.query<W, O, I: std.Json, R: std.Json>(h: WorkflowHandle<W, O>, mut c: Client,
@@ -74,10 +80,15 @@ pub fn WorkflowHandle.fetch_history_page<W, O>(h: WorkflowHandle<W, O>, mut c: C
     c.fetch_history_page(h.info, options, token)?
 }
 
-pub fn WorkflowHandle.cancel<W, O>(h: WorkflowHandle<W, O>, mut c: Client, request_id: str, reason: str = "")
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn WorkflowHandle.cancel<W, O>(h: WorkflowHandle<W, O>, mut c: Client, request_id: str = "", reason: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     check_namespace(c, h.ns)?
     c.cancel_with_reason(h.info, request_id, reason)?
+}
+
+pub fn WorkflowHandle.cancel_with_reason<W, O>(h: WorkflowHandle<W, O>, mut c: Client, reason: str, request_id: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    h.cancel(mut c, request_id, reason)?
 }
 
 pub fn WorkflowHandle.terminate<W, O>(h: WorkflowHandle<W, O>, mut c: Client, reason: str)

@@ -203,7 +203,7 @@ cp probe.original "$probe"
 
 approval=pkg/sdk-core/tests/fixtures/approval/main.blood
 cp "$approval" approval.original
-for field in workflow_id task_queue request_id; do
+for field in workflow_id task_queue; do
     sed "/^                $field:/d" approval.original >"$approval"
     reject "missing_struct_field: $field" "start requires $field"
 done

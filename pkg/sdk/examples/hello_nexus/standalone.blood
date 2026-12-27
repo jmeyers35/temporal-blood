@@ -1,21 +1,21 @@
 namespace nexusdemo
 
 priv fn terminate(mut c: temporal.Client, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let options = temporal.StandaloneNexusOptions {
-        id: "$queue-stop", request_id: "$queue-stop", endpoint: queue.clone()
+        id: "$queue-stop", endpoint: queue.clone()
         service: "Shop", operation: "Select", schedule_to_close_ms: 15_000
     }
     let handle = c.start_nexus_operation(options, "tea")?
-    c.terminate_nexus_operation(handle, "withdrawn", "terminate-$queue")?
+    c.terminate_nexus_operation(handle, "withdrawn")?
     let .Err(error) = c.nexus_operation_result<str>(handle)? else { fail grpc.Status.data_loss("missing termination") }
     if !(error.kind is .Terminated) { fail grpc.Status.data_loss("wrong termination: ${error.message}") }
 }
 
 priv fn standalone(mut c: temporal.Client, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let options = temporal.StandaloneNexusOptions {
-        id: "$queue-select", request_id: "$queue-select", endpoint: queue.clone()
+        id: "$queue-select", endpoint: queue.clone()
         service: "Shop", operation: "Select", schedule_to_close_ms: 15_000
     }
     options.headers.insert("shop-zone", "north")
@@ -32,7 +32,6 @@ priv fn standalone(mut c: temporal.Client, queue: str)
     }
 
     options.id = "$queue-discount"
-    options.request_id = options.id.clone()
     options.operation = "Discount"
     let discount = c.start_nexus_operation(options, "tea")?
     let .Err(error) = c.nexus_operation_result<str>(discount)? else { fail grpc.Status.internal("missing discount failure") }
@@ -41,7 +40,6 @@ priv fn standalone(mut c: temporal.Client, queue: str)
     }
 
     options.id = "$queue-hold"
-    options.request_id = options.id.clone()
     options.operation = "Hold"
     let hold = c.start_nexus_operation(options, "tea")?
     let started = c.poll_nexus_operation<str>(hold, .Started)?
@@ -49,11 +47,10 @@ priv fn standalone(mut c: temporal.Client, queue: str)
         fail grpc.Status.data_loss("expected async hold token")
     }
     options.id_conflict_policy = .UseExisting
-    options.request_id = "$queue-resume"
     if c.start_nexus_operation(options, "coffee")?.run_id != hold.run_id {
         fail grpc.Status.data_loss("operation conflict selected a different run")
     }
-    c.cancel_nexus_operation(hold, "no stock", "cancel-$queue")?
+    c.cancel_nexus_operation(hold, "no stock")?
     let .Err(cancel) = c.nexus_operation_result<str>(hold)? else { fail grpc.Status.internal("missing cancellation") }
     if !(cancel.kind is .Canceled) { fail grpc.Status.data_loss("wrong cancellation: ${cancel.message}") }
 

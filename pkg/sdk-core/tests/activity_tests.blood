@@ -101,17 +101,20 @@ test "standalone activity options require a close timeout and encode independent
         id: "sync-1"
         name: "Sync"
         task_queue: "jobs"
-        request_id: "request"
         id_conflict_policy: .UseExisting
         id_reuse_policy: .RejectDuplicate
     }
-    assert (try activity_start_request("ns", "worker", options, b"")) is .Err(error) &&
-        error.code is .InvalidArgument
+    let invalid = provide { std.sys.Random.Live } {
+        try activity_start_request("ns", "worker", options, b"")
+    }
+    assert invalid is .Err(error) && error.code is .InvalidArgument
     options.schedule_to_close_ms = 7000
     options.headers.put("source", "timer")
     options.priority = Priority { key: 3, fairness_key: "catalog", fairness_weight: 0.5 }
     options.start_delay_ms = 2000
-    let request = activity_start_request("ns", "worker", options, payloads("input"))?
+    let request = provide { std.sys.Random.Live } {
+        activity_start_request("ns", "worker", options, payloads("input"))?
+    }
     let data = request.view_of()
     assert number_field(bytes_field(data, 7)?, 1)? == 7
     assert fields(data, 9)?.is_empty()

@@ -9,7 +9,6 @@ priv fn run(port: u16, id: str)
     let start = temporal.WorkflowStartOptions {
         workflow_id: id.clone()
         task_queue: id.clone()
-        request_id: id.clone()
     }
     let short = temporal.RpcOptions { timeout_ms: .Some(50) }
     let waited = try client.with_rpc<bool>(short) { mut c =>
@@ -21,7 +20,6 @@ priv fn run(port: u16, id: str)
     }
     let source = start.clone()
     source.workflow_id.push("-source")
-    source.request_id.push("-source")
     let origin = client.start_workflow(workflow, "origin", source)?
     if !client.work_once<std.json.Value, temporal.Registered<Receipt.Registry>>(id, worker)? {
         fail grpc.Status.internal("missing source workflow task after restoring deadline")

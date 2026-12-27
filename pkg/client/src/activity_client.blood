@@ -17,7 +17,7 @@ pub struct StandaloneActivityOptions {
     pub id: str
     pub name: str
     pub task_queue: str
-    pub request_id: str
+    pub request_id: str = ""
     pub schedule_to_close_ms: u64 = 0
     pub schedule_to_start_ms: u64 = 0
     pub start_to_close_ms: u64 = 0
@@ -34,9 +34,9 @@ pub struct StandaloneActivityOptions {
 }
 
 priv fn activity_start_request(ns: str, identity: str, options: StandaloneActivityOptions, input: [u8])
-    -> proto.Writer fails { grpc.Status } {
-    if options.id.is_empty() || options.name.is_empty() || options.task_queue.is_empty() || options.request_id.is_empty() {
-        fail grpc.Status.invalid_argument("start requires an activity ID, type, queue and request ID")
+    -> proto.Writer needs { std.sys.Random } fails { grpc.Status } {
+    if options.id.is_empty() || options.name.is_empty() || options.task_queue.is_empty() {
+        fail grpc.Status.invalid_argument("start requires an activity ID, type and queue")
     }
     if options.start_to_close_ms == 0 && options.schedule_to_close_ms == 0 {
         fail grpc.Status.invalid_argument("activity requires a start-to-close or schedule-to-close timeout")
@@ -44,7 +44,7 @@ priv fn activity_start_request(ns: str, identity: str, options: StandaloneActivi
     let request = proto.Writer.new()
     request.string(1, ns)
     request.string(2, identity)
-    request.string(3, options.request_id)
+    request.string(3, client_request_id(options.request_id)?)
     request.string(4, options.id)
     request.message(5, named(options.name))
     request.message(6, named(options.task_queue))
@@ -77,7 +77,7 @@ priv fn activity_start_request(ns: str, identity: str, options: StandaloneActivi
 }
 
 pub fn Client.start_activity<T: std.Json>(mut c: Client, options: StandaloneActivityOptions, input: T) -> ActivityHandle
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let request = activity_start_request(c.ns, c.identity, options, payloads(input))?
     let reply = call(mut c, "StartActivityExecution", request)?
     let run_id = text_field(reply, 1)?
@@ -95,22 +95,21 @@ priv fn activity_request(ns: str, handle: ActivityHandle) -> proto.Writer fails 
 }
 
 priv fn stop_activity(mut c: Client, method: str, handle: ActivityHandle, reason: str, request_id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    if request_id.is_empty() { fail grpc.Status.invalid_argument("expected a request ID") }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let request = activity_request(c.ns, handle)?
     request.string(4, c.identity)
-    request.string(5, request_id)
+    request.string(5, client_request_id(request_id)?)
     request.string(6, reason)
     let _ = call(mut c, method, request)?
 }
 
-pub fn Client.cancel_activity(mut c: Client, handle: ActivityHandle, reason: str, request_id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn Client.cancel_activity(mut c: Client, handle: ActivityHandle, reason: str = "", request_id: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     stop_activity(mut c, "RequestCancelActivityExecution", handle, reason, request_id)?
 }
 
-pub fn Client.terminate_activity(mut c: Client, handle: ActivityHandle, reason: str, request_id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+pub fn Client.terminate_activity(mut c: Client, handle: ActivityHandle, reason: str = "", request_id: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     stop_activity(mut c, "TerminateActivityExecution", handle, reason, request_id)?
 }
 

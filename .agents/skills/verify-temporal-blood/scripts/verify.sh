@@ -68,11 +68,11 @@ pub fn Review.approve() -> temporal.UpdateDefinition<Review, str, bool> {
     temporal.UpdateDefinition { name: "approve" }
 }
 
-pub fn drive(mut client: temporal.Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn drive(mut client: temporal.Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let .Ok(handle) = try client.start_workflow(Review.definition(), "bob", temporal.WorkflowStartOptions {
-        workflow_id: "review", task_queue: "reviews", request_id: "start"
+        workflow_id: "review", task_queue: "reviews"
     }) else { return false }
-    if (try handle.signal(mut client, Review.rename(), "ada", "rename")).is_err() { return false }
+    if (try handle.signal(mut client, Review.rename(), "ada")).is_err() { return false }
     let current = client.get_workflow_handle(Review.definition(), handle.info.workflow_id)
     let .Ok(approved) = try current.query(mut client, Review.approved(), temporal.Arguments.new()) else { return false }
     let update = temporal.WorkflowUpdateOptions { update_id: "approve" }

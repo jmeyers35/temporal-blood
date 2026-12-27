@@ -81,7 +81,7 @@ test "storage reference uses Rust protobuf JSON names and preserves encoded size
 
 test "request conversion excludes searchable values and preserves unknown bytes" {
     provide { std.sys.Host } {
-        let options = WorkflowStartOptions { workflow_id: "id", request_id: "req", task_queue: "q" }
+        let options = WorkflowStartOptions { workflow_id: "id", task_queue: "q" }
         options.search_attributes.put_search("Category", .Keyword("tea"))
         options.memo.put("name", "tea")
         let req = start_request("ns", "me", "Brew", payloads("tea"), options, false)?

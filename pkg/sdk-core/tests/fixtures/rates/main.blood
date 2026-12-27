@@ -21,7 +21,7 @@ priv fn batch(port: u16, queue: str, start: bool)
     if start {
         let workflow = temporal.WorkflowDefinition<Batch, bool, str> { name: "Batch" }
         let _ = c.start_workflow(workflow, true, temporal.WorkflowStartOptions {
-            workflow_id: queue.clone(), task_queue: queue.clone(), request_id: queue.clone()
+            workflow_id: queue.clone(), task_queue: queue.clone()
             execution_timeout_seconds: 60
         })?
     }

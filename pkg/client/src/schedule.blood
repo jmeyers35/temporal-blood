@@ -37,11 +37,6 @@ priv fn schedule_request(c: Client, handle: ScheduleHandle) -> proto.Writer fail
     request
 }
 
-priv fn schedule_request_id() -> str needs { std.sys.Random } fails { grpc.Status } {
-    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail grpc.Status.internal("cannot generate schedule request ID") }
-    id.text()
-}
-
 priv fn trigger_patch(policy: ScheduleOverlapPolicy) -> proto.Writer {
     let patch = proto.Writer.new()
     let trigger = patch.begin_message(1)
@@ -69,7 +64,7 @@ pub fn Client.create_schedule(mut c: Client, schedule_id: str, options: CreateSc
     request.end_message(3, schedule)
     if options.trigger_immediately { request.message(4, trigger_patch(.AllowAll).view_of()) }
     request.string(5, c.identity)
-    request.string(6, schedule_request_id()?)
+    request.string(6, request_id()?)
     if !options.memo.is_empty() { request.message(7, options.memo.encode()) }
     if !options.search_attributes.is_empty() { request.message(8, options.search_attributes.encode()) }
     let _ = call(mut c, "CreateSchedule", request)?
@@ -81,7 +76,7 @@ priv fn patch_schedule(mut c: Client, handle: ScheduleHandle, patch: proto.Write
     let request = schedule_request(c, handle)?
     request.message(3, patch.view_of())
     request.string(4, c.identity)
-    request.string(5, schedule_request_id()?)
+    request.string(5, request_id()?)
     let _ = call(mut c, "PatchSchedule", request)?
 }
 

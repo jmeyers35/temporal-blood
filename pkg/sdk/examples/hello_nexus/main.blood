@@ -46,8 +46,8 @@ priv fn shop(task: temporal.NexusTask, queue: str) -> temporal.nexus.TemporalOpe
         "Discount" => task.sync<str, str> { _ => .Failed("discount expired") }
         "Prepare" | "Hold" => task.workflow<str>("shop-", task.operation, queue,
             temporal.WorkflowStartOptions {
-                // Nexus supplies both IDs from the incoming request.
-                workflow_id: "", task_queue: queue.clone(), request_id: ""
+                // Nexus derives the workflow ID from the incoming request ID.
+                workflow_id: "", task_queue: queue.clone()
                 execution_timeout_seconds: 40
             })
         _ => temporal.nexus.TemporalOperationResult.unknown()

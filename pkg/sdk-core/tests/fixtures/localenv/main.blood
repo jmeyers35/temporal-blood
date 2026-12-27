@@ -10,10 +10,10 @@ impl temporal.internal.WorkflowHandler<i64> for Double {
 }
 
 priv fn exercise(mut c: temporal.Client) -> i64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let workflow = temporal.WorkflowDefinition<Double, i64, i64> { name: "Double" }
     let run = c.start_workflow(workflow, 21i64, temporal.WorkflowStartOptions {
-        workflow_id: "double", task_queue: "local", request_id: "first"
+        workflow_id: "double", task_queue: "local"
     })?
     if !c.work_once<i64, Double>("local", Double {})? { fail grpc.Status.not_found("missing workflow task") }
     run.get_result(mut c)?

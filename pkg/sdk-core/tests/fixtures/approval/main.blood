@@ -23,7 +23,7 @@ priv fn drive(mut client: temporal.Client, args: Vec<str>) -> str
         }
         "status" => std.json.encode(review.query(mut client, Approval.status(), temporal.Arguments.new())?)
         "withdraw" => {
-            review.signal(mut client, Approval.withdraw(), temporal.Arguments.new(), temporal.request_id()?)?
+            review.signal(mut client, Approval.withdraw(), temporal.Arguments.new())?
             "sent"
         }
         "approve" if args.len() == 6 => review.execute_update(mut client, Approval.approve(), args[5],
@@ -112,7 +112,6 @@ pub fn main() -> u8 {
                 let review = client.start_workflow(Approval.definition(), "release", temporal.WorkflowStartOptions {
                     workflow_id: args[1].clone()
                     task_queue: "approvals"
-                    request_id: temporal.request_id()?
                 })?
                 let _ = review.execute_update(mut client, Approval.approve(), "ada",
                     temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
