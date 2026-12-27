@@ -1,0 +1,56 @@
+namespace features
+
+@derive(temporal.workflow)
+pub fn BasicScheduleWorkflow(mut _wf: temporal.WorkflowContext, arg: str) -> str { arg.clone() }
+
+priv fn wait_listed(mut client: temporal.Client, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    for _ in 0..10 {
+        for schedule in client.list_schedules("", 100)? {
+            if schedule.schedule_id == id { return }
+        }
+        std.time.sleep(std.time.seconds(1))
+    }
+    fail grpc.Status.deadline_exceeded("schedule $id did not appear in visibility")
+}
+
+priv fn wait_completed(mut client: temporal.Client, workflow_id: str, expected: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        for execution in client.list_workflows("WorkflowType = 'BasicScheduleWorkflow'", 100)? {
+            // Temporal appends the scheduled timestamp to the workflow ID.
+            if !execution.run.workflow_id.starts_with(workflow_id) { continue }
+            if execution.status == .Completed {
+                if client.get_result<str>(execution.run)? == expected && std.sys.Clock.now() < deadline { return }
+            } else {
+                require(execution.status == .Running, "unexpected scheduled workflow status: ${execution.status}")?
+            }
+        }
+        std.time.sleep(std.time.seconds(1))
+    }
+    fail grpc.Status.deadline_exceeded("no completed run returned $expected within 10s")
+}
+
+pub fn run_schedule(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let id = temporal.request_id()?
+    let workflow_id = temporal.request_id()?
+    let handle = client.create_schedule(id, temporal.CreateScheduleOptions {
+        spec: temporal.ScheduleSpec.from_interval(2)
+        action: temporal.ScheduleAction.start_workflow("BasicScheduleWorkflow", "arg1", ctx.task_queue, workflow_id)
+        overlap_policy: .BufferOne
+    })?
+    errdefer { handle.delete(mut client) ?? () }
+    let desc = handle.describe(mut client)?
+    require(desc.handle.schedule_id == id, "unexpected schedule ID")?
+    require(desc.action.workflow_id == workflow_id, "unexpected scheduled workflow ID")?
+    wait_listed(mut client, id)?
+    wait_completed(mut client, workflow_id, "arg1")?
+    handle.update(mut client, temporal.ScheduleUpdate {
+        action: .Some(temporal.ScheduleAction.start_workflow("BasicScheduleWorkflow", "arg2", ctx.task_queue, workflow_id))
+    })?
+    wait_completed(mut client, workflow_id, "arg2")?
+    handle.delete(mut client)?
+    .Passed
+}

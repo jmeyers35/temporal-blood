@@ -1,0 +1,69 @@
+namespace features_harness
+
+@derive(Copy)
+priv enum Feature {
+    Activity
+    Standalone
+    Child
+    Continue
+    Query
+    Schedule
+    Signal
+    Update
+}
+
+priv fn registrations() -> Map<str, Feature> {
+    let registry = Map.new<str, Feature>()
+    registry.insert("activity/basic_no_workflow_timeout", .Activity)
+    registry.insert("activity/standalone", .Standalone)
+    registry.insert("child_workflow/result", .Child)
+    registry.insert("continue_as_new/continue_as_same", .Continue)
+    registry.insert("query/successful_query", .Query)
+    registry.insert("schedule/basic", .Schedule)
+    registry.insert("signal/basic", .Signal)
+    registry.insert("update/basic", .Update)
+    registry
+}
+
+priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temporal.Client) -> features.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    try {
+        match feature {
+            .Activity => features.run_activity(ctx, mut client)?
+            .Standalone => features.run_standalone(ctx, mut client)?
+            .Child => features.run_child(ctx, mut client)?
+            .Continue => features.run_continue(ctx, mut client)?
+            .Query => features.run_query(ctx, mut client)?
+            .Schedule => features.run_schedule(ctx, mut client)?
+            .Signal => features.run_signal(ctx, mut client)?
+            .Update => features.run_update(ctx, mut client)?
+        }
+    } catch {
+        temporal.Failure { message } => fail grpc.Status.failed_precondition(message)
+        _ => ?
+    }
+}
+
+priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.Activity)
+    -> temporal.ActivityOutcome<std.json.Value> {
+    match feature {
+        .Activity => features.Echo.remote(mut client, task)
+        .Standalone => features.StandaloneEcho.remote(mut client, task)
+        _ => temporal.unknown_activity(mut client, task)
+    }
+}
+
+priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContext) -> features.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
+    match feature {
+        .Activity => supervise(feature, opts, ctx, features.BasicActivity.Registry {}, 1)?
+        .Standalone => supervise(feature, opts, ctx, features.Standalone {}, 0)?
+        .Child => supervise(feature, opts, ctx, features.Children {}, 2)?
+        .Continue => supervise(feature, opts, ctx, features.ContinueAsSame.Registry {}, 2)?
+        .Query => supervise(feature, opts, ctx, features.QueryCounter.registry(), 1)?
+        .Schedule => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 2)?
+        .Signal => supervise(feature, opts, ctx, features.BasicSignal.registry(), 1)?
+        .Update => supervise(feature, opts, ctx, features.BasicUpdate.registry(), 1)?
+    }
+}

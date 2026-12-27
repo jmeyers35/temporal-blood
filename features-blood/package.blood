@@ -1,0 +1,8 @@
+Package {
+    name: "features"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    deps: [
+        Dep { name: "temporal", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

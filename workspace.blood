@@ -1,6 +1,6 @@
 Workspace {
     members: [
-        "pkg", "pkg/sdk/examples/*", "pkg/sdk-core/tests/fixtures/*"
+        "pkg", "pkg/features-harness", "features-blood", "pkg/sdk/examples/*", "pkg/sdk-core/tests/fixtures/*"
         "pkg/wellknown", "pkg/protojson", "pkg/grpcmtls", "pkg/wasmtime"
     ]
     grants: [

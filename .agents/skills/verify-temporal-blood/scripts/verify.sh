@@ -9,7 +9,7 @@ case ${1:-} in
     *) echo "Expected launch, doctor, integration, offline, consumer, replay or cleanup" >&2; exit 2 ;;
 esac
 work=$run/work
-sources=(pkg etc docs formal justfile workspace.blood package.lock)
+sources=(pkg features-blood etc docs formal justfile workspace.blood package.lock)
 tests=pkg/sdk-core/tests
 export PYTHONDONTWRITEBYTECODE=1 BLOOD_NO_VERDICT_CACHE=1 PYTHONOPTIMIZE=0
 

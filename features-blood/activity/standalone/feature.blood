@@ -1,0 +1,28 @@
+namespace features
+
+@derive(temporal.activity)
+pub fn StandaloneEcho(value: str) -> str { value.clone() }
+
+@derive(temporal.registry)
+pub struct Standalone {
+    @temporal.registry(activity: "StandaloneEcho")
+    echo: StandaloneEcho.Metadata = StandaloneEcho.Metadata {}
+}
+
+pub fn run_standalone(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let handle = client.start_activity(temporal.StandaloneActivityOptions {
+        id: ctx.task_queue.clone()
+        name: "StandaloneEcho"
+        task_queue: ctx.task_queue.clone()
+        request_id: temporal.request_id()?
+        start_to_close_ms: 60_000
+    }, "hello")?
+    let .Completed(result) = client.activity_result<str>(handle)? else {
+        fail temporal.Failure { message: "standalone activity did not complete successfully" }
+    }
+    require(result == "hello", "unexpected standalone result: $result")?
+    let desc = client.describe_activity(handle, temporal.ActivityDescribeOptions {})?
+    require(desc.info.status is .Completed, "expected Completed status")?
+    .Passed
+}

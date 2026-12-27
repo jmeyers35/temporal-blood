@@ -2,3 +2,4 @@
 bin/
 /pkg/sdk-core/tests/integ_tests/rust/target/
 __pycache__/
+/.cache/temporalio-features/

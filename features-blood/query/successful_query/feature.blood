@@ -1,0 +1,59 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct QueryCounter {
+    count: u64 = 0
+    done: bool = false
+}
+
+priv fn QueryCounter.definition() -> temporal.WorkflowDefinition<QueryCounter, temporal.Arguments, Option<str>> {
+    temporal.WorkflowDefinition { name: "QueryCounter" }
+}
+
+pub fn QueryCounter.registry() -> temporal.WorkflowRegistration<QueryCounter, temporal.Arguments, Option<str>> {
+    temporal.register_workflow(QueryCounter.definition())
+}
+
+priv fn QueryCounter.get_counter() -> temporal.QueryDefinition<QueryCounter, temporal.Arguments, u64> {
+    temporal.QueryDefinition { name: "get_counter" }
+}
+
+priv fn QueryCounter.increment() -> temporal.SignalDefinition<QueryCounter, temporal.Arguments> {
+    temporal.SignalDefinition { name: "inc_counter" }
+}
+
+priv fn QueryCounter.finish() -> temporal.SignalDefinition<QueryCounter, temporal.Arguments> {
+    temporal.SignalDefinition { name: "finish" }
+}
+
+priv fn QueryCounter.run(mut wf: temporal.WorkflowContext) -> Option<str> fails { temporal.WorkflowError } {
+    let _ = QueryCounter.registry().wait_until(mut wf) { state => state.done }?
+    .None
+}
+
+impl temporal.Workflow<temporal.Arguments, Option<str>> for QueryCounter {
+    fn handlers(mut h: temporal.Handlers<QueryCounter, temporal.Arguments, Option<str>>) {
+        h.init0 { => QueryCounter {} }
+        h.query(QueryCounter.get_counter()) { state => state.count }
+        h.signal0(QueryCounter.increment()) { mut state => state.count += 1 }
+        h.signal0(QueryCounter.finish()) { mut state => state.done = true }
+        h.run { mut wf => try QueryCounter.run(mut wf) }
+    }
+}
+
+pub fn run_query(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let empty = temporal.Arguments.new()
+    let run = client.start_workflow(QueryCounter.definition(), empty, ctx.start_options()?)?
+    let query = QueryCounter.get_counter()
+    require(run.query(mut client, query, empty)? == 0, "initial counter should be 0")?
+    run.signal(mut client, QueryCounter.increment(), empty, temporal.request_id()?)?
+    require(run.query(mut client, query, empty)? == 1, "counter should be 1 after one signal")?
+    for _i in 0..3 {
+        run.signal(mut client, QueryCounter.increment(), empty, temporal.request_id()?)?
+    }
+    require(run.query(mut client, query, empty)? == 4, "counter should be 4 after four signals")?
+    run.signal(mut client, QueryCounter.finish(), empty, temporal.request_id()?)?
+    require(run.get_result(mut client)?.is_none(), "expected an empty workflow result")?
+    .Passed
+}

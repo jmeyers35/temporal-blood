@@ -1,0 +1,36 @@
+namespace features
+
+@derive(Eq, std.Json)
+pub struct BasicSignal { value: str = "" }
+
+priv fn BasicSignal.definition() -> temporal.WorkflowDefinition<BasicSignal, temporal.Arguments, str> {
+    temporal.WorkflowDefinition { name: "BasicSignal" }
+}
+
+pub fn BasicSignal.registry() -> temporal.WorkflowRegistration<BasicSignal, temporal.Arguments, str> {
+    temporal.register_workflow(BasicSignal.definition())
+}
+
+priv fn BasicSignal.my_signal() -> temporal.SignalDefinition<BasicSignal, str> {
+    temporal.SignalDefinition { name: "my_signal" }
+}
+
+priv fn BasicSignal.run(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    BasicSignal.registry().wait_until(mut wf) { state => !state.value.is_empty() }?.value
+}
+
+impl temporal.Workflow<temporal.Arguments, str> for BasicSignal {
+    fn handlers(mut h: temporal.Handlers<BasicSignal, temporal.Arguments, str>) {
+        h.init0 { => BasicSignal {} }
+        h.signal(BasicSignal.my_signal(), "str") { mut state, arg => state.value = arg.clone() }
+        h.run { mut wf => try BasicSignal.run(mut wf) }
+    }
+}
+
+pub fn run_signal(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = client.start_workflow(BasicSignal.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    run.signal(mut client, BasicSignal.my_signal(), "arg", temporal.request_id()?)?
+    require(run.get_result(mut client)? == "arg", "signal did not mutate workflow state")?
+    .Passed
+}

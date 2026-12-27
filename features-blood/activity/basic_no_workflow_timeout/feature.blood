@@ -1,0 +1,23 @@
+namespace features
+
+@derive(temporal.activity)
+pub fn Echo() -> str { "echo" }
+
+@derive(temporal.workflow)
+pub fn BasicActivity(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let first = Echo.call(mut wf, 60)?
+    if first != "echo" { fail temporal.WorkflowError.application("unexpected first result: $first") }
+    let second = Echo.start(mut wf, temporal.ActivityOptions { schedule_to_close_seconds: 60 })?
+    wf.wait(second)?
+}
+
+pub fn run_activity(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<BasicActivity.Registry, temporal.Arguments, str> { name: "BasicActivity" }
+    let options = ctx.start_options()?
+    options.execution_timeout_seconds = 0
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), options)?
+    let result = run.get_result(mut client)?
+    require(result == "echo", "unexpected second result: $result")?
+    .Passed
+}

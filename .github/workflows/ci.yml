@@ -22,7 +22,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install system dependencies
+      - &install-dependencies
+        name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -50,7 +51,8 @@ jobs:
           version: '0.9.18'
           enable-cache: false
 
-      - name: Install Blood and Temporal CLI
+      - &install-tools
+        name: Install Blood and Temporal CLI
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o blood.tar.gz \
@@ -80,6 +82,32 @@ jobs:
 
       - run: blood pkg fetch
       - run: just verify
+
+  features:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - id: pin
+        run: echo "sha=$(cat etc/temporalio-features.pin)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          repository: temporalio/features
+          ref: ${{ steps.pin.outputs.sha }}
+          path: .cache/temporalio-features/${{ steps.pin.outputs.sha }}
+          persist-credentials: false
+
+      - *install-dependencies
+      - *install-tools
+      - *install-just
+      - run: blood pkg fetch
+      - run: just features
+        env:
+          TEMPORALIO_FEATURES_DIR: ${{ github.workspace }}/.cache/temporalio-features/${{ steps.pin.outputs.sha }}
 
   verify-formal:
     runs-on: ubuntu-24.04

@@ -134,4 +134,5 @@ Install [just](https://github.com/casey/just) and run `blood pkg fetch`. Run `ju
 - `just checks` runs lint, workspace tests, property tests, and history comparisons.
 - `just offline` runs `just checks` plus compile-fail tests, native replay, and [TLC checks](.agents/skills/formal-verify-temporal-blood/SKILL.md).
 - `just verify` runs the main CI suite with a fresh Temporal server and includes TLC when installed.
-- `just verify-all` adds [Docker parity](docs/parity.md#run-the-tests). Run it separately with `just parity`.
+- `just features` checks [upstream feature coverage](features-blood/README.md) and runs the Blood ports with replay.
+- `just verify-all` adds `just features` and [Docker parity](docs/parity.md#run-the-tests) to `just verify`.
