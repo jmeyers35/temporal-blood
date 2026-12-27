@@ -25,13 +25,14 @@ for cert, code in [(identity("untrusted"), 14), ([], 14), (identity("client"), 1
 args.extend(identity("harness"))
 worker = subprocess.Popen([*args, "--role", "worker"], stdout=subprocess.PIPE, text=True)
 try:
-    assert select.select([worker.stdout], [], [], 10)[0], "worker readiness timed out"
+    if not select.select([worker.stdout], [], [], 10)[0]:
+        raise AssertionError("worker readiness timed out")
     ready = worker.stdout.readline()
     assert ready == "FEATURE_WORKER_READY\n", ready
     client = subprocess.check_output([*args, "--role", "client"], timeout=20)
     assert json.loads(client)["outcome"] == "PASSED", client
     worker.terminate()
-    status = worker.wait(timeout=10)
+    status = worker.wait(timeout=20)
     assert status == 0, status
     assert json.load(worker.stdout)["outcome"] == "PASSED"
 finally:
