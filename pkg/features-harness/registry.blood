@@ -47,6 +47,7 @@ priv enum Feature {
     QueryArguments
     QueryName
     QueryReturn
+    ResetAndDelete
     Schedule
     Backfill
     Cron
@@ -140,6 +141,7 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("query/unexpected_arguments", .QueryArguments)
     registry.insert("query/unexpected_query_type_name", .QueryName)
     registry.insert("query/unexpected_return_type", .QueryReturn)
+    registry.insert("reset/reset_and_delete", .ResetAndDelete)
     registry.insert("schedule/basic", .Schedule)
     registry.insert("schedule/backfill", .Backfill)
     registry.insert("schedule/cron", .Cron)
@@ -214,6 +216,7 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .QueryArguments => features.run_unexpected_arguments(ctx, mut client)?
             .QueryName => features.run_unexpected_query_type_name(ctx, mut client)?
             .QueryReturn => features.run_unexpected_return_type(ctx, mut client)?
+            .ResetAndDelete => features.run_reset_and_delete(ctx, mut client)?
             .Schedule => features.run_schedule(ctx, mut client)?
             .Backfill => features.run_schedule_backfill(ctx, mut client)?
             .Cron => features.run_schedule_cron(ctx, mut client)?
@@ -319,6 +322,7 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .Query => supervise(feature, opts, ctx, features.QueryCounter.registry(), 1)?
         .QueryTimeout | .QueryArguments | .QueryName | .QueryReturn =>
             supervise(feature, opts, ctx, features.QueryChecks.registry(), 1)?
+        .ResetAndDelete => supervise(feature, opts, ctx, features.ResetAndDelete.registry(), 1)?
         .Schedule | .Trigger => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 2)?
         .Backfill => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 6)?
         .Cron => supervise(feature, opts, ctx, features.CronWorkflow.Registry {}, 2)?

@@ -1,0 +1,121 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct ResetAndDelete { finished: bool = false }
+
+priv fn ResetAndDelete.definition() -> temporal.WorkflowDefinition<ResetAndDelete, temporal.Arguments, str> {
+    temporal.WorkflowDefinition { name: "ResetAndDelete" }
+}
+
+pub fn ResetAndDelete.registry() -> temporal.WorkflowRegistration<ResetAndDelete, temporal.Arguments, str> {
+    temporal.register_workflow(ResetAndDelete.definition())
+}
+
+priv fn ResetAndDelete.drive() -> temporal.SignalDefinition<ResetAndDelete, str> {
+    temporal.SignalDefinition { name: "drivesignal" }
+}
+
+impl temporal.Workflow<temporal.Arguments, str> for ResetAndDelete {
+    fn handlers(mut h: temporal.Handlers<ResetAndDelete, temporal.Arguments, str>) {
+        h.init0 { => ResetAndDelete {} }
+        h.signal(ResetAndDelete.drive(), "str") { mut state, value =>
+            if !value.is_empty() { state.finished = true }
+        }
+        h.run { mut wf =>
+            try {
+                let _ = ResetAndDelete.registry().wait_until(mut wf) { state => state.finished }?
+                ""
+            }
+        }
+    }
+}
+
+priv fn completed_task(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo, ordinal: u64, signals: u64 = 0) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        let count: u64 = 0
+        let target: u64 = 0
+        let received: u64 = 0
+        for event in client.fetch_history(run)? {
+            match pb_number(event, 3)? {
+                26 => received += 1
+                7 => {
+                    count += 1
+                    if count == ordinal { target = pb_number(event, 1)? }
+                    if target != 0 && received >= signals { return target }
+                }
+                _ => {}
+            }
+        }
+        if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("waiting for completed workflow task $ordinal") }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+priv fn delete_reset_run(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let deadline = std.sys.Clock.now() + 60_000_000_000
+    while (try client.delete_workflow_execution(run)) is .Err(error) {
+        if !error.message.contains("workflow state is not ready") || std.sys.Clock.now() >= deadline { fail error }
+        std.time.sleep(std.time.seconds(1))
+    }
+    deadline = std.sys.Clock.now() + 180_000_000_000
+    loop {
+        if (try client.describe(run)) is .Err(error) {
+            if error.code is .NotFound { return }
+            fail error
+        }
+        if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("reset run still exists after deletion") }
+        std.time.sleep(std.time.seconds(1))
+    }
+}
+
+pub fn run_reset_and_delete(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let original = client.start_workflow(ResetAndDelete.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    // If all five signals arrive before the first task starts, there may never be a second task.
+    let _ = completed_task(mut client, original.info, 1)?
+    for _ in 0..5 { original.signal(mut client, ResetAndDelete.drive(), "")? }
+    // Let the worker commit the final signal before resetting to the second completed task.
+    let finish_id = completed_task(mut client, original.info, 2, 5)?
+    let new_run = client.reset_workflow_execution(original.info, finish_id, "because I feel like it")?
+    require(new_run.run_id != original.info.run_id, "reset did not create a new run")?
+    let reset = client.get_workflow_handle(ResetAndDelete.definition(), new_run.workflow_id, new_run.run_id)
+    reset.signal(mut client, ResetAndDelete.drive(), "")?
+    reset.signal(mut client, ResetAndDelete.drive(), "finish")?
+    require(reset.get_result(mut client)? == "", "unexpected result from reset run")?
+
+    let events = reset.fetch_history(mut client)?
+    let found = false
+    for event in events {
+        if pb_number(event, 3)? == 9 {
+            let failure = pb_bytes(event, 14)?
+            if pb_number(failure, 3)? == 20 {
+                require(pb_text(failure, 7)? == new_run.run_id, "reset event has the wrong new run ID")?
+                found = true
+            }
+        }
+    }
+    require(found, "missing WorkflowTaskFailed with cause RESET_WORKFLOW")?
+    require(temporal.CloseEvent.decode(events[events.len() - 1])?.outcome is .Completed(_),
+        "reset run did not end in WorkflowExecutionCompleted")?
+    temporal.register(ResetAndDelete.registry()).replay(events)?
+    delete_reset_run(mut client, new_run)?
+
+    let history = original.fetch_history(mut client)?
+    require(!history.is_empty() && temporal.CloseEvent.decode(history[history.len() - 1])?.outcome is .Terminated { .. },
+        "original run did not end in WorkflowExecutionTerminated")?
+    let id = original.info.workflow_id.replace("\\", "\\\\").replace("'", "''")
+    let deadline = std.sys.Clock.now() + 60_000_000_000
+    loop {
+        let executions = client.list_workflows("WorkflowId = '$id'", 10)?
+        if executions.len() == 1 && executions[0].status == .Terminated && executions[0].run.run_id == original.info.run_id {
+            return .Passed
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail grpc.Status.deadline_exceeded("expected only the terminated original run in visibility")
+        }
+        std.time.sleep(std.time.millis(200))
+    }
+}

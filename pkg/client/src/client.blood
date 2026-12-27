@@ -59,6 +59,27 @@ pub fn Client.cancel_with_reason(mut c: Client, run: WorkflowExecutionInfo, requ
     let _ = call(mut c, "RequestCancelWorkflowExecution", request)?
 }
 
+/// Start a new run from a workflow task in the selected run, terminating the current execution.
+pub fn Client.reset_workflow_execution(mut c: Client, run: WorkflowExecutionInfo, workflow_task_finish_event_id: u64,
+    reason: str = "", request_id: str = "") -> WorkflowExecutionInfo
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let request = run_request(c.ns, run)?
+    request.string(3, reason)
+    request.uint64(4, workflow_task_finish_event_id)
+    request.string(5, client_request_id(request_id)?)
+    request.string(9, c.identity)
+    let run_id = text_field(call(mut c, "ResetWorkflowExecution", request)?, 1)?
+    if run_id.is_empty() { fail grpc.Status.data_loss("workflow reset returned no run ID") }
+    WorkflowExecutionInfo { workflow_id: run.workflow_id.clone(), run_id }
+}
+
+/// Request asynchronous deletion. An empty run ID targets the latest run.
+pub fn Client.delete_workflow_execution(mut c: Client, run: WorkflowExecutionInfo)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = run_request(c.ns, run)?
+    let _ = call(mut c, "DeleteWorkflowExecution", request)?
+}
+
 priv fn terminate_request(mut c: Client, run: WorkflowExecutionInfo, reason: str, details: [u8])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = run_request(c.ns, run)?

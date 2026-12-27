@@ -5,6 +5,5 @@
   "build_id_versioning/unversioned_worker_gets_unversioned_task": "not-yet-ported: route unversioned tasks to unversioned workers",
   "build_id_versioning/unversioned_worker_no_task": "not-yet-ported: keep versioned tasks off unversioned workers",
   "build_id_versioning/versions_added_while_worker_polling": "not-yet-ported: change build versions during polling",
-  "reset/reset_and_delete": "not-yet-ported: Reset and Delete",
   "telemetry/metrics": "not-yet-ported: Metrics"
 }
