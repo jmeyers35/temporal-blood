@@ -9,6 +9,7 @@ and untracked files in either directory, including ignored files.
 
 ```sh
 just features activity/standalone
+just features 'nexus/*' 'nexus/standalone/*'
 just features 'activity/*' signal/basic
 just features --server 127.0.0.1:7233 --namespace default 'query/*'
 ```
@@ -47,6 +48,12 @@ Use the default combined role for drivers that control their local worker.
 * `signal/prevent_close` holds a polled workflow task until the server accepts a second signal.
 * `continue_as_new/updates_do_not_block_continue_as_new` holds the first task until
   a second client confirms that the server admitted the update.
+* `nexus/sync_handler_error_non_retryable`, `nexus/sync_unexpected_handler_error`, and
+  `nexus/sync_success_codec_retry` check counters shared by the driver and worker.
+
+For Nexus selections, the driver creates an endpoint targeting the feature queue.
+When running the harness directly, pass `name:queue:endpoint`. For standalone Nexus
+on an existing server, enable `history.enableChasm` and `nexusoperation.enableStandalone`.
 
 For split roles, start `--role worker` with exactly one selection.
 Wait for `FEATURE_WORKER_READY`, which the worker prints once all enabled pollers have connected.

@@ -1,0 +1,74 @@
+namespace features
+
+priv fn pb_fields(data: [u8], tag: u32) -> Vec<Vec<u8>> fails { grpc.Status } {
+    let values: Vec<Vec<u8>> = []
+    try {
+        let r = proto.Reader.new(data, proto.Options.standard())?
+        while r.next(data)? is .Some(f) {
+            if f.number() == tag { values.push(r.bytes(data, f)?) }
+        }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid protobuf field $tag") }
+    values
+}
+
+priv fn pb_bytes(data: [u8], tag: u32) -> Vec<u8> fails { grpc.Status } {
+    let values = pb_fields(data, tag)?
+    values.pop() ?? []
+}
+
+priv fn pb_text(data: [u8], tag: u32) -> str fails { grpc.Status } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(pb_bytes(data, tag)?)
+    bytes.into_str() catch { std.Malformed { .. } => fail grpc.Status.data_loss("invalid UTF-8 in field $tag") }
+}
+
+priv fn pb_number(data: [u8], tag: u32) -> u64 fails { grpc.Status } {
+    let n: u64 = 0
+    try {
+        let r = proto.Reader.new(data, proto.Options.standard())?
+        while r.next(data)? is .Some(f) {
+            if f.number() == tag { n = r.uint64(data, f)? }
+        }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid integer field $tag") }
+    n
+}
+
+priv fn check_nexus_history(events: Vec<Vec<u8>>, expected: Vec<u64>) fails { temporal.Failure, grpc.Status } {
+    let actual = Vec.new<u64>()
+    for kind in history_event_types(events)? {
+        // A successful cancel acknowledgement (56) may race with completion.
+        if (kind >= 48 && kind <= 54) || kind == 57 { actual.push(kind) }
+    }
+    require(actual == expected, "unexpected Nexus lifecycle: ${std.json.encode(actual)} expected ${std.json.encode(expected)}")?
+}
+
+priv fn nexus_cause(error: temporal.FailureDetail, options: temporal.NexusOperationOptions, operation: str, token: str)
+    -> temporal.FailureDetail fails { temporal.WorkflowError } {
+    let .NexusOperation(info) = error.info else {
+        fail temporal.WorkflowError.application("expected Nexus operation failure: ${error.message}")
+    }
+    if info.endpoint != options.endpoint || info.service != options.service || info.operation != operation ||
+        info.operation_token != token || info.scheduled_event_id == 0 {
+        fail temporal.WorkflowError.application("incorrect Nexus failure metadata for ${options.service}/$operation")
+    }
+    let cause = error.cause() ?? fail temporal.WorkflowError.application("malformed Nexus cause")
+    cause ?? fail temporal.WorkflowError.application("missing Nexus cause")
+}
+
+priv fn check_nexus_application(error: temporal.FailureDetail, kind: str, message: str, detail: str)
+    fails { temporal.WorkflowError } {
+    let .Application(info) = error.info else { fail temporal.WorkflowError.application("expected $kind application failure") }
+    let cause = error.cause() ?? fail temporal.WorkflowError.application("malformed $kind cause")
+    let value = temporal.decode_payloads<str>(info.details) ?? fail temporal.WorkflowError.application("invalid $kind detail")
+    if info.error_type != kind || error.message != message || info.non_retryable || cause.is_some() || value != detail {
+        fail temporal.WorkflowError.application("unexpected ${info.error_type} failure: ${error.message}, detail $value")
+    }
+}
+
+priv fn check_nexus_timeout(error: temporal.FailureDetail, expected: temporal.TimeoutType) fails { temporal.WorkflowError } {
+    let .Timeout(info) = error.info else { fail temporal.WorkflowError.application("expected timeout: ${error.message}") }
+    let cause = error.cause() ?? fail temporal.WorkflowError.application("malformed timeout cause")
+    if info.timeout_type != expected || cause.is_some() || !info.last_heartbeat_details.is_empty() {
+        fail temporal.WorkflowError.application("expected leaf Nexus timeout without heartbeat details")
+    }
+}

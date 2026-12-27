@@ -1,0 +1,22 @@
+namespace features
+
+priv fn unpolled_timeout(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions,
+    expected: temporal.TimeoutType) -> str fails { temporal.WorkflowError } {
+    let handle = wf.start_nexus_operation<Option<Vec<u8>>, str>("unhandled", .None, options)?
+    let .Err(execution) = wf.nexus_execution(handle)? else {
+        fail temporal.WorkflowError.application("unpolled operation unexpectedly started")
+    }
+    check_nexus_timeout(nexus_cause(execution, options, "unhandled", "")?, expected)?
+    let .Err(result) = wf.nexus_outcome(handle)? else {
+        fail temporal.WorkflowError.application("unpolled operation unexpectedly completed")
+    }
+    check_nexus_timeout(nexus_cause(result, options, "unhandled", "")?, expected)?
+    "timed out as expected"
+}
+
+priv fn schedule_to_close(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let request = options.clone()
+    request.schedule_to_close_seconds = 3
+    unpolled_timeout(mut wf, request, .ScheduleToClose)?
+}

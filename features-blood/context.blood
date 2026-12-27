@@ -39,6 +39,7 @@ pub fn require(condition: bool, message: str) fails { temporal.Failure } {
 // initial worker once and resume polling with a fresh instance.
 pub struct WorkerControl {
     pub stop: std.tasks.CancelSource
+    pub nexus: NexusCounts = NexusCounts {}
     pub gate: TaskGate = TaskGate {}
     pub drained: std.sync.Semaphore = std.sync.Semaphore.new(0)
     pub restart: std.sync.Semaphore = std.sync.Semaphore.new(0)

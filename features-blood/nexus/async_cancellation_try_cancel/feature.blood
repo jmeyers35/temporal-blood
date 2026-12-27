@@ -1,0 +1,11 @@
+namespace features
+
+priv fn try_cancel_async() -> AsyncOperation {
+    AsyncOperation {
+        name: "block"
+        workflow: "NexusRelease"
+        cancellation: .TryCancel
+        result: "canceled"
+        history: [48, 49, 54]
+    }
+}

@@ -189,12 +189,12 @@ test "Nexus rejects malformed input and skips handlers after expiry" {
     assert bad.action is .Reject { error_type, retryable, .. } && error_type == "BAD_REQUEST" && !retryable
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         let called = std.sync.Atomic.new(false)
-        let expired = nexus_dispatch(task, "Shop", { _ => called.store(true, .Release); temporal.nexus.TemporalOperationResult.unknown() })
+        let expired = nexus_dispatch(task, ["Shop"], { _ => called.store(true, .Release); temporal.nexus.TemporalOperationResult.unknown() })
         assert expired.is_none() && !called.load(.Acquire)
         let poll = nexus_poll_wire("50ms", 7)
         let .Some(live) = nexus_task(poll, std.sys.Clock.now())? else { assert false; return }
         let canceled = std.sync.Atomic.new(false)
-        let timed = nexus_dispatch(live, "Shop") { _ =>
+        let timed = nexus_dispatch(live, ["Shop"]) { _ =>
             scope { canceled.store(std.tasks.scope_token().wait_timeout(2_000_000_000), .Release) }
             temporal.nexus.TemporalOperationResult.unknown()
         }
@@ -248,4 +248,51 @@ test "standalone Nexus rejects a different run or an empty operation ID" {
     assert (try check_nexus_run(handle, "other")) is .Err(e) && e.code is .DataLoss
     assert (try check_nexus_run(handle, "")) is .Err(e) && e.code is .DataLoss
     assert (try nexus_operation_request("default", NexusOperationHandle { id: "" })) is .Err(e) && e.code is .InvalidArgument
+}
+
+test "Nexus services enable a standalone worker and reject ambiguous registrations" {
+    let w = WorkerOptions.local(7233, "shop")
+    w.workflows = WorkerLimits { slots: 0, pollers: 0 }
+    w.activities = WorkerLimits { slots: 0, pollers: 0 }
+    assert (try w.validate()).is_err()
+    validate_worker(w, ["Orders", "Returns"])?
+    assert (try validate_worker(w, [""])).is_err()
+    assert (try validate_worker(w, ["Orders", "Orders"])).is_err()
+}
+
+test "Nexus handler retry overrides take precedence over the protocol default" {
+    let info = NexusHandlerFailureInfo { error_type: "UNAVAILABLE" }
+    assert info.effective_retry_behavior() == .Retryable
+    info.retry_behavior = .NonRetryable
+    assert info.effective_retry_behavior() == .NonRetryable
+    info.error_type = "NOT_FOUND"
+    info.retry_behavior = .Unspecified
+    assert info.effective_retry_behavior() == .NonRetryable
+    info.retry_behavior = .Retryable
+    assert info.effective_retry_behavior() == .Retryable
+}
+
+test "a failed Nexus cancellation acknowledgement preserves its cause before a late completion" {
+    let events = nexus_events()
+    events.push(runtime_event(7, 54, 59, b"\x08\x05"))
+    let rejection = FailureDetail.new("cancel rejected", .NexusHandler(NexusHandlerFailureInfo {
+        error_type: "BAD_REQUEST"
+    }))
+    let ack = proto.Writer.new()
+    ack.uint64(1, 7)
+    ack.message(3, rejection.encode())
+    ack.uint64(4, 5)
+    events.push(runtime_event(8, 57, 62, ack.view_of()))
+    let result = proto.Writer.new()
+    result.uint64(1, 5)
+    result.message(2, application_failure("late failure"))
+    events.push(runtime_event(9, 51, 56, result.view_of()))
+    let ctx = WorkflowContext { workflow: replay("Order", "q", events)? }
+    let options = stock()
+    options.cancellation = .WaitCancellationRequested
+    let handle = ctx.start_nexus_operation<u64, str>("reserve", 7, options)?
+    ctx.cancel(handle)?
+    let .Err(error) = ctx.nexus_outcome(handle)? else { assert false; return }
+    assert error.message == "cancel rejected"
+    assert error.info is .NexusHandler(info) && info.error_type == "BAD_REQUEST"
 }

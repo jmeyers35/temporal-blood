@@ -78,6 +78,12 @@ priv fn nexus_task(reply: [u8], now: u64) -> Option<NexusTask> fails { grpc.Stat
 pub fn Client.poll_nexus(mut c: Client, queue: str) -> Option<NexusTask>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if queue.is_empty() { fail grpc.Status.invalid_argument("expected Nexus task queue") }
+    let request = nexus_poll_request(c, queue)
+    let reply = call(mut c, "PollNexusTaskQueue", request)?
+    nexus_task(reply, std.sys.Clock.now())?
+}
+
+priv fn nexus_poll_request(c: Client, queue: str) -> proto.Writer {
     let request = proto.Writer.new()
     request.string(1, c.ns)
     request.string(2, c.identity)
@@ -86,8 +92,7 @@ pub fn Client.poll_nexus(mut c: Client, queue: str) -> Option<NexusTask>
     request.uint32(2, 1)
     request.end_message(3, target)
     write_deployment(c.deployment_options, mut request, 6)
-    let reply = call(mut c, "PollNexusTaskQueue", request)?
-    nexus_task(reply, std.sys.Clock.now())?
+    request
 }
 
 priv fn nexus_reply(c: Client, task: NexusTask) -> proto.Writer {
@@ -98,7 +103,7 @@ priv fn nexus_reply(c: Client, task: NexusTask) -> proto.Writer {
     reply
 }
 
-priv fn nexus_response(mut c: Client, task: NexusTask, data: proto.Writer)
+priv fn nexus_response(mut c: Client, task: NexusTask, data: proto.Writer, success: bool = true)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let response = proto.Writer.new()
     let cancel = task.request is .Cancel(_)
@@ -107,7 +112,32 @@ priv fn nexus_response(mut c: Client, task: NexusTask, data: proto.Writer)
     let reply = nexus_reply(c, task)
     reply.message(4, response.view_of())
     reply.string(5, task.poller_group)
-    let _ = call(mut c, "RespondNexusTaskCompleted", reply)?
+    send_nexus_reply(mut c, task, "RespondNexusTaskCompleted", reply, success)?
+}
+
+priv fn send_nexus_reply(mut c: Client, task: NexusTask, method: str, reply: proto.Writer, success: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if !converter_active(c.converter) && c.custom.is_none() {
+        let _ = call(mut c, method, reply)?
+        return
+    }
+    // Only encoding failures may change the response. Never send another
+    // reply after a transport error, or pass a fallback to a broken codec.
+    let body = convert_message(c.converter, "${method}Request", reply.view_of(), true, 0, c.custom) catch {
+        grpc.Status { message, .. } => {
+            let handler = NexusHandlerFailureInfo { error_type: "INTERNAL" }
+            if success {
+                let rejection = nexus_rejection(c, task, handler, nexus_internal_error(message))
+                return send_nexus_reply(mut c, task, "RespondNexusTaskFailed", rejection, false)?
+            }
+            let error = FailureDetail.new("Failed building Nexus task completion: $message", .NexusHandler(handler.clone()))
+            let fallback = nexus_rejection(c, task, handler, error)
+            let _ = rpc_call(mut c, "/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskFailed",
+                fallback.view_of(), .None)?
+            return
+        }
+    }
+    let _ = rpc_call(mut c, "/temporal.api.workflowservice.v1.WorkflowService/$method", body, .None)?
 }
 
 pub fn Client.complete_nexus<T: std.Json>(mut c: Client, move task: NexusTask, value: T)
@@ -159,42 +189,58 @@ pub enum NexusFailure {
 
 pub fn Client.fail_nexus(mut c: Client, move task: NexusTask, kind: NexusFailure, message: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let start = proto.Writer.new()
-    if task.temporal_failures {
-        if kind is .Canceled {
-            let failure = proto.Writer.new()
-            failure.string(1, message)
-            failure.message(7, b"")
-            start.message(4, failure.view_of())
-        } else {
-            start.message(4, application_failure(message))
-        }
-    } else {
-        let error = proto.Writer.new()
-        error.string(1, if kind is .Canceled { "canceled" } else { "failed" })
-        error.message(2, named(message))
-        start.message(3, error.view_of())
+    let error = match kind {
+        .Canceled => FailureDetail.new(message, .Canceled(CanceledFailureInfo {}))
+        .Failed => application_detail(message)
     }
-    nexus_response(mut c, task, start)?
+    nexus_failure_response(mut c, move task, error)?
+}
+
+priv fn nexus_internal_error(message: str) -> FailureDetail {
+    let error = FailureDetail.new("Internal handler error", .NexusHandler(NexusHandlerFailureInfo { error_type: "INTERNAL" }))
+    error.set_cause(application_detail(message, true))
+    error
 }
 
 pub fn Client.reject_nexus(mut c: Client, move task: NexusTask, error_type: str, message: str, retryable: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if error_type.is_empty() { fail grpc.Status.invalid_argument("expected Nexus handler error type") }
+    let error = FailureDetail.new(message, .NexusHandler(NexusHandlerFailureInfo {
+        error_type: error_type.clone(), retry_behavior: if retryable { .Retryable } else { .NonRetryable }
+    }))
+    nexus_failure_response(mut c, move task, error)?
+}
+
+priv fn nexus_failure_response(mut c: Client, move task: NexusTask, error: FailureDetail)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if error.info is .NexusHandler(handler) {
+        let reply = nexus_rejection(c, task, handler, error)
+        send_nexus_reply(mut c, task, "RespondNexusTaskFailed", reply, false)?
+        return
+    }
+    let start = proto.Writer.new()
+    if task.temporal_failures {
+        start.message(4, error.encode())
+    } else {
+        let legacy = proto.Writer.new()
+        legacy.string(1, if error.info is .Canceled(_) { "canceled" } else { "failed" })
+        legacy.message(2, named(error.message))
+        start.message(3, legacy.view_of())
+    }
+    nexus_response(mut c, task, start, false)?
+}
+
+priv fn nexus_rejection(c: Client, task: NexusTask, handler: NexusHandlerFailureInfo, error: FailureDetail) -> proto.Writer {
     let reply = nexus_reply(c, task)
     reply.string(6, task.poller_group)
-    let info = proto.Writer.new()
-    info.string(1, error_type)
     if task.temporal_failures {
-        info.uint32(2, if retryable { 1 } else { 2 })
-        let failure = proto.Writer.new()
-        failure.string(1, message)
-        failure.message(14, info.view_of())
-        reply.message(5, failure.view_of())
+        reply.message(5, error.encode())
     } else {
-        info.message(2, named(message))
-        info.uint32(3, if retryable { 1 } else { 2 })
+        let info = proto.Writer.new()
+        info.string(1, handler.error_type)
+        info.message(2, named(error.message))
+        info.uint64(3, nexus_retry_code(handler.retry_behavior))
         reply.message(4, info.view_of())
     }
-    let _ = call(mut c, "RespondNexusTaskFailed", reply)?
+    reply
 }

@@ -1,0 +1,12 @@
+namespace features
+
+priv fn async_start_timeout() -> AsyncOperation {
+    AsyncOperation {
+        name: "block-forever"
+        workflow: "NexusBlock"
+        schedule_to_close: 30
+        start_to_close: 3
+        result: "timed out as expected"
+        history: [48, 49, 53]
+    }
+}

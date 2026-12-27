@@ -317,7 +317,7 @@ priv fn cancel_operation<T>(mut wf: BaseWorkflowContext, handle: CancellableFutu
     let canceled = wf.records[i].cancel_event
     if canceled != 0 { replay_command(mut wf, canceled)? }
     if wf.records[i].kind == .Nexus {
-        cancel_nexus(mut wf.records[i], mut wf.commands)
+        cancel_nexus(mut wf.records[i], mut wf.commands)?
         return
     }
     let task = if recorded_task == 0 { wf.history_length() } else { recorded_task }

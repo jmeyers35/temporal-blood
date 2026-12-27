@@ -1,0 +1,151 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub enum SyncNexus {
+    Success
+    Parallel
+    OperationNotFound
+    ServiceNotFound
+    HandlerError
+    Canceled
+    Failure
+    FailureCodec
+    SuccessCodec
+    SuccessCodecRetry
+    UnexpectedError
+    ScheduleToClose
+    ScheduleToStart
+}
+
+@derive(std.Json)
+pub struct SyncRequest {
+    scenario: SyncNexus
+    endpoint: str
+}
+
+pub fn SyncNexus.service(scenario: SyncNexus) -> str {
+    match scenario {
+        .ScheduleToClose | .ScheduleToStart => ""
+        .SuccessCodec | .SuccessCodecRetry | .FailureCodec => "codec-service"
+        _ => "test-service"
+    }
+}
+
+pub fn SyncNexus.handle(scenario: SyncNexus, task: temporal.NexusTask, counts: NexusCounts)
+    -> temporal.nexus.TemporalOperationResult {
+    match scenario {
+        .Success | .Parallel if task.operation == "say-hello" =>
+            task.sync<str, str> { name => .Completed("Hello, $name!") }
+        .OperationNotFound | .ServiceNotFound if task.operation == "echo" =>
+            task.sync<str, str> { value => .Completed(value.clone()) }
+        .HandlerError if task.operation == "fail" => task.sync<str, str> { _ =>
+            let _ = counts.calls.fetch_add(1, .Relaxed)
+            .Detailed(handler_rejection())
+        }
+        .Canceled if task.operation == "cancel" =>
+            task.sync<str, str> { _ => .Detailed(handler_cancellation()) }
+        .Failure if task.operation == "fail" =>
+            task.sync<str, str> { _ => .Detailed(operation_failure("TestFailure", "application detail")) }
+        .FailureCodec if task.operation == "run" =>
+            task.sync<str, str> { _ => .Detailed(operation_failure("CodecFailure", "detail")) }
+        .SuccessCodec | .SuccessCodecRetry if task.operation == "run" => task.sync<str, str> { input =>
+            let _ = counts.calls.fetch_add(1, .Relaxed)
+            if input == "input" { .Completed("result") } else { .Failed("expected decoded input") }
+        }
+        .UnexpectedError if task.operation == "retry" => task.sync<str, str> { _ => retry_once(counts) }
+        _ => temporal.nexus.TemporalOperationResult.unknown()
+    }
+}
+
+@derive(temporal.workflow)
+pub fn SyncWorkflow(mut wf: temporal.WorkflowContext, request: SyncRequest) -> str fails { temporal.WorkflowError } {
+    let options = temporal.NexusOperationOptions {
+        endpoint: request.endpoint.clone()
+        service: "test-service"
+        schedule_to_close_seconds: 60
+    }
+    match request.scenario {
+        .Success => sync_success(mut wf, options)?
+        .Parallel => parallel_operations(mut wf, options)?
+        .ServiceNotFound => missing_service(mut wf, options)?
+        .OperationNotFound => missing_operation(mut wf, options)?
+        .HandlerError => non_retryable_handler(mut wf, options)?
+        .Canceled => canceled_operation(mut wf, options)?
+        .Failure => failed_operation(mut wf, options)?
+        .UnexpectedError => unexpected_handler(mut wf, options)?
+        .ScheduleToClose => schedule_to_close(mut wf, options)?
+        .ScheduleToStart => schedule_to_start(mut wf, options)?
+        .SuccessCodec | .SuccessCodecRetry | .FailureCodec => {
+            options.service = "codec-service"
+            if request.scenario == .FailureCodec { return failed_codec_operation(mut wf, options)? }
+            let result = sync_codec(mut wf, options)?
+            if request.scenario == .SuccessCodecRetry { check_codec_retry(result)? } else { result }
+        }
+    }
+}
+
+priv fn sync_failure(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions,
+    operation: str, input: str) -> temporal.FailureDetail fails { temporal.WorkflowError } {
+    let handle = wf.start_nexus_operation<str, str>(operation, input, options)?
+    let .Err(error) = wf.nexus_outcome(handle)? else {
+        fail temporal.WorkflowError.application("expected failure of $operation")
+    }
+    nexus_cause(error, options, operation, "")?
+}
+
+priv fn sync_application(kind: str, message: str, detail: str) -> temporal.FailureDetail {
+    temporal.FailureDetail.new(message, .Application(temporal.ApplicationFailureInfo {
+        error_type: kind.clone(), details: temporal.payloads(detail)
+    }))
+}
+
+priv fn immediate_cause(error: temporal.FailureDetail) -> temporal.FailureDetail fails { temporal.WorkflowError } {
+    let cause = error.cause() ?? fail temporal.WorkflowError.application("malformed cause of ${error.message}")
+    cause ?? fail temporal.WorkflowError.application("missing cause of ${error.message}")
+}
+
+pub fn SyncNexus.run(scenario: SyncNexus, ctx: FeatureContext, mut client: temporal.Client, counts: NexusCounts) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<SyncWorkflow.Registry, SyncRequest, str> { name: "SyncWorkflow" }
+    let input = SyncRequest { scenario, endpoint: ctx.nexus_endpoint.clone() }
+    let run = client.start_workflow(workflow, input, ctx.start_options()?)?
+    let result = run.get_result(mut client)?
+    let (expected, terminal) = match scenario {
+        .Success => ("Hello, world!", 50u64)
+        .Parallel => ("Hello, one! Hello, two! Hello, three!", 50u64)
+        .ServiceNotFound => ("service not found", 51u64)
+        .OperationNotFound => ("operation not found", 51u64)
+        .HandlerError => ("handler failed as expected", 51u64)
+        .Canceled => ("canceled by handler", 52u64)
+        .Failure => ("TestFailure: deliberate failure", 51u64)
+        .UnexpectedError => ("recovered", 50u64)
+        .ScheduleToClose | .ScheduleToStart => ("timed out as expected", 53u64)
+        .SuccessCodec => ("result", 50u64)
+        .SuccessCodecRetry => ("ok", 50u64)
+        .FailureCodec => ("ok", 51u64)
+    }
+    require(result == expected, "expected $expected, got $result")?
+    let calls = counts.calls.load(.Relaxed)
+    match scenario {
+        .HandlerError => require(calls == 1, "expected one handler call, got $calls")?
+        .UnexpectedError | .SuccessCodecRetry => require(calls == 2, "expected two handler calls, got $calls")?
+        _ => {}
+    }
+    if scenario == .SuccessCodecRetry {
+        let attempts = counts.encodes.load(.Relaxed)
+        require(attempts == 2, "expected two result encoding attempts, got $attempts")?
+    }
+    let history = client.fetch_raw_history(run.info)?
+    if scenario == .Parallel {
+        check_parallel_history(history)?
+    } else {
+        check_nexus_history(history, [48, terminal])?
+        if scenario.service() == "codec-service" { check_sync_encoding(history)? }
+    }
+    .Passed
+}
+
+pub struct NexusCounts {
+    pub calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    pub encodes: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+}

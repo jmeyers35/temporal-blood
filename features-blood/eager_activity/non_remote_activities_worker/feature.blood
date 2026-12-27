@@ -1,0 +1,25 @@
+namespace features
+
+@derive(temporal.activity)
+pub fn Dummy() -> bool { true }
+
+@derive(temporal.workflow)
+pub fn NonRemoteActivities(mut wf: temporal.WorkflowContext) -> bool fails { temporal.WorkflowError } {
+    let activity = Dummy.start(mut wf, temporal.ActivityOptions { schedule_to_close_seconds: 3 })?
+    let .Err(error) = try wf.wait(activity) else {
+        fail temporal.WorkflowError.application("remote activity ran despite disabled remote workers")
+    }
+    let .Some(detail) = error.activity() else { fail error }
+    if detail.kind != .TimedOut || !(detail.timeout_type is .Some(.ScheduleToStart)) {
+        fail temporal.WorkflowError.application("expected schedule-to-start timeout, got ${detail.message}")
+    }
+    true
+}
+
+pub fn run_eager_activity(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<NonRemoteActivities.Registry, temporal.Arguments, bool> { name: "NonRemoteActivities" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    require(run.get_result(mut client)?, "workflow did not observe a schedule-to-start timeout")?
+    .Passed
+}

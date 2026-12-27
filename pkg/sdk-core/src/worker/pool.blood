@@ -4,6 +4,7 @@ namespace temporal
 pub enum WorkerTask {
     Workflow
     Activity
+    Nexus
 }
 
 @derive(Copy)
@@ -54,6 +55,15 @@ priv fn WorkerLimits.validate(l: WorkerLimits) fails { grpc.Status } {
 }
 
 pub fn WorkerOptions.validate(w: WorkerOptions) fails { grpc.Status } {
+    validate_worker(w, [])?
+}
+
+priv fn validate_worker(w: WorkerOptions, services: Vec<str>) fails { grpc.Status } {
+    let names = Set.new<str>()
+    for name in services {
+        if name.is_empty() { fail grpc.Status.invalid_argument("empty Nexus service name") }
+        if !names.insert(name.clone()) { fail grpc.Status.invalid_argument("duplicate Nexus service $name") }
+    }
     if w.task_queue.is_empty() || w.poll_timeout_ms == 0 {
         fail grpc.Status.invalid_argument("expected a task queue and a positive poll timeout")
     }
@@ -69,13 +79,12 @@ pub fn WorkerOptions.validate(w: WorkerOptions) fails { grpc.Status } {
             fail grpc.Status.invalid_argument("sticky execution requires two workflow pollers and positive cache and timeout limits")
         }
     }
-    if w.workflows.slots > std.u64.MAX - w.activities.slots ||
-        w.workflows.slots + w.activities.slots >= std.u64.MAX - w.local_activity_slots {
-        fail grpc.Status.invalid_argument("total worker slots overflow")
+    let total: u64 = if services.is_empty() { 0 } else { 1 }
+    for slots in [w.workflows.slots, w.activities.slots, w.local_activity_slots] {
+        if slots >= std.u64.MAX - total { fail grpc.Status.invalid_argument("total worker slots overflow") }
+        total += slots
     }
-    if w.workflows.slots == 0 && w.activities.slots == 0 {
-        fail grpc.Status.invalid_argument("enable at least one task type")
-    }
+    if total == w.local_activity_slots { fail grpc.Status.invalid_argument("enable at least one task type") }
     if w.max_task_queue_activities_per_second is .Some(rate) && (!rate.is_finite() || rate <= 0.0) {
         fail grpc.Status.invalid_argument("expected a positive activity dispatch rate")
     }
@@ -87,7 +96,9 @@ pub fn WorkerOptions.validate(w: WorkerOptions) fails { grpc.Status } {
 
 priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance: WorkerInstance, sticky: bool) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let request = if sticky {
+    let request = if kind is .Nexus {
+        nexus_poll_request(c, w.task_queue)
+    } else if sticky {
         queue_request(c, sticky_queue(instance.sticky_name, w.task_queue))
     } else {
         poll_request(c, w.task_queue)
@@ -103,6 +114,7 @@ priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance:
     let method = match kind {
         .Workflow => "PollWorkflowTaskQueue"
         .Activity => "PollActivityTaskQueue"
+        .Nexus => "PollNexusTaskQueue"
     }
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
     let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
@@ -133,9 +145,10 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
     stop: std.tasks.CancelSource, parent: std.tasks.CancelToken, mut delay_ms: u64,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    nexus: (NexusTask) -> temporal.nexus.TemporalOperationResult from {},
     jobs: std.sync.Channel<LocalJob>,
     observe: (WorkerEvent) -> ())
-    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { grpc.Status } {
     c.deployment_options = w.deployment_options.clone()
     if kind is .Activity {
@@ -184,6 +197,7 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
         observe(.Received(kind))
         let operation = match kind {
             .Activity => "temporal.activity_task"
+            .Nexus => "temporal.nexus_task"
             .Workflow => "temporal.workflow_task"
         }
         let span = std.Log.span_at(.Info, "temporal", .None, operation, [
@@ -192,6 +206,12 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
         try {
             match kind {
                 .Workflow => pooled_workflow<T, H, M>(mut c, w, instance, histories, handler, messages, task, token, jobs, observe)?
+                .Nexus => {
+                    let .Some(request) = nexus_task(task, std.sys.Clock.now())? else {
+                        fail grpc.Status.data_loss("missing Nexus token")
+                    }
+                    respond_nexus(mut c, move request, instance.nexus_services, nexus)?
+                }
                 .Activity => {
                     let .Some(a) = activity_task(task, c.ns, w.task_queue)? else {
                         fail grpc.Status.data_loss("missing activity token")
@@ -226,10 +246,11 @@ priv fn worker_slot<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
     stop: std.tasks.CancelSource,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    nexus: (NexusTask) -> temporal.nexus.TemporalOperationResult from {},
     jobs: std.sync.Channel<LocalJob>,
     with_client: (ConnectionOptions, (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>,
     observe: (WorkerEvent) -> ()) -> Option<grpc.Status>
-    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     scope {
         let parent = std.tasks.scope_token()
         let delay_ms: u64 = 100
@@ -241,7 +262,7 @@ priv fn worker_slot<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
             try {
                 with_client(w.connection) { mut c =>
                     try worker_session<T, H, M, U>(mut c, w, kind, permits, instance, histories, index,
-                        stop, parent, mut delay_ms, handler, messages, activity, jobs, observe)
+                        stop, parent, mut delay_ms, handler, messages, activity, nexus, jobs, observe)
                 }?
             } catch {
                 grpc.Status { code, message, .. } => {
@@ -289,19 +310,22 @@ priv fn run_pool<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>,
     jobs: std.sync.Channel<LocalJob>, handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    nexus: (NexusTask) -> temporal.nexus.TemporalOperationResult from {},
     local: (LocalActivity) -> LocalActivityOutcome<V>,
     with_client: (ConnectionOptions, (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>,
     observe: (WorkerEvent) -> ())
-    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { grpc.Status } {
     let workflows = std.sync.Semaphore.new(if w.sticky.is_some() { w.workflows.pollers - 1 } else { w.workflows.pollers })
     let activities = std.sync.Semaphore.new(w.activities.pollers)
+    let nexus_polls = std.sync.Semaphore.new(1)
     let error: Option<grpc.Status> = .None
     let drained = std.tasks.CancelSource.new()
     defer { drained.close() }
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<Option<grpc.Status>, std.tasks.NoError>>()
-        let total = w.workflows.slots + w.activities.slots
+        let regular = w.workflows.slots + w.activities.slots
+        let total = if instance.nexus_services.is_empty() { regular } else { regular + 1 }
         for i in 0..=total + w.local_activity_slots {
             let slot = fork {
                 if i > total {
@@ -320,12 +344,15 @@ priv fn run_pool<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>
                     }
                     let done: Option<grpc.Status> = .None
                     done
+                } else if i == regular {
+                    worker_slot<T, H, M, U>(w, .Nexus, nexus_polls, instance, histories,
+                        0, stop, handler, messages, activity, nexus, jobs, with_client, observe)
                 } else if i < w.workflows.slots {
                     worker_slot<T, H, M, U>(w, .Workflow, workflows, instance, histories,
-                        i, stop, handler, messages, activity, jobs, with_client, observe)
+                        i, stop, handler, messages, activity, nexus, jobs, with_client, observe)
                 } else {
                     worker_slot<T, H, M, U>(w, .Activity, activities, instance, histories,
-                        i - w.workflows.slots, stop, handler, messages, activity, jobs, with_client, observe)
+                        i - w.workflows.slots, stop, handler, messages, activity, nexus, jobs, with_client, observe)
                 }
             }
             tasks.push_linear(move slot)
@@ -367,7 +394,8 @@ pub fn WorkerOptions.run_tuned<T: std.Json, H: ?Discard + temporal.internal.Work
     observe: (WorkerEvent) -> ())
     needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
-    run_worker<T, H, M, U, V>(w, tuner, stop, handler, messages, activity, local, observe) { options, body =>
+    run_worker<T, H, M, U, V>(w, tuner, stop, handler, messages, activity, [],
+        { _ => temporal.nexus.TemporalOperationResult.unknown() }, local, observe) { options, body =>
         try with_connected_client(options, body)
     }?
 }
@@ -382,7 +410,8 @@ pub fn WorkerOptions.run_with_profile<T: std.Json, H: ?Discard + temporal.intern
     observe: (WorkerEvent) -> ())
     needs { grpcmtls.Native, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
-    run_worker<T, H, M, U, V>(w, tuner, stop, handler, messages, activity, local, observe) { options, body =>
+    run_worker<T, H, M, U, V>(w, tuner, stop, handler, messages, activity, [],
+        { _ => temporal.nexus.TemporalOperationResult.unknown() }, local, observe) { options, body =>
         try Client.with_profile(options, body)
     }?
 }
@@ -392,17 +421,18 @@ priv fn run_worker<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<
     w: WorkerOptions, tuner: ResourceBasedTuner, stop: std.tasks.CancelSource,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    services: Vec<str>, nexus: (NexusTask) -> temporal.nexus.TemporalOperationResult from {},
     local: (LocalActivity) -> LocalActivityOutcome<V>,
     observe: (WorkerEvent) -> (),
     with_client: (ConnectionOptions, (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>)
     needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { grpc.Status } {
     tuner.validate()?
-    w.validate()?
+    validate_worker(w, services)?
     observe(.Started)
     defer { observe(.Stopped) }
     if stop.is_cancelled() { return }
-    let instance = new_worker_instance(w, tuner)?
+    let instance = new_worker_instance(w, tuner, services)?
     defer { release_instance(move instance) }
     let histories = std.sync.Mutex.new(HistoryCache {})
     defer { let _ = histories.into_inner() }
@@ -413,7 +443,7 @@ priv fn run_worker<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<
     let jobs = std.sync.Channel.unbounded<LocalJob>()
     defer { close_jobs(move jobs) }
     if w.local_activity_slots == 0 { jobs.close() }
-    run_pool<T, H, M, U, V>(w, tuner, stop, instance, histories, jobs, handler, messages, activity, local, with_client, observe)?
+    run_pool<T, H, M, U, V>(w, tuner, stop, instance, histories, jobs, handler, messages, activity, nexus, local, with_client, observe)?
 }
 
 pub fn WorkerOptions.run<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable, U: std.Json>(

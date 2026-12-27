@@ -1,0 +1,10 @@
+namespace features
+
+priv fn missing_service(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let request = options.clone()
+    request.service = "missing-service"
+    let cause = sync_failure(mut wf, request, "echo", "world")?
+    check_not_found(cause, "missing-service")?
+    "service not found"
+}

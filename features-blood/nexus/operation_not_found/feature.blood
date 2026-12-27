@@ -1,0 +1,16 @@
+namespace features
+
+priv fn check_not_found(cause: temporal.FailureDetail, name: str) fails { temporal.WorkflowError } {
+    if !(cause.info is .NexusHandler(handler) && handler.error_type == "NOT_FOUND" &&
+        handler.retry_behavior == .Unspecified && handler.effective_retry_behavior() == .NonRetryable &&
+        cause.message.contains(name)) {
+        fail temporal.WorkflowError.application("expected default NOT_FOUND handler error for $name, got ${cause.message}")
+    }
+}
+
+priv fn missing_operation(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let cause = sync_failure(mut wf, options, "missing-operation", "world")?
+    check_not_found(cause, "missing-operation")?
+    "operation not found"
+}

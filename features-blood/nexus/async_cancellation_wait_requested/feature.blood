@@ -1,0 +1,63 @@
+namespace features
+
+priv fn wait_requested_async() -> AsyncOperation {
+    AsyncOperation {
+        name: "block"
+        workflow: "NexusRelease"
+        cancellation: .WaitCancellationRequested
+        result: "canceled"
+        history: [48, 49, 54]
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct NexusRelease {
+    released: bool = false
+}
+
+pub fn NexusRelease.definition() -> temporal.WorkflowDefinition<NexusRelease, str, str> {
+    temporal.WorkflowDefinition { name: "NexusRelease" }
+}
+
+priv fn NexusRelease.signal() -> temporal.SignalDefinition<NexusRelease, temporal.Arguments> {
+    temporal.SignalDefinition { name: "release" }
+}
+
+priv fn NexusRelease.wait(mut wf: temporal.WorkflowContext) fails { temporal.WorkflowError } {
+    let registration = temporal.register_workflow(NexusRelease.definition())
+    let _ = registration.wait_until(mut wf) { state => state.released }?
+}
+
+impl temporal.Workflow<str, str> for NexusRelease {
+    fn handlers(mut h: temporal.Handlers<NexusRelease, str, str>) {
+        h.init { _ => NexusRelease {} }
+        h.signal0(NexusRelease.signal()) { mut state => state.released = true }
+        h.run { mut wf =>
+            try {
+                NexusRelease.wait(mut wf)?
+                "released"
+            }
+        }
+        h.on_cancel { mut wf => try NexusRelease.wait(mut wf) }
+    }
+}
+
+priv fn release_handler(scenario: AsyncNexus, mut client: temporal.Client, handler: temporal.WorkflowExecutionInfo)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = client.get_workflow_handle(NexusRelease.definition(), handler.workflow_id, "")
+    if scenario == .WaitRequested {
+        let kinds = history_event_types(run.fetch_history(mut client)?)?
+        require(kinds.contains(20), "backing workflow was not canceled before release")?
+    }
+    run.signal(mut client, NexusRelease.signal(), temporal.Arguments.new(), temporal.request_id()?)?
+    let event = client.close_event(handler)?
+    match event.outcome {
+        .Canceled(data) => {
+            require(scenario != .Abandon && data.is_empty(), "unexpected handler cancellation or details")?
+        }
+        .Completed(_) => {
+            require(scenario != .WaitRequested && event.result<str>()? == "released", "expected handler cancellation or release")?
+        }
+        _ => fail temporal.Failure { message: "unexpected backing workflow outcome" }
+    }
+}

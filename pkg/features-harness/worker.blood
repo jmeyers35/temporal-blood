@@ -34,7 +34,8 @@ priv fn replay<R: temporal.Registry>(registered: temporal.Registered<R>, mut cli
 
 priv struct Pollers {
     workflow: std.sync.Atomic<bool>
-    activity: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    activity: std.sync.Atomic<bool>
+    nexus: std.sync.Atomic<bool>
 }
 
 priv fn await_shutdown(stop: std.tasks.CancelSource, move watcher: std.sys.SignalWatcher, polling: Pollers)
@@ -42,7 +43,7 @@ priv fn await_shutdown(stop: std.tasks.CancelSource, move watcher: std.sys.Signa
     defer { watcher.close() ?? () }
     let announced = false
     while !stop.is_cancelled() {
-        if !announced && polling.workflow.load(.Relaxed) && polling.activity.load(.Relaxed) {
+        if !announced && polling.workflow.load(.Relaxed) && polling.activity.load(.Relaxed) && polling.nexus.load(.Relaxed) {
             std.sys.Stdio.write_out("FEATURE_WORKER_READY\n") ?? fail grpc.Status.internal("writing ready marker failed")
             announced = true
         }
@@ -52,14 +53,36 @@ priv fn await_shutdown(stop: std.tasks.CancelSource, move watcher: std.sys.Signa
     fail grpc.Status.internal("worker exited unexpectedly")
 }
 
+priv fn with_client(feature: Feature, counts: features.NexusCounts, options: temporal.ConnectionOptions,
+    body: (mut temporal.Client) -> Result<(), grpc.Status>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
+    temporal.Client.with_profile(options) { mut client =>
+        if feature is .Sync(scenario) && scenario.service() == "codec-service" {
+            try client.with_conversion<()>(
+                { op, data => try scenario.convert(counts, op, data) },
+                { mut converted => body(mut converted).clone() })
+        } else { body(mut client) }
+    }?
+}
+
 priv fn drive(control: features.WorkerControl, feature: Feature, opts: Options, ctx: features.FeatureContext) -> features.Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
     let outcome: features.Outcome = .Passed
-    temporal.Client.with_profile(opts.connection) { mut client =>
+    with_client(feature, control.nexus, opts.connection) { mut client =>
         try { outcome = execute(feature, ctx, mut client, control, opts.connection)? }
     }?
     outcome
+}
+
+priv fn nexus_services(feature: Feature) -> Vec<str> {
+    match feature {
+        .Async(_) => ["test-service"]
+        .Direct(_) => ["standalone-nexus"]
+        .Sync(scenario) if !scenario.service().is_empty() => [scenario.service()]
+        _ => []
+    }
 }
 
 priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Registered<R>,
@@ -67,12 +90,22 @@ priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Re
     control: features.WorkerControl, polling: Pollers)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { temporal.Failure } {
-    registered.run_with_profile(options, stop, { mut client, task =>
+    registered.run_with_services(options, stop, nexus_services(feature), { connection, body =>
+        try with_client(feature, control.nexus, connection, body)
+    }, { task =>
+        match feature {
+            .Async(scenario) => scenario.handle(task, options.task_queue)
+            .Sync(scenario) => scenario.handle(task, control.nexus)
+            .Direct(scenario) => scenario.handle(task, options.task_queue)
+            _ => temporal.nexus.TemporalOperationResult.unknown()
+        }
+    }, { mut client, task =>
         if feature is .Shutdown || feature is .WorkerRestart { control.activities.release(1) }
         activity(feature, mut client, task)
     }) { event =>
         match event {
             .Polling(.Workflow) => polling.workflow.store(true, .Relaxed)
+            .Polling(.Nexus) => polling.nexus.store(true, .Relaxed)
             .Polling(.Activity) => polling.activity.store(true, .Relaxed)
             .Received(.Workflow) => if feature is .PreventClose || feature is .ContinueUpdate { control.gate.on_task() }
             _ => {}
@@ -89,7 +122,8 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
     defer { control.stop.close() }
     if ctx.role == .Client {
         match feature {
-            .QueryTimeout | .Shutdown | .WorkerRestart | .PreventClose | .ContinueUpdate =>
+            .QueryTimeout | .Shutdown | .WorkerRestart | .PreventClose | .ContinueUpdate |
+            .Sync(.HandlerError) | .Sync(.UnexpectedError) | .Sync(.SuccessCodecRetry) =>
                 fail grpc.Status.failed_precondition("this driver requires a local worker")
             _ => return drive(control, feature, opts, ctx)?
         }
@@ -103,6 +137,10 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
         activities: temporal.WorkerLimits { slots: 1, pollers: 1 }
     }
     if minimum == 0 { options.workflows = temporal.WorkerLimits { slots: 0, pollers: 0 } }
+    let nexus = !nexus_services(feature).is_empty()
+    if feature is .EagerActivity || nexus {
+        options.activities = temporal.WorkerLimits { slots: 0, pollers: 0 }
+    }
     if feature is .Shutdown {
         options.activities = temporal.WorkerLimits { slots: 3, pollers: 3 }
         options.graceful_shutdown_period = .Some(std.time.seconds(1))
@@ -128,7 +166,11 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
         }
         .Some(move signals)
     } else { .None }
-    let polling = Pollers { workflow: std.sync.Atomic.new(options.workflows.pollers == 0) }
+    let polling = Pollers {
+        workflow: std.sync.Atomic.new(options.workflows.pollers == 0)
+        activity: std.sync.Atomic.new(options.activities.pollers == 0)
+        nexus: std.sync.Atomic.new(!nexus)
+    }
     let outcome = scope {
         let parent = std.tasks.scope_token()
         let worker = fork {
@@ -165,7 +207,7 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
         outcome
     }
     if outcome is .Passed && opts.replay && ctx.role == .Both && minimum > 0 {
-        temporal.Client.with_profile(opts.connection) { mut client =>
+        with_client(feature, control.nexus, opts.connection) { mut client =>
             try replay(registered, mut client, ctx.task_queue, minimum)
         }?
     }

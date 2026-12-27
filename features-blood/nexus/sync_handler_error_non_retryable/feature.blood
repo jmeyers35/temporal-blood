@@ -1,0 +1,22 @@
+namespace features
+
+priv fn handler_rejection() -> temporal.FailureDetail {
+    let failure = temporal.FailureDetail.new("handler rejected request", .NexusHandler(temporal.NexusHandlerFailureInfo {
+        error_type: "UNAVAILABLE"
+        retry_behavior: .NonRetryable
+    }))
+    failure.set_cause(sync_application("HandlerCause", "handler cause", "handler detail"))
+    failure
+}
+
+priv fn non_retryable_handler(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let error = sync_failure(mut wf, options, "fail", "world")?
+    if !(error.info is .NexusHandler(handler) && handler.error_type == "UNAVAILABLE" &&
+        handler.retry_behavior == .NonRetryable && handler.effective_retry_behavior() == .NonRetryable &&
+        error.message == "handler rejected request") {
+        fail temporal.WorkflowError.application("expected non-retryable UNAVAILABLE handler error, got ${error.message}")
+    }
+    check_nexus_application(immediate_cause(error)?, "HandlerCause", "handler cause", "handler detail")?
+    "handler failed as expected"
+}
