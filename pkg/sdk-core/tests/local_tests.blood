@@ -104,33 +104,25 @@ test "a canceled local activity invokes no handler and replays its cancellation"
     }
 }
 
-test "canceled local sequence three never allocates a timer ID and reads old cancellation markers" {
-    for legacy in [true, false] {
-        let wf = BaseWorkflowContext { name: "Quote", queue: "q", input: [], activity_sequence: 2 }
-        let h = wf.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
-        if legacy { wf.commands[0] = canceled_marker(wf.commands[0], false) }
-        else { wf.cancel(h)? }
-        let _ = wf.timer(1)?
-        let events: Vec<Vec<u8>> = [
-            runtime_event(1, 1, 6, b"")
-            local_marker_event(5, wf.commands[0])?
-            runtime_event(6, 17, 20, bytes_field(wf.commands[1], 3)?)
-        ]
-        let next = replay("Quote", "q", events)?
-        next.activity_sequence = 2
-        let recorded = next.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
-        next.cancel(recorded)?
-        let _ = next.timer(1)?
-        assert next.timer_sequence == 1
-        if legacy {
-            // An older worker could have counted the cancellation on a later task.
-            let timer = proto.Writer.new()
-            timer.string(1, "2")
-            timer.message(2, duration(1))
-            events[2] = runtime_event(6, 17, 20, timer.view_of())
-            assert replay("Quote", "q", events)?.records[1].timer_ordinal == 2
-        }
-    }
+test "canceled local sequence three never allocates a timer ID" {
+    let wf = BaseWorkflowContext { name: "Quote", queue: "q", input: [], activity_sequence: 2 }
+    let h = wf.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+    wf.cancel(h)?
+    let _ = wf.timer(1)?
+    let timer = bytes_field(wf.commands[1], 3)?
+    assert text_field(timer, 1)? == "1"
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b"")
+        local_marker_event(5, wf.commands[0])?
+        runtime_event(6, 17, 20, timer)
+    ]
+    let next = replay("Quote", "q", events)?
+    next.activity_sequence = 2
+    let recorded = next.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+    next.cancel(recorded)?
+    let _ = next.timer(1)?
+    let _ = next.timer(2)?
+    assert text_field(bytes_field(next.commands[0], 3)?, 1)? == "2"
 }
 
 test "local handlers can retry a timeout and ignore a late success" {
@@ -471,10 +463,4 @@ test "a local activity marker exposes typed failure details to the workflow" {
     let result = try ctx.wait(h)
     assert result is .Err(e) && e.activity() is .Some(a) && a.kind == .Failed && a.non_retryable &&
         a.error_type == "CardDeclined" && a.id == "hold" && a.name == "Charge" && a.message == "declined"
-
-    let old = WorkflowContext { workflow: replay("Checkout", "batch", [
-        events[0].clone(), runtime_event(3, 6, 11, b""), legacy_activity_task(), events[1].clone()
-    ])? }
-    let previous = old.start_local_activity<str, str>("Charge", "order", LocalActivityOptions { activity_id: "hold" })?
-    assert (try old.wait(previous)) is .Err(err) && err.activity().is_none() && err.failure() is .Some(f) && f.message == "declined"
 }

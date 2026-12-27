@@ -91,3 +91,24 @@ test "schedule update preserves compiled calendars, opaque payloads and unknown 
     let start = bytes_field(bytes_field(next, 2)?, 1)?
     assert decode_payloads<u64>(bytes_field(start, 4)?)? == 42
 }
+
+test "backfill sends a single scheduled instant and rejects reversed bounds" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 1)
+        defer { client.close() }
+        let handle = client.get_schedule_handle("weekly")
+        let instant = ExecutionTime { seconds: 1_735_689_600, nanos: 0 }
+        let range = ScheduleBackfill { start_time: instant, end_time: instant }
+        handle.backfill(mut client, [range])?
+        let patch = bytes_field(sent_payload(calls, "PatchSchedule")?, 3)?
+        let request = bytes_field(patch, 2)?
+        assert execution_time(request, 1)? is .Some(start) && start.seconds == instant.seconds
+        assert execution_time(request, 2)? is .Some(end) && end.seconds == instant.seconds
+
+        range.start_time.nanos = 1
+        let result = try handle.backfill(mut client, [range])
+        assert result is .Err(e) && e.code is .InvalidArgument
+    }
+}

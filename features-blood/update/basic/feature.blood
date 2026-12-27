@@ -3,7 +3,7 @@ namespace features
 @derive(Eq, std.Json)
 pub struct BasicUpdate { value: str = "" }
 
-priv fn BasicUpdate.definition() -> temporal.WorkflowDefinition<BasicUpdate, temporal.Arguments, str> {
+pub fn BasicUpdate.definition() -> temporal.WorkflowDefinition<BasicUpdate, temporal.Arguments, str> {
     temporal.WorkflowDefinition { name: "BasicUpdate" }
 }
 
@@ -11,7 +11,7 @@ pub fn BasicUpdate.registry() -> temporal.WorkflowRegistration<BasicUpdate, temp
     temporal.register_workflow(BasicUpdate.definition())
 }
 
-priv fn BasicUpdate.update() -> temporal.UpdateDefinition<BasicUpdate, str, str> {
+pub fn BasicUpdate.update() -> temporal.UpdateDefinition<BasicUpdate, str, str> {
     temporal.UpdateDefinition { name: "myUpdate" }
 }
 
@@ -40,10 +40,7 @@ pub fn run_update(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     let run = client.start_workflow(BasicUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     let invalid = run.start_update(mut client, BasicUpdate.update(), "invalid-arg",
         temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
-    let .Err(error) = invalid.get_outcome(mut client)? else {
-        fail temporal.Failure { message: "expected the validator to reject invalid-arg" }
-    }
-    require(error.message == "Invalid Update argument", "unexpected update rejection: ${error.message}")?
+    require_update_failure(invalid, mut client, "Invalid Update argument")?
     let reply = run.execute_update(mut client, BasicUpdate.update(), "update-arg",
         temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
     require(reply == "update-result", "unexpected update result: $reply")?

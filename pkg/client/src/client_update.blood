@@ -71,8 +71,11 @@ pub fn Client.start_update<I: std.Json, R>(
     mut c: Client, run: WorkflowExecutionInfo, name: str, input: I, options: WorkflowUpdateOptions
 ) -> WorkflowUpdateHandle<R> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = update_request(c.ns, c.identity, run, name, payloads(input), options)?
+    // Update IDs deduplicate within a run. Only a pre-acceptance close is
+    // safe to retry by default when the request can reach a different run.
+    let retry: RpcRetry = if run.run_id.is_empty() { .WorkflowClosing } else { .Transient(RpcRetryOptions {}) }
     loop {
-        let reply = call(mut c, "UpdateWorkflowExecution", request)?
+        let reply = call(mut c, "UpdateWorkflowExecution", request, .Some(retry))?
         if accepted_update<R>(c.ns, run, options.update_id, reply)? is .Some(handle) { break handle }
     }
 }
@@ -123,11 +126,14 @@ priv fn decode_update<T: std.Json>(outcome: [u8]) -> Result<T, UpdateFailure> fa
     .Err(UpdateFailure { message, error_type, non_retryable, details, raw })
 }
 
-/// Keep an application failure distinct from a failed RPC.
-pub fn WorkflowUpdateHandle.get_outcome<T: std.Json>(handle: WorkflowUpdateHandle<T>, mut c: Client) -> Result<T, UpdateFailure>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    check_namespace(c, handle.ns)?
-    if !handle.outcome.is_empty() { return decode_update<T>(handle.outcome)? }
+@derive(Copy, Eq)
+pub enum WorkflowUpdateStage {
+    Admitted
+    Accepted
+    Completed
+}
+
+priv fn WorkflowUpdateHandle.poll_request<T>(handle: WorkflowUpdateHandle<T>, c: Client) -> proto.Writer fails { grpc.Status } {
     if handle.update_id.is_empty() { fail grpc.Status.invalid_argument("expected update ID") }
     let request = proto.Writer.new()
     request.string(1, c.ns)
@@ -136,6 +142,30 @@ pub fn WorkflowUpdateHandle.get_outcome<T: std.Json>(handle: WorkflowUpdateHandl
     request.string(2, handle.update_id)
     request.end_message(2, ref_data)
     request.string(3, c.identity)
+    request
+}
+
+/// Read the current stage without waiting for acceptance or completion.
+pub fn WorkflowUpdateHandle.poll_stage<T>(handle: WorkflowUpdateHandle<T>, mut c: Client) -> WorkflowUpdateStage
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, handle.ns)?
+    if !handle.outcome.is_empty() { return .Completed }
+    let request = handle.poll_request(c)?
+    let reply = call(mut c, "PollWorkflowExecutionUpdate", request)?
+    match number_field(reply, 2)? {
+        1 => .Admitted
+        2 => .Accepted
+        3 => .Completed
+        _ => fail grpc.Status.data_loss("invalid workflow update stage")
+    }
+}
+
+/// Keep an application failure distinct from a failed RPC.
+pub fn WorkflowUpdateHandle.get_outcome<T: std.Json>(handle: WorkflowUpdateHandle<T>, mut c: Client) -> Result<T, UpdateFailure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    check_namespace(c, handle.ns)?
+    if !handle.outcome.is_empty() { return decode_update<T>(handle.outcome)? }
+    let request = handle.poll_request(c)?
     let wait = request.begin_message(4)
     request.enum_i32(1, 3)
     request.end_message(4, wait)

@@ -20,7 +20,7 @@ pub fn WorkflowError.activity(error: WorkflowError) -> Option<ActivityExecutionE
     if error.cause is .Activity(detail) { .Some(detail.clone()) } else { .None }
 }
 
-priv fn activity_error(record: Record, attrs: [u8], kind: ActivityExit, legacy_errors: bool)
+priv fn activity_error(record: Record, attrs: [u8], kind: ActivityExit)
     -> ActivityExecutionError fails { grpc.Status } {
     let canceled = kind == .Canceled
     let id = text_field(record.attrs, 1)?
@@ -60,7 +60,7 @@ priv fn activity_error(record: Record, attrs: [u8], kind: ActivityExit, legacy_e
         message: if canceled { "activity canceled" } else { detail.message.clone() }
         timeout_type: if detail.info is .Timeout(timeout) { .Some(timeout.timeout_type) } else { .None }
         error_type: if detail.info is .Application(app) { app.error_type.clone() } else { "" }
-        non_retryable: !(legacy_errors && detail.info is .Server(_)) && failure_non_retryable(detail.info)
+        non_retryable: failure_non_retryable(detail.info)
         wire: failure.finish()
     }
 }

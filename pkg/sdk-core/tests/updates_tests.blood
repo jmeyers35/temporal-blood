@@ -18,6 +18,7 @@ test "an accepted deferred update preserves its application failure on the wire"
     let registry = register_workflow(WorkflowDefinition<CreditLimit, i64, i64> { name: "CreditLimit" })
     let wf = BaseWorkflowContext { name: "CreditLimit", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
     assert trace_update(mut wf, registry, "a", "charge", 9)?.matches("temporal.api.update.v1.Acceptance")
+    wf.staged = true
     let ctx = WorkflowContext { workflow: wf }
     ctx.run_handler(0, registry, .Wait)?
     let reply = proto.Writer.new()
@@ -80,16 +81,8 @@ impl Registry for FailedUpdate {
     }
 }
 
-priv fn failed_update_history(failure: [u8], legacy: bool = false) -> Vec<Vec<u8>> {
+priv fn failed_update_history(failure: [u8]) -> Vec<Vec<u8>> {
     let events = reply_task("charge")
-    if legacy {
-        let metadata = proto.Writer.new()
-        metadata.string(3, BLOOD_SDK_NAME)
-        metadata.string(4, BLOOD_SDK_VERSION)
-        let task = proto.Writer.new()
-        task.message(6, metadata.view_of())
-        events[3] = runtime_event(4, 7, 12, task.view_of())
-    }
     let completed = proto.Writer.new()
     completed.message(1, named("5"))
     let outcome = completed.begin_message(2)
@@ -100,16 +93,13 @@ priv fn failed_update_history(failure: [u8], legacy: bool = false) -> Vec<Vec<u8
     events
 }
 
-test "deferred update replay checks detailed failures and accepts legacy message-only failures" {
+test "deferred update replay checks detailed failures" {
     let info = ApplicationFailureInfo { error_type: "LimitExceeded", details: payloads(9i64) }
     let recorded = FailureDetail.new("declined", .Application(info.clone()))
     let events = failed_update_history(recorded.encode())
     let worker = register(FailedUpdate { error: WorkflowError.application_with_info("declined", info) })
     worker.replay(events)?
-    for legacy in [application_failure("declined"), boxed_update_failure("declined"), named("declined")] {
-        worker.replay(failed_update_history(legacy, true))?
-    }
-    assert (try worker.replay(failed_update_history(application_failure("changed"), true))).is_err()
+    assert (try worker.replay(failed_update_history(application_failure("declined")))).is_err()
     for changed in [
         ApplicationFailureInfo { error_type: "Other", details: payloads(9i64) }
         ApplicationFailureInfo { error_type: "LimitExceeded", details: payloads(9i64), non_retryable: true }
@@ -117,13 +107,29 @@ test "deferred update replay checks detailed failures and accepts legacy message
     ] {
         let drift = register(FailedUpdate { error: WorkflowError.application_with_info("declined", changed) })
         assert (try drift.replay(events)).is_err()
-        assert (try drift.replay(failed_update_history(recorded.encode(), true))).is_err()
     }
     let plain = register(FailedUpdate { error: WorkflowError.application("declined") })
     assert (try plain.replay(events)).is_err()
 }
 
-test "upgraded workers distinguish a detailed BloodError from the legacy message-only encoding" {
+test "Python update replay ignores the traceback but checks the application failure" {
+    let metadata = proto.Writer.new()
+    metadata.string(3, "temporal-python")
+    let task = proto.Writer.new()
+    task.message(6, metadata.view_of())
+    let info = ApplicationFailureInfo { error_type: "LimitExceeded", details: payloads(9i64) }
+    let recorded = FailureDetail.new("declined", .Application(info.clone()))
+    recorded.stack_trace = "File shop.py, in reserve"
+    let events = failed_update_history(recorded.encode())
+    let worker = register(FailedUpdate { error: WorkflowError.application_with_info("declined", info) })
+    assert (try worker.replay(events)).is_err()
+    events[3] = runtime_event(4, 7, 12, task.view_of())
+    worker.replay(events)?
+    let changed = register(FailedUpdate { error: WorkflowError.application("declined") })
+    assert (try changed.replay(events)).is_err()
+}
+
+test "update replay checks the non-retryable flag on a BloodError" {
     let events = failed_update_history(application_failure("declined"))
     let original = register(FailedUpdate { error: WorkflowError.application_with_info("declined",
         ApplicationFailureInfo { error_type: "BloodError", non_retryable: true }) })
@@ -131,16 +137,6 @@ test "upgraded workers distinguish a detailed BloodError from the legacy message
         ApplicationFailureInfo { error_type: "BloodError", non_retryable: false }) })
     original.replay(events)?
     assert (try changed.replay(events)).is_err()
-
-    let history = failed_update_history(application_failure("declined"), true)
-    history.push(runtime_event(8, 6, 11, b""))
-    let upgrade = proto.Writer.new()
-    upgrade.message(6, task_metadata(true))
-    history.push(runtime_event(9, 7, 12, upgrade.view_of()))
-    let close = proto.Writer.new()
-    close.message(1, payloads(true))
-    history.push(runtime_event(10, 2, 7, close.view_of()))
-    changed.replay(history)?
 }
 
 test "a pending handler cannot replay a detailed failure as workflow cancellation" {
@@ -304,4 +300,16 @@ test "every two-update settlement and signal ordering has the correct replay pre
     let found = spec.try_explore(.{ deadlock: true })
     found.verdict.assert_proved()
     assert found.space.states_len() == 46 && found.space.generated_edges() == 91
+}
+
+test "task completion allows the server to discard speculative tasks with events" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 1)
+        defer { client.close() }
+        let _ = complete_workflow_task(mut client, b"token", proto.Writer.new())?
+        let request = sent_payload(calls, "RespondWorkflowTaskCompleted")?
+        assert number_field(bytes_field(request, 14)?, 1)? == 1
+    }
 }

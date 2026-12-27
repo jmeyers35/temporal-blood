@@ -145,8 +145,133 @@ test "workflow, update and activity handles reject another namespace before send
         assert (try started.terminate(mut other, "stop")) is .Err(e) && e.code is .InvalidArgument
         assert (try current.cancel(mut other)) is .Err(e) && e.code is .InvalidArgument
         assert (try accepted.get_result(mut other)) is .Err(e) && e.code is .InvalidArgument
+        assert (try existing.poll_stage(mut other)) is .Err(e) && e.code is .InvalidArgument
         assert (try existing.get_outcome(mut other)) is .Err(e) && e.code is .InvalidArgument
         assert (try activity.complete(mut other, true)) is .Err(e) && e.code is .InvalidArgument
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "poll_stage reads admission without waiting for the update to complete" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.new<RpcRequest>(3)
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(3)
+        for data in ["\x10\x01", "\x10\x02", "\x10\x03"] {
+            assert replies.send(.Ok(grpc.UnaryReply {
+                payload: std.bytes.of_str(data), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+            })).is_ok()
+        }
+        replies.close()
+        let c = Client { ns: "ns", identity: "client", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { c.close() }
+        let handle = WorkflowUpdateHandle<i64> { ns: "ns", run: WorkflowExecutionInfo.current("counter"), update_id: "inc" }
+        for stage in [WorkflowUpdateStage.Admitted, .Accepted, .Completed] {
+            assert handle.poll_stage(mut c)? == stage
+            let request = sent_payload(calls, "PollWorkflowExecutionUpdate")?
+            let reference = bytes_field(request, 2)?
+            assert text_field(bytes_field(reference, 1)?, 1)? == "counter"
+            assert text_field(reference, 2)? == "inc"
+            assert fields(request, 4)?.is_empty()
+        }
+        let completed = proto.Writer.new()
+        completed.message(1, payloads(123i64))
+        handle.outcome = completed.finish()
+        assert handle.poll_stage(mut c)? == .Completed
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "unbound updates never retry ambiguous submission errors by default" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(3)
+        let errors = [
+            grpc.Status.unavailable("response lost after commit"),
+            grpc.Status.resource_exhausted("namespace busy"),
+            grpc.Status.unavailable("workflow operation can not be applied because workflow is closing")
+        ]
+        for error in errors { assert replies.send(.Err(error.clone())).is_ok() }
+        replies.close()
+        let c = Client { ns: "ns", identity: "client", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { c.close() }
+        let run = WorkflowExecutionInfo.current("counter")
+        for error in errors {
+            let result = try c.start_update<i64, i64>(run, "add", 1, WorkflowUpdateOptions { update_id: "inc" })
+            assert result is .Err(e) && e.code == error.code && e.message == error.message
+            let _ = sent_payload(calls, "UpdateWorkflowExecution")?
+            assert calls.try_recv() is .Err(.Empty)
+        }
+    }
+}
+
+test "a pre-acceptance close retries the same update unless retries are disabled" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let response = proto.Writer.new()
+        let reference = response.begin_message(1)
+        response.message(1, execution_data(WorkflowExecutionInfo { workflow_id: "counter", run_id: "second" })?)
+        response.string(2, "inc")
+        response.end_message(1, reference)
+        response.enum_i32(3, 2)
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(3)
+        let closing = grpc.Status.resource_exhausted("workflow operation can not be applied because workflow is closing")
+        assert replies.send(.Err(closing.clone())).is_ok()
+        assert replies.send(.Ok(grpc.UnaryReply {
+            payload: response.finish(), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+        })).is_ok()
+        assert replies.send(.Err(closing.clone())).is_ok()
+        replies.close()
+        let c = Client { ns: "ns", identity: "client", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { c.close() }
+        let run = WorkflowExecutionInfo.current("counter")
+        let options = WorkflowUpdateOptions { update_id: "inc" }
+        let handle = c.start_update<i64, i64>(run, "add", 1, options)?
+        assert handle.run.run_id == "second" && handle.update_id == "inc"
+        let first = sent_payload(calls, "UpdateWorkflowExecution")?
+        assert sent_payload(calls, "UpdateWorkflowExecution")? == first
+
+        let no_retry = RpcOptions { retry_options: .Some(RpcRetryOptions { max_retries: 0 }) }
+        let result = try c.with_rpc<WorkflowUpdateHandle<i64>>(no_retry) { mut scoped =>
+            scoped.start_update<i64, i64>(run, "add", 1, options)?
+        }
+        assert result is .Err(status) && status.message == closing.message
+        let _ = sent_payload(calls, "UpdateWorkflowExecution")?
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "bound updates and explicit retry policies retry unavailable with unchanged requests" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(4)
+        for _ in 0..2 {
+            assert replies.send(.Err(grpc.Status.unavailable("busy"))).is_ok()
+            assert replies.send(.Ok(grpc.UnaryReply {
+                payload: [24, 2], headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+            })).is_ok()
+        }
+        replies.close()
+        let c = Client { ns: "ns", identity: "client", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { c.close() }
+        let run = WorkflowExecutionInfo { workflow_id: "counter", run_id: "first" }
+        let options = WorkflowUpdateOptions { update_id: "inc" }
+        let handle = c.start_update<i64, i64>(run, "add", 1, options)?
+        assert handle.run.run_id == "first"
+        let bound = sent_payload(calls, "UpdateWorkflowExecution")?
+        assert text_field(bytes_field(bound, 2)?, 2)? == "first"
+        assert sent_payload(calls, "UpdateWorkflowExecution")? == bound
+
+        let rpc = RpcOptions { retry_options: .Some(RpcRetryOptions { max_retries: 1 }) }
+        let _ = c.with_rpc<WorkflowUpdateHandle<i64>>(rpc) { mut scoped =>
+            scoped.start_update<i64, i64>(WorkflowExecutionInfo.current("counter"), "add", 1, options)?
+        }?
+        let current = sent_payload(calls, "UpdateWorkflowExecution")?
+        assert text_field(bytes_field(current, 2)?, 2)?.is_empty()
+        assert sent_payload(calls, "UpdateWorkflowExecution")? == current
         assert calls.try_recv() is .Err(.Empty)
     }
 }

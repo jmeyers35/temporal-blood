@@ -99,7 +99,7 @@ pub fn ScheduleHandle.trigger(handle: ScheduleHandle, mut c: Client, policy: Sch
     patch_schedule(mut c, handle, trigger_patch(policy))?
 }
 
-/// Replay matching times after each start time, up to and including its end time.
+/// Request the matching actions in each range. Equal bounds target a single scheduled instant.
 pub fn ScheduleHandle.backfill(handle: ScheduleHandle, mut c: Client, ranges: [ScheduleBackfill])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     if ranges.len() == 0 { fail grpc.Status.invalid_argument("expected at least one backfill range") }
@@ -107,8 +107,8 @@ pub fn ScheduleHandle.backfill(handle: ScheduleHandle, mut c: Client, ranges: [S
     for range in ranges {
         let start = range.start_time
         let end = range.end_time
-        if start.seconds > end.seconds || (start.seconds == end.seconds && start.nanos >= end.nanos) {
-            fail grpc.Status.invalid_argument("backfill start must precede end")
+        if start.seconds > end.seconds || (start.seconds == end.seconds && start.nanos > end.nanos) {
+            fail grpc.Status.invalid_argument("backfill start must not follow end")
         }
         let backfill = patch.begin_message(2)
         patch.message(1, schedule_time(start)?)

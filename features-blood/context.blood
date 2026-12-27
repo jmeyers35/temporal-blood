@@ -73,3 +73,23 @@ pub fn TaskGate.on_task(gate: TaskGate) {
         let _ = gate.resume.acquire_timeout(1, std.time.seconds(5))
     }
 }
+
+// HistoryEvent.event_type is field 3 in temporal.api.history.v1.
+pub fn history_event_types(events: Vec<Vec<u8>>) -> Vec<u64> fails { grpc.Status } {
+    let types: Vec<u64> = []
+    try {
+        for event in events {
+            let reader = proto.Reader.new(event, proto.Options.standard())?
+            let kind: u64 = 0
+            while reader.next(event)? is .Some(field) {
+                if field.number() == 3 { kind = reader.uint64(event, field)? }
+            }
+            if kind == 0 { fail grpc.Status.data_loss("missing history event type") }
+            types.push(kind)
+        }
+    } catch {
+        proto.Error { .. } => fail grpc.Status.data_loss("invalid history event")
+        _ => ?
+    }
+    types
+}

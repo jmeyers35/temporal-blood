@@ -1,0 +1,32 @@
+namespace features
+
+@derive(temporal.workflow)
+pub fn CronWorkflow(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    if wf.info().cron_schedule != "@every 2s" { fail temporal.WorkflowError.application("invalid cron schedule") }
+    ""
+}
+
+pub fn run_schedule_cron(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<CronWorkflow.Registry, temporal.Arguments, str> { name: "CronWorkflow" }
+    let options = ctx.start_options()?
+    options.workflow_id = temporal.request_id()?
+    options.cron_schedule = "@every 2s"
+    let _ = client.start_workflow(workflow, temporal.Arguments.new(), options)?
+    let current = client.get_workflow_handle(workflow, options.workflow_id)
+    errdefer { current.terminate(mut client, "feature failed") ?? () }
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let completed: u64 = 0
+        for execution in client.list_workflows("WorkflowId = '${options.workflow_id}'", 100)? {
+            if execution.status == .Completed { completed += 1 }
+            else { require(execution.status == .Running, "unexpected cron workflow status: ${execution.status}")? }
+        }
+        if completed >= 2 && std.sys.Clock.now() < deadline {
+            current.terminate(mut client, "feature complete")?
+            return .Passed
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail grpc.Status.deadline_exceeded("expected at least two completed cron runs within 10s")
+}

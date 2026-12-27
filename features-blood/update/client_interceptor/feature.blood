@@ -1,0 +1,49 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct InterceptUpdate { value: i64 = 0 }
+
+priv fn InterceptUpdate.definition() -> temporal.WorkflowDefinition<InterceptUpdate, temporal.Arguments, i64> {
+    temporal.WorkflowDefinition { name: "InterceptUpdate" }
+}
+
+pub fn InterceptUpdate.registry() -> temporal.WorkflowRegistration<InterceptUpdate, temporal.Arguments, i64> {
+    temporal.register_workflow(InterceptUpdate.definition())
+}
+
+impl temporal.Workflow<temporal.Arguments, i64> for InterceptUpdate {
+    fn handlers(mut h: temporal.Handlers<InterceptUpdate, temporal.Arguments, i64>) {
+        h.init0 { => InterceptUpdate {} }
+        h.update(temporal.UpdateDefinition<InterceptUpdate, i64, i64> { name: "echo" }) { mut state, arg =>
+            state.value = arg
+            arg
+        }
+        h.run { mut wf =>
+            try { InterceptUpdate.registry().wait_until(mut wf) { state => state.value != 0 }?.value }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Increment {}
+
+impl temporal.ClientInterceptor<temporal.UpdateWorkflowInput<i64>, i64> for Increment {
+    fn before_operation(_hook: Increment, mut request: temporal.UpdateWorkflowInput<i64>) -> Option<i64> fails { grpc.Status } {
+        if request.name == "echo" { request.input += 1 }
+        .None
+    }
+}
+
+pub fn run_client_interceptor(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = client.start_workflow(InterceptUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    let request = temporal.UpdateWorkflowInput<i64> {
+        run: run.info.clone(), name: "echo", input: 1, update_id: temporal.request_id()?
+    }
+    let result = client.intercept<temporal.UpdateWorkflowInput<i64>, i64, Increment>([Increment {}], move request) { mut c, q =>
+        try c.execute_update<i64, i64>(q.run, q.name, q.input, q.update_id)
+    }?
+    require(result == 2, "expected the intercepted update to return 2, got $result")?
+    require(run.get_result(mut client)? == 2, "workflow did not receive the modified argument")?
+    .Passed
+}

@@ -101,19 +101,19 @@ Continue-as-new inherits the current memo, search attributes, and workflow retry
 
 `WorkflowError.application(message)` fails the workflow without retry. Use `WorkflowError.retryable(message)` to let the workflow retry policy decide. If an accepted update returns either error, only that request fails. `WorkflowError.task(message)` fails the current workflow task even inside an accepted update. Temporal can retry the task with the same input.
 
-An application error after update acceptance produces the same outer failure and cause as in Rust. The outer `UpdateFailure` has an empty `error_type` and `non_retryable == false`. [Older histories](../HANDLERS.md#upgrade) with a non-retryable `BloodError` still replay.
+An application error after update acceptance produces the same outer failure and cause as in Rust. The outer `UpdateFailure` has an empty `error_type` and `non_retryable == false`. Replay compares the recorded failure and its cause. For Python histories, it skips the Python traceback on the outer failure.
 
 ### Child failures and external requests
 
 `WorkflowError.child()` returns an `Option<ChildWorkflowExecutionError>`. Check `kind`, `cause`, and `retry_state` to distinguish a rejected start, application failure, timeout, cancellation, or termination. A rejected start includes the `StartChildWorkflowExecutionFailedCause`.
 
-A rejected child start advances the workflow clock to the task that delivered the rejection. Previously committed decisions retain their original timing. `WorkflowError.external()` identifies failed signals and cancellation requests.
+A rejected child start advances the workflow clock to the task that delivered the rejection. Rust histories use the initial child run ID for failures. Blood and Python histories use the terminal run ID. `WorkflowError.external()` identifies failed signals and cancellation requests.
 
 ### Activities
 
 A derived activity converts a message-only `Failure` to a permanent `ActivityFailure`. Use `ActivityFailure.retryable` to allow retries. Activity failures can carry a retry delay and last heartbeat details. Converters use `ApplicationFailure` to preserve nested causes and unknown wire fields. `ApplicationFailure.new` defaults to retryable.
 
-`WorkflowError.activity()` returns an `Option<ActivityExecutionError>` for both local and remote activities. A local marker has no server retry state, so `retry_state` is zero. Server failures populate `non_retryable`. Runs whose first completed task came from an earlier Blood worker retain the earlier failure details for replay.
+`WorkflowError.activity()` returns an `Option<ActivityExecutionError>` for both local and remote activities. A local marker has no server retry state, so `retry_state` is zero. Server failures populate `non_retryable`.
 
 ## Activity information
 
@@ -178,7 +178,7 @@ bin/shop replay path/to/history.json
 
 ### Results and messages
 
-Derived workflows use Temporal's binary encoding for `Vec<u8>` and `Option<Vec<u8>>` results. Derived activities use the same encoding only if the [worker registry](#worker-registration) includes the activity's `Metadata`. An absent value uses `binary/null`. Update consumers that expect JSON arrays. Replay accepts the old JSON encoding for matching byte results.
+Derived workflows use Temporal's binary encoding for `Vec<u8>` and `Option<Vec<u8>>` results. Derived activities use the same encoding only if the [worker registry](#worker-registration) includes the activity's `Metadata`. An absent value uses `binary/null`. Update consumers that expect JSON arrays.
 
 The builder checks synchronous update replies during replay. If you implement `temporal.internal.WorkflowDefinition` directly, call `WorkflowMessage.sync_reply` for this check. Keep handlers compatible with the replies in existing histories, even when the final workflow result stays the same.
 
@@ -190,9 +190,7 @@ Run `just replay` to check history comparisons and native replay fixtures withou
 
 Workflow code and concurrent handlers share the default random stream. Calling `uuid4()` or `random_u64()` advances the stream. Starting a child workflow with an implicit ID also advances it. A handler that resumes after a wait sees its earlier draws again. User-supplied update IDs do not seed new generators.
 
-Named streams advance independently. Cleanup uses a separate stream for new histories. When replaying older histories, cleanup can reuse the original workflow stream. A reset preserves earlier draws and reseeds future ones. Continue-as-new starts a fresh stream.
-
-The worker records the switch to a shared stream on its first successful task after an upgrade. Replay preserves recorded UUIDs, including duplicates. Runs with the older handler marker format keep separate, typed handler streams. Their histories lack the scheduling information needed to share one.
+Named streams advance independently. Cleanup uses separate default and named streams. A reset preserves earlier draws and reseeds future ones. Continue-as-new starts a fresh stream.
 
 Blood and Rust produce different random bytes. Use a durable business key to deduplicate operations across resets or runs.
 
@@ -229,7 +227,11 @@ To retry the same operation across separate client calls, pass the same nonempty
 
 Use `handle.signal_with_header(mut client, signal, input, header)` or `handle.cancel_with_reason(mut client, reason)` to supply a header or reason without a request ID. The corresponding `Client` methods keep their original argument order. Pass `""` before the header or reason to generate the ID.
 
+With an explicit run ID, `start_update` and `execute_update` retry transient submission errors on that run with the same update ID. Without a run ID, they retry by default only when Temporal reports that the workflow is closing before accepting the update. This lets the update follow a continue-as-new. Other errors, including a lost response, leave acceptance uncertain. Temporal deduplicates update IDs within a run, so an explicit retry policy set through `Client.with_rpc` can cause an update to execute again on a successor run.
+
 Use an update ID to retrieve a result later with `review.get_update_handle(Approval.approve(), "review-42").get_result(mut client)?`. To inspect an application failure separately from an RPC failure, call `get_outcome` on the update handle.
+
+Call `handle.poll_stage(mut client)?` to read the current `WorkflowUpdateStage` without waiting for the update to advance. The stages are `.Admitted`, `.Accepted`, and `.Completed`. If the server has no record of the update ID, the RPC returns `NotFound`. A completed update can still have a failed outcome.
 
 Use `client.create_schedule` or `client.get_schedule_handle` to obtain a [schedule handle](../pkg/sdk/examples/schedules/main.blood). Use `client.get_async_activity_handle` with an `ActivityIdentifier` to [complete an activity from another process](../pkg/sdk-core/tests/fixtures/activities/main.blood).
 

@@ -11,6 +11,9 @@ pub trait WorkflowImplementation<I, O> {
 pub struct SingleWorkflow<W, I, O> { pub definition: W }
 
 impl<W: WorkflowImplementation<I, O>, I: std.Json, O: std.Json> Registry for SingleWorkflow<W, I, O> {
+    fn concurrent(_r: Self, _name: str) -> bool { false }
+    fn deferred(_r: Self, _name: str, _m: WorkflowMessage) -> bool { false }
+
     fn binary_result(_r: SingleWorkflow<W, I, O>, _name: str, activity: bool) -> bool {
         !activity && byte_result<O>()
     }

@@ -63,7 +63,6 @@ priv struct Record {
     cancel_event: u64 = 0
     cancellation_type: ActivityCancellationType = .WaitCancellationCompleted
     canceled_by_handler: bool = false
-    legacy_child_start: bool = false
     child_cancel_type: ChildWorkflowCancellationType = .WaitCancellationCompleted
     child_cancel_reason: str = ""
     child_cancel_ack: u64 = 0
@@ -76,21 +75,16 @@ priv struct Record {
     timer_ordinal: u64 = 0
 }
 
-@derive(Copy)
-priv enum CleanupMode { Unrecorded, Legacy, Isolated }
-
 @derive(Copy, Eq)
-priv enum ChildErrorMode { Legacy, TypedInitialRun, TypedTerminalRun }
+priv enum ChildErrorMode { InitialRun, TerminalRun }
 
 /// Low-level execution context for temporal.internal.WorkflowHandler. Use WorkflowContext in workflow functions.
 pub struct BaseWorkflowContext {
     pub info: WorkflowInfo = WorkflowInfo {}
-    priv shared_random_from: u64 = 0
     priv streams: Map<str, RandomStream> = Map.new()
     priv stream_positions: Map<str, u64> = Map.new()
     priv random_resets: Vec<RandomReset> = []
     priv start_retry_policy: Vec<u8> = []
-    priv failed_child_starts: Vec<u64> = []
     priv task_timeout: ReplayTimeout = ReplayTimeout {}
     priv execution_timeout: ReplayTimeout = ReplayTimeout {}
     priv run_timeout: ReplayTimeout = ReplayTimeout {}
@@ -117,24 +111,18 @@ pub struct BaseWorkflowContext {
     priv completions: Vec<Completion> = []
     priv wake_handlers: bool = false
     priv rust_replay: bool = false
-    priv legacy_handlers: bool = false
-    priv legacy_metadata: bool = false
-    priv legacy_activity_errors: bool = false
-    priv child_errors: ChildErrorMode = .TypedTerminalRun
-    priv typed_update_failures: bool = false
+    priv python_replay: bool = false
+    priv child_errors: ChildErrorMode = .TerminalRun
     priv staged: bool = false
     priv history_events: Vec<Vec<u8>> = []
     priv turn: u64 = std.u64.MAX
     priv writes: Vec<WorkflowSnapshot> = []
-    priv legacy_timer_ids: bool = false
     priv timer_sequence: u64 = 0
-    priv legacy_timer_gap: bool = false
     priv activity_sequence: u64 = 0
     priv local_history: LocalHistory = LocalHistory {}
     priv locals: Vec<PendingLocal> = []
     priv canceled: bool = false
     priv canceled_at: u64 = 0
-    priv cleanup: CleanupMode = .Unrecorded
     priv commands: Vec<Vec<u8>> = []
     priv command_groups: Map<u64, Vec<u8>> = Map.new()
     priv skip_eager: Set<str> = Set.new()
@@ -151,9 +139,6 @@ priv fn mismatch(index: u64) -> grpc.Status {
 priv fn start_operation<T>(mut wf: BaseWorkflowContext, kind: Operation, move data: Vec<u8>) -> CancellableFuture<T> fails { grpc.Status } {
     let index = wf.cursor
     if index == wf.records.len() {
-        if !wf.staged && !wf.owner.is_empty() {
-            wf.commands.push(ownership_marker(wf.owner)?)
-        }
         let command_index = wf.commands.len()
         wf.commands.push(data)
         wf.records.push(Record { event_id: 0, kind, attrs: [], command_index, owner: wf.owner.clone() })
@@ -263,7 +248,7 @@ pub fn BaseWorkflowContext.child_run<T>(mut wf: BaseWorkflowContext, handle: Can
     if kind != .Child { fail grpc.Status.invalid_argument("expected a child workflow handle") }
     // A rejected start has no ChildWorkflowExecutionStarted event.
     let resolved = if started == 0 { wf.records[handle.index].completion_id } else { started }
-    if wf.rust_replay || !wf.records[handle.index].legacy_child_start { advance(mut wf, resolved) }
+    advance(mut wf, resolved)
     let record = wf.records[handle.index]
     if record.child_run_id.is_empty() {
         if record.outcome is .Failed(message) { fail Failure { message: message.clone() } }
@@ -310,7 +295,7 @@ priv fn cancel_operation<T>(mut wf: BaseWorkflowContext, handle: CancellableFutu
             let data = if id == 0 { wf.commands[wf.records[i].command_index].clone() }
                 else { wf.records[i].attrs.clone() }
             let activity = Record { kind: .Activity, event_id: 0, attrs: bytes_field(data, 2)? }
-            wf.records[i].error = .Some(activity_error(activity, b"", .Canceled, false)?)
+            wf.records[i].error = .Some(activity_error(activity, b"", .Canceled)?)
         }
         // Only a child command carries field 12. Field 1 can also be a local activity sequence.
         let start: Vec<u8> = if id != 0 { bytes_field(wf.records[i].attrs, 12)? }
@@ -348,7 +333,7 @@ priv fn cancel_operation<T>(mut wf: BaseWorkflowContext, handle: CancellableFutu
             wf.commands.push(command(2, 6, request))
         }
         if mode != .WaitCancellationCompleted {
-            wf.records[i].error = .Some(activity_error(wf.records[i], b"", .Canceled, false)?)
+            wf.records[i].error = .Some(activity_error(wf.records[i], b"", .Canceled)?)
             wf.records[i].outcome = .Failed("activity canceled")
             // This is ready in this activation. Waiting must not advance to the next one.
             wf.records[i].completion_id = if task > 1 { task - 1 } else { std.u64.MAX }
@@ -356,7 +341,6 @@ priv fn cancel_operation<T>(mut wf: BaseWorkflowContext, handle: CancellableFutu
         return
     }
     if wf.records[i].kind == .Child {
-        if wf.records[i].legacy_child_start && !wf.rust_replay { return }
         cancel_child(mut wf.records[i], mut wf.commands, task, reason)?
         return
     }
@@ -484,7 +468,6 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
     if !wf.tasks.is_empty() && !wf.tasks[wf.tasks.len() - 1].recorded {
         task = wf.tasks.pop() ?? Activation {}
     }
-    let owner = ""
     for event in events {
         let event_id = number_field(event, 1)?
         if event_id <= previous { fail grpc.Status.data_loss("history event IDs must increase") }
@@ -495,41 +478,11 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
         match kind {
             6 => task = activation(event, event_id)?
             7 => {
-                let metadata = bytes_field(bytes_field(event, 12)?, 6)?
-                // The first successful task selects the ID scheme for the run,
-                // including timers scheduled after eviction or a worker upgrade.
                 if wf.tasks.is_empty() {
+                    let metadata = bytes_field(bytes_field(event, 12)?, 6)?
                     let sdk = text_field(metadata, 3)?
-                    let core = sdk == "temporal-rust" || sdk == "temporal-python"
-                    wf.legacy_handlers = !core && (sdk != BLOOD_SDK_NAME || text_field(metadata, 4)?.is_empty())
-                    wf.legacy_metadata = sdk == BLOOD_SDK_NAME && !wf.legacy_handlers
-                    wf.legacy_timer_ids = sdk != BLOOD_SDK_NAME && !core
-                    if !core { wf.shared_random_from = std.u64.MAX }
-                    wf.legacy_activity_errors = sdk == BLOOD_SDK_NAME && !blood_flag(metadata, TYPED_ACTIVITY_ERRORS)?
-                    if sdk == "temporal-rust" {
-                        wf.child_errors = .TypedInitialRun
-                    } else if sdk == BLOOD_SDK_NAME && !blood_flag(metadata, TYPED_CHILD_ERRORS)? {
-                        wf.child_errors = .Legacy
-                    }
-                }
-                if !wf.typed_update_failures {
-                    wf.typed_update_failures = blood_flag(metadata, TYPED_UPDATE_FAILURES)?
-                }
-                if wf.shared_random_from == std.u64.MAX {
-                    if blood_flag(metadata, SHARED_WORKFLOW_RANDOM)? { wf.shared_random_from = task.id }
-                }
-                if wf.legacy_metadata {
-                    if blood_flag(metadata, ORDERED_HANDLER_METADATA)? { wf.legacy_metadata = false }
-                }
-                if wf.canceled && wf.cleanup is .Unrecorded {
-                    wf.cleanup = if blood_flag(metadata, ISOLATED_CLEANUP_RANDOM)? { .Isolated } else { .Legacy }
-                }
-                // Old handlers observed the previous activation on a rejected child
-                // start. Pin that behavior only for rejections already delivered.
-                if !wf.failed_child_starts.is_empty() {
-                    let legacy = !blood_flag(metadata, ADVANCE_FAILED_CHILD_START)?
-                    for i in wf.failed_child_starts { wf.records[i].legacy_child_start = legacy }
-                    wf.failed_child_starts = []
+                    if sdk == "temporal-rust" { wf.child_errors = .InitialRun }
+                    wf.python_replay = sdk == "temporal-python"
                 }
                 task.recorded = true
                 wf.tasks.push(task)
@@ -545,24 +498,11 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
             }
             25 => {
                 let attrs = bytes_field(event, 25)?
-                let marker = text_field(attrs, 1)?
-                if !wf.legacy_handlers && (marker == "blood-update" || marker == "blood-signal-owner" || marker == "blood-signal") {
-                    fail mismatch(before)
+                match text_field(attrs, 1)? {
+                    "core_patch" => read_patch(mut wf, event_id, attrs)?
+                    "blood-update" | "blood-signal-owner" | "blood-signal" => fail mismatch(before)
+                    _ => apply_event(mut wf.records, mut ids, mut wf.local_history, kind, event_id, event)?
                 }
-                if marker == "blood-update" || marker == "blood-signal-owner" {
-                    if !owner.is_empty() { fail mismatch(before) }
-                    let data = bytes_field(bytes_field(attrs, 2)?, 2)?
-                    if marker == "blood-update" {
-                        let id = decode_payloads<str>(data)?
-                        if id.is_empty() { fail mismatch(before) }
-                        owner = "u$id"
-                    } else {
-                        let id = decode_payloads<u64>(data)?
-                        owner = "s$id"
-                    }
-                } else if marker == "blood-signal" { restore_signal(mut wf, attrs)? }
-                else if marker == "core_patch" { read_patch(mut wf, event_id, attrs)? }
-                else { apply_event(mut wf.records, mut ids, mut wf.local_history, kind, event_id, event, wf.legacy_activity_errors)? }
             }
             30 => {
                 let attrs = bytes_field(event, 35)?
@@ -570,7 +510,6 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
                 let id = number_field(attrs, 6)?
                 let i = pending_index(wf.records, ids, id, .Child)?
                 let message = "child start failed ($cause)"
-                wf.failed_child_starts.push(i)
                 let error = child_error(wf.records[i].attrs, "", .StartFailed(child_start_cause(cause)), message.clone())?
                 error.namespace_name = text_field(attrs, 1)?
                 wf.records[i].operation_failure = .Some(.Child(error))
@@ -608,38 +547,22 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
             48 | 49 | 50 | 51 | 52 | 53 | 54 | 56 | 57 => {
                 apply_nexus(mut wf.records, mut ids, kind, event_id, bytes_field(event, kind.to_u32() + 5)?)?
             }
-            _ => apply_event(mut wf.records, mut ids, mut wf.local_history, kind, event_id, event, wf.legacy_activity_errors)?
+            _ => apply_event(mut wf.records, mut ids, mut wf.local_history, kind, event_id, event)?
         }
         if wf.records.len() > before {
             if !wf.tasks.is_empty() { wf.records[before].scheduled_at = wf.tasks[wf.tasks.len() - 1].id }
-            if !owner.is_empty() { wf.records[before].owner = std.mem.take(mut owner) }
             // Handlers can revisit commands in a different order. Allocate IDs
             // in schedule order, including timers canceled before submission.
             let op = wf.records[before].kind
             let canceled_timer = op == .CanceledBeforeStart && !wf.records[before].canceled_local &&
                 number_field(wf.records[before].attrs, 1)? == 3
-            if canceled_timer && !bytes_field(wf.records[before].attrs, 2)?.is_empty() {
-                // Older workers stored local keys as commands. Local sequence 3
-                // has an activity ID in field 2, which a timer never has.
-                wf.records[before].canceled_local = true
-                wf.legacy_timer_gap = true
-            } else if op == .Timer || canceled_timer {
+            if op == .Timer || canceled_timer {
                 wf.timer_sequence += 1
-                if wf.legacy_timer_gap {
-                    // A later task on an old worker may already have skipped an ID.
-                    let attrs = if canceled_timer { bytes_field(wf.records[before].attrs, 3)? }
-                        else { wf.records[before].attrs.clone() }
-                    if text_field(attrs, 1)? == "${wf.timer_sequence + 1}" {
-                        wf.timer_sequence += 1
-                        wf.legacy_timer_gap = false
-                    }
-                }
                 wf.records[before].timer_ordinal = wf.timer_sequence
             }
         }
     }
     if !wf.local_history.timers.is_empty() { fail grpc.Status.data_loss("missing local retry timer") }
-    if !owner.is_empty() { fail mismatch(wf.records.len()) }
     if task.id != 0 { wf.tasks.push(task) }
 }
 
@@ -654,7 +577,7 @@ pub trait temporal.internal.WorkflowHandler<T> {
 
 priv fn decide<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>>(mut wf: BaseWorkflowContext, handler: H) -> Vec<Vec<u8>>
     fails { grpc.Status } {
-    if !wf.legacy_handlers && !wf.tasks.is_empty() && temporal.internal.WorkflowHandler.concurrent(handler, wf.name) {
+    if !wf.tasks.is_empty() && temporal.internal.WorkflowHandler.concurrent(handler, wf.name) {
         // Most runs of a workflow type may never receive a suspending
         // message. Keep those on the ordinary single traversal.
         let active = for message in wf.inbox {
@@ -668,9 +591,7 @@ priv fn decide<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>>(
 priv fn decide_task<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>>(mut wf: BaseWorkflowContext, handler: H) -> Vec<Vec<u8>>
     fails { grpc.Status } {
     wf.evaluated = true
-    // Preserve decisions committed by old workers. The first fresh task
-    // switches to ordered writes and records that choice for future replay.
-    if wf.staged && !wf.canceled && (!wf.legacy_metadata || !wf.tasks[wf.tasks.len() - 1].recorded) {
+    if wf.staged && !wf.canceled {
         wf.initial_metadata = .Some((wf.info.memo.clone(), wf.info.search_attributes.clone()))
     }
     if wf.canceled {

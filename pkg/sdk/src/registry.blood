@@ -8,8 +8,10 @@ pub trait Registry {
     fn intercepted(_r: Self) -> bool { false }
     fn before_call(_r: Self, _name: str, _call: WorkflowCall, mut _args: Arguments) fails { WorkflowError } {}
     fn before_send(_r: Self, _name: str, _kind: WorkflowCommand, mut _metadata: CommandMetadata) {}
-    fn concurrent(_r: Self, _name: str) -> bool { false }
-    fn deferred(_r: Self, _name: str, _m: WorkflowMessage) -> bool { false }
+    // Custom execute methods can call run_handler for any inbox entry.
+    // Registries that know their routes can narrow replay to deferred messages.
+    fn concurrent(_r: Self, _name: str) -> bool { true }
+    fn deferred(_r: Self, _name: str, _m: WorkflowMessage) -> bool { true }
     fn snapshot(_r: Self, _wf: BaseWorkflowContext) -> Option<WorkflowSnapshot> { .None }
     fn resume_handler(_r: Self, mut _ctx: WorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
         fail WorkflowError.application("unknown deferred handler")

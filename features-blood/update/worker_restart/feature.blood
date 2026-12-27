@@ -1,0 +1,58 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct RestartUpdate { count: u64 = 0 }
+
+priv fn RestartUpdate.definition() -> temporal.WorkflowDefinition<RestartUpdate, temporal.Arguments, u64> {
+    temporal.WorkflowDefinition { name: "RestartUpdate" }
+}
+
+pub fn RestartUpdate.registry() -> temporal.WorkflowRegistration<RestartUpdate, temporal.Arguments, u64> {
+    temporal.register_workflow(RestartUpdate.definition())
+}
+
+priv fn RestartUpdate.update() -> temporal.UpdateDefinition<RestartUpdate, temporal.Arguments, u64> {
+    temporal.UpdateDefinition { name: "fetchAndAdd" }
+}
+
+pub fn restart_activity(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value> {
+    if task.name != "Block" { return temporal.unknown_activity(mut client, task) }
+    .Async
+}
+
+priv fn RestartUpdate.fetch_and_add(mut wf: temporal.WorkflowContext) -> u64 fails { temporal.WorkflowError } {
+    let activity = wf.start_activity<temporal.Arguments, u64>("Block", temporal.Arguments.new(),
+        temporal.ActivityOptions { activity_id: "latch", start_to_close_seconds: 30 })?
+    let addend = wf.wait(activity)?
+    let registry = RestartUpdate.registry()
+    let before = registry.state(wf)?.count
+    registry.modify(mut wf) { mut state => state.count += addend }?
+    before
+}
+
+impl temporal.Workflow<temporal.Arguments, u64> for RestartUpdate {
+    fn handlers(mut h: temporal.Handlers<RestartUpdate, temporal.Arguments, u64>) {
+        h.init0 { => RestartUpdate {} }
+        h.deferred_update(RestartUpdate.update()) { mut wf, _ => try RestartUpdate.fetch_and_add(mut wf) }
+        h.run { mut wf =>
+            try { RestartUpdate.registry().wait_until(mut wf) { state => state.count > 0 }?.count }
+        }
+    }
+}
+
+pub fn run_worker_restart(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let empty = temporal.Arguments.new()
+    let run = client.start_workflow(RestartUpdate.definition(), empty, ctx.start_options()?)?
+    let update = run.start_update(mut client, RestartUpdate.update(), empty,
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    control.await_activities(1)?
+    control.stop_worker()?
+    let latch = client.get_async_activity_handle(.Workflow { run: run.info.clone(), activity_id: "latch" })
+    latch.complete(mut client, 1u64)?
+    control.start_worker()
+    require(update.get_result(mut client)? == 0, "restarted update read the wrong initial count")?
+    require(run.get_result(mut client)? == 1, "restarted update did not increment exactly once")?
+    require_update_history(run.fetch_history(mut client)?, 1)?
+    .Passed
+}

@@ -16,7 +16,7 @@ ALIASES = {"timerId": "timer", "activityId": "activity", "updateId": "update",
            "protocolInstanceId": "update"}
 
 
-def normalize(history, strict=False, *, restart=False):
+def normalize(history, *, restart=False):
     """Canonicalize only service attributes. User JSON stays opaque to field filtering."""
     events = history["events"]
     if not events or events[0]["eventType"] != "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED":
@@ -28,7 +28,6 @@ def normalize(history, strict=False, *, restart=False):
     runs = {start[k]: "$run" for k in ("originalExecutionRunId", "firstExecutionRunId") if start.get(k)}
 
     nexus_requests, nexus_ids = {}, {}
-    signals, completed_signals = set(), set()
     sticky_expired = False
 
     def canonical(obj, key=""):
@@ -67,8 +66,11 @@ def normalize(history, strict=False, *, restart=False):
             return "$queue"
         if key in ALIASES:
             group = ALIASES[key]
-            if group in ("activity", "timer") and not obj.removeprefix(group + "-").isdecimal():
+            if group == "activity" and not obj.removeprefix("activity-").isdecimal():
                 return obj
+            if group == "timer" and not obj.isdecimal():
+                # A literal "timer-1" must never match the alias for a numeric ID.
+                return {"literal": obj}
             ids = aliases.setdefault(group, {})
             return ids.setdefault(obj, f"{group}-{len(ids) + 1}")
         return obj
@@ -96,23 +98,6 @@ def normalize(history, strict=False, *, restart=False):
         if name in {"WORKFLOW_TASK_FAILED", "WORKFLOW_TASK_TIMED_OUT"}:
             raise ValueError(f"unexpected {name} at event {event['eventId']}")
         attrs, = [v for k, v in event.items() if k.endswith("EventAttributes")]
-        if not strict and name == "MARKER_RECORDED" and attrs["markerName"] == "blood-update":
-            # Only skip ownership bookkeeping for a known, accepted update.
-            owner = canonical(attrs["details"]["id"])["payloads"][0]["data"]
-            if owner not in aliases.get("update", {}):
-                raise ValueError("orphaned Blood update marker")
-            continue
-        if name == "WORKFLOW_EXECUTION_SIGNALED":
-            signals.add(current)
-        if not strict and name == "MARKER_RECORDED" and attrs["markerName"] in ("blood-signal-owner", "blood-signal"):
-            owner = canonical(attrs["details"]["id"])["payloads"][0]["data"]
-            if type(owner) is not int or owner not in signals or owner in completed_signals:
-                raise ValueError("invalid Blood signal owner")
-            if attrs["markerName"] == "blood-signal":
-                if not attrs["details"]["result"]["payloads"]:
-                    raise ValueError("missing signal result")
-                completed_signals.add(owner)
-            continue
         if (name == "NEXUS_OPERATION_SCHEDULED" and attrs["service"] == "Shop"
                 and attrs["endpoint"].startswith("nexus-") and attrs["operation"] in ("Prepare", "Hold")):
             nexus_requests[str(current)] = attrs["requestId"]

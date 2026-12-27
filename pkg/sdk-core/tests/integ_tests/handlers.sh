@@ -72,6 +72,10 @@ jq -e '.events[-1].workflowExecutionCanceledEventAttributes and
        any(.events[]; .workflowExecutionUpdateCompletedEventAttributes.outcome.failure ==
            {message: "handler canceled", applicationFailureInfo: {type: "BloodError", nonRetryable: true}}) and
        all(.events[]; .eventType != "EVENT_TYPE_WORKFLOW_TASK_FAILED")' bin/handler-cancel.history.json >/dev/null
+jq -e '[.events[].workflowTaskCompletedEventAttributes | select(.) | .sdkMetadata] as $tasks |
+       $tasks[0].coreUsedFlags == [2, 3] and $tasks[0].sdkName == "temporal-blood" and
+       ($tasks[0].sdkVersion | length > 0) and ($tasks[0] | has("langUsedFlags") | not) and
+       all($tasks[1:][]; . == null)' bin/handler-cancel.history.json >/dev/null
 bin/shop replay bin/handler-cancel.history.json
 echo 'PASS  workflow cancellation cancels the handler timer and fails the accepted update'
 
@@ -92,25 +96,19 @@ workflow show >bin/wake.history.json
 bin/shop replay bin/wake.history.json
 echo 'PASS  a later signal completion wakes a blocked update without another client request'
 
-legacy=pkg/sdk-core/tests/fixtures/legacy
-bin/shop replay "$legacy/async-signal.json"
-bin/shop replay "$legacy/overlap.json"
-jq -e '([.events[] | select(.markerRecordedEventAttributes.markerName == "blood-signal")] | length == 1)' \
-    "$legacy/async-signal.json" >/dev/null
-jq '(.events[] | select(.markerRecordedEventAttributes.markerName == "blood-signal")
-    | .markerRecordedEventAttributes.details.result.payloads[0].data) = ("4" | @base64)' \
-    "$legacy/async-signal.json" >bin/changed-signal.history.json
+jq '(.events[].workflowExecutionSignaledEventAttributes | select(.signalName == "delayed_add")
+    | .input.payloads[0].data) = ("4" | @base64)' bin/wake.history.json >bin/changed-signal.history.json
 if bin/shop replay bin/changed-signal.history.json 2>bin/changed-signal.error; then
-    echo 'replay accepted a changed signal result' >&2
+    echo 'replay accepted a changed signal input' >&2
     exit 1
 fi
 grep -Fq 'workflow no longer matches history' bin/changed-signal.error
-echo 'PASS  replay rejects a changed signal result'
+echo 'PASS  replay rejects a changed signal input that alters the update result'
 
-# The task that completes the update is committed. An open export cannot
-# silently replace its missing protocol response with a newly calculated one.
-jq '.events |= .[:(map(.eventType) | index("EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED"))]' \
-    "$legacy/overlap.json" >bin/missing-completion.json
+# Keep the next event so the export ends after the task's command batch.
+jq '.events |= ((map(.eventType) | index("EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED")) as $i
+    | .[:$i] + [(.[$i+1] | .eventId = ($i+1 | tostring))])' \
+    bin/wake.history.json >bin/missing-completion.json
 if bin/shop replay bin/missing-completion.json 2>bin/missing-completion.error; then
     echo 'replay accepted a missing update completion' >&2
     exit 1

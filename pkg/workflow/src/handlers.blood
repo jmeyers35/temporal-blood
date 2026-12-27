@@ -13,44 +13,6 @@ priv fn owner_key(m: WorkflowMessage) -> str {
     if m.kind is .Signal { "s${m.visible_at}" } else { "u${m.id}" }
 }
 
-priv fn ownership_marker(owner: str) -> Vec<u8> fails { grpc.Status } {
-    let marker = proto.Writer.new()
-    if owner.starts_with("s") {
-        let id = std.num.parse_u64(owner[1..]) ?? 0
-        if id == 0 { fail grpc.Status.data_loss("invalid signal owner") }
-        marker.string(1, "blood-signal-owner")
-        local_detail(mut marker, "id", payloads(id))
-    } else {
-        marker.string(1, "blood-update")
-        local_detail(mut marker, "id", payloads(owner[1..]))
-    }
-    command(9, 10, marker)
-}
-
-priv fn restore_signal(mut wf: BaseWorkflowContext, attrs: [u8]) fails { grpc.Status } {
-    let id: u64 = 0
-    let result: Vec<u8> = []
-    for entry in fields(attrs, 2)? {
-        match text_field(entry, 1)? {
-            "id" => id = decode_payloads<u64>(bytes_field(entry, 2)?)?
-            "result" => result = bytes_field(entry, 2)?
-            _ => ()
-        }
-    }
-    if id == 0 || result.is_empty() || wf.tasks.is_empty() {
-        fail grpc.Status.data_loss("invalid signal completion")
-    }
-    for i in 0..wf.inbox.len() {
-        if !(wf.inbox[i].kind is .Signal) || wf.inbox[i].visible_at != id { continue }
-        if completion_time(wf, i) != 0 { fail grpc.Status.data_loss("duplicate signal completion") }
-        wf.completions.push(Completion {
-            index: i, after: wf.inbox.len(), visible_at: wf.tasks[wf.tasks.len() - 1].id, value: .Ok(result)
-        })
-        return
-    }
-    fail grpc.Status.data_loss("signal completion without request")
-}
-
 priv fn completion_time(wf: BaseWorkflowContext, index: u64) -> u64 {
     for result in wf.completions {
         if result.index == index { return result.visible_at }

@@ -58,7 +58,7 @@ class Counter:
         if amount == 10:
             await asyncio.sleep(1)
         if amount < 0:
-            raise ApplicationError("reservation declined", type="BloodError", non_retryable=True)
+            raise ApplicationError("reservation declined") from ApplicationError("reservation declined")
         self.value += 1
         return self.value
 
@@ -104,8 +104,8 @@ def live(reference, port):
             if case == "decline":
                 # Python adds a traceback. Require the real handler frame,
                 # and compare the full exception including its type and flags.
-                expected = normalize(json.loads(blood.read_text()), True)
-                actual = normalize(json.loads(path.read_text()), True)
+                expected = normalize(json.loads(blood.read_text()))
+                actual = normalize(json.loads(path.read_text()))
                 def failure(events):
                     row, = [e for e in events if e["event"] == "WORKFLOW_EXECUTION_UPDATE_COMPLETED"]
                     return row["attributes"]["outcome"]["failure"]
@@ -115,7 +115,7 @@ def live(reference, port):
                 failure(expected)["stackTrace"] = stack_trace
                 compare(expected, actual)
             else:
-                check([blood, path], True)
+                check([blood, path])
             replay_blood(ROOT / "bin/shop", path)
             print(f"PASS  Python and Blood {case}, Python history replayed in Blood", flush=True)
 
