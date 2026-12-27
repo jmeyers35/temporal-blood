@@ -216,6 +216,59 @@ test "shutdown interrupts a stalled namespace discovery RPC" {
     }
 }
 
+test "shutdown interrupts a stalled GetSystemInfo even with graceful poll shutdown" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let options = WorkerOptions.local(std.sys.Net.local_port(listener)?, "q")
+        options.connection.rpc_timeout_ms = 4000
+        let client = Client.connect(options.connection)?
+        defer { client.close() }
+        client.set_worker_versioning_strategy(.LegacyBuildIdBased { build_id: "1.0" })?
+        let instance = new_worker_instance(options, ResourceBasedTuner {})?
+        defer { release_instance(move instance) }
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        let started = std.sys.Clock.now()
+        let result = provide { StopDuringWait(stop) } {
+            try poll_worker(mut client, options, .Workflow, instance, false, true, stop)
+        }
+        assert stop.is_cancelled() && result.is_err()
+        assert std.sys.Clock.now() - started < 3_000_000_000
+    }
+}
+
+test "a GetSystemInfo reply after shutdown does not start a poll" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let options = WorkerOptions.local(7233, "q")
+        let instance = new_worker_instance(options, ResourceBasedTuner {})?
+        defer { release_instance(move instance) }
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+        let sender = replies.sink()
+        defer { sender.release() }
+        let client = Client { ns: "ns", identity: "worker", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { client.close() }
+        client.set_worker_versioning_strategy(.LegacyBuildIdBased { build_id: "1.0" })?
+        scope {
+            let server = fork {
+                let request = calls.recv_timeout(2_000_000_000)
+                stop.cancel()
+                let _ = sender.send(worker_reply(b""))
+                sender.close()
+                request
+            }
+            let result = try poll_worker(mut client, options, .Workflow, instance, false, false, stop)
+            assert server.join_ok() is .Ok(req) && req.path.ends_with("/GetSystemInfo")
+            assert calls.try_recv() is .Err(.Empty)
+            assert result is .Err(e) && e.code is .Cancelled
+        }
+    }
+}
+
 test "legacy shutdown lets a delivered activity retrieve its external input and complete" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

@@ -1,0 +1,99 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct BuildCounter { count: u64 = 0 }
+
+priv fn BuildCounter.definition() -> temporal.WorkflowDefinition<BuildCounter, temporal.Arguments, bool> {
+    temporal.WorkflowDefinition { name: "BuildCounter" }
+}
+
+pub fn BuildCounter.registry() -> temporal.WorkflowRegistration<BuildCounter, temporal.Arguments, bool> {
+    temporal.register_workflow(BuildCounter.definition())
+}
+
+impl temporal.Workflow<temporal.Arguments, bool> for BuildCounter {
+    fn handlers(mut h: temporal.Handlers<BuildCounter, temporal.Arguments, bool>) {
+        h.init0 { => BuildCounter {} }
+        h.signal0(temporal.SignalDefinition { name: "add1" }) { mut state => state.count += 1 }
+        h.query(temporal.QueryDefinition<BuildCounter, temporal.Arguments, u64> { name: "counter" }) { state => state.count }
+        h.complete_on_cancel { mut _wf => .Ok(true) }
+    }
+}
+
+priv fn check_build_count(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo, expected: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let options = temporal.WorkflowQueryOptions { rpc_options: temporal.RpcOptions { timeout_ms: .Some(5_000) } }
+    let count = client.query_with_options<temporal.Arguments, u64>(run, "counter", temporal.Arguments.new(), options)?
+    if count != expected { fail grpc.Status.failed_precondition("expected counter $expected, got $count") }
+}
+
+priv fn check_last_build(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo, build: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let last = ""
+    for event in client.fetch_history(run)? {
+        if pb_number(event, 3)? == 7 { last = task_build(event)? }
+    }
+    if last != build { fail grpc.Status.failed_precondition("last workflow task completed on $last, expected $build") }
+}
+
+priv fn check_counter_after_promotion(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let start = std.sys.Clock.now() / 1_000_000
+    let deadline = start + 2_000
+    let interval: u64 = 200
+    loop (tick = start + interval) {
+        let now = std.sys.Clock.now() / 1_000_000
+        if now < tick { std.time.sleep(std.time.millis((tick - now).to_i64())) }
+        let before_query = std.sys.Clock.now() / 1_000_000
+        if before_query >= deadline { return }
+        let timeout = deadline - before_query
+        let options = temporal.WorkflowQueryOptions { rpc_options: temporal.RpcOptions { timeout_ms: .Some(timeout) } }
+        let result = try client.query_with_options<temporal.Arguments, u64>(run, "counter", temporal.Arguments.new(), options)
+        if result is .Ok(count) && count == 2 {
+            fail grpc.Status.failed_precondition("counter returned 2 after promoting build 1.2")
+        }
+        continue(tick + interval)
+    }
+}
+
+priv fn versions_while_polling(ctx: FeatureContext, mut client: temporal.Client, options: temporal.WorkerOptions)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+        std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    add_build(mut client, ctx.task_queue, "1.0")?
+    let run = temporal.WorkflowExecutionInfo { workflow_id: ctx.task_queue.clone(), run_id: "" }
+    let empty = temporal.Arguments.new()
+    let _ = with_build(options, "1.0") { =>
+        try {
+            run = client.start_workflow(BuildCounter.definition(), empty, ctx.start_options()?)?.info
+            client.signal(run, "add1", empty)?
+            check_build_count(mut client, run, 1)?
+            check_last_build(mut client, run, "1.0")?
+        }
+    }?
+    client.reset_sticky_task_queue(run)?
+    let _ = with_build(options, "1.1") { =>
+        try {
+            client.signal(run, "add1", empty)?
+            expect_query_timeout(mut client, run, "counter")?
+            add_compatible(mut client, ctx.task_queue, "1.0", "1.1")?
+        }
+    }?
+    let _ = with_build(options, "1.1") { =>
+        try {
+            check_build_count(mut client, run, 2)?
+            check_last_build(mut client, run, "1.1")?
+            add_compatible(mut client, ctx.task_queue, "1.1", "1.2")?
+            client.signal(run, "add1", empty)?
+            check_counter_after_promotion(mut client, run)?
+        }
+    }?
+    client.reset_sticky_task_queue(run)?
+    let _ = with_build(options, "1.2") { =>
+        try {
+            check_build_count(mut client, run, 3)?
+            client.cancel(run)?
+            finish_build(mut client, run)?
+            check_last_build(mut client, run, "1.2")?
+        }
+    }?
+}

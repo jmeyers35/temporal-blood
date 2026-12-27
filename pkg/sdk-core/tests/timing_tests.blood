@@ -129,7 +129,7 @@ test "named random streams survive interleaved draws and replay independently" {
     assert fresh.random_stream_u64("orders") != first
 }
 
-test "a workflow reset leaves old draws intact and starts fresh named streams" {
+test "a workflow reset leaves old draws intact and reseeds default and named streams" {
     let start = proto.Writer.new()
     start.string(14, "before")
     let reset = proto.Writer.new()
@@ -145,12 +145,16 @@ test "a workflow reset leaves old draws intact and starts fresh named streams" {
     ]
     let before = replay("Order", "q", events.slice(0, 3))?
     let wf = replay("Order", "q", events)?
+    assert wf.random_u64() == before.random_u64()
+    assert wf.uuid4() == before.uuid4()
     assert wf.random_stream_u64("orders") == before.random_stream_u64("orders")
     assert wf.random_stream_u64("routing") == before.random_stream_u64("routing")
     advance(mut wf, 7)
     let fresh = proto.Writer.new()
     fresh.string(14, "after")
     let after = replay("Order", "q", [runtime_event(1, 1, 6, fresh.view_of())])?
+    assert wf.random_u64() == after.random_u64()
+    assert wf.uuid4() == after.uuid4()
     assert wf.random_stream_u64("orders") == after.random_stream_u64("orders")
     assert wf.random_stream_u64("routing") == after.random_stream_u64("routing")
 }

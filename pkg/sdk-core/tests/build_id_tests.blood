@@ -1,0 +1,221 @@
+namespace temporal
+
+priv fn build_id_client(calls: std.sync.Channel<RpcRequest>, requests: u64) -> Client {
+    let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+    let info = proto.Writer.new()
+    let capabilities = info.begin_message(2)
+    info.bool(6, true)
+    info.end_message(2, capabilities)
+    assert replies.send(worker_reply(info.view_of())).is_ok()
+    for _ in 0..requests { assert replies.send(worker_reply(b"")).is_ok() }
+    replies.close()
+    Client { ns: "ns", identity: "client", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+}
+
+test "legacy versioned workers send build capabilities on normal, sticky, activity and Nexus polls" {
+    let options = WorkerOptions.local(7233, "orders")
+    options.sticky = .Some(StickyOptions { max_cached_workflows: 2 })
+    options.versioning_strategy = .LegacyBuildIdBased { build_id: "" }
+    assert (try options.validate()) is .Err(e) && e.code is .InvalidArgument
+    options.versioning_strategy = .LegacyBuildIdBased { build_id: "2.1" }
+    options.validate()?
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let c = build_id_client(calls, 4)
+        defer { c.close() }
+        c.set_worker_versioning_strategy(options.versioning_strategy.clone())?
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        let instance = new_worker_instance(options, ResourceBasedTuner {})?
+        defer { release_instance(move instance) }
+        for sticky in [false, true] {
+            let _ = poll_worker(mut c, options, .Workflow, instance, sticky, true, stop)?
+        }
+        let _ = poll_worker(mut c, options, .Activity, instance, false, true, stop)?
+        let _ = poll_worker(mut c, options, .Nexus, instance, false, true, stop)?
+        let _ = sent_payload(calls, "GetSystemInfo")?
+        for method in ["PollWorkflowTaskQueue", "PollWorkflowTaskQueue", "PollActivityTaskQueue", "PollNexusTaskQueue"] {
+            let poll = sent_payload(calls, method)?
+            if method == "PollWorkflowTaskQueue" { assert text_field(poll, 4)?.is_empty() }
+            let version = bytes_field(poll, if method == "PollNexusTaskQueue" { 4 } else { 5 })?
+            assert text_field(version, 1)? == "2.1" && number_field(version, 2)? == 1
+            assert bytes_field(poll, 6)?.is_empty()
+        }
+    }
+}
+
+test "legacy workers stamp workflow and activity task responses without a deployment" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let c = build_id_client(calls, 4)
+        defer { c.close() }
+        c.set_worker_versioning_strategy(.LegacyBuildIdBased { build_id: "2.1" })?
+        let _ = complete_workflow_task(mut c, b"token", proto.Writer.new(), .None)?
+        let handle = c.get_async_activity_handle(.Token([1]))
+        handle.complete(mut c, true)?
+        handle.fail(mut c, ActivityFailure { message: "failed" })?
+        handle.report_cancelation(mut c, true)?
+        let _ = sent_payload(calls, "GetSystemInfo")?
+        for method in ["RespondWorkflowTaskCompleted", "RespondActivityTaskCompleted",
+            "RespondActivityTaskFailed", "RespondActivityTaskCanceled"] {
+            let reply = sent_payload(calls, method)?
+            let tag: u32 = match method {
+                "RespondWorkflowTaskCompleted" => 10
+                "RespondActivityTaskFailed" => 6
+                _ => 5
+            }
+            let stamp = bytes_field(reply, tag)?
+            assert text_field(stamp, 1)? == "2.1" && number_field(stamp, 3)? == 1
+            assert bytes_field(reply, if tag == 10 { 17 } else { tag + 2 })?.is_empty()
+        }
+    }
+}
+
+test "versioning intent selects the same compatible build for activities, children and continue as new" {
+    let wf = BaseWorkflowContext { name: "Batch", queue: "jobs", input: [] }
+    let intents: Vec<Option<VersioningIntent>> = [.None, .Some(.Unspecified), .Some(.Compatible), .Some(.Default)]
+    for target in ["", "jobs", "external"] {
+        for intent in intents {
+            let expected: u64 = match intent {
+                .Some(.Compatible) => 1
+                .Some(.Default) => 0
+                _ => if target == "external" { 0 } else { 1 }
+            }
+            let activity = schedule(1, "Run", wf.queue, payloads(0u64), ActivityOptions {
+                task_queue: target.clone(), versioning_intent: intent, start_to_close_seconds: 5
+            })?
+            let child = child_command("Run", "child", wf.queue, payloads(0u64), ChildWorkflowOptions {
+                task_queue: target.clone(), versioning_intent: intent
+            })?
+            let next: Vec<u8> = try {
+                wf.continue_as_new(0u64, ContinueAsNewOptions {
+                    task_queue: target.clone(), versioning_intent: intent
+                })?
+                []
+            } catch {
+                grpc.Status { code, message, details_bin } => fail grpc.Status { code, message, details_bin }
+                pause => bytes_field(pause.pending, 11)?
+            }
+            assert number_field(bytes_field(activity, 2)?, 13)? == expected
+            assert number_field(bytes_field(child, 12)?, 17)? == expected
+            assert number_field(next, 15)? == expected
+        }
+    }
+}
+
+test "build ID updates preserve operation choice and version set order" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+        for _ in 0..5 { assert replies.send(worker_reply(b"")).is_ok() }
+        let sets = proto.Writer.new()
+        sets.message(1, named("1.0"))
+        let latest = sets.begin_message(1)
+        sets.string(1, "2.0")
+        sets.string(1, "2.1")
+        sets.end_message(1, latest)
+        assert replies.send(worker_reply(sets.view_of())).is_ok()
+        replies.close()
+        let c = Client { ns: "ns", identity: "worker", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { c.close() }
+        c.update_worker_build_id_compatibility("orders", .AddNewBuildIdInNewDefaultSet("2.0"))?
+        c.update_worker_build_id_compatibility("orders", .AddNewCompatibleBuildId {
+            new_build_id: "2.1", existing_compatible_build_id: "2.0", make_set_default: true
+        })?
+        c.update_worker_build_id_compatibility("orders", .PromoteSetByBuildId("2.1"))?
+        c.update_worker_build_id_compatibility("orders", .PromoteBuildIdWithinSet("2.0"))?
+        c.update_worker_build_id_compatibility("orders", .MergeSets {
+            primary_set_build_id: "2.1", secondary_set_build_id: "1.0"
+        })?
+        let method = "UpdateWorkerBuildIdCompatibility"
+        let first = sent_payload(calls, method)?
+        assert text_field(first, 1)? == "ns" && text_field(first, 2)? == "orders" && text_field(first, 3)? == "2.0"
+        let add = bytes_field(sent_payload(calls, method)?, 4)?
+        assert text_field(add, 1)? == "2.1" && text_field(add, 2)? == "2.0" && number_field(add, 3)? == 1
+        assert text_field(sent_payload(calls, method)?, 5)? == "2.1"
+        assert text_field(sent_payload(calls, method)?, 6)? == "2.0"
+        let merge = bytes_field(sent_payload(calls, method)?, 7)?
+        assert text_field(merge, 1)? == "2.1" && text_field(merge, 2)? == "1.0"
+        let result = c.get_worker_build_id_compatibility("orders", 2)?
+        let get = sent_payload(calls, "GetWorkerBuildIdCompatibility")?
+        assert text_field(get, 2)? == "orders" && number_field(get, 3)? == 2
+        assert result.len() == 2 && result[0].build_ids == ["1.0"] && result[1].build_ids == ["2.0", "2.1"]
+    }
+}
+
+test "a build identifier alone does not opt a worker into versioned routing" {
+    let options = WorkerOptions.local(7233, "orders")
+    let deployment = WorkerDeploymentOptions.from_build_id("2.0")
+    deployment.default_versioning_behavior = .Some(.AutoUpgrade)
+    options.versioning_strategy = .WorkerDeploymentBased(deployment)
+    assert (try options.validate()) is .Err(e) && e.code is .InvalidArgument
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let c = build_id_client(calls, 2)
+        defer { c.close() }
+        c.set_worker_versioning_strategy(.None { build_id: "1.0" })?
+        let _ = complete_workflow_task(mut c, b"token", proto.Writer.new(), .None)?
+        c.set_worker_versioning_strategy(.WorkerDeploymentBased(WorkerDeploymentOptions.from_build_id("2.0")))?
+        let _ = complete_workflow_task(mut c, b"token", proto.Writer.new(), .None)?
+        let _ = sent_payload(calls, "GetSystemInfo")?
+        for id in ["1.0", "2.0"] {
+            let reply = sent_payload(calls, "RespondWorkflowTaskCompleted")?
+            assert text_field(reply, 7)?.is_empty()
+            let stamp = bytes_field(reply, 10)?
+            assert text_field(stamp, 1)? == id && number_field(stamp, 3)? == 0
+            assert number_field(reply, 16)? == 0
+            let data = bytes_field(reply, 17)?
+            if id == "1.0" { assert data.is_empty() }
+            else { assert text_field(data, 2)? == id && number_field(data, 3)? == 1 }
+        }
+    }
+}
+
+test "servers without build ID versioning receive checksums on workflow requests only" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let c = recording_client(calls, 5)
+        defer { c.close() }
+        c.check_connection()?
+        let _ = sent_payload(calls, "GetSystemInfo")?
+        c.set_worker_versioning_strategy(.None { build_id: "1.0" })?
+        let _ = poll(mut c, .Workflow, "orders")?
+        let workflow = sent_payload(calls, "PollWorkflowTaskQueue")?
+        assert text_field(workflow, 4)? == "1.0" && fields(workflow, 5)?.is_empty()
+        c.set_worker_versioning_strategy(.LegacyBuildIdBased { build_id: "2.1" })?
+        let _ = complete_workflow_task(mut c, b"token", proto.Writer.new(), .None)?
+        let completed = sent_payload(calls, "RespondWorkflowTaskCompleted")?
+        assert text_field(completed, 7)? == "2.1" && fields(completed, 10)?.is_empty()
+        let _ = poll(mut c, .Activity, "orders")?
+        let activity = sent_payload(calls, "PollActivityTaskQueue")?
+        assert fields(activity, 4)?.is_empty() && fields(activity, 5)?.is_empty()
+        let handle = c.get_async_activity_handle(.Token([1]))
+        handle.complete(mut c, true)?
+        assert fields(sent_payload(calls, "RespondActivityTaskCompleted")?, 5)?.is_empty()
+    }
+}
+
+test "a missing GetSystemInfo method falls back to checksums but other errors propagate" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+        let error = grpc.Status.unimplemented("backend temporarily unimplemented")
+        assert replies.send(.Err(error.clone())).is_ok()
+        assert replies.send(.Err(grpc.Status.unimplemented("unknown method GetSystemInfo"))).is_ok()
+        assert replies.send(worker_reply(b"")).is_ok()
+        replies.close()
+        let c = Client { ns: "ns", identity: "worker", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { c.close() }
+        c.set_worker_versioning_strategy(.None { build_id: "1.0" })?
+        assert (try c.check_connection()) is .Err(e) && e == error
+        let _ = poll(mut c, .Workflow, "orders")?
+        for _ in 0..2 { let _ = sent_payload(calls, "GetSystemInfo")? }
+        assert sent_id(calls, "PollWorkflowTaskQueue", 4)? == "1.0"
+    }
+}

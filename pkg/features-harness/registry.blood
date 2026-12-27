@@ -20,6 +20,7 @@ priv enum Feature {
     RetryOnError
     Shutdown
     Standalone
+    Build(features.BuildScenario)
     ChildAbandon
     Child
     ChildSignal
@@ -47,6 +48,7 @@ priv enum Feature {
     QueryArguments
     QueryName
     QueryReturn
+    ResetAndDelete
     Schedule
     Backfill
     Cron
@@ -61,6 +63,7 @@ priv enum Feature {
     PreventClose
     SignalWithStart
     SystemSignalWithStart
+    Metrics
     EncodedHeaders
     CancelReason
     UpdateActivities
@@ -84,6 +87,12 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("activity/retry_on_error", .RetryOnError)
     registry.insert("activity/shutdown", .Shutdown)
     registry.insert("activity/standalone", .Standalone)
+    registry.insert("build_id_versioning/activity_and_child_on_correct_version", .Build(.Children))
+    registry.insert("build_id_versioning/continues_as_new_on_correct_version", .Build(.Continue))
+    registry.insert("build_id_versioning/only_appropriate_worker_gets_task", .Build(.Eligible))
+    registry.insert("build_id_versioning/unversioned_worker_gets_unversioned_task", .Build(.Unversioned))
+    registry.insert("build_id_versioning/unversioned_worker_no_task", .Build(.NoTask))
+    registry.insert("build_id_versioning/versions_added_while_worker_polling", .Build(.Polling))
     registry.insert("child_workflow/cancel_abandon", .ChildAbandon)
     registry.insert("child_workflow/result", .Child)
     registry.insert("child_workflow/signal", .ChildSignal)
@@ -140,6 +149,7 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("query/unexpected_arguments", .QueryArguments)
     registry.insert("query/unexpected_query_type_name", .QueryName)
     registry.insert("query/unexpected_return_type", .QueryReturn)
+    registry.insert("reset/reset_and_delete", .ResetAndDelete)
     registry.insert("schedule/basic", .Schedule)
     registry.insert("schedule/backfill", .Backfill)
     registry.insert("schedule/cron", .Cron)
@@ -162,6 +172,7 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("signal/prevent_close", .PreventClose)
     registry.insert("signal/signal_with_start", .SignalWithStart)
     registry.insert("system_nexus/signal_with_start", .SystemSignalWithStart)
+    registry.insert("telemetry/metrics", .Metrics)
     registry.insert("tracing/encoded_headers", .EncodedHeaders)
     registry.insert("workflow_cancellation/reason", .CancelReason)
     registry.insert("update/activities", .UpdateActivities)
@@ -180,7 +191,7 @@ priv fn registrations() -> Map<str, Feature> {
 }
 
 priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temporal.Client,
-    control: features.WorkerControl, connection: temporal.ConnectionOptions) -> features.Outcome
+    control: features.WorkerControl, opts: Options) -> features.Outcome
     needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { grpc.Status } {
     try {
         match feature {
@@ -189,13 +200,14 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .RetryOnError => features.run_retry_on_error(ctx, mut client)?
             .Shutdown => features.run_shutdown(ctx, mut client, control)?
             .Standalone => features.run_standalone(ctx, mut client)?
+            .Build(_) => fail grpc.Status.internal("build routing requires local workers")
             .ChildAbandon => features.run_child_abandon(ctx, mut client)?
             .Child => features.run_child(ctx, mut client)?
             .ChildSignal => features.run_child_signal(ctx, mut client)?
             .ChildThrow => features.run_child_throw(ctx, mut client)?
             .Proxy(_) => fail grpc.Status.internal("proxy driver requires two connections")
             .Continue => features.run_continue(ctx, mut client)?
-            .ContinueUpdate => features.run_continue_update(ctx, mut client, control.gate, connection)?
+            .ContinueUpdate => features.run_continue_update(ctx, mut client, control.gate, opts.connection)?
             .Binary => features.run_binary(ctx, mut client)?
             .BinaryProtobuf | .JsonProtobuf => features.run_protobuf(ctx, mut client, feature is .JsonProtobuf)?
             .Codec | .Json => features.run_json(ctx, mut client, feature is .Codec)?
@@ -214,6 +226,7 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .QueryArguments => features.run_unexpected_arguments(ctx, mut client)?
             .QueryName => features.run_unexpected_query_type_name(ctx, mut client)?
             .QueryReturn => features.run_unexpected_return_type(ctx, mut client)?
+            .ResetAndDelete => features.run_reset_and_delete(ctx, mut client, opts.replay && ctx.role == .Both)?
             .Schedule => features.run_schedule(ctx, mut client)?
             .Backfill => features.run_schedule_backfill(ctx, mut client)?
             .Cron => features.run_schedule_cron(ctx, mut client)?
@@ -235,9 +248,10 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .Signal => features.run_signal(ctx, mut client)?
             .SignalChild => features.run_signal_child(ctx, mut client)?
             .External => features.run_external(ctx, mut client)?
-            .PreventClose => features.run_prevent_close(ctx, mut client, control.gate)?
+            .PreventClose => features.run_prevent_close(ctx, mut client, control, opts.connection)?
             .SignalWithStart => features.run_signal_with_start(ctx, mut client)?
             .SystemSignalWithStart => features.run_system_signal_with_start(ctx, mut client)?
+            .Metrics => features.run_metrics(ctx, mut client, opts.connection)?
             .EncodedHeaders => features.run_encoded_headers(ctx, mut client)?
             .CancelReason => features.run_cancel_reason(ctx, mut client)?
             .UpdateActivities => features.run_update_activities(ctx, mut client)?
@@ -266,6 +280,7 @@ priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.A
         .Cleanup => features.cleanup_activity(mut client, task)
         .Empty => features.CheckNull.remote(mut client, task)
         .EagerActivity => features.Dummy.remote(mut client, task)
+        .Metrics => features.CommaJoin.remote(mut client, task)
         .Activity => features.Echo.remote(mut client, task)
         .Transfer => if task.name == "TransferActivity" { features.TransferActivity.remote(mut client, task) }
             else { features.FailWithTransferDetail.remote(mut client, task) }
@@ -293,6 +308,7 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .RetryOnError => supervise(feature, opts, ctx, features.RetryOnError.Registry {}, 1)?
         .Shutdown => supervise(feature, opts, ctx, features.Shutdown.Registry {}, 1)?
         .Standalone => supervise(feature, opts, ctx, features.Standalone {}, 0)?
+        .Build(scenario) => supervise_builds(scenario, opts, ctx)?
         .ChildAbandon => supervise(feature, opts, ctx, features.AbandonChildren {}, 6)?
         .Child => supervise(feature, opts, ctx, features.Children {}, 2)?
         .ChildSignal => supervise(feature, opts, ctx, features.SignalChildren {}, 2)?
@@ -319,6 +335,7 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .Query => supervise(feature, opts, ctx, features.QueryCounter.registry(), 1)?
         .QueryTimeout | .QueryArguments | .QueryName | .QueryReturn =>
             supervise(feature, opts, ctx, features.QueryChecks.registry(), 1)?
+        .ResetAndDelete => supervise(feature, opts, ctx, features.ResetAndDelete.registry(), 1)?
         .Schedule | .Trigger => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 2)?
         .Backfill => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 6)?
         .Cron => supervise(feature, opts, ctx, features.CronWorkflow.Registry {}, 2)?
@@ -337,9 +354,17 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .Signal | .External =>
             supervise(feature, opts, ctx, features.BasicSignal.registry(), 1)?
         .SignalChild => supervise(feature, opts, ctx, features.SignaledChildren {}, 2)?
-        .PreventClose => supervise(feature, opts, ctx, features.PendingSignals.registry(), 2)?
         .SignalWithStart => supervise(feature, opts, ctx, features.SignalWithStart.registry(), 2)?
         .SystemSignalWithStart => supervise(feature, opts, ctx, features.SystemSignalWithStart {}, 2)?
+        .Metrics | .PreventClose => {
+            let meter = temporal.MetricsMeter.new()
+            defer { meter.close() }
+            let configured = opts.clone()
+            configured.connection.metrics_meter = .Some(meter)
+            if feature is .PreventClose {
+                supervise(feature, configured, ctx, features.PendingSignals.registry(), 2)?
+            } else { supervise(feature, configured, ctx, features.Workflow.Registry {}, 1)? }
+        }
         .EncodedHeaders => {
             let spans = log.Ring.Buffer.new(32)
             defer { spans.close() }

@@ -105,10 +105,11 @@ pub fn main() -> u8 {
             return 0
         }
         worker.connection.identity = args[2].clone()
-        worker.deployment_options = .Versioned {
+        worker.versioning_strategy = .WorkerDeploymentBased(temporal.WorkerDeploymentOptions {
             version: version(args[1], args[2])
-            behavior: if args[2] == "stable" { .Pinned } else { .AutoUpgrade }
-        }
+            use_worker_versioning: true
+            default_versioning_behavior: if args[2] == "stable" { .Some(.Pinned) } else { .Some(.AutoUpgrade) }
+        })
         provide { Release.Build(args[2].clone()) } {
             temporal.register(Workflows {}).worker_with_observer(worker, ReportBuild.remote, ReportBuild.local_outcome) { event =>
                 if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }

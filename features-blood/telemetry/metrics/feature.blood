@@ -1,0 +1,49 @@
+namespace features
+
+@derive(temporal.heartbeat_activity)
+pub fn CommaJoin(ctx: temporal.ActivityContext, values: Vec<str>) -> str {
+    let h = ctx.metrics_handler()
+    let tagged = h.with_tags([("mytag", "mytagvalue")])
+    tagged.counter("my_activity_counter").add(2)
+    std.text.join(values, ", ")
+}
+
+@derive(temporal.workflow)
+pub fn Workflow(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    wf.with_metrics_handler { metrics =>
+        let tagged = metrics.with_tags([("mytag", "mytagvalue")])
+        tagged.counter("my_workflow_counter").add(2)
+    }
+    let options = temporal.ActivityOptions { schedule_to_close_seconds: 60 }
+    let first = CommaJoin.start(mut wf, ["foo", "bar"], options)?
+    let joined = wf.wait(first)?
+    let second = CommaJoin.start(mut wf, [joined, "baz"], options)?
+    wf.wait(second)?
+}
+
+priv fn check_counter(snapshot: Vec<temporal.CounterValue>, name: str, tags: [(str, str)], expected: u64)
+    fails { temporal.Failure } {
+    let total = 0u64
+    for counter in snapshot {
+        if counter.name != name { continue }
+        let matches = for tag in tags {
+            if counter.tags.lookup(tag.0) != .Some(tag.1.clone()) { break false }
+        } else { true }
+        if matches { total += counter.value }
+    }
+    require(total == expected, "expected $name to equal $expected, got $total")?
+}
+
+pub fn run_metrics(ctx: FeatureContext, mut client: temporal.Client, connection: temporal.ConnectionOptions) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let .Some(meter) = connection.metrics_meter else { fail grpc.Status.internal("missing metrics meter") }
+    let workflow = temporal.WorkflowDefinition<Workflow.Registry, temporal.Arguments, str> { name: "Workflow" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    let result = run.get_result(mut client)?
+    require(result == "foo, bar, baz", "unexpected joined result: $result")?
+    let snapshot = meter.snapshot()
+    check_counter(snapshot, "temporal_request", [("operation", "RespondActivityTaskCompleted"), ("workflow_type", "Workflow")], 2)?
+    check_counter(snapshot, "my_workflow_counter", [("mytag", "mytagvalue")], 2)?
+    check_counter(snapshot, "my_activity_counter", [("mytag", "mytagvalue")], 4)?
+    .Passed
+}

@@ -9,7 +9,8 @@ clean, including ignored and untracked files.
 
 ```sh
 just features activity/standalone
-just features 'deployment_versioning/*'
+just features 'build_id_versioning/*' 'deployment_versioning/*'
+just features reset/reset_and_delete telemetry/metrics
 just features 'nexus/*' 'nexus/standalone/*'
 just features 'activity/*' signal/basic
 just features 'data_converter/*' 'client/http_proxy*' worker_shutdown/poll_complete_on_shutdown
@@ -23,6 +24,10 @@ It clears current and ramping versions and skips drainage.
 The suite starts real executions and the continuation
 test uses workflow ID `TestID`. An existing server needs the relevant dynamic
 configuration. Omit `--server` for features with configuration variants.
+
+The driver enables `frontend.workerVersioningDataAPIs` alongside the upstream `frontend.workerVersioningWorkflowAPIs` setting on the temporary server. Enable both on an existing server to run the deprecated build ID version set tests. The Blood ports always run when selected, regardless of `ENABLE_VERSIONING_TESTS`.
+
+The reset driver replays the new run before deleting it. It checks the original run's final event and visibility after deletion. The harness then replays the original run.
 
 Filters change which ports run. The total still counts all upstream directories
 with a `feature.*` file except `bugs/go/*`. A port must pass every variant.
@@ -51,6 +56,8 @@ combined role for drivers that stop the worker or hold a workflow task.
 - `signal/prevent_close` holds a polled workflow task until the server accepts a second signal.
 - `continue_as_new/updates_do_not_block_continue_as_new` holds the first task until a second client confirms that the server admitted the update.
 - `nexus/sync_handler_error_non_retryable`, `nexus/sync_unexpected_handler_error`, and `nexus/sync_success_codec_retry` check counters shared by the driver and worker.
+- `build_id_versioning/*` starts and stops local workers with distinct build IDs and resets sticky routing between workers. The activity and child workflow port and the continue-as-new port each run two builds and replay three histories. Like Go, the polling port signals immediately after promoting 1.2. For the next two seconds, it queries `counter` every 200 ms and fails only if a query returns `2`.
+- `telemetry/metrics` shares a meter across the client and worker and checks the recorded totals after the workflow completes.
 - `deployment_versioning/routing_*` runs two builds on the same queue. Each registers `WaitForSignal`. The driver checks the first completed task before it changes routing or signals the workflow. Replay uses the build that completed the workflow.
 - `client/http_proxy*` uses one CONNECT tunnel for the client or, for `nativeconn`, the worker. The driver checks the tunnel count and authentication.
 - `worker_shutdown/poll_complete_on_shutdown` runs both server configurations. The driver sets `FEATURE_NAMESPACE_CAPABILITIES` for history assertions.

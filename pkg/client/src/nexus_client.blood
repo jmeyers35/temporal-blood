@@ -203,7 +203,7 @@ pub fn Client.poll_nexus_operation<T: std.Json>(mut c: Client, handle: NexusOper
     loop {
         let request = nexus_operation_request(c.ns, target)?
         request.uint32(4, wanted)
-        let reply = call(mut c, "PollNexusOperationExecution", request)?
+        let reply = call(mut c, "PollNexusOperationExecution", request, .None, .None, RpcMetrics { long_poll: true })?
         let run_id = text_field(reply, 1)?
         check_nexus_run(target, run_id)?
         target.run_id = run_id

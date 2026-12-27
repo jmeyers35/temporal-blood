@@ -86,8 +86,9 @@ priv fn nexus_task(reply: [u8], now: u64) -> Option<NexusTask> fails { grpc.Stat
 priv fn poll_nexus_raw(mut c: Client, queue: str) -> Option<NexusTask>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if queue.is_empty() { fail grpc.Status.invalid_argument("expected Nexus task queue") }
-    let request = nexus_poll_request(c, queue)
-    let reply = rpc_call(mut c, "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue", request.view_of(), .None)?
+    let request = poll_request(mut c, .Nexus, queue)?
+    let reply = rpc_call(mut c, "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue",
+        request.view_of(), .None, RpcMetrics { task_queue: .Some(queue), long_poll: true })?
     nexus_task(reply, std.sys.Clock.now())?
 }
 
@@ -113,18 +114,6 @@ pub fn Client.poll_nexus(mut c: Client, queue: str) -> Option<NexusTask>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let .Some(task) = poll_nexus_raw(mut c, queue)? else { return .None }
     decode_nexus_input(mut c, move task)?
-}
-
-priv fn nexus_poll_request(c: Client, queue: str) -> proto.Writer {
-    let request = proto.Writer.new()
-    request.string(1, c.ns)
-    request.string(2, c.identity)
-    let target = request.begin_message(3)
-    request.string(1, queue)
-    request.uint32(2, 1)
-    request.end_message(3, target)
-    write_deployment(c.deployment_options, mut request, 6)
-    request
 }
 
 priv fn nexus_reply(c: Client, task: NexusTask) -> proto.Writer {

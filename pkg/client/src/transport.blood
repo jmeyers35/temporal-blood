@@ -1,6 +1,7 @@
 namespace temporal
 
 pub struct Client {
+    priv metrics_meter: MetricsMeter = MetricsMeter {}
     priv ns: str
     priv identity: str
     priv channel: Transport
@@ -9,7 +10,8 @@ pub struct Client {
     priv custom: ConverterStages = ConverterStages {}
     priv schedules: ScheduleCursor = ScheduleCursor {}
     priv converter: DataConverter = DataConverter {}
-    priv deployment_options: WorkerDeploymentOptions = .Disabled
+    priv build_id_based_versioning: Option<bool> = .None
+    priv versioning_strategy: WorkerVersioningStrategy = .None { build_id: "" }
     priv rpc: RpcOptions = RpcOptions {}
     priv grpc_compression: grpc.Compression = .Gzip
     priv secure: bool = false
@@ -75,6 +77,7 @@ pub fn Client.connect_local(port: u16, ns: str, identity: str) -> Client
 }
 
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.metrics_meter.close()
     close_poll(move c.poll)
     close_shutdown(move c.shutdown)
     release_stages(move c.custom)
@@ -84,21 +87,33 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.C
 /// Confirm a round trip to WorkflowService with GetSystemInfo.
 pub fn Client.check_connection(mut c: Client)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let _ = call(mut c, "GetSystemInfo", proto.Writer.new())?
+    let reply = call(mut c, "GetSystemInfo", proto.Writer.new()) catch {
+        grpc.Status { code: .Unimplemented, message, details_bin } => {
+            let msg = std.text.lower(message)
+            if msg.contains("unknown method") || msg.contains("unknown service") || msg.contains("method not found") ||
+                (msg.contains("getsysteminfo") && (msg.contains("is unimplemented") || msg.contains("not implement"))) {
+                c.build_id_based_versioning = .Some(false)
+                return
+            }
+            fail grpc.Status { code: .Unimplemented, message, details_bin }
+        }
+        _ => ?
+    }
+    c.build_id_based_versioning = .Some(number_field(bytes_field(reply, 2)?, 6)? != 0)
 }
 
 priv fn call(mut c: Client, method: str, request: proto.Writer, default_retry: Option<RpcRetry> = .None,
-    context: SerializationContext = .None) -> Vec<u8>
+    context: SerializationContext = .None, metrics: RpcMetrics = RpcMetrics {}) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
     if !conversion_active(c) {
-        return rpc_call(mut c, path, request.view_of(), default_retry)?
+        return rpc_call(mut c, path, request.view_of(), default_retry, metrics)?
     }
     let scope_id = if contextual(c.custom) && context is .None {
         request_context(c.ns, method, request.view_of())?
     } else { context.clone() }
     let body = convert_message(c.converter, "${method}Request", request.view_of(), true, 0, c.custom, scope_id, ConversionScope { ns: c.ns.clone() })?
-    let reply = rpc_call(mut c, path, body, default_retry)?
+    let reply = rpc_call(mut c, path, body, default_retry, metrics)?
     convert_reply(mut c, method, move reply, scope_id, request.view_of())?
 }
 

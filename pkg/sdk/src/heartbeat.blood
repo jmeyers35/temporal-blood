@@ -28,6 +28,7 @@ priv fn close_shutdown(move shutdown: Option<WorkerShutdown>) {
 /// An attempt-scoped context for remote activities. The SDK sends the latest
 /// checkpoint periodically and acknowledges server cancellation after return.
 pub linear struct ActivityContext {
+    priv metrics_meter: MetricsMeter = MetricsMeter {}
     priv task: Activity
     priv checkpoint: std.sync.Shared<std.sync.Mutex<Vec<u8>>>
     priv cancelled: std.tasks.CancelSource
@@ -81,7 +82,8 @@ priv fn heartbeat_interval_ms(timeout_ms: u64) -> u64 {
 }
 
 priv fn close_activity_context(move ctx: ActivityContext) {
-    let ActivityContext { task: _, checkpoint, cancelled, shutdown } = move ctx
+    let ActivityContext { task: _, checkpoint, cancelled, shutdown, metrics_meter } = move ctx
+    metrics_meter.close()
     close_shutdown(move shutdown)
     cancelled.close()
     checkpoint.release_mutex()
@@ -118,10 +120,13 @@ priv fn heartbeat_task<T: std.Portable, F: std.Portable>(mut c: Client, task: Ac
     let expired = false
     let shutdown = share_shutdown(c.shutdown)
     defer { close_shutdown(move shutdown) }
+    let metrics_meter = clone_meter(c.metrics_meter)
+    defer { metrics_meter.close() }
     let result = scope {
         let work = fork {
             defer { done.cancel() }
             let ctx = ActivityContext {
+                metrics_meter: clone_meter(metrics_meter)
                 task: task.clone()
                 checkpoint: checkpoint.share()
                 cancelled: cancelled.share()

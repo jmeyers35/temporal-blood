@@ -74,16 +74,24 @@ priv fn retryable(retry: RpcRetry, error: grpc.Status) -> bool {
     }
 }
 
-priv fn rpc_call(mut c: Client, path: str, request: [u8], default_retry: Option<RpcRetry>) -> Vec<u8>
+@derive(Copy)
+priv struct RpcMetrics {
+    task_queue: Option<view str> = .None
+    workflow_type: Option<view str> = .None
+    long_poll: bool = false
+}
+
+priv fn rpc_call(mut c: Client, path: str, request: [u8], default_retry: Option<RpcRetry>,
+    metrics: RpcMetrics = RpcMetrics {}) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone())
     if c.rpc.timeout_ms is .Some(ms) { options = options.with_timeout_ms(ms) }
     let retry: Option<RpcRetry> = if c.rpc.retry_options is .Some(policy) { .Some(.Transient(policy)) } else { default_retry }
     let .Some(mode) = retry else {
-        return transport_unary(mut c, path, request, move options)?.payload
+        return transport_unary(mut c, path, request, move options, metrics)?.payload
     }
     retry_rpc<grpc.UnaryReply>(mode) {
-        try transport_unary(mut c, path, request, options.clone())
+        try transport_unary(mut c, path, request, options.clone(), metrics)
     }?.payload
 }
 

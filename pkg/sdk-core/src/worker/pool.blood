@@ -20,7 +20,7 @@ pub struct WorkerOptions {
     pub workflows: WorkerLimits = WorkerLimits { slots: 2, pollers: 2 }
     pub activities: WorkerLimits = WorkerLimits { slots: 4, pollers: 2 }
     pub local_activity_slots: u64 = 4
-    pub deployment_options: WorkerDeploymentOptions = .Disabled
+    pub versioning_strategy: WorkerVersioningStrategy = .None { build_id: "" }
     /// Override the versioned worker's default behavior by workflow type name.
     pub workflow_versioning_behaviors: Map<str, VersioningBehavior> = Map.new()
     pub poll_timeout_ms: u64 = 60_000
@@ -72,8 +72,8 @@ priv fn validate_worker(w: WorkerOptions, services: Vec<str>) fails { grpc.Statu
     if w.graceful_shutdown_period is .Some(period) && period.ns < 0 {
         fail grpc.Status.invalid_argument("negative graceful shutdown period")
     }
-    validate_deployment(w.deployment_options)?
-    if !w.workflow_versioning_behaviors.is_empty() && !(w.deployment_options is .Versioned { .. }) {
+    validate_versioning(w.versioning_strategy)?
+    if !w.workflow_versioning_behaviors.is_empty() && !(w.versioning_strategy is .WorkerDeploymentBased(d) && d.use_worker_versioning) {
         fail grpc.Status.invalid_argument("workflow versioning requires a versioned worker")
     }
     if w.workflow_versioning_behaviors.contains("") {
@@ -105,36 +105,27 @@ priv fn validate_worker(w: WorkerOptions, services: Vec<str>) fails { grpc.Statu
 priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance: WorkerInstance, sticky: bool,
     graceful: bool, stop: std.tasks.CancelSource) -> (Vec<u8>, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let request = if kind is .Nexus {
-        nexus_poll_request(c, w.task_queue)
-    } else if sticky {
-        queue_request(c, sticky_queue(instance.sticky_name, w.task_queue))
-    } else {
-        poll_request(c, w.task_queue)
-    }
-    request.string(8, instance.key)
-    if kind is .Activity && w.max_task_queue_activities_per_second is .Some(rate) {
-        let value = proto.Writer.new()
-        value.double(1, rate)
-        let metadata = proto.Writer.new()
-        metadata.message(1, value.view_of())
-        request.message(4, metadata.view_of())
-    }
-    let method = match kind {
-        .Workflow => "PollWorkflowTaskQueue"
-        .Activity => "PollActivityTaskQueue"
-        .Nexus => "PollNexusTaskQueue"
-    }
-    let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
-    let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
-    let response = if graceful {
-        transport_unary(mut c, path, request.view_of(), move options)?
-    } else {
-        let poll = share_poll(c.poll)
-        defer { close_poll(move poll) }
+    let method = poll_method(kind)
+    let poll = share_poll(c.poll)
+    defer { close_poll(move poll) }
+    let response = provide { InterruptPoll(poll) } {
         set_poll(poll, .Some(stop.share()))
         defer { set_poll(poll, .None) }
-        provide { InterruptPoll(poll) } { transport_unary(mut c, path, request.view_of(), move options)? }
+        let request = poll_request(mut c, kind, w.task_queue, if sticky { instance.sticky_name } else { "" })?
+        request.string(8, instance.key)
+        if kind is .Activity && w.max_task_queue_activities_per_second is .Some(rate) {
+            let value = proto.Writer.new()
+            value.double(1, rate)
+            let metadata = proto.Writer.new()
+            metadata.message(1, value.view_of())
+            request.message(4, metadata.view_of())
+        }
+        let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
+        let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
+        let metrics = RpcMetrics { task_queue: .Some(w.task_queue), long_poll: true }
+        if graceful { set_poll(poll, .None) }
+        if stop.is_cancelled() { fail grpc.Status.cancelled("worker stopped polling") }
+        transport_unary(mut c, path, request.view_of(), move options, metrics)?
     }
     // Sticky history conversion needs the pending activities from checkout.
     if kind is .Nexus || (kind is .Workflow && w.sticky.is_some() && contextual(c.custom)) {
@@ -171,7 +162,7 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
     observe: (WorkerEvent) -> ())
     needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { grpc.Status } {
-    c.deployment_options = w.deployment_options.clone()
+    c.versioning_strategy = w.versioning_strategy.clone()
     if kind is .Activity {
         let shutdown = WorkerShutdown { requested: stop.share(), expired: instance.shutdown_expired.share() }
         close_shutdown(std.mem.replace(mut c.shutdown, .Some(move shutdown)))
@@ -309,7 +300,7 @@ priv fn worker_slot<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
                 grpc.Status { code, message, .. } => {
                     let error = grpc.Status.new(code, message)
                     match code {
-                        .Unavailable | .DeadlineExceeded | .ResourceExhausted | .Aborted | .Internal | .Cancelled => {
+                        .Unavailable | .DeadlineExceeded | .ResourceExhausted | .Aborted | .Internal | .OutOfRange | .Cancelled => {
                             if stop.is_cancelled() { break }
                             observe(.Retrying { kind, error, delay_ms })
                             worker_backoff(stop, mut delay_ms)

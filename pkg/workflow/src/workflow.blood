@@ -81,6 +81,8 @@ priv enum ChildErrorMode { InitialRun, TerminalRun }
 
 /// Low-level execution context for temporal.internal.WorkflowHandler. Use WorkflowContext in workflow functions.
 pub struct BaseWorkflowContext {
+    priv record_metrics: bool = false
+    priv metrics: Vec<CounterValue> = []
     pub info: WorkflowInfo = WorkflowInfo {}
     priv trace_context: Option<std.log.SpanContext> = .None
     priv streams: Map<str, RandomStream> = Map.new()

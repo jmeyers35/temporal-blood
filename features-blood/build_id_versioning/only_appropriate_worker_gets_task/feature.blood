@@ -1,0 +1,48 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct BuildWait { done: bool = false }
+
+priv fn BuildWait.definition() -> temporal.WorkflowDefinition<BuildWait, temporal.Arguments, bool> {
+    temporal.WorkflowDefinition { name: "BuildWait" }
+}
+
+pub fn BuildWait.registry() -> temporal.WorkflowRegistration<BuildWait, temporal.Arguments, bool> {
+    temporal.register_workflow(BuildWait.definition())
+}
+
+impl temporal.Workflow<temporal.Arguments, bool> for BuildWait {
+    fn handlers(mut h: temporal.Handlers<BuildWait, temporal.Arguments, bool>) {
+        h.init0 { => BuildWait {} }
+        h.signal0(temporal.SignalDefinition { name: "unblocker" }) { mut state => state.done = true }
+        h.query(temporal.QueryDefinition<BuildWait, temporal.Arguments, bool> { name: "waiting" }) { state => !state.done }
+        h.run { mut wf => try { BuildWait.registry().wait_until(mut wf) { state => state.done }?.done } }
+    }
+}
+
+priv fn wait_for_build(ctx: FeatureContext, mut client: temporal.Client) -> temporal.WorkflowExecutionInfo
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let run = client.start_workflow(BuildWait.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    if !client.query<temporal.Arguments, bool>(run.info, "waiting", temporal.Arguments.new())? {
+        fail grpc.Status.failed_precondition("workflow is not waiting")
+    }
+    run.info
+}
+
+priv fn eligible_build(ctx: FeatureContext, mut client: temporal.Client, options: temporal.WorkerOptions)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+        std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    add_versions(mut client, ctx.task_queue)?
+    let run = temporal.WorkflowExecutionInfo { workflow_id: ctx.task_queue.clone(), run_id: "" }
+    let _ = with_build(options, "2.1") { => try { run = wait_for_build(ctx, mut client)? } }?
+    client.reset_sticky_task_queue(run)?
+    client.signal(run, "unblocker", temporal.Arguments.new())?
+    for build in ["2.0", "1.0"] {
+        let received = with_build(options, build) { => try expect_query_timeout(mut client, run, "waiting") }?
+        if received {
+            fail grpc.Status.failed_precondition("worker $build received a task for 2.1")
+        }
+        client.reset_sticky_task_queue(run)?
+    }
+    let _ = with_build(options, "2.1") { => try finish_build(mut client, run) }?
+}

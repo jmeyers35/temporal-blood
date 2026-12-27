@@ -1,0 +1,156 @@
+namespace features
+
+@derive(Copy)
+pub enum BuildScenario {
+    Children
+    Continue
+    Eligible
+    Unversioned
+    NoTask
+    Polling
+}
+
+@derive(temporal.registry)
+pub struct BuildWorkflows {
+    @temporal.registry(workflow: "BuildWait")
+    wait: temporal.WorkflowRegistration<BuildWait, temporal.Arguments, bool> = BuildWait.registry()
+    @temporal.registry(workflow: "BuildCounter")
+    counter: temporal.WorkflowRegistration<BuildCounter, temporal.Arguments, bool> = BuildCounter.registry()
+    @temporal.registry(workflow: "BuildImmediate")
+    immediate: BuildImmediate.Registry = BuildImmediate.Registry {}
+    @temporal.registry(workflow: "BuildParent")
+    parent: temporal.WorkflowRegistration<BuildParent, temporal.Arguments, bool> = BuildParent.registry()
+    @temporal.registry(workflow: "RanByWf")
+    child: temporal.SingleWorkflow<RanBy, temporal.Arguments, u64>
+    @temporal.registry(workflow: "BuildContinue")
+    continuation: BuildContinue
+}
+
+pub fn BuildWorkflows.new(build: str) -> BuildWorkflows {
+    BuildWorkflows {
+        child: temporal.SingleWorkflow { definition: RanBy { version: if build == "2.0" { 2 } else { 1 } } }
+        continuation: BuildContinue { build: build.clone() }
+    }
+}
+
+priv fn with_build(options: temporal.WorkerOptions, build: str, body: () -> Result<(), grpc.Status>) -> bool
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+        std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    let worker = options.clone()
+    if !build.is_empty() { worker.versioning_strategy = .LegacyBuildIdBased { build_id: build.clone() } }
+    let registered = temporal.register(BuildWorkflows.new(build))
+    let stop = std.tasks.CancelSource.new()
+    defer { stop.close() }
+    let polling = std.sync.Semaphore.new(0)
+    let received = std.sync.Atomic.new(false)
+    scope {
+        let task = fork {
+            try registered.run_with_profile(worker, stop, { mut client, activity =>
+                if activity.name != "RanBy" { temporal.unknown_activity(mut client, activity) }
+                else { registered.registry.child.definition.activity() }
+            }) { event =>
+                if event is .Polling(.Workflow) { polling.release(1) }
+                if event is .Received(.Workflow) { received.store(true, .Relaxed) }
+                if event.task_error() is .Some(message) { std.sys.Stdio.eprintln("build $build: $message") }
+            }
+        }
+        let result: Result<(), grpc.Status> = if polling.acquire_timeout(1, std.time.seconds(5)) { body() }
+            else { .Err(grpc.Status.deadline_exceeded("worker $build did not poll")) }
+        stop.cancel()
+        if task.join_ok() is .Err(error) { fail grpc.Status.internal("worker $build: ${error.message}") }
+        result?
+    }
+    received.load(.Relaxed)
+}
+
+priv fn add_build(mut client: temporal.Client, queue: str, build: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    client.update_worker_build_id_compatibility(queue, .AddNewBuildIdInNewDefaultSet(build.clone()))?
+}
+
+priv fn add_compatible(mut client: temporal.Client, queue: str, previous: str, build: str, promote: bool = false)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    client.update_worker_build_id_compatibility(queue, .AddNewCompatibleBuildId {
+        new_build_id: build.clone(), existing_compatible_build_id: previous.clone(), make_set_default: promote
+    })?
+}
+
+priv fn add_versions(mut client: temporal.Client, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    add_build(mut client, queue, "1.0")?
+    add_build(mut client, queue, "2.0")?
+    add_compatible(mut client, queue, "2.0", "2.1", true)?
+    let sets = client.get_worker_build_id_compatibility(queue)?
+    if sets.len() != 2 || sets[0].build_ids != ["1.0"] || sets[1].build_ids != ["2.0", "2.1"] {
+        fail grpc.Status.failed_precondition("unexpected compatible build ID sets")
+    }
+}
+
+priv fn expect_query_timeout(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let options = temporal.WorkflowQueryOptions { rpc_options: temporal.RpcOptions { timeout_ms: .Some(3_000) } }
+    let result = try client.query_with_options<temporal.Arguments, std.json.Value>(run, name, temporal.Arguments.new(), options)
+    let .Err(error) = result else { fail grpc.Status.failed_precondition("ineligible worker answered $name") }
+    if !(error.code is .DeadlineExceeded || error.code is .Cancelled) { fail error }
+}
+
+priv fn finish_build(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if !client.get_result<bool>(run)? { fail grpc.Status.failed_precondition("build workflow returned false") }
+}
+
+pub fn BuildScenario.run(scenario: BuildScenario, ctx: FeatureContext, mut client: temporal.Client, move connection: temporal.ConnectionOptions)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+        std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    let options = temporal.WorkerOptions {
+        connection: move connection
+        task_queue: ctx.task_queue.clone()
+        poll_timeout_ms: 3_500
+        sticky: .Some(temporal.StickyOptions { max_cached_workflows: 10 })
+        activities: temporal.WorkerLimits { slots: 0, pollers: 0 }
+    }
+    match scenario {
+        .Unversioned => unversioned_task(ctx, mut client, options)?
+        .NoTask => no_unversioned_task(ctx, mut client, options)?
+        .Eligible => eligible_build(ctx, mut client, options)?
+        .Polling => versions_while_polling(ctx, mut client, options)?
+        .Children | .Continue => {
+            if scenario is .Children { options.activities = temporal.WorkerLimits { slots: 1, pollers: 1 } }
+            add_build(mut client, ctx.task_queue, "1.0")?
+            let _ = with_build(options, "1.0") { =>
+                try {
+                    let _ = with_build(options, "2.0") { =>
+                        if scenario is .Children { try route_children(ctx, mut client) }
+                        else { try route_continue(ctx, mut client) }
+                    }?
+                }
+            }?
+        }
+    }
+}
+
+priv fn task_build(event: [u8]) -> str fails { grpc.Status } {
+    let stamp = pb_bytes(pb_bytes(event, 12)?, 5)?
+    if pb_number(stamp, 3)? == 0 { return "" }
+    pb_text(stamp, 1)?
+}
+
+pub fn completed_build(events: Vec<Vec<u8>>) -> str fails { grpc.Status } {
+    for event in events {
+        if pb_number(event, 3)? == 7 { return task_build(event)? }
+    }
+    ""
+}
+
+priv fn promote_second_build(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo, queue: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        let build = completed_build(client.fetch_history(run)?)?
+        if build == "1.0" { break }
+        if !build.is_empty() { fail grpc.Status.failed_precondition("expected initial build 1.0, got $build") }
+        if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("waiting for first task on build 1.0") }
+        std.time.sleep(std.time.millis(100))
+    }
+    add_build(mut client, queue, "2.0")?
+}

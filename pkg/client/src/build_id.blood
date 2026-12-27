@@ -1,0 +1,82 @@
+namespace temporal
+
+/// One change to a task queue's deprecated Build ID version sets.
+pub enum BuildIdOperation {
+    AddNewBuildIdInNewDefaultSet(str)
+    AddNewCompatibleBuildId { new_build_id: str, existing_compatible_build_id: str, make_set_default: bool }
+    PromoteSetByBuildId(str)
+    PromoteBuildIdWithinSet(str)
+    MergeSets { primary_set_build_id: str, secondary_set_build_id: str }
+}
+
+pub struct CompatibleVersionSet {
+    /// The last build ID is the default for this set.
+    pub build_ids: Vec<str>
+}
+
+priv fn build_id_request(ns: str, queue: str) -> proto.Writer fails { grpc.Status } {
+    if queue.is_empty() { fail grpc.Status.invalid_argument("expected a task queue") }
+    let request = proto.Writer.new()
+    request.string(1, ns)
+    request.string(2, queue)
+    request
+}
+
+priv fn write_build_id(mut request: proto.Writer, tag: proto.FieldNumber, id: str) fails { grpc.Status } {
+    if id.is_empty() { fail grpc.Status.invalid_argument("expected a build ID") }
+    request.string(tag, id)
+}
+
+pub fn Client.update_worker_build_id_compatibility(mut c: Client, queue: str, operation: BuildIdOperation)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = build_id_request(c.ns, queue)?
+    match operation {
+        .AddNewBuildIdInNewDefaultSet(id) => write_build_id(mut request, 3, id)?
+        .AddNewCompatibleBuildId { new_build_id, existing_compatible_build_id, make_set_default } => {
+            let add = request.begin_message(4)
+            write_build_id(mut request, 1, new_build_id)?
+            write_build_id(mut request, 2, existing_compatible_build_id)?
+            request.bool(3, make_set_default)
+            request.end_message(4, add)
+        }
+        .PromoteSetByBuildId(id) => write_build_id(mut request, 5, id)?
+        .PromoteBuildIdWithinSet(id) => write_build_id(mut request, 6, id)?
+        .MergeSets { primary_set_build_id, secondary_set_build_id } => {
+            let merge = request.begin_message(7)
+            write_build_id(mut request, 1, primary_set_build_id)?
+            write_build_id(mut request, 2, secondary_set_build_id)?
+            request.end_message(7, merge)
+        }
+    }
+    let _ = call(mut c, "UpdateWorkerBuildIdCompatibility", request, .None, .None, RpcMetrics { task_queue: .Some(queue) })?
+}
+
+/// Returns sets oldest first, with the task queue default last. Zero requests all sets.
+pub fn Client.get_worker_build_id_compatibility(mut c: Client, queue: str, max_sets: i32 = 0)
+    -> Vec<CompatibleVersionSet> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = build_id_request(c.ns, queue)?
+    if max_sets < 0 { fail grpc.Status.invalid_argument("negative set limit") }
+    request.int32(3, max_sets)
+    let reply = call(mut c, "GetWorkerBuildIdCompatibility", request, .None, .None, RpcMetrics { task_queue: .Some(queue) })?
+    let sets: Vec<CompatibleVersionSet> = []
+    for version in fields(reply, 1)? {
+        let build_ids: Vec<str> = []
+        for bytes in fields(version, 1)? {
+            let id = std.text.from_utf8_slice(bytes) catch {
+                std.Malformed { .. } => fail grpc.Status.data_loss("invalid build ID")
+            }
+            if id.is_empty() { fail grpc.Status.data_loss("empty build ID") }
+            build_ids.push(id)
+        }
+        if build_ids.is_empty() { fail grpc.Status.data_loss("empty version set") }
+        sets.push(CompatibleVersionSet { build_ids })
+    }
+    sets
+}
+
+/// Clear sticky routing so the next workflow task can be polled on the normal queue.
+pub fn Client.reset_sticky_task_queue(mut c: Client, run: WorkflowExecutionInfo)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = run_request(c.ns, run)?
+    let _ = call(mut c, "ResetStickyTaskQueue", request)?
+}

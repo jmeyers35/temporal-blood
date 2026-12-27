@@ -74,8 +74,9 @@ pub fn Client.start_update<I: std.Json, R>(
     // Update IDs deduplicate within a run. Only a pre-acceptance close is
     // safe to retry by default when the request can reach a different run.
     let retry: RpcRetry = if run.run_id.is_empty() { .WorkflowClosing } else { .Transient(RpcRetryOptions {}) }
+    let metrics = RpcMetrics { long_poll: true }
     loop {
-        let reply = call(mut c, "UpdateWorkflowExecution", request, .Some(retry))?
+        let reply = call(mut c, "UpdateWorkflowExecution", request, .Some(retry), .None, metrics)?
         if accepted_update<R>(c.ns, run, options.update_id, reply)? is .Some(handle) { break handle }
     }
 }
@@ -99,8 +100,9 @@ pub fn Client.start_update_with_start_workflow<W, I: std.Json, O, U: std.Json, R
     request.message(2, second.view_of())
     request.end_message(2, update_op)
     request.string(3, options.workflow_id)
+    let metrics = RpcMetrics { task_queue: .Some(options.task_queue), long_poll: true }
     loop {
-        let reply = call(mut c, "ExecuteMultiOperation", request)?
+        let reply = call(mut c, "ExecuteMultiOperation", request, .None, .None, metrics)?
         let operations = fields(reply, 1)?
         if operations.len() != 2 { fail grpc.Status.data_loss("expected start and update responses") }
         let started = started_run(options, bytes_field(operations[0], 1)?)?

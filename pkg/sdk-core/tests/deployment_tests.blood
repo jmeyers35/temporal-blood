@@ -61,7 +61,9 @@ test "deployment updates preserve binary conflict tokens and reject invalid ramp
 test "versioned workers reject incomplete versions before opening a connection" {
     let w = WorkerOptions.local(7233, "orders")
     let version = WorkerDeploymentVersion { deployment_name: "workers", build_id: "" }
-    w.deployment_options = .Versioned { version, behavior: .Pinned }
+    w.versioning_strategy = .WorkerDeploymentBased(WorkerDeploymentOptions {
+        version, use_worker_versioning: true, default_versioning_behavior: .Some(.Pinned)
+    })
     assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
     let update = DeploymentUpdate { target: .Unversioned }
     assert (try update_deployment_request("ns", "worker", "name", update, .Some(std.f32.NAN))) is .Err(e) &&
@@ -87,14 +89,18 @@ test "a pinned workflow leaves the worker default intact for the next type" {
     w.workflow_versioning_behaviors.insert("Invoice", .Pinned)
     assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
     let version = WorkerDeploymentVersion { deployment_name: "workers", build_id: "v1" }
-    w.deployment_options = .Versioned { version, behavior: .AutoUpgrade }
+    w.versioning_strategy = .WorkerDeploymentBased(WorkerDeploymentOptions {
+        version, use_worker_versioning: true, default_versioning_behavior: .Some(.AutoUpgrade)
+    })
     w.validate()?
     provide { std.sys.Host, std.Log.Null } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
-        let client = recording_client(calls, 2)
+        let client = build_id_client(calls, 2)
         defer { client.close() }
-        client.set_worker_deployment(w.deployment_options.clone())?
+        client.check_connection()?
+        let _ = sent_payload(calls, "GetSystemInfo")?
+        client.set_worker_versioning_strategy(w.versioning_strategy.clone())?
         let instance = new_worker_instance(w, ResourceBasedTuner {})?
         defer { release_instance(move instance) }
         let histories = std.sync.Mutex.new(HistoryCache {})

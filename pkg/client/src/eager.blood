@@ -29,7 +29,8 @@ pub fn Registered.start_eager<R: Registry, W, I: std.Json, O>(
 ) -> EagerStart<W, O> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let request = start_request(c.ns, c.identity, workflow.name, payloads(input), options)?
     request.bool(17, true)
-    let reply = call(mut c, "StartWorkflowExecution", request)?
+    let metrics = RpcMetrics { task_queue: .Some(options.task_queue) }
+    let reply = call(mut c, "StartWorkflowExecution", request, .None, .None, metrics)?
     let run = started_run(options, reply)?
     let dispatch: EagerDispatch = try {
         let tasks = fields(reply, 2)?

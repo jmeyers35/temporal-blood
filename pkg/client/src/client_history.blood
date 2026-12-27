@@ -34,7 +34,8 @@ pub fn Client.fetch_history_page(mut c: Client, run: WorkflowExecutionInfo, opti
     request.bool(5, options.wait_new_event)
     request.enum_i32(6, match options.filter { .All => 1, .Close => 2 })
     request.bool(7, options.skip_archival)
-    let reply = call(mut c, "GetWorkflowExecutionHistory", request)?
+    let metrics = RpcMetrics { long_poll: options.wait_new_event }
+    let reply = call(mut c, "GetWorkflowExecutionHistory", request, .None, .None, metrics)?
     HistoryPage { events: history_events(reply)?, next_page_token: bytes_field(reply, 3)?, archived: number_field(reply, 4)? != 0 }
 }
 
