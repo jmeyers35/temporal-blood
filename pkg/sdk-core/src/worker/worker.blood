@@ -134,7 +134,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
     let closed = false
     let started = std.sys.Clock.now()
     let current = token.clone()
-    try {
+    let counters = try {
         let query = bytes_field(task, 10)?
         if !query.is_empty() {
             let original = history.prefix.clone()
@@ -164,13 +164,6 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             span.end_with(if result.is_ok() { .Ok } else { .Error }, [])
             result?
         } else { decide<T, H>(mut wf, handler)? }
-        if wf.record_metrics {
-            for counter in move wf.metrics {
-                counter.tags.insert("namespace", c.ns.clone())
-                record_counter(c.metrics_meter, counter.name, counter.tags, counter.value)
-            }
-            wf.metrics = []
-        }
         answer_queries(mut reply, messages, wf, task)?
         for index in wf.command_groups.keys_view() {
             if index < next.len() && wf.command_groups.lookup(index) is .Some(markers) {
@@ -212,6 +205,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             reply.message(2, item)
         }
         if !closed && wf.wake_handlers { reply.bool(6, true) }
+        move wf.metrics
     } catch {
         status => {
             let error = proto.Writer.new()
@@ -230,13 +224,20 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
         return .None
     }
     let response = completion?
+    let accepted = number_field(response, 3)? == 0
+    if accepted {
+        for counter in move counters {
+            counter.tags.insert("namespace", c.ns.clone())
+            record_counter(c.metrics_meter, counter.name, counter.tags, counter.value)
+        }
+    }
     if !reserved.is_empty() {
         let tasks = fields(response, 2)?
         if tasks.len() > reserved.len() { fail grpc.Status.data_loss("too many eager activity tasks") }
         release_eager(eager, reserved, tasks)
         reserved.clear()
     }
-    if !closed && current == token && number_field(response, 3)? == 0 { saved } else { .None }
+    if !closed && current == token && accepted { saved } else { .None }
 }
 
 priv fn renew_workflow_task<M: ?Discard + temporal.internal.MessageHandler>(mut c: Client, mut token: Vec<u8>, mut reply: proto.Writer,
