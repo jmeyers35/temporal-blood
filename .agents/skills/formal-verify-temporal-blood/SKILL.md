@@ -16,7 +16,7 @@ pkg/sdk-core/tests/integ_tests/properties.sh
 blood test pkg/sdk-core/tests/event_groups_tests.blood --engine native
 ```
 
-Use Java 21 and a `tlc` command that runs `tlc2.TLC`. The tested TLA+ tools jar reports TLC `2026.12.24.201134` at `cc8aa01`. Its SHA-256 is `9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1`. With the local wrapper, set `TLA2TOOLS_JAR` to select that jar. Use Blood 0.0.22 and Clang for the native tests. The property script also runs VM fuzz cases and a saved witness.
+Use Java 21 and a `tlc` command that runs `tlc2.TLC`. The TLA+ v1.7.4 jar reports TLC `2.19` at `5a47802`. Its SHA-256 is `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`. With the local wrapper, set `TLA2TOOLS_JAR` to select that jar. Use Blood 0.0.22 and Clang for the native tests. The property script also runs VM fuzz cases and a saved witness.
 
 [The runner](../../../etc/verify-formal) copies the specs and configs to a fresh directory under `/tmp`. It uses one worker, seed 1, fingerprint polynomial 0, and default deadlock checking. It stops on the first failure. Require three completed searches with no error and empty queues. Only intentional terminal states have a `Done` self-loop.
 
@@ -45,7 +45,7 @@ Run [etc/verify-formal-traces](../../../etc/verify-formal-traces) alone to repea
 
 Each ordinary task ends with a standalone `count` query on the recorded history. For the last ordinary task of a completed pair, the helper appends an undelivered `add(2)` before the query. The cancellation trace ends at cleanup. It checks the timer ID in the cancel command and the workflow close command. It does not query a closed workflow.
 
-Review each bounded search with pstack's `/statechart`. Use its pinned toolchain for charts. The local TLC jar has a different XML format. Follow the shortest failing path or inspect the passing chart. Large graphs can produce a report without a diagram. Keep the report and TLC output outside the checkout.
+Review each bounded search with pstack's `/statechart`. Use its pinned toolchain for charts. Newer TLC builds, such as the previously tested v1.8.0 build, use a different XML format. Follow the shortest failing path or inspect the passing chart. Large graphs can produce a report without a diagram. Keep the report and TLC output outside the checkout.
 
 ## Coverage at f25929b
 
