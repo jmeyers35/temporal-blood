@@ -291,7 +291,7 @@ registered.run_with_profile(options, stop, greet.remote, { _ => {} })?
 
 Each poller session reuses one scoped client for polls, history, heartbeats and task responses. Shutdown opens a separate client with the same identity so a long poll cannot block `ShutdownWorker`. TLS transport failures reported as `Unavailable` follow the worker's retry policy. Observe `WorkerEvent.Retrying` and cancel `stop` to end retries.
 
-Use [`Registered.run_with_services`](../pkg/features-harness/worker.blood) to run Nexus handlers on the worker's task queue. Pass distinct service names, a scoped client factory, and a handler that dispatches on `task.service` and `task.operation`. The worker starts one Nexus poller when the list is nonempty. To poll just once, call `client.work_nexus_once` inside the client scope.
+Use [`Registered.run_with_services`](../pkg/sdk/src/registry.blood) to run Nexus handlers on the worker's task queue. Pass distinct service names, a scoped client factory, and a handler that dispatches on `task.service` and `task.operation`. The worker starts one Nexus poller when the list is nonempty. To poll just once, call `client.work_nexus_once` inside the client scope.
 
 A workflow can await `wf.nexus_execution(handle)` for the optional operation token and `wf.nexus_outcome(handle)` for the result. Both return typed failures. Use `FailureDetail.cause()` to inspect each level and `NexusHandlerFailureInfo.effective_retry_behavior()` to resolve the protocol default. For codec diagnostics, `client.fetch_raw_history(run)` returns the history before payload and failure conversion.
 

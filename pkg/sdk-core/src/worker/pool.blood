@@ -94,7 +94,7 @@ priv fn validate_worker(w: WorkerOptions, services: Vec<str>) fails { grpc.Statu
     let _ = connection_headers(w.connection)?
 }
 
-priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance: WorkerInstance, sticky: bool) -> Vec<u8>
+priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance: WorkerInstance, sticky: bool) -> (Vec<u8>, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = if kind is .Nexus {
         nexus_poll_request(c, w.task_queue)
@@ -119,7 +119,8 @@ priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance:
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
     let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
     let response = transport_unary(mut c, path, request.view_of(), move options)?
-    convert_reply(mut c, method, move response.payload)?
+    if kind is .Nexus { return (response.payload, std.sys.Clock.now()) }
+    (convert_reply(mut c, method, move response.payload)?, std.sys.Clock.now())
 }
 
 priv fn wait_for_activity_poll(pool: EagerPool, stop: std.tasks.CancelSource,
@@ -175,7 +176,7 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
                 if permit { permits.release(1) }
             }
             if ready is .Some(eager_task) {
-                eager_task.clone()
+                (eager_task.clone(), std.sys.Clock.now())
             } else {
                 if kind is .Activity && instance.eager.interval_ns > 0 {
                     if !wait_for_activity_poll(instance.eager, stop, parent) { return }
@@ -186,9 +187,17 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
                 poll_worker(mut c, w, kind, instance, sticky)?
             }
         }
-        let task = result?
-        last_io = std.sys.Clock.now()
-        let token = bytes_field(task, 1)?
+        let (task, received_at) = result?
+        last_io = received_at
+        let token = if kind is .Nexus {
+            nexus_token(task) catch {
+                grpc.Status { code, message, .. } => {
+                    observe(.TaskError { kind, error: grpc.Status.new(code, message) })
+                    worker_backoff(stop, mut delay_ms)
+                    continue
+                }
+            }
+        } else { bytes_field(task, 1)? }
         if token.is_empty() {
             delay_ms = 100
             observe(.Empty(kind))
@@ -207,7 +216,7 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
             match kind {
                 .Workflow => pooled_workflow<T, H, M>(mut c, w, instance, histories, handler, messages, task, token, jobs, observe)?
                 .Nexus => {
-                    let .Some(request) = nexus_task(task, std.sys.Clock.now())? else {
+                    let .Some(request) = nexus_task(task, received_at)? else {
                         fail grpc.Status.data_loss("missing Nexus token")
                     }
                     respond_nexus(mut c, move request, instance.nexus_services, nexus)?

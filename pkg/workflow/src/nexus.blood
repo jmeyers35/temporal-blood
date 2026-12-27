@@ -265,6 +265,9 @@ priv fn nexus_error(mut ctx: WorkflowContext, index: u64, message: str) -> Failu
     if record.kind == .CanceledBeforeStart || record.event_id == 0 || record.nexus.error is .Canceled {
         return FailureDetail.new(message, .Canceled(CanceledFailureInfo {}))
     }
+    if record.nexus.error is .TimedOut {
+        return FailureDetail.new(message, .Timeout(TimeoutFailureInfo {}))
+    }
     FailureDetail.new(message, .Unknown)
 }
 

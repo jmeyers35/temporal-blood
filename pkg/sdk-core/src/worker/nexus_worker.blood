@@ -36,8 +36,16 @@ pub fn NexusTask.input<T: std.Json>(task: NexusTask) -> T fails { grpc.Status } 
     decode_payload<T>(start.input)?
 }
 
-priv fn nexus_task(reply: [u8], now: u64) -> Option<NexusTask> fails { grpc.Status } {
+priv fn nexus_token(reply: [u8]) -> Vec<u8> fails { grpc.Status } {
     let token = bytes_field(reply, 1)?
+    if token.is_empty() && !bytes_field(reply, 2)?.is_empty() {
+        fail grpc.Status.data_loss("missing Nexus token")
+    }
+    token
+}
+
+priv fn nexus_task(reply: [u8], now: u64) -> Option<NexusTask> fails { grpc.Status } {
+    let token = nexus_token(reply)?
     if token.is_empty() { return .None }
     let request = bytes_field(reply, 2)?
     let start = bytes_field(request, 3)?
@@ -75,12 +83,36 @@ priv fn nexus_task(reply: [u8], now: u64) -> Option<NexusTask> fails { grpc.Stat
     })
 }
 
-pub fn Client.poll_nexus(mut c: Client, queue: str) -> Option<NexusTask>
+priv fn poll_nexus_raw(mut c: Client, queue: str) -> Option<NexusTask>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if queue.is_empty() { fail grpc.Status.invalid_argument("expected Nexus task queue") }
     let request = nexus_poll_request(c, queue)
-    let reply = call(mut c, "PollNexusTaskQueue", request)?
+    let reply = rpc_call(mut c, "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue", request.view_of(), .None)?
     nexus_task(reply, std.sys.Clock.now())?
+}
+
+priv fn decode_nexus_input(mut c: Client, move task: NexusTask) -> Option<NexusTask>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if !converter_active(c.converter) && c.custom.is_none() { return .Some(task) }
+    let start = match task.request {
+        .Start(input) => input.clone()
+        .Cancel(_) => return .Some(task)
+    }
+    if start.input.is_empty() { return .Some(task) }
+    start.input = convert_message(c.converter, "common.Payload", start.input, false, 0, c.custom) catch {
+        grpc.Status { message, .. } => {
+            nexus_failure_response(mut c, move task, nexus_internal_error(message))?
+            return .None
+        }
+    }
+    task.request = .Start(start)
+    .Some(task)
+}
+
+pub fn Client.poll_nexus(mut c: Client, queue: str) -> Option<NexusTask>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let .Some(task) = poll_nexus_raw(mut c, queue)? else { return .None }
+    decode_nexus_input(mut c, move task)?
 }
 
 priv fn nexus_poll_request(c: Client, queue: str) -> proto.Writer {
@@ -130,7 +162,7 @@ priv fn send_nexus_reply(mut c: Client, task: NexusTask, method: str, reply: pro
                 let rejection = nexus_rejection(c, task, handler, nexus_internal_error(message))
                 return send_nexus_reply(mut c, task, "RespondNexusTaskFailed", rejection, false)?
             }
-            let error = FailureDetail.new("Failed building Nexus task completion: $message", .NexusHandler(handler.clone()))
+            let error = FailureDetail.new("Failed building Nexus task completion", .NexusHandler(handler.clone()))
             let fallback = nexus_rejection(c, task, handler, error)
             let _ = rpc_call(mut c, "/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskFailed",
                 fallback.view_of(), .None)?

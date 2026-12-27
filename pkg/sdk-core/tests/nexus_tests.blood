@@ -125,9 +125,13 @@ test "Nexus immediate cancellation modes differ in whether they notify the handl
 test "Nexus timeout and rejection expose distinct results" {
     let events = nexus_events()
     events.push(runtime_event(9, 53, 58, b"\x08\x05"))
-    let wf = replay("Order", "q", events)?
-    let task = wf.start_nexus_operation<u64, str>("reserve", 7, stock())?
-    assert wf.nexus_result(task)? is .TimedOut(_)
+    let ctx = WorkflowContext { workflow: replay("Order", "q", events)? }
+    let task = ctx.start_nexus_operation<u64, str>("reserve", 7, stock())?
+    assert ctx.nexus_result(task)? is .TimedOut(_)
+    let .Err(execution) = ctx.nexus_execution(task)? else { assert false; return }
+    assert execution.info is .Timeout(info) && info.timeout_type == .Unspecified
+    let .Err(outcome) = ctx.nexus_outcome(task)? else { assert false; return }
+    assert outcome.info is .Timeout(info) && info.timeout_type == .Unspecified
     events = nexus_events()
     let failed = proto.Writer.new()
     failed.uint64(1, 5)
@@ -151,10 +155,82 @@ priv fn nexus_poll_wire(timeout: str, input: u64) -> Vec<u8> {
     request.string(3, "unique")
     request.message(5, payload(input))
     request.end_message(3, start)
+    request.message(100, b"\x08\x01")
     let reply = proto.Writer.new()
     reply.bytes(1, "task")
     reply.message(2, request.view_of())
     reply.finish()
+}
+
+priv fn nexus_client(calls: std.sync.Channel<RpcRequest>) -> Client {
+    let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(2)
+    for data in [nexus_poll_wire("1s", 7), Vec.new<u8>()] {
+        assert replies.send(.Ok(grpc.UnaryReply {
+            payload: data.clone(), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+        })).is_ok()
+    }
+    replies.close()
+    Client { ns: "default", identity: "worker", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+}
+
+test "Nexus input conversion failures reject only the received task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = nexus_client(calls)
+        defer { client.close() }
+        let handled = client.with_conversion<bool>({ op, data =>
+            if op is .DecodePayload { return .Err(grpc.Status.data_loss("bad input")) }
+            try {
+                let error = FailureDetail.decode(data)?
+                error.message = "converted"
+                error.encode()
+            }
+        }) { mut c =>
+            try c.work_nexus_once("q", "Shop") { _ => temporal.nexus.TemporalOperationResult.unknown() }
+        }?
+        assert handled
+        let _ = sent_payload(calls, "PollNexusTaskQueue")?
+        let reply = sent_payload(calls, "RespondNexusTaskFailed")?
+        assert text_field(reply, 3)? == "task"
+        let error = FailureDetail.decode(bytes_field(reply, 5)?)?
+        assert error.info is .NexusHandler(info) && info.error_type == "INTERNAL"
+        assert error.message == "converted"
+    }
+}
+
+test "Nexus fallback omits diagnostics when both encoders fail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = nexus_client(calls)
+        defer { client.close() }
+        let .Some(task) = client.poll_nexus("q")? else { assert false; return }
+        client.with_conversion<()>({ _op, _data => .Err(grpc.Status.internal("secret")) }) { mut c =>
+            try c.complete_nexus(task.clone(), "done")
+        }?
+        let _ = sent_payload(calls, "PollNexusTaskQueue")?
+        let reply = sent_payload(calls, "RespondNexusTaskFailed")?
+        let error = FailureDetail.decode(bytes_field(reply, 5)?)?
+        assert error.message == "Failed building Nexus task completion" && error.cause()?.is_none()
+    }
+}
+
+test "Nexus request timeout includes time spent decoding the input" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.set_step(std.time.millis(0))
+            let calls = std.sync.Channel.unbounded<RpcRequest>()
+            defer { calls.release() }
+            let client = nexus_client(calls)
+            defer { client.close() }
+            let task = client.with_conversion<Option<NexusTask>>({ _op, data =>
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                .Ok(std.slice.to_vec(data))
+            }) { mut c => try c.poll_nexus("q") }?
+            assert task is .Some(request) && request.remaining_ns() == .Some(0)
+        }
+    }
 }
 
 test "Nexus request timeouts agree with the Rust and Go duration fixtures" {
