@@ -248,7 +248,7 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .Signal => features.run_signal(ctx, mut client)?
             .SignalChild => features.run_signal_child(ctx, mut client)?
             .External => features.run_external(ctx, mut client)?
-            .PreventClose => features.run_prevent_close(ctx, mut client, control.gate)?
+            .PreventClose => features.run_prevent_close(ctx, mut client, control, connection)?
             .SignalWithStart => features.run_signal_with_start(ctx, mut client)?
             .SystemSignalWithStart => features.run_system_signal_with_start(ctx, mut client)?
             .Metrics => features.run_metrics(ctx, mut client, connection)?
@@ -354,15 +354,16 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .Signal | .External =>
             supervise(feature, opts, ctx, features.BasicSignal.registry(), 1)?
         .SignalChild => supervise(feature, opts, ctx, features.SignaledChildren {}, 2)?
-        .PreventClose => supervise(feature, opts, ctx, features.PendingSignals.registry(), 2)?
         .SignalWithStart => supervise(feature, opts, ctx, features.SignalWithStart.registry(), 2)?
         .SystemSignalWithStart => supervise(feature, opts, ctx, features.SystemSignalWithStart {}, 2)?
-        .Metrics => {
+        .Metrics | .PreventClose => {
             let meter = temporal.MetricsMeter.new()
             defer { meter.close() }
             let configured = opts.clone()
             configured.connection.metrics_meter = .Some(meter)
-            supervise(feature, configured, ctx, features.Workflow.Registry {}, 1)?
+            if feature is .PreventClose {
+                supervise(feature, configured, ctx, features.PendingSignals.registry(), 2)?
+            } else { supervise(feature, configured, ctx, features.Workflow.Registry {}, 1)? }
         }
         .EncodedHeaders => {
             let spans = log.Ring.Buffer.new(32)
