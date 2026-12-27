@@ -1,0 +1,25 @@
+namespace features
+
+priv fn operation_failure(kind: str, detail: str) -> temporal.FailureDetail {
+    let failure = temporal.FailureDetail.new("operation failed", .Application(temporal.ApplicationFailureInfo {
+        error_type: "OperationError"
+    }))
+    failure.set_cause(sync_application(kind, "deliberate failure", detail))
+    failure
+}
+
+priv fn operation_cause(wrapper: temporal.FailureDetail) -> temporal.FailureDetail fails { temporal.WorkflowError } {
+    if !(wrapper.info is .Application(info) && info.error_type == "OperationError" &&
+        wrapper.message == "operation failed" && info.details.is_empty()) {
+        fail temporal.WorkflowError.application("expected OperationError wrapper, got ${wrapper.message}")
+    }
+    immediate_cause(wrapper)?
+}
+
+priv fn failed_operation(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let wrapper = sync_failure(mut wf, options, "fail", "world")?
+    let cause = operation_cause(wrapper)?
+    check_nexus_application(cause, "TestFailure", "deliberate failure", "application detail")?
+    "TestFailure: ${cause.message}"
+}

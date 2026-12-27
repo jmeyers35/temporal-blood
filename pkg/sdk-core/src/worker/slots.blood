@@ -126,6 +126,7 @@ priv fn save_history(mut cache: HistoryCache, limits: StickyOptions, id: str, ti
 
 priv struct WorkerInstance {
     key: str
+    nexus_services: Vec<str> = []
     sticky_name: str
     workflows: std.sync.Atomic<u64>
     activities: std.sync.Atomic<u64>
@@ -138,12 +139,13 @@ priv fn workflow_floor(w: WorkerOptions, tuner: ResourceBasedTuner) -> u64 {
     if w.sticky.is_some() { std.num.max(tuner.min_workflows, 2) } else { tuner.min_workflows }
 }
 
-priv fn new_worker_instance(w: WorkerOptions, tuner: ResourceBasedTuner) -> WorkerInstance needs { std.sys.Random } fails { grpc.Status } {
+priv fn new_worker_instance(w: WorkerOptions, tuner: ResourceBasedTuner, services: Vec<str> = []) -> WorkerInstance needs { std.sys.Random } fails { grpc.Status } {
     let key = std.Uuid.v4() catch { std.os.Errno { .. } => fail grpc.Status.internal("cannot generate worker ID") }
     let workflows = if tuner.start_at_min { std.num.min(workflow_floor(w, tuner), w.workflows.slots) } else { w.workflows.slots }
     let activities = if tuner.start_at_min { std.num.min(tuner.min_activities, w.activities.slots) } else { w.activities.slots }
     WorkerInstance {
         key: key.text()
+        nexus_services: services.clone()
         sticky_name: if w.sticky.is_some() { "blood-${key.text()}" } else { "" }
         workflows: std.sync.Atomic.new(workflows)
         activities: std.sync.Atomic.new(activities)
@@ -186,6 +188,7 @@ priv fn shutdown_worker(mut c: Client, i: WorkerInstance, w: WorkerOptions)
     request.string(7, w.task_queue)
     if w.workflows.slots > 0 { request.uint32(8, 1) }
     if w.activities.slots > 0 { request.uint32(8, 2) }
+    if !i.nexus_services.is_empty() { request.uint32(8, 3) }
     let _ = call(mut c, "ShutdownWorker", request)?
 }
 
@@ -201,6 +204,7 @@ priv fn slot_enabled(i: WorkerInstance, kind: WorkerTask, index: u64) -> bool {
     match kind {
         .Workflow => index < i.workflows.load(.Acquire)
         .Activity => index < i.activities.load(.Acquire)
+        .Nexus => true
     }
 }
 

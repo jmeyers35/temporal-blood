@@ -1,0 +1,25 @@
+namespace features
+
+priv fn standalone_handler_error(_name: str) -> temporal.NexusOutcome<str> {
+    let error = temporal.FailureDetail.new("standalone handler rejected the request", .NexusHandler(temporal.NexusHandlerFailureInfo {
+        error_type: "UNAVAILABLE"
+        retry_behavior: .NonRetryable
+    }))
+    error.set_cause(temporal.FailureDetail.new("rejection from the handler", .Application(temporal.ApplicationFailureInfo {
+        error_type: "StandaloneHandlerCause"
+        details: temporal.payloads("standalone handler error detail")
+    })))
+    .Detailed(error)
+}
+
+priv fn check_standalone_rejection(error: temporal.FailureDetail) fails { temporal.Failure, grpc.Status } {
+    require(error.info is .NexusHandler(handler) && handler.error_type == "UNAVAILABLE" &&
+        handler.retry_behavior == .NonRetryable && handler.effective_retry_behavior() == .NonRetryable &&
+        error.message == "standalone handler rejected the request",
+        "expected non-retryable UNAVAILABLE, got ${error.message}")?
+    let .Some(cause) = error.cause()? else { fail temporal.Failure { message: "missing handler error cause" } }
+    require(cause.info is .Application(app) && app.error_type == "StandaloneHandlerCause" &&
+        !app.non_retryable && cause.message == "rejection from the handler" && cause.cause()?.is_none() &&
+        temporal.decode_payloads<str>(app.details)? == "standalone handler error detail",
+        "unexpected handler error cause: ${cause.message}")?
+}

@@ -1,0 +1,9 @@
+namespace features
+
+priv fn schedule_to_start(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let request = options.clone()
+    request.schedule_to_close_seconds = 30
+    request.schedule_to_start_seconds = 3
+    unpolled_timeout(mut wf, request, .ScheduleToStart)?
+}

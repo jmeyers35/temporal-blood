@@ -1,0 +1,17 @@
+namespace features
+
+priv fn handler_cancellation() -> temporal.FailureDetail {
+    let failure = temporal.FailureDetail.new("operation canceled by handler", .Canceled(temporal.CanceledFailureInfo {}))
+    failure.set_cause(sync_application("CancellationCause", "cancellation cause", "cancellation detail"))
+    failure
+}
+
+priv fn canceled_operation(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let error = sync_failure(mut wf, options, "cancel", "world")?
+    if !(error.info is .Canceled(info) && info.details.is_empty() && error.message == "operation canceled by handler") {
+        fail temporal.WorkflowError.application("expected handler cancellation without details, got ${error.message}")
+    }
+    check_nexus_application(immediate_cause(error)?, "CancellationCause", "cancellation cause", "cancellation detail")?
+    "canceled by handler"
+}

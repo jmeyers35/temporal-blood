@@ -9,6 +9,7 @@ clean, including ignored and untracked files.
 
 ```sh
 just features activity/standalone
+just features 'nexus/*' 'nexus/standalone/*'
 just features 'activity/*' signal/basic
 just features --server 127.0.0.1:7233 --namespace default 'query/*'
 ```
@@ -40,8 +41,14 @@ Any failure or skip fails the run.
 Use `bin/features-harness --list-features` to list ports. Keep the default
 combined role for drivers that stop the worker or hold a workflow task.
 
-- `activity/shutdown`, `query/timeout_due_to_no_active_workers`, and `update/worker_restart` restart the worker.
-- `signal/prevent_close` and `continue_as_new/updates_do_not_block_continue_as_new` hold a task until the server receives another message.
+- `activity/shutdown`, `query/timeout_due_to_no_active_workers`, and `update/worker_restart` stop the worker, wait for it to drain, and restart it.
+- `signal/prevent_close` holds a polled workflow task until the server accepts a second signal.
+- `continue_as_new/updates_do_not_block_continue_as_new` holds the first task until a second client confirms that the server admitted the update.
+- `nexus/sync_handler_error_non_retryable`, `nexus/sync_unexpected_handler_error`, and `nexus/sync_success_codec_retry` check counters shared by the driver and worker.
+
+For Nexus selections, the driver creates an endpoint targeting the feature queue.
+When running the harness directly, pass `name:queue:endpoint`. For standalone Nexus
+on an existing server, enable `history.enableChasm` and `nexusoperation.enableStandalone`.
 
 Split roles skip replay. Give both processes the same `--server`, `--namespace`,
 and `feature/path:task-queue` selection.

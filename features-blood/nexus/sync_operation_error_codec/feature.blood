@@ -1,0 +1,21 @@
+namespace features
+
+priv fn failed_codec_operation(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let wrapper = sync_failure(mut wf, options, "run", "input")?
+    check_nexus_application(operation_cause(wrapper)?, "CodecFailure", "deliberate failure", "detail")?
+    "ok"
+}
+
+priv fn check_failure_encoding(failure: [u8]) fails { temporal.Failure, grpc.Status } {
+    let wrapper = pb_bytes(failure, 4)?
+    let cause = pb_bytes(wrapper, 4)?
+    for error in [wrapper, cause.clone()] {
+        require(pb_text(error, 1)? == "Encoded failure", "expected encoded failure placeholder")?
+        require(pb_text(error, 3)?.is_empty(), "expected empty raw failure stack trace")?
+        check_codec_payload(pb_bytes(error, 20)?, "failure attributes")?
+    }
+    let details = pb_fields(pb_bytes(pb_bytes(cause, 5)?, 3)?, 1)?
+    require(details.len() == 1, "expected one application failure detail")?
+    check_codec_payload(details[0], "application failure detail")?
+}

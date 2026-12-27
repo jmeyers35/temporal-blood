@@ -1,0 +1,32 @@
+namespace features
+
+@derive(temporal.workflow)
+pub fn StandaloneGreet(mut _wf: temporal.WorkflowContext, name: str) -> str {
+    "Hello from the workflow, $name!"
+}
+
+priv fn check_standalone_links(ctx: FeatureContext, mut client: temporal.Client, handle: temporal.NexusOperationHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    let desc = client.describe_nexus_operation(handle)?
+    // NexusOperationExecutionInfo.links -> Link.workflow_event -> event_ref.
+    let links = pb_fields(desc.info.raw_info, 27)?
+    require(links.len() == 1, "expected one link to the backing workflow")?
+    let target = pb_bytes(links[0], 1)?
+    let run = temporal.WorkflowExecutionInfo { workflow_id: pb_text(target, 2)?, run_id: pb_text(target, 3)? }
+    require(pb_text(target, 1)? == ctx.namespace_name && !run.workflow_id.is_empty() && !run.run_id.is_empty(),
+        "expected workflow link with namespace, workflow ID and run ID")?
+    let reference = pb_bytes(target, 100)?
+    require(pb_number(reference, 2)? == 1, "expected a WorkflowExecutionStarted reference")?
+    let history = client.fetch_history(run)?
+    require(!history.is_empty() && pb_number(history[0], 3)? == 1 && pb_number(history[0], 1)? == pb_number(reference, 1)?,
+        "workflow link does not match the backing workflow start event")?
+
+    // The completion callback carries the link back to the standalone operation.
+    let callbacks = pb_fields(pb_bytes(history[0], 6)?, 30)?
+    require(callbacks.len() == 1 && !pb_bytes(callbacks[0], 2)?.is_empty(), "expected one Nexus completion callback")?
+    let backlinks = pb_fields(callbacks[0], 100)?
+    require(backlinks.len() == 1, "expected one link back to the standalone operation")?
+    let operation = pb_bytes(backlinks[0], 4)?
+    require(pb_text(operation, 1)? == ctx.namespace_name && pb_text(operation, 2)? == handle.id &&
+        pb_text(operation, 3)? == handle.run_id, "callback link does not identify the standalone operation run")?
+}

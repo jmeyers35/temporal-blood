@@ -34,12 +34,13 @@ priv enum NexusError {
 
 priv struct NexusState {
     error: NexusError = .Failed
+    failure: Vec<u8> = []
     started: u64 = 0
     token: str = ""
     cancellation: NexusCancellation = .WaitCancellationCompleted
     request_id: u64 = 0
     ack_id: u64 = 0
-    ack_failure: str = ""
+    ack_failure: Option<Vec<u8>> = .None
 }
 
 priv fn nexus_headers(data: [u8], field: u32) -> Map<str, str> fails { grpc.Status } {
@@ -132,7 +133,7 @@ priv fn matches_nexus(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
         bytes_field(saved, 11)? == bytes_field(wanted, 8)?
 }
 
-priv fn cancel_nexus(mut record: Record, mut commands: Vec<Vec<u8>>) {
+priv fn cancel_nexus(mut record: Record, mut commands: Vec<Vec<u8>>) fails { grpc.Status } {
     let mode = record.nexus.cancellation
     if !record.cancel_requested {
         if record.completion_id != 0 { return }
@@ -149,12 +150,14 @@ priv fn cancel_nexus(mut record: Record, mut commands: Vec<Vec<u8>>) {
     }
     if done == 0 || (record.completion_id != 0 && record.completion_id < done) { return }
     record.completion_id = done
-    record.outcome = if record.nexus.ack_failure.is_empty() || mode != .WaitCancellationRequested {
+    record.outcome = if mode == .WaitCancellationRequested && record.nexus.ack_failure is .Some(failure) {
+        record.nexus.error = .Failed
+        record.nexus.failure = failure.clone()
+        .Failed(nexus_failure(failure, "Nexus cancellation failed")?)
+    } else {
+        record.nexus.failure = []
         record.nexus.error = .Canceled
         .Failed("Nexus operation canceled")
-    } else {
-        record.nexus.error = .Failed
-        .Failed(record.nexus.ack_failure.clone())
     }
 }
 
@@ -181,7 +184,7 @@ priv fn apply_nexus(mut records: Vec<Record>, mut ids: Map<u64, u64>, kind: u64,
         }
         records[i].nexus.ack_id = event_id
         if kind == 57 {
-            records[i].nexus.ack_failure = nexus_failure(bytes_field(attrs, 3)?, "Nexus cancellation failed")?
+            records[i].nexus.ack_failure = .Some(bytes_field(attrs, 3)?)
         }
         return
     }
@@ -221,6 +224,7 @@ priv fn apply_nexus(mut records: Vec<Record>, mut ids: Map<u64, u64>, kind: u64,
                     .Failed(nexus_failure(result, "Nexus operation timed out")?)
                 }
             }
+            if kind != 50 { records[i].nexus.failure = move result }
             resolve(mut records, ids, id, .Nexus, event_id, outcome)?
         }
     }
@@ -248,5 +252,44 @@ pub fn WorkflowContext.nexus_result<T: std.Json>(mut ctx: WorkflowContext, handl
     ctx.workflow.nexus_result(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
         pause => fail block(mut ctx, .Waiting(pause))
+    }
+}
+
+priv fn nexus_error(mut ctx: WorkflowContext, index: u64, message: str) -> FailureDetail fails { WorkflowError } {
+    let record = ctx.workflow.records[index]
+    if !record.nexus.failure.is_empty() {
+        return FailureDetail.decode(record.nexus.failure) catch {
+            grpc.Status { code, message: reason, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, reason)))
+        }
+    }
+    if record.kind == .CanceledBeforeStart || record.event_id == 0 || record.nexus.error is .Canceled {
+        return FailureDetail.new(message, .Canceled(CanceledFailureInfo {}))
+    }
+    if record.nexus.error is .TimedOut {
+        return FailureDetail.new(message, .Timeout(TimeoutFailureInfo {}))
+    }
+    FailureDetail.new(message, .Unknown)
+}
+
+/// Await the operation execution, retaining a pre-start failure and its cause.
+pub fn WorkflowContext.nexus_execution<T>(mut ctx: WorkflowContext, handle: CancellableFuture<T>)
+    -> Result<Option<str>, FailureDetail> fails { WorkflowError } {
+    active(ctx)?
+    try {
+        .Ok(ctx.workflow.nexus_token(handle)?)
+    } catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+        Failure { message } => .Err(nexus_error(mut ctx, handle.index, message)?)
+        pause => fail block(mut ctx, .Waiting(pause))
+    }
+}
+
+/// Await completion without flattening a Nexus failure to its message.
+pub fn WorkflowContext.nexus_outcome<T: std.Json>(mut ctx: WorkflowContext, handle: CancellableFuture<T>)
+    -> Result<T, FailureDetail> fails { WorkflowError } {
+    match ctx.nexus_result(handle)? {
+        .Completed(value) => .Ok(value)
+        .Failed(message) | .Canceled(message) | .TimedOut(message) =>
+            .Err(nexus_error(mut ctx, handle.index, message)?)
     }
 }
