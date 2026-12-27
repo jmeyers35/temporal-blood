@@ -11,8 +11,17 @@ priv enum Feature {
     Child
     ChildSignal
     ChildThrow
+    Proxy(features.ProxyRoute)
     Continue
     ContinueUpdate
+    Binary
+    BinaryProtobuf
+    Codec
+    Empty
+    EncodedFailure
+    Json
+    JsonProtobuf
+    Transfer
     EagerActivity
     EagerWorkflow
     Async(features.AsyncNexus)
@@ -46,6 +55,7 @@ priv enum Feature {
     TaskFailure
     ValidationReplay
     WorkerRestart
+    PollShutdown
 }
 
 priv fn registrations() -> Map<str, Feature> {
@@ -59,8 +69,20 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("child_workflow/result", .Child)
     registry.insert("child_workflow/signal", .ChildSignal)
     registry.insert("child_workflow/throws_on_execute", .ChildThrow)
+    registry.insert("client/http_proxy", .Proxy(features.http_proxy()))
+    registry.insert("client/http_proxy_auth", .Proxy(features.http_proxy_auth()))
+    registry.insert("client/http_proxy_nativeconn", .Proxy(features.http_proxy_nativeconn()))
+    registry.insert("client/http_proxy_nativeconn_auth", .Proxy(features.http_proxy_nativeconn_auth()))
     registry.insert("continue_as_new/continue_as_same", .Continue)
     registry.insert("continue_as_new/updates_do_not_block_continue_as_new", .ContinueUpdate)
+    registry.insert("data_converter/binary", .Binary)
+    registry.insert("data_converter/binary_protobuf", .BinaryProtobuf)
+    registry.insert("data_converter/codec", .Codec)
+    registry.insert("data_converter/empty", .Empty)
+    registry.insert("data_converter/failure", .EncodedFailure)
+    registry.insert("data_converter/json", .Json)
+    registry.insert("data_converter/json_protobuf", .JsonProtobuf)
+    registry.insert("data_converter/transfer_types", .Transfer)
     registry.insert("eager_activity/non_remote_activities_worker", .EagerActivity)
     registry.insert("eager_workflow/successful_start", .EagerWorkflow)
     registry.insert("nexus/async_cancellation", .Async(.Cancellation))
@@ -117,6 +139,7 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("update/task_failure", .TaskFailure)
     registry.insert("update/validation_replay", .ValidationReplay)
     registry.insert("update/worker_restart", .WorkerRestart)
+    registry.insert("worker_shutdown/poll_complete_on_shutdown", .PollShutdown)
     registry
 }
 
@@ -134,8 +157,15 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .Child => features.run_child(ctx, mut client)?
             .ChildSignal => features.run_child_signal(ctx, mut client)?
             .ChildThrow => features.run_child_throw(ctx, mut client)?
+            .Proxy(_) => fail grpc.Status.internal("proxy driver requires two connections")
             .Continue => features.run_continue(ctx, mut client)?
             .ContinueUpdate => features.run_continue_update(ctx, mut client, control.gate, connection)?
+            .Binary => features.run_binary(ctx, mut client)?
+            .BinaryProtobuf | .JsonProtobuf => features.run_protobuf(ctx, mut client, feature is .JsonProtobuf)?
+            .Codec | .Json => features.run_json(ctx, mut client, feature is .Codec)?
+            .Empty => features.run_empty(ctx, mut client)?
+            .EncodedFailure => features.run_encoded_failure(ctx, mut client)?
+            .Transfer => features.run_transfers(ctx, mut client)?
             .EagerActivity => features.run_eager_activity(ctx, mut client)?
             .EagerWorkflow => features.run_eager_workflow(ctx, mut client)?
             .Async(scenario) => scenario.run(ctx, mut client)?
@@ -168,6 +198,7 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .SelfUpdate => features.run_self_update(ctx, mut client)?
             .TaskFailure => features.run_task_failure(ctx, mut client)?
             .ValidationReplay => features.run_validation_replay(ctx, mut client)?
+            .PollShutdown => features.run_poll_shutdown(ctx, mut client, control)?
             .WorkerRestart => features.run_worker_restart(ctx, mut client, control)?
         }
     } catch {
@@ -179,14 +210,19 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
 priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.Activity)
     -> temporal.ActivityOutcome<std.json.Value> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     match feature {
+        .EncodedFailure => features.FailWithCause.remote(mut client, task)
+        .Empty => features.CheckNull.remote(mut client, task)
         .EagerActivity => features.Dummy.remote(mut client, task)
         .Activity => features.Echo.remote(mut client, task)
+        .Transfer => if task.name == "TransferActivity" { features.TransferActivity.remote(mut client, task) }
+            else { features.FailWithTransferDetail.remote(mut client, task) }
         .CancelTryCancel => features.cancellable_activity(mut client, task)
         .RetryOnError => features.AlwaysFail.remote(mut client, task)
         .Shutdown => features.ShutdownActivity.remote(mut client, task)
         .Standalone => features.StandaloneEcho.remote(mut client, task)
         .SignalActivities | .UpdateActivities => features.SignalActivity.remote(mut client, task)
         .SelfUpdate => features.self_update_activity(mut client, task)
+        .PollShutdown => features.Noop.remote(mut client, task)
         .WorkerRestart => features.restart_activity(mut client, task)
         _ => temporal.unknown_activity(mut client, task)
     }
@@ -205,8 +241,15 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .Child => supervise(feature, opts, ctx, features.Children {}, 2)?
         .ChildSignal => supervise(feature, opts, ctx, features.SignalChildren {}, 2)?
         .ChildThrow => supervise(feature, opts, ctx, features.ThrowingChildren {}, 2)?
+        .Proxy(route) => proxy_workflow(route, opts, ctx)?
         .Continue => supervise(feature, opts, ctx, features.ContinueAsSame.Registry {}, 2)?
         .ContinueUpdate => supervise(feature, opts, ctx, features.ContinueUpdate.registry(), 2)?
+        .Binary => supervise(feature, opts, ctx, features.EchoBinary.Registry {}, 1)?
+        .BinaryProtobuf | .JsonProtobuf => supervise(feature, opts, ctx, features.EchoBlob.Registry {}, 1)?
+        .Codec | .Json => supervise(feature, opts, ctx, features.EchoJson.Registry {}, 1)?
+        .Empty => supervise(feature, opts, ctx, features.EmptyResult.Registry {}, 1)?
+        .EncodedFailure => supervise(feature, opts, ctx, features.EncodedFailure.Registry {}, 1)?
+        .Transfer => supervise(feature, opts, ctx, features.TransferRegistry {}, 1)?
         .EagerActivity => supervise(feature, opts, ctx, features.NonRemoteActivities.Registry {}, 1)?
         .EagerWorkflow => supervise(feature, opts, ctx, features.EagerStart.Registry {}, 1)?
         .Async(_) => supervise(feature, opts, ctx, features.AsyncNexusRegistry {}, 2)?
@@ -237,6 +280,7 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .NonDurableReject => supervise(feature, opts, ctx, features.NonDurableReject.registry(), 1)?
         .SelfUpdate => supervise(feature, opts, ctx, features.SelfUpdate.registry(), 1)?
         .TaskFailure => supervise(feature, opts, ctx, features.UpdateTaskFailure.registry(), 1)?
+        .PollShutdown => supervise(feature, opts, ctx, features.PollShutdown.Registry {}, 5)?
         .WorkerRestart => supervise(feature, opts, ctx, features.RestartUpdate.registry(), 1)?
     }
 }

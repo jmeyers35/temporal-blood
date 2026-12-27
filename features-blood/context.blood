@@ -19,6 +19,7 @@ pub struct FeatureContext {
     pub task_queue: str
     pub nexus_endpoint: str
     pub role: Role
+    pub namespace_capabilities: str = ""
 }
 
 pub fn FeatureContext.start_options(ctx: FeatureContext) -> temporal.WorkflowStartOptions

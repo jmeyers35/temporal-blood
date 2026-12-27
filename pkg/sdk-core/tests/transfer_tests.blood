@@ -1,0 +1,24 @@
+namespace temporal
+
+@derive(std.Json, Copy)
+priv struct OffsetValue {
+    value: u64
+}
+
+impl TransferType<OffsetValue> for OffsetValue {
+    fn to_transfer(v: Self) -> OffsetValue fails { grpc.Status } { OffsetValue { value: v.value + 1 } }
+    fn from_transfer(v: OffsetValue) -> Self fails { grpc.Status } { OffsetValue { value: v.value - 1 } }
+}
+
+test "one transfer step around the payload converter, inside codecs" {
+    let converter = TransferConverter<OffsetValue, OffsetValue, DefaultPayloadConverter<OffsetValue>> {
+        payload_converter: DefaultPayloadConverter {}
+    }
+    let codec = DataConverter {}.then(.Gzip)
+    let model = OffsetValue { value: 8 }
+    let wire = codec.encode(converter.encode(model)?.encode())?
+    let data = codec.decode(wire)?
+    assert decode_payload<OffsetValue>(data)?.value == 9
+    let decoded: OffsetValue = converter.decode(Payload.decode(data)?)?
+    assert decoded.value == 8
+}

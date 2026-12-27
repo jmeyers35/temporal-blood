@@ -135,3 +135,18 @@ test "workflow failure replay compares nested application details by payload" {
     events[1] = runtime_event(5, 3, 8, nested_failure(payloads(8u64)))
     assert (try replay_history<str, FailedWithDetails>(events, FailedWithDetails {})) is .Err(e) && e.code is .FailedPrecondition
 }
+
+test "protobuf payloads retain metadata across arguments and typed workflow results" {
+    let body = b"\x12\x02\x00\xff"
+    let p = Payload.protobuf("temporal.api.common.v1.DataBlob", body)
+    p.metadata.insert("other", [0, 255])
+    let args = Arguments.new()
+    args.push(p)
+    let result = args.get<Payload>(0)?
+    let restored = decode_payloads<Payload>(result_payloads(output(result)?, true)?)?
+    assert (try result_payloads(output(Payload {})?, true)).is_err()
+    assert restored.metadata.lookup("other") == .Some([0, 255])
+    assert std.bytes.eq(restored.message("temporal.api.common.v1.DataBlob")?, body)
+    assert (try restored.message("temporal.api.common.v1.DataBlob", true)).is_err()
+    assert (try restored.message("temporal.api.common.v1.WorkflowExecution")).is_err()
+}

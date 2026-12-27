@@ -1,0 +1,15 @@
+namespace features
+
+@derive(std.Json)
+priv struct BlobJson {
+    data: str
+}
+
+priv fn blob_json(blob: DataBlob) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode(BlobJson { data: std.enc.base64_str(blob.data, .Standard) }))
+}
+
+priv fn parse_blob_json(data: [u8]) -> DataBlob fails { grpc.Status } {
+    let value = std.json.decode_bytes<BlobJson>(data) ?? fail grpc.Status.data_loss("invalid DataBlob JSON")
+    DataBlob { data: decode_base64(value.data)? }
+}

@@ -291,6 +291,8 @@ registered.run_with_profile(options, stop, greet.remote, { _ => {} })?
 
 Each poller session reuses one scoped client for polls, history, heartbeats and task responses. Shutdown opens a separate client with the same identity so a long poll cannot block `ShutdownWorker`. TLS transport failures reported as `Unavailable` follow the worker's retry policy. Observe `WorkerEvent.Retrying` and cancel `stop` to end retries.
 
+Workers read `workerPollCompleteOnShutdown` from `DescribeNamespace` at startup. When enabled, the server ends outstanding polls and the worker finishes tasks already matched. Otherwise the worker interrupts direct gRPC poll waits on shutdown. Separate mTLS and interceptor tasks can wait until the RPC deadline.
+
 Use [`Registered.run_with_services`](../pkg/sdk/src/registry.blood) to run Nexus handlers on the worker's task queue. Pass distinct service names, a scoped client factory, and a handler that dispatches on `task.service` and `task.operation`. The worker starts one Nexus poller when the list is nonempty. To poll just once, call `client.work_nexus_once` inside the client scope.
 
 A workflow can await `wf.nexus_execution(handle)` for the optional operation token and `wf.nexus_outcome(handle)` for the result. Both return typed failures. Use `FailureDetail.cause()` to inspect each level and `NexusHandlerFailureInfo.effective_retry_behavior()` to resolve the protocol default. For codec diagnostics, `client.fetch_raw_history(run)` returns the history before payload and failure conversion.
@@ -314,6 +316,12 @@ Register [typed interceptors](../pkg/client/src/workflow_operations.blood) once 
 Use `InterceptedClient.call` for other operations, including schedules, standalone activities, and Nexus. To intercept a single operation on an ordinary client, use `Client.intercept`. The [schedule example](../pkg/sdk/examples/schedules/main.blood) adds a memo before creation and reads it back from Temporal.
 
 ### Payloads and failures
+
+Use `Client.with_payload_converter` when all payloads in the scope share a model type. Implement `PayloadConverter<T>` to map values to and from `Payload`. For protobuf, `Payload.protobuf` records the encoding and message type. `Payload.message` checks both before returning the bytes.
+
+Implement `TransferType<T>` on a model and wrap the serializer for `T` in a [TransferConverter](../pkg/common/src/transfer.blood). It converts the top-level value once, before payload encoding and after decoding. For [mixed arguments](../features-blood/data_converter/transfer_types/feature.blood), call `encode` and `decode` per model.
+
+Set `DataConverter.encode_failure_attributes` on the worker and client to move each failure's message and stack trace into a `json/plain` payload before codecs run. The client restores both fields after decoding. `ActivityFailure.cause` accepts a nested `FailureDetail`.
 
 Use [scoped conversion](../pkg/sdk-core/tests/fixtures/conversion/main.blood) for custom payloads and failures. Apply the same conversion when reading histories for replay. [Conversion.convert_failure](../pkg/sdk-core/tests/fixtures/conversion/failures.blood) passes payloads through and gives the callback a typed `FailureDetail`. Match on `info` to identify the failure type.
 

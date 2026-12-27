@@ -9,6 +9,8 @@ pub enum ActivityOutcome<T> {
 
 pub struct ActivityFailure {
     pub message: str
+    pub stack_trace: str = ""
+    pub cause: Option<FailureDetail> = .None
     pub error_type: str = "BloodError"
     pub non_retryable: bool = false
     pub next_retry_delay_ms: Option<u64> = .None
@@ -61,6 +63,8 @@ priv fn activity_failure(error: ActivityFailure) -> Vec<u8> fails { grpc.Status 
     let failure = proto.Writer.new()
     failure.string(1, error.message)
     failure.string(2, "Blood")
+    failure.string(3, error.stack_trace)
+    if error.cause is .Some(cause) { failure.message(4, cause.encode()) }
     failure.message(5, info.view_of())
     failure.finish()
 }

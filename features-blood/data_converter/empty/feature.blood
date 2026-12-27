@@ -1,0 +1,22 @@
+namespace features
+
+@derive(temporal.activity)
+pub fn CheckNull(input: Option<Vec<u8>>) -> bool fails { temporal.Failure } {
+    require(input.is_none(), "activity expected null")?
+    true
+}
+
+@derive(temporal.workflow)
+pub fn EmptyResult(mut wf: temporal.WorkflowContext) -> Option<Vec<u8>> fails { temporal.WorkflowError } {
+    let _ = CheckNull.call(mut wf, .None, 60)?
+    .None
+}
+
+pub fn run_empty(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<EmptyResult.Registry, temporal.Arguments, Option<Vec<u8>>> { name: "EmptyResult" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    require(run.get_result(mut client)?.is_none(), "expected null workflow result")?
+    check_fixture(event_payload(client.fetch_raw_history(run.info)?, 10, 15, 6)?, "YmluYXJ5L251bGw=", "")?
+    .Passed
+}

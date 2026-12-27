@@ -1,0 +1,31 @@
+namespace features
+
+priv fn event_payload(events: Vec<Vec<u8>>, kind: u64, attributes: u32, tag: u32)
+    -> temporal.Payload fails { grpc.Status, temporal.Failure } {
+    for event in events {
+        if pb_number(event, 3)? != kind { continue }
+        let values = pb_fields(pb_bytes(pb_bytes(event, attributes)?, tag)?, 1)?
+        require(values.len() == 1, "expected one payload on event $kind")?
+        return temporal.Payload.decode(values[0])?
+    }
+    fail temporal.Failure { message: "missing event $kind" }
+}
+
+priv fn echo_payload(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo, encoding: str)
+    -> temporal.Payload needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, temporal.Failure } {
+    let events = client.fetch_raw_history(run)?
+    let input = event_payload(events, 1, 6, 6)?
+    let result = event_payload(events, 2, 7, 1)?
+    require(result.metadata.lookup("encoding") == .Some(std.bytes.of_str(encoding)), "expected $encoding")?
+    require(input.data == result.data && input.metadata.len() == result.metadata.len(), "echo payload changed")?
+    for key in result.metadata.keys_view() {
+        require(input.metadata.lookup(key) == result.metadata.lookup(key), "echo metadata changed for $key")?
+    }
+    result
+}
+
+priv fn check_fixture(p: temporal.Payload, encoding: str, data: str) fails { temporal.Failure } {
+    let .Some(value) = p.metadata.get_view("encoding") else { fail temporal.Failure { message: "missing encoding" } }
+    require(p.metadata.len() == 1 && std.enc.base64_str(value.view_of(), .Standard) == encoding &&
+        std.enc.base64_str(p.data, .Standard) == data, "history does not match payload.json")?
+}

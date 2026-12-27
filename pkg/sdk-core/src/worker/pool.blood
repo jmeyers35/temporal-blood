@@ -94,6 +94,19 @@ priv fn validate_worker(w: WorkerOptions, services: Vec<str>) fails { grpc.Statu
     let _ = connection_headers(w.connection)?
 }
 
+// Older servers cannot end the worker's outstanding long polls. Interrupt
+// socket waits only inside poll RPCs, leaving task completion RPCs alone.
+priv layer InterruptPoll(stop: std.tasks.CancelSource): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>)
+        -> u64 fails { std.sys.IoError } {
+        let slice = std.num.min(timeout_ns ?? std.u64.MAX, 100_000_000)
+        let ready = std.sys.Poll.wait(mut poll, mut events, .Some(slice))?
+        if stop.is_cancelled() { fail std.sys.io(.BrokenPipe, "worker stopped polling") }
+        ready
+    }
+    ..
+}
+
 priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance: WorkerInstance, sticky: bool) -> (Vec<u8>, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = if kind is .Nexus {
@@ -184,7 +197,11 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
                 if stop.is_cancelled() || parent.is_cancelled() { return }
                 if !slot_enabled(instance, kind, index) { return }
                 observe(.Polling(kind))
-                poll_worker(mut c, w, kind, instance, sticky)?
+                if instance.graceful_poll_shutdown {
+                    poll_worker(mut c, w, kind, instance, sticky)?
+                } else {
+                    provide { InterruptPoll(stop) } { poll_worker(mut c, w, kind, instance, sticky)? }
+                }
             }
         }
         let (task, received_at) = result?
@@ -425,6 +442,16 @@ pub fn WorkerOptions.run_with_profile<T: std.Json, H: ?Discard + temporal.intern
     }?
 }
 
+priv fn poll_shutdown_capability(options: ConnectionOptions,
+    with_client: (ConnectionOptions, (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let graceful = false
+    with_client(options) { mut c =>
+        try { graceful = graceful_poll_shutdown(mut c)? }
+    }?
+    graceful
+}
+
 priv fn run_worker<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
     M: temporal.internal.MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
     w: WorkerOptions, tuner: ResourceBasedTuner, stop: std.tasks.CancelSource,
@@ -443,6 +470,7 @@ priv fn run_worker<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<
     if stop.is_cancelled() { return }
     let instance = new_worker_instance(w, tuner, services)?
     defer { release_instance(move instance) }
+    instance.graceful_poll_shutdown = poll_shutdown_capability(w.connection, with_client)?
     let histories = std.sync.Mutex.new(HistoryCache {})
     defer { let _ = histories.into_inner() }
     if tuner.start_at_min {

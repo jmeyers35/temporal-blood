@@ -57,11 +57,22 @@ priv fn with_client(feature: Feature, counts: features.NexusCounts, options: tem
     body: (mut temporal.Client) -> Result<(), grpc.Status>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
-    temporal.Client.with_profile(options) { mut client =>
+    let profile = options.clone()
+    if feature is .EncodedFailure || feature is .Sync(.FailureCodec) {
+        profile.converter.encode_failure_attributes = true
+    }
+    temporal.Client.with_profile(profile) { mut client =>
         if feature is .Sync(scenario) && scenario.service() == "codec-service" {
             try client.with_conversion<()>(
                 { op, data => try scenario.convert(counts, op, data) },
                 { mut converted => body(mut converted).clone() })
+        } else if feature is .Codec {
+            try client.with_conversion<()>(
+                { op, data => try features.base64_codec(op, data) },
+                { mut converted => body(mut converted).clone() })
+        } else if feature is .BinaryProtobuf || feature is .JsonProtobuf {
+            try client.with_payload_converter<features.DataBlob, features.BlobConverter, ()>(
+                features.BlobConverter { json: feature is .JsonProtobuf }, { mut converted => body(mut converted).clone() })
         } else { body(mut client) }
     }?
 }
@@ -80,6 +91,7 @@ priv fn nexus_services(feature: Feature) -> Vec<str> {
     match feature {
         .Async(_) => ["test-service"]
         .Direct(_) => ["standalone-nexus"]
+        .Transfer => ["TransferService"]
         .Sync(scenario) if !scenario.service().is_empty() => [scenario.service()]
         _ => []
     }
@@ -97,10 +109,14 @@ priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Re
             .Async(scenario) => scenario.handle(task, options.task_queue)
             .Sync(scenario) => scenario.handle(task, control.nexus)
             .Direct(scenario) => scenario.handle(task, options.task_queue)
+            .Transfer => features.transfer_nexus(task)
             _ => temporal.nexus.TemporalOperationResult.unknown()
         }
     }, { mut client, task =>
-        if feature is .Shutdown || feature is .WorkerRestart { control.activities.release(1) }
+        if feature is .Shutdown || feature is .WorkerRestart || feature is .PollShutdown {
+            control.activities.release(1)
+        }
+        if feature is .PollShutdown { control.stop.token().wait() }
         activity(feature, mut client, task)
     }) { event =>
         match event {
@@ -122,7 +138,7 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
     defer { control.stop.close() }
     if ctx.role == .Client {
         match feature {
-            .QueryTimeout | .Shutdown | .WorkerRestart | .PreventClose | .ContinueUpdate |
+            .QueryTimeout | .PollShutdown | .Shutdown | .WorkerRestart | .PreventClose | .ContinueUpdate |
             .Sync(.HandlerError) | .Sync(.UnexpectedError) | .Sync(.SuccessCodecRetry) =>
                 fail grpc.Status.failed_precondition("this driver requires a local worker")
             _ => return drive(control, feature, opts, ctx)?
@@ -138,8 +154,13 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
     }
     if minimum == 0 { options.workflows = temporal.WorkerLimits { slots: 0, pollers: 0 } }
     let nexus = !nexus_services(feature).is_empty()
-    if feature is .EagerActivity || nexus {
+    if feature is .EagerActivity || (nexus && !(feature is .Transfer)) {
         options.activities = temporal.WorkerLimits { slots: 0, pollers: 0 }
+    }
+    if feature is .PollShutdown {
+        options.workflows = temporal.WorkerLimits { slots: 5, pollers: 5 }
+        options.activities = temporal.WorkerLimits { slots: 5, pollers: 5 }
+        options.graceful_shutdown_period = .Some(std.time.seconds(10))
     }
     if feature is .Shutdown {
         options.activities = temporal.WorkerLimits { slots: 3, pollers: 3 }
@@ -212,4 +233,26 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
         }?
     }
     outcome
+}
+
+// Use a single worker poll so the tested side owns exactly one CONNECT tunnel.
+priv fn proxy_workflow(route: features.ProxyRoute, opts: Options, ctx: features.FeatureContext) -> features.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
+    if ctx.role != .Both { fail grpc.Status.failed_precondition("proxy tests require a local worker") }
+    let .Some(proxy) = opts.connection.http_connect_proxy else {
+        fail grpc.Status.invalid_argument("missing --http-proxy-url")
+    }
+    let tunnel = proxy.clone()
+    if route.authenticated { tunnel.basic_auth = .Some(("proxy-user", "proxy-pass")) }
+    let client_options = opts.connection.clone()
+    let worker_options = opts.connection.clone()
+    client_options.http_connect_proxy = if route.worker { .None } else { .Some(tunnel.clone()) }
+    worker_options.http_connect_proxy = if route.worker { .Some(tunnel.clone()) } else { .None }
+    temporal.Client.with_profile(client_options) { mut client =>
+        try temporal.Client.with_profile(worker_options) { mut worker =>
+            try features.run_proxy(ctx, mut client, mut worker, opts.replay)
+        }
+    }?
+    .Passed
 }

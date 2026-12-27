@@ -63,3 +63,20 @@ pub fn Client.with_conversion<T>(mut c: Client,
         result?
     }
 }
+
+/// Install a converter for a client or worker whose payloads all share type T.
+/// The standard typed bindings carry T locally. Only the converted payload goes
+/// on the wire, inside any configured codecs.
+pub fn Client.with_payload_converter<T: std.Json, C: PayloadConverter<T> + std.Shareable, R>(
+    mut c: Client, converter: C, body: (mut Client) -> Result<R, grpc.Status> from {})
+    -> R needs { std.tasks.Tasks } fails { grpc.Status } {
+    c.with_conversion<R>({ op, data =>
+        try {
+            match op {
+                .EncodePayload => PayloadConverter.to_payload(converter, decode_payload<T>(data)?)?.encode()
+                .DecodePayload => payload(PayloadConverter.from_payload(converter, Payload.decode(data)?)?)
+                .EncodeFailure | .DecodeFailure => std.slice.to_vec(data)
+            }
+        }
+    }, body)?
+}

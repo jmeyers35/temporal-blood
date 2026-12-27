@@ -145,3 +145,27 @@ test "failure converters can edit the message without losing the source, retry d
     assert ApplicationFailure.decode(b"\x3a\x00")?.is_none()
     assert (try ApplicationFailure.decode(b"\x2a\x04\xff")).is_err()
 }
+
+test "failure attributes and causes use the payload codec and preserve unknown fields" {
+    provide { std.sys.Host } {
+        let cause = FailureDetail.new("nested", .Application(ApplicationFailureInfo { error_type: "Cause" }))
+        cause.stack_trace = "nested trace"
+        let original = proto.Writer.new()
+        original.raw(activity_failure(ActivityFailure {
+            message: "outer", stack_trace: "outer trace", cause: .Some(cause), details: payloads("detail")
+        })?)
+        original.string(100, "future field")
+        let converter = DataConverter { encode_failure_attributes: true }.then(.Gzip)
+        let wire = convert_fields(converter, "failure.Failure", original.view_of(), true, 0)?
+        for data in [wire.clone(), bytes_field(wire, 4)?] {
+            assert text_field(data, 1)? == "Encoded failure" && text_field(data, 3)?.is_empty()
+            assert has_metadata(bytes_field(data, 20)?, "encoding", "binary/gzip")?
+        }
+        let restored = convert_fields(converter, "failure.Failure", wire, false, 0)?
+        assert text_field(restored, 100)? == "future field"
+        let outer = FailureDetail.decode(restored)?
+        assert outer.message == "outer" && outer.stack_trace == "outer trace"
+        assert outer.info is .Application(info) && decode_payloads<str>(info.details)? == "detail"
+        assert outer.cause()? is .Some(inner) && inner.message == "nested" && inner.stack_trace == "nested trace"
+    }
+}

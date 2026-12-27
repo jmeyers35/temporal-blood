@@ -126,6 +126,7 @@ priv fn save_history(mut cache: HistoryCache, limits: StickyOptions, id: str, ti
 
 priv struct WorkerInstance {
     key: str
+    graceful_poll_shutdown: bool = false
     nexus_services: Vec<str> = []
     sticky_name: str
     workflows: std.sync.Atomic<u64>
@@ -175,6 +176,19 @@ priv fn tune_slots(i: WorkerInstance, w: WorkerOptions, tuner: ResourceBasedTune
         i.activities.store(activities, .Release)
         observe(.SlotsChanged { workflows, activities })
     }
+}
+
+priv fn graceful_poll_shutdown(mut c: Client) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.bool(3, true)
+    let reply = call(mut c, "DescribeNamespace", request) catch {
+        grpc.Status { code: .Unimplemented, .. } => return false
+        _ => ?
+    }
+    let capabilities = bytes_field(bytes_field(reply, 1)?, 7)?
+    number_field(capabilities, 8)? != 0
 }
 
 priv fn shutdown_worker(mut c: Client, i: WorkerInstance, w: WorkerOptions)

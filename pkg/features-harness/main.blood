@@ -65,7 +65,7 @@ pub fn main() -> u8 {
                 std.sys.Stdio.write_out("${std.json.encode(names)}\n") ?? return 1
                 return 0
             }
-            let options = parse_options(args)?
+            let options = parse_options(args, std.sys.Env.var("FEATURE_NAMESPACE_CAPABILITIES") ?? "")?
             if options.summary is .Some(url) {
                 let socket = connect_summary(url)?
                 defer { socket.close() }

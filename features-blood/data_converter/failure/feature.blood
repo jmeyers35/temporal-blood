@@ -1,0 +1,49 @@
+namespace features
+
+@derive(temporal.activity)
+pub fn FailWithCause() -> str fails { temporal.ActivityFailure } {
+    let cause = temporal.FailureDetail.new("cause error", .Application(temporal.ApplicationFailureInfo { error_type: "Cause" }))
+    cause.stack_trace = "cause stack trace"
+    fail temporal.ActivityFailure {
+        message: "main error", stack_trace: "main stack trace", cause: .Some(cause), non_retryable: true
+    }
+}
+
+@derive(temporal.workflow)
+pub fn EncodedFailure(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    FailWithCause.call(mut wf, 10)?
+}
+
+@derive(std.Json)
+priv struct FailureAttributes {
+    message: str
+    stack_trace: str
+}
+
+priv fn check_attributes(error: temporal.FailureDetail, name: str) fails { temporal.Failure, grpc.Status } {
+    require(error.message == "Encoded failure" && error.stack_trace.is_empty(), "exposed $name failure fields")?
+    let attrs = temporal.decode_payload<FailureAttributes>(error.encoded_attributes)?
+    require(attrs.message == "$name error" && attrs.stack_trace == "$name stack trace", "incorrect $name attributes")?
+}
+
+pub fn run_encoded_failure(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<EncodedFailure.Registry, temporal.Arguments, str> { name: "EncodedFailure" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    let .Failed(data) = client.close_event(run.info)?.outcome else {
+        fail temporal.Failure { message: "expected workflow failure" }
+    }
+    let failure = temporal.FailureDetail.decode(data)?
+    let main = failure.cause()? ?? fail temporal.Failure { message: "missing activity error" }
+    let cause = main.cause()? ?? fail temporal.Failure { message: "missing nested error" }
+    require(main.message == "main error" && main.stack_trace == "main stack trace" &&
+        cause.message == "cause error" && cause.stack_trace == "cause stack trace", "failure attributes did not round-trip")?
+    for event in client.fetch_raw_history(run.info)? {
+        if pb_number(event, 3)? != 13 { continue }
+        let activity = temporal.FailureDetail.decode(pb_bytes(pb_bytes(event, 18)?, 1)?)?
+        check_attributes(activity, "main")?
+        check_attributes(activity.cause()? ?? fail temporal.Failure { message: "missing raw cause" }, "cause")?
+        return .Passed
+    }
+    fail temporal.Failure { message: "missing ActivityTaskFailed" }
+}

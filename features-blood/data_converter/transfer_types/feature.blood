@@ -1,0 +1,257 @@
+namespace features
+
+priv const TRANSFER_MARKER: str = "created-from-transfer-type"
+priv const EXECUTION_MESSAGE: str = "temporal.api.common.v1.WorkflowExecution"
+
+@derive(std.Json)
+priv struct ExecutionMessage {
+    workflowId: str
+    runId: str
+}
+
+@derive(Copy)
+priv struct ExecutionConverter {}
+
+impl temporal.PayloadConverter<ExecutionMessage> for ExecutionConverter {
+    fn to_payload(_c: Self, value: ExecutionMessage) -> temporal.Payload fails { grpc.Status } {
+        temporal.Payload.protobuf(EXECUTION_MESSAGE, std.json.encode(value), true)
+    }
+
+    fn from_payload(_c: Self, payload: temporal.Payload) -> ExecutionMessage fails { grpc.Status } {
+        let data = payload.message(EXECUTION_MESSAGE, true)?
+        std.json.decode_bytes<ExecutionMessage>(data) ?? fail grpc.Status.invalid_argument("invalid WorkflowExecution")
+    }
+}
+
+priv fn transfers<M>() -> temporal.TransferConverter<M, ExecutionMessage, ExecutionConverter> {
+    temporal.TransferConverter { payload_converter: ExecutionConverter {} }
+}
+
+@derive(std.Json, Eq)
+priv struct TransferValue {
+    value: str
+    extra: str = "client-extra"
+}
+
+impl temporal.TransferType<ExecutionMessage> for TransferValue {
+    fn to_transfer(model: Self) -> ExecutionMessage fails { grpc.Status } {
+        ExecutionMessage { workflowId: model.value.clone(), runId: "non-generic" }
+    }
+
+    fn from_transfer(value: ExecutionMessage) -> Self fails { grpc.Status } {
+        if value.runId != "non-generic" { fail grpc.Status.invalid_argument("expected non-generic") }
+        TransferValue { value: value.workflowId.clone(), extra: TRANSFER_MARKER }
+    }
+}
+
+priv struct TransferBox<T> { value: T, extra: str }
+
+impl temporal.TransferType<ExecutionMessage> for TransferBox<u64> {
+    fn to_transfer(model: Self) -> ExecutionMessage fails { grpc.Status } {
+        ExecutionMessage { workflowId: "${model.value}", runId: "box" }
+    }
+
+    fn from_transfer(value: ExecutionMessage) -> Self fails { grpc.Status } {
+        if value.runId != "box" { fail grpc.Status.invalid_argument("expected box") }
+        let number = std.json.decode<u64>(value.workflowId) ?? fail grpc.Status.invalid_argument("expected a number")
+        TransferBox { value: number, extra: TRANSFER_MARKER }
+    }
+}
+
+priv struct ConvertedDerived { value: str, extra: str, derived_extra: str }
+
+impl temporal.TransferType<ExecutionMessage> for ConvertedDerived {
+    fn to_transfer(model: Self) -> ExecutionMessage fails { grpc.Status } {
+        ExecutionMessage { workflowId: model.value.clone(), runId: "converted-derived" }
+    }
+
+    fn from_transfer(value: ExecutionMessage) -> Self fails { grpc.Status } {
+        if value.runId != "converted-derived" { fail grpc.Status.invalid_argument("expected derived") }
+        ConvertedDerived { value: value.workflowId.clone(), extra: TRANSFER_MARKER, derived_extra: TRANSFER_MARKER }
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct PlainValue {
+    value: str
+    extra: str
+    nested: TransferValue
+}
+
+priv fn plain_input() -> PlainValue {
+    PlainValue { value: "plain", extra: "plain-extra", nested: TransferValue { value: "nested", extra: "nested-extra" } }
+}
+
+@derive(std.Json)
+priv struct ThrowingValue { value: str }
+
+impl temporal.TransferType<ExecutionMessage> for ThrowingValue {
+    fn to_transfer(model: Self) -> ExecutionMessage fails { grpc.Status } {
+        fail grpc.Status.invalid_argument(model.value)
+    }
+
+    fn from_transfer(value: ExecutionMessage) -> Self fails { grpc.Status } {
+        fail grpc.Status.invalid_argument(value.workflowId)
+    }
+}
+
+priv fn transferred(payload: temporal.Payload, expected: str) -> bool fails { grpc.Status } {
+    let model: TransferValue = transfers<TransferValue>().decode(payload)?
+    model == TransferValue { value: expected.clone(), extra: TRANSFER_MARKER }
+}
+
+priv fn transfer_result(value: str) -> temporal.Payload fails { grpc.Status } {
+    transfers<TransferValue>().encode(TransferValue { value: value.clone(), extra: "must-not-be-serialized" })?
+}
+
+@derive(temporal.activity)
+pub fn TransferActivity(input: temporal.Payload) -> temporal.Payload fails { temporal.ActivityFailure } {
+    if !(transferred(input, "activity-input") ?? false) { fail temporal.ActivityFailure.permanent("wrong activity input") }
+    transfer_result("activity-result") ?? fail temporal.ActivityFailure.permanent("cannot convert activity result")
+}
+
+@derive(temporal.activity)
+pub fn FailWithTransferDetail() -> bool fails { temporal.ActivityFailure } {
+    let detail = transfer_result("failure-detail") ?? fail temporal.ActivityFailure.permanent("cannot convert detail")
+    fail temporal.ActivityFailure {
+        message: "intentional transfer detail failure", non_retryable: true, details: temporal.payloads(detail)
+    }
+}
+
+pub fn transfer_nexus(task: temporal.NexusTask) -> temporal.nexus.TemporalOperationResult {
+    if task.operation != "transfer" { return temporal.nexus.TemporalOperationResult.unknown() }
+    task.sync<temporal.Payload, temporal.Payload> { input =>
+        if !(transferred(input, "nexus-input") ?? false) { return .Failed("wrong Nexus input") }
+        .Completed(transfer_result("nexus-result") ?? return .Failed("cannot convert Nexus result"))
+    }
+}
+
+priv fn check_detail(details: Vec<u8>) fails { grpc.Status } {
+    let value = temporal.decode_payloads<temporal.Payload>(details)?
+    let message = temporal.PayloadConverter.from_payload(ExecutionConverter {}, value)?
+    if message.workflowId != "failure-detail" || message.runId != "non-generic" {
+        fail grpc.Status.invalid_argument("wrong failure detail")
+    }
+}
+
+@derive(temporal.workflow)
+pub fn TransferWorkflow(mut wf: temporal.WorkflowContext, non_generic: temporal.Payload, boxed: temporal.Payload,
+    plain: PlainValue, derived: temporal.Payload) -> temporal.Payload fails { temporal.WorkflowError } {
+    try {
+        let box: TransferBox<u64> = transfers<TransferBox<u64>>().decode(boxed)?
+        let converted: ConvertedDerived = transfers<ConvertedDerived>().decode(derived)?
+        if !transferred(non_generic, "non-generic")? || box.value != 123 || box.extra != TRANSFER_MARKER ||
+            converted.value != "converted-derived" || converted.extra != TRANSFER_MARKER ||
+            converted.derived_extra != TRANSFER_MARKER || plain != plain_input() {
+            fail temporal.WorkflowError.application("wrong transferred workflow arguments")
+        }
+        let activity = FailWithTransferDetail.start(mut wf, temporal.ActivityOptions {
+            start_to_close_seconds: 10, retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 1 })
+        })?
+        let .Err(error) = try wf.wait(activity) else {
+            fail temporal.WorkflowError.application("expected application failure")
+        }
+        let .Some(failure) = error.activity() else { fail error }
+        let .Some(cause) = failure.cause()? else { fail temporal.WorkflowError.application("missing failure cause") }
+        let .Application(info) = cause.info else { fail temporal.WorkflowError.application("missing application failure") }
+        check_detail(info.details)?
+        transfer_result("workflow-result")?
+    } catch {
+        grpc.Status { message, .. } => fail temporal.WorkflowError.application(message)
+        _ => ?
+    }
+}
+
+@derive(temporal.registry)
+pub struct TransferRegistry {
+    @temporal.registry(workflow: "TransferWorkflow")
+    workflow: TransferWorkflow.Registry = TransferWorkflow.Registry {}
+    @temporal.registry(activity: "TransferActivity")
+    standalone: TransferActivity.Metadata = TransferActivity.Metadata {}
+    @temporal.registry(activity: "FailWithTransferDetail")
+    failure: FailWithTransferDetail.Metadata = FailWithTransferDetail.Metadata {}
+}
+
+priv fn check_transfer_history(events: Vec<Vec<u8>>) fails { temporal.Failure, grpc.Status } {
+    let inputs = temporal.Arguments.new()
+    let completed = false
+    let failed = false
+    for event in events {
+        match pb_number(event, 3)? {
+            1 => inputs = temporal.Arguments.decode(pb_bytes(pb_bytes(event, 6)?, 6)?)?
+            2 => {
+                let result = temporal.decode_payloads<temporal.Payload>(pb_bytes(pb_bytes(event, 7)?, 1)?)?
+                completed = transferred(result, "workflow-result")?
+            }
+            13 => {
+                let .Some(app) = temporal.ApplicationFailure.decode(pb_bytes(pb_bytes(event, 18)?, 1)?)? else {
+                    fail temporal.Failure { message: "expected application failure" }
+                }
+                check_detail(app.details)?
+                failed = true
+            }
+            _ => {}
+        }
+    }
+    require(completed && failed && inputs.len() == 4, "missing transfer history events or arguments")?
+    for i in [0u64, 1u64, 3u64] {
+        let value = inputs.get<temporal.Payload>(i)?
+        let message = temporal.PayloadConverter.from_payload(ExecutionConverter {}, value)?
+        let expected = if i == 0 { "non-generic" } else if i == 1 { "box" } else { "converted-derived" }
+        require(message.runId == expected, "unexpected transfer type")?
+    }
+    let plain = inputs.get<temporal.Payload>(2)?
+    require(plain.metadata.lookup("encoding") == .Some(std.bytes.of_str("json/plain")), "expected plain JSON")?
+}
+
+pub fn run_transfers(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { temporal.Failure, grpc.Status } {
+    let rejected = ctx.start_options()?
+    rejected.workflow_id.push("-failing")
+    let throwing = temporal.WorkflowDefinition<TransferRegistry, ThrowingValue, bool> { name: "ThrowingWorkflow" }
+    let message = "expected transfer conversion failure"
+    let attempted = try client.with_payload_converter<ThrowingValue, temporal.TransferConverter<ThrowingValue, ExecutionMessage, ExecutionConverter>, ()>(
+        transfers<ThrowingValue>()) { mut converted =>
+        try { let _ = converted.start_workflow(throwing, ThrowingValue { value: message.clone() }, rejected)? }
+    }
+    require(attempted is .Err(error) && error.code is .InvalidArgument && error.message == message,
+        "expected workflow start conversion failure")?
+    let description = try client.get_workflow_handle(throwing, rejected.workflow_id).describe(mut client)
+    require(description is .Err(error) && error.code is .NotFound, "throwing converter started a workflow")?
+
+    client.with_payload_converter<TransferValue, temporal.TransferConverter<TransferValue, ExecutionMessage, ExecutionConverter>, ()>(
+        transfers<TransferValue>()) { mut converted =>
+        try {
+            let activity = converted.start_activity(temporal.StandaloneActivityOptions {
+                id: ctx.task_queue.clone(), name: "TransferActivity", task_queue: ctx.task_queue.clone()
+                start_to_close_ms: 10_000, retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 1 })
+            }, TransferValue { value: "activity-input" })?
+            let expected = TransferValue { value: "activity-result", extra: TRANSFER_MARKER }
+            if !(converted.activity_result<TransferValue>(activity)? is .Completed(value) && value == expected) {
+                fail grpc.Status.failed_precondition("unexpected standalone activity result")
+            }
+
+            let operation = converted.start_nexus_operation(temporal.StandaloneNexusOptions {
+                id: ctx.task_queue.clone(), endpoint: ctx.nexus_endpoint.clone(), service: "TransferService"
+                operation: "transfer", schedule_to_close_ms: 10_000
+            }, TransferValue { value: "nexus-input" })?
+            let result = converted.nexus_operation_result<TransferValue>(operation)?
+            if !(result is .Ok(value) && value == TransferValue { value: "nexus-result", extra: TRANSFER_MARKER }) {
+                fail grpc.Status.failed_precondition("unexpected standalone Nexus result")
+            }
+        }
+    }?
+
+    let workflow = temporal.WorkflowDefinition<TransferRegistry, temporal.Arguments, temporal.Payload> { name: "TransferWorkflow" }
+    let args = temporal.Arguments.new()
+    args.push(transfers<TransferValue>().encode(TransferValue { value: "non-generic" })?)
+    args.push(transfers<TransferBox<u64>>().encode(TransferBox<u64> { value: 123, extra: "client-extra" })?)
+    args.push(plain_input())
+    args.push(transfers<ConvertedDerived>().encode(ConvertedDerived {
+        value: "converted-derived", extra: "client-extra", derived_extra: "client-derived-extra"
+    })?)
+    let run = client.start_workflow(workflow, args, ctx.start_options()?)?
+    require(transferred(run.get_result(mut client)?, "workflow-result")?, "unexpected workflow result")?
+    check_transfer_history(client.fetch_raw_history(run.info)?)?
+    .Passed
+}

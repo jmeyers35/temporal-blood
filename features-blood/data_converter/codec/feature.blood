@@ -1,0 +1,21 @@
+namespace features
+
+priv fn decode_base64(data: [u8]) -> Vec<u8> fails { grpc.Status } {
+    let text = std.text.from_utf8_slice(data) ?? fail grpc.Status.data_loss("invalid base64 text")
+    std.enc.base64_decode_vec(text, .Standard) ?? fail grpc.Status.data_loss("invalid base64 payload")
+}
+
+pub fn base64_codec(op: temporal.Conversion, data: [u8]) -> Vec<u8> fails { grpc.Status } {
+    if op == .EncodePayload {
+        let p = temporal.Payload { data: std.bytes.of_str(std.enc.base64_str(data, .Standard)) }
+        p.metadata.insert("encoding", std.bytes.of_str("my-encoding"))
+        return p.encode()
+    }
+    if op == .DecodePayload {
+        let p = temporal.Payload.decode(data)?
+        if p.metadata.lookup("encoding") == .Some(std.bytes.of_str("my-encoding")) {
+            return decode_base64(p.data)?
+        }
+    }
+    std.slice.to_vec(data)
+}

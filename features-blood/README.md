@@ -11,6 +11,7 @@ and untracked files in either directory, including ignored files.
 just features activity/standalone
 just features 'nexus/*' 'nexus/standalone/*'
 just features 'activity/*' signal/basic
+just features 'data_converter/*' 'client/http_proxy*' worker_shutdown/poll_complete_on_shutdown
 just features --server 127.0.0.1:7233 --namespace default 'query/*'
 ```
 
@@ -50,8 +51,12 @@ Use the default combined role for drivers that control their local worker.
   a second client confirms that the server admitted the update.
 * `nexus/sync_handler_error_non_retryable`, `nexus/sync_unexpected_handler_error`, and
   `nexus/sync_success_codec_retry` check counters shared by the driver and worker.
+* `client/http_proxy*` uses one CONNECT tunnel for the client or, for `nativeconn`, the worker.
+  The driver checks the tunnel count and authentication.
+* `worker_shutdown/poll_complete_on_shutdown` runs both server configurations.
+  The driver sets `FEATURE_NAMESPACE_CAPABILITIES` for history assertions.
 
-For Nexus selections, the driver creates an endpoint targeting the feature queue.
+For Nexus selections and `data_converter/transfer_types`, the driver creates an endpoint targeting the feature queue.
 When running the harness directly, pass `name:queue:endpoint`. For standalone Nexus
 on an existing server, enable `history.enableChasm` and `nexusoperation.enableStandalone`.
 

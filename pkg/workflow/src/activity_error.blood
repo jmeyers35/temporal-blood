@@ -82,3 +82,7 @@ priv fn local_activity_error(meta: LocalMarker, data: [u8]) -> ActivityExecution
         wire: workflow_failure
     }
 }
+
+pub fn ActivityExecutionError.cause(error: ActivityExecutionError) -> Option<FailureDetail> fails { grpc.Status } {
+    FailureDetail.decode(error.wire)?.cause()?
+}
