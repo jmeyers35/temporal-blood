@@ -96,7 +96,7 @@ priv fn drive(control: features.WorkerControl, feature: Feature, opts: Options, 
         std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
     let outcome: features.Outcome = .Passed
     with_client(feature, control, opts.connection) { mut client =>
-        try { outcome = execute(feature, ctx, mut client, control, opts.connection)? }
+        try { outcome = execute(feature, ctx, mut client, control, opts)? }
     }?
     outcome
 }

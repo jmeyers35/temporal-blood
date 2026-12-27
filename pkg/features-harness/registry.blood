@@ -191,7 +191,7 @@ priv fn registrations() -> Map<str, Feature> {
 }
 
 priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temporal.Client,
-    control: features.WorkerControl, connection: temporal.ConnectionOptions) -> features.Outcome
+    control: features.WorkerControl, opts: Options) -> features.Outcome
     needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { grpc.Status } {
     try {
         match feature {
@@ -207,7 +207,7 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .ChildThrow => features.run_child_throw(ctx, mut client)?
             .Proxy(_) => fail grpc.Status.internal("proxy driver requires two connections")
             .Continue => features.run_continue(ctx, mut client)?
-            .ContinueUpdate => features.run_continue_update(ctx, mut client, control.gate, connection)?
+            .ContinueUpdate => features.run_continue_update(ctx, mut client, control.gate, opts.connection)?
             .Binary => features.run_binary(ctx, mut client)?
             .BinaryProtobuf | .JsonProtobuf => features.run_protobuf(ctx, mut client, feature is .JsonProtobuf)?
             .Codec | .Json => features.run_json(ctx, mut client, feature is .Codec)?
@@ -226,7 +226,7 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .QueryArguments => features.run_unexpected_arguments(ctx, mut client)?
             .QueryName => features.run_unexpected_query_type_name(ctx, mut client)?
             .QueryReturn => features.run_unexpected_return_type(ctx, mut client)?
-            .ResetAndDelete => features.run_reset_and_delete(ctx, mut client)?
+            .ResetAndDelete => features.run_reset_and_delete(ctx, mut client, opts.replay && ctx.role == .Both)?
             .Schedule => features.run_schedule(ctx, mut client)?
             .Backfill => features.run_schedule_backfill(ctx, mut client)?
             .Cron => features.run_schedule_cron(ctx, mut client)?
@@ -248,10 +248,10 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .Signal => features.run_signal(ctx, mut client)?
             .SignalChild => features.run_signal_child(ctx, mut client)?
             .External => features.run_external(ctx, mut client)?
-            .PreventClose => features.run_prevent_close(ctx, mut client, control, connection)?
+            .PreventClose => features.run_prevent_close(ctx, mut client, control, opts.connection)?
             .SignalWithStart => features.run_signal_with_start(ctx, mut client)?
             .SystemSignalWithStart => features.run_system_signal_with_start(ctx, mut client)?
-            .Metrics => features.run_metrics(ctx, mut client, connection)?
+            .Metrics => features.run_metrics(ctx, mut client, opts.connection)?
             .EncodedHeaders => features.run_encoded_headers(ctx, mut client)?
             .CancelReason => features.run_cancel_reason(ctx, mut client)?
             .UpdateActivities => features.run_update_activities(ctx, mut client)?

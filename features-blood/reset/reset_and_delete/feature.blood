@@ -71,7 +71,7 @@ priv fn delete_reset_run(mut client: temporal.Client, run: temporal.WorkflowExec
     }
 }
 
-pub fn run_reset_and_delete(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+pub fn run_reset_and_delete(ctx: FeatureContext, mut client: temporal.Client, replay: bool) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let original = client.start_workflow(ResetAndDelete.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     // If all five signals arrive before the first task starts, there may never be a second task.
@@ -99,7 +99,7 @@ pub fn run_reset_and_delete(ctx: FeatureContext, mut client: temporal.Client) ->
     require(found, "missing WorkflowTaskFailed with cause RESET_WORKFLOW")?
     require(temporal.CloseEvent.decode(events[events.len() - 1])?.outcome is .Completed(_),
         "reset run did not end in WorkflowExecutionCompleted")?
-    temporal.register(ResetAndDelete.registry()).replay(events)?
+    if replay { temporal.register(ResetAndDelete.registry()).replay(events)? }
     delete_reset_run(mut client, new_run)?
 
     let history = original.fetch_history(mut client)?
