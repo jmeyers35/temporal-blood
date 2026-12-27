@@ -10,11 +10,11 @@ A standalone review app imports `temporal` and runs its own typed workflow with 
 
 ## How to get to it (user POV)
 
-Create a package outside the workspace. Declare the SDK as a Git dependency with `path: "pkg"`. Use `blood pkg lock`, `blood check`, and `blood test` there.
+Create a package outside the workspace. Declare the SDK as a Git dependency with `path: "pkg"`. `just skill consumer` locks, checks and tests the external package.
 
 ## Driving it with Blood
 
-Preconditions include a committed SDK revision and a writable Blood package cache. Run `"$v" consumer` once per launch.
+Preconditions include a committed SDK revision and a writable Blood package cache. Run `just skill consumer` once per launch.
 
 - Inspect `$RUN/package.blood` for direct capabilities, transitive grants, and the two FFI approvals. Check the `temporal` entry in `$RUN/package.lock` against `git rev-parse HEAD`.
 - Read `$RUN/denied.log`. With the schedule grant removed, Blood must reject the `temporal -> http -> schedule` path and request `.Clock`.

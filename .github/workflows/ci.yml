@@ -67,8 +67,19 @@ jobs:
           tar -xzf temporal.tar.gz -C tools temporal
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
 
+      - &install-just
+        name: Install just
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o just.tar.gz \
+            https://github.com/casey/just/releases/download/1.60.0/just-1.60.0-x86_64-unknown-linux-musl.tar.gz
+          sha256sum -c <<'EOF'
+          c8f0c3c43a4ad4061857a491dce23427f2828f24cff2ebb6dd8d8024ba79a131  just.tar.gz
+          EOF
+          tar -xzf just.tar.gz -C tools just
+
       - run: blood pkg fetch
-      - run: ./etc/verify
+      - run: just verify
 
   verify-formal:
     runs-on: ubuntu-24.04
@@ -109,5 +120,6 @@ jobs:
           EOF
           tar -xzf blood.tar.gz -C tools
 
+      - *install-just
       - run: blood pkg fetch
-      - run: ./etc/verify-formal
+      - run: just formal

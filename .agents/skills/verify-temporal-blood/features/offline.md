@@ -11,17 +11,19 @@ Check the same workspace a Blood developer builds before starting a Temporal ser
 
 ## How to get to it (user POV)
 
-Run the offline steps of `etc/verify` and the compile-fail checks from a checkout with fetched dependencies. Run individual commands in the launched workspace to isolate a failure.
+After fetching dependencies, run `just checks trybuild` for workspace checks and compile-fail tests. Run `just offline` to include native replay fixtures and formal checks with TLC. The [external consumer](consumer.md) runs separately.
+
+The live suite runs trybuild with an output path to build the changed worker for the replay mismatch test.
 
 ## Driving it with Blood and Python
 
-Preconditions include a green Doctor and writable scratch space. Run `"$v" offline`. Inspect `$RUN/offline.log` in this order.
+After Doctor passes, run `just skill offline` with writable scratch space. It runs `just checks trybuild` in the snapshot without requiring TLC. Inspect `$RUN/offline.log` in this order.
 
-- `python3 pkg/sdk-core/tests/check_parity.py` prints the parity matrix counts. `blood check` reports `ok: check`.
-- `find pkg -type f -name '*.blood' ! -name package.blood -print0 | xargs -0 blood lint` reports zero findings. `blood test` reports executed tests and zero failures.
-- `pkg/sdk-core/tests/integ_tests/properties.sh` runs eight native test files, a VM fuzz run, and the saved decoder witness. Require all three verdicts to pass.
-- `python3 pkg/sdk-core/tests/test_history.py` ends in `OK`.
-- `pkg/sdk-core/tests/workflows_trybuild/check` prints `PASS` for each case. It checks cross-file registration and verifies that invalid derives, forbidden effects, and mistyped calls produce the expected compiler errors.
+- `just lint` prints the parity counts, `ok: check` and zero lint findings.
+- `just test` reports executed tests and zero failures.
+- `just properties` runs eight native test files, a VM fuzz run, and the saved decoder witness. Require all three verdicts to pass.
+- `just history` ends in `OK`.
+- `just trybuild` prints `PASS` for each case. It checks cross-file registration and verifies that invalid derives, forbidden effects, and mistyped calls produce the expected compiler errors.
 
 ## Gotchas
 

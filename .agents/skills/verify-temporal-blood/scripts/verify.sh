@@ -9,7 +9,7 @@ case ${1:-} in
     *) echo "Expected launch, doctor, integration, offline, consumer, replay or cleanup" >&2; exit 2 ;;
 esac
 work=$run/work
-sources=(pkg etc docs workspace.blood package.lock)
+sources=(pkg etc docs formal justfile workspace.blood package.lock)
 tests=pkg/sdk-core/tests
 export PYTHONDONTWRITEBYTECODE=1 BLOOD_NO_VERDICT_CACHE=1 PYTHONOPTIMIZE=0
 
@@ -140,6 +140,7 @@ case $1 in
         test "$(cat "$work/revision")" = "$(git rev-parse HEAD)"
         test -x "$work/sdk/$tests/integ_tests/properties.sh"
         test -x "$work/sdk/$tests/workflows_trybuild/check"
+        just --version
         blood --version | grep -F 'blood 0.0.22 '
         "${BLOOD_CC:-clang}" --version
         python3 --version
@@ -157,18 +158,11 @@ case $1 in
         ;;
     offline)
         cd "$work/sdk"
-        python3 "$tests/check_parity.py"
-        blood check
-        find pkg -type f -name '*.blood' ! -name package.blood -print0 | xargs -0 blood lint
-        blood test
-        "$tests/integ_tests/properties.sh"
-        python3 "$tests/test_history.py"
-        "$tests/workflows_trybuild/check"
+        just checks trybuild
         ;;
     replay)
         cd "$work/sdk"
-        python3 "$tests/test_history.py"
-        blood test "$tests"/{close,event_groups,handlers,updates,model}_tests.blood --engine native
+        just replay
         ;;
     consumer)
         test "$(cat "$work/revision")" = "$(git rev-parse HEAD)"
