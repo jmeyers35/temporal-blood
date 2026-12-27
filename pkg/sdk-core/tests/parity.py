@@ -468,7 +468,7 @@ def replay_blood(blood, saved, mode="replay"):
         raise ValueError(f"Blood replay failed for {saved.name}: {replay.stderr}")
 
 
-def check(paths, strict, restart=False, decline=False):
+def check(paths, *, restart=False, decline=False):
     traces = []
     for path in paths:
         history = json.loads(path.read_text())
@@ -480,7 +480,7 @@ def check(paths, strict, restart=False, decline=False):
                 raise ValueError("decline completed a different update")
             cause = {"message": "reservation declined", "applicationFailureInfo": {}}
             compare([completed["outcome"]], [{"failure": dict(cause, cause=cause)}])
-        traces.append(normalize(history, strict, restart=restart))
+        traces.append(normalize(history, restart=restart))
     compare(*traces)
     return len(traces[0])
 
@@ -521,14 +521,13 @@ def main():
     offline.add_argument("--compare", nargs=2, type=Path, metavar=("BLOOD", "RUST"))
     offline.add_argument("--replay-pairs", type=Path, metavar="DIR",
                          help="use existing binaries to replay each saved history on the other SDK")
-    p.add_argument("--strict-markers", action="store_true", help="also compare private handler markers")
     p.add_argument("--cross-replay", action="store_true",
                    help="retained for compatibility, handler replay is always required")
     p.add_argument("--skip-build", action="store_true")
     p.add_argument("--output", type=Path, default=ROOT / "bin" / "parity")
     args = p.parse_args()
     if args.compare:
-        print(f"PASS  {check(args.compare, args.strict_markers)} equivalent history events")
+        print(f"PASS  {check(args.compare)} equivalent history events")
         return
     if len(set(args.cases)) != len(args.cases):
         p.error("specify each case once")
@@ -617,7 +616,7 @@ def main():
 
                     observed.append(drive(port, queue, case, path, restart, rust=binaries["rust"]))
                     path.with_suffix(".observed.json").write_text(render(observed[-1]))
-                    trace = normalize(json.loads(path.read_text()), args.strict_markers, restart=case == "heartbeat")
+                    trace = normalize(json.loads(path.read_text()), restart=case == "heartbeat")
                     path.with_suffix(".trace.json").write_text(render(trace))
                 first = [path.with_suffix(".first.json") for path in paths] if case == "continue" else []
                 mode = "replay-zlib" if case == "codec" else "replay"
@@ -628,10 +627,10 @@ def main():
                     replay_rust(lifecycle, binaries["rust"], queue, saved)
                     replay_blood(blood, saved, mode)
                 compare(*observed)
-                count = check(paths, args.strict_markers or case in HANDLERS, restart=case == "heartbeat",
+                count = check(paths, restart=case == "heartbeat",
                               decline=case == "decline")
                 if first:
-                    count += check(first, args.strict_markers)
+                    count += check(first)
                 print(f"PASS  {case}: {count} history events and {len(observed[0])} observations, replayed both ways",
                       flush=True)
             except (ValueError, KeyError, sp.TimeoutExpired) as exc:

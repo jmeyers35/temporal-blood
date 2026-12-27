@@ -27,7 +27,7 @@ def history(worker, timer, data):
 
 class Comparison(unittest.TestCase):
     def test_retry_keeps_failure_details_attempt_and_policy(self):
-        raw = history("blood", "timer-0", {"source": "Blood"})
+        raw = history("blood", "1", {"source": "Blood"})
         raw["events"][2] = event(3, "ACTIVITY_TASK_SCHEDULED", activityId="activity-1",
                                  retryPolicy={"initialInterval": "0.500s", "maximumAttempts": 4})
         raw["events"][3] = event(4, "ACTIVITY_TASK_STARTED", scheduledEventId="3", attempt=2,
@@ -70,7 +70,7 @@ class Comparison(unittest.TestCase):
             check_approval("approval-tie", events + ["ACTIVITY_TASK_SCHEDULED"], {}, expect)
 
     def test_crash_allows_only_a_sticky_requeue(self):
-        raw = history("blood", "timer-0", 1)
+        raw = history("blood", "1", 1)
         def scheduled(index, kind):
             return {"eventId": str(index), "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
                     "workflowTaskScheduledEventAttributes": {"taskQueue": {"kind": "TASK_QUEUE_KIND_" + kind}}}
@@ -91,25 +91,16 @@ class Comparison(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "TIMED_OUT"):
             normalize(raw, restart=True)
 
-    def test_signal_marker_needs_a_real_owner_and_one_completion(self):
-        raw = history("blood", "timer-0", 2)
-        result = raw["events"][-1]["testEventAttributes"]["result"]
-        raw["events"][1] = event(2, "WORKFLOW_EXECUTION_SIGNALED", signalName="add")
-        raw["events"][2] = event(3, "MARKER_RECORDED", markerName="blood-signal-owner", details={"id": result})
-        raw["events"][3] = event(4, "MARKER_RECORDED", markerName="blood-signal",
-                                 details={"id": result, "result": result})
-        self.assertEqual(len(normalize(raw)), 3)
-        self.assertEqual(len(normalize(raw, strict=True)), 5)
-        raw["events"][2]["testEventAttributes"] = raw["events"][3]["testEventAttributes"]
-        with self.assertRaisesRegex(ValueError, "invalid Blood signal owner"):
-            normalize(raw)
-        raw["events"][1] = event(2, "WORKFLOW_TASK_SCHEDULED")
-        with self.assertRaisesRegex(ValueError, "invalid Blood signal owner"):
-            normalize(raw)
+    def test_markers_are_part_of_the_comparison(self):
+        raw = history("blood", "1", 1)
+        other = deepcopy(raw)
+        other["events"][1] = event(2, "MARKER_RECORDED", markerName="core_patch")
+        with self.assertRaisesRegex(ValueError, "first difference"):
+            compare(normalize(raw), normalize(other))
 
     def test_compression_level_is_irrelevant_but_corruption_fails(self):
         def compressed(data):
-            raw = history("blood", "timer-0", 1)
+            raw = history("blood", "1", 1)
             payload = raw["events"][-1]["testEventAttributes"]["result"]["payloads"][0]
             payload["metadata"]["encoding"] = base64.b64encode(b"binary/zlib").decode()
             payload["data"] = base64.b64encode(data).decode()
@@ -121,15 +112,16 @@ class Comparison(unittest.TestCase):
                 compressed(invalid)
 
     def test_infrastructure_does_not_change_semantics(self):
-        left = history("blood", "timer-0", {"a": 1, "b": 2})
+        left = history("blood", "2", {"a": 1, "b": 2})
         right = history("rust", "1", {"b": 2, "a": 1})
         right["events"].pop(1)
         compare(normalize(left), normalize(right))
 
     def test_detects_payload_duration_cancellation_and_reference_drift(self):
-        raw = history("blood", "timer-0", {"identity": True})
+        raw = history("blood", "1", {"identity": True})
         for index, field, value in [(2, "startToFireTimeout", "2s"), (3, "startedEventId", "1"),
-                                    (3, "timerId", "wrong"), (3, "eventType", "EVENT_TYPE_TIMER_CANCELED")]:
+                                    (3, "timerId", "wrong"), (3, "timerId", "timer-1"),
+                                    (3, "eventType", "EVENT_TYPE_TIMER_CANCELED")]:
             altered = deepcopy(raw)
             row = altered["events"][index]
             (row if field == "eventType" else row["testEventAttributes"])[field] = value
@@ -188,7 +180,7 @@ class Comparison(unittest.TestCase):
             compare(normalize(left), normalize(right))
 
     def test_incomplete_and_failed_histories_fail_closed(self):
-        raw = history("blood", "timer-0", 1)
+        raw = history("blood", "1", 1)
         with self.assertRaisesRegex(ValueError, "incomplete"):
             normalize({"events": raw["events"][:-1]})
         raw["events"][1]["eventType"] = "EVENT_TYPE_WORKFLOW_TASK_FAILED"

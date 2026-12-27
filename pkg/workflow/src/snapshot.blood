@@ -152,12 +152,6 @@ pub fn BaseWorkflowContext.project<R: Registry + std.Clone>(wf: BaseWorkflowCont
 }
 
 priv fn project_registered<R: Registry>(wf: BaseWorkflowContext, handler: Registered<R>) -> BaseWorkflowContext fails { WorkflowError } {
-    // Versionless handlers persisted their reducer inputs. A standalone
-    // query can include a timer firing awaiting its next workflow task.
-    // Re-running such a handler would invent an uncommitted completion.
-    if wf.legacy_handlers && Registry.concurrent(handler.registry, wf.name) {
-        return registry_inputs(handler.registry, wf)?
-    }
     let view_state = wf.clone()
     if !wf.evaluated {
         if Registry.concurrent(handler.registry, wf.name) && !wf.tasks.is_empty() && wf.tasks[wf.tasks.len() - 1].recorded {

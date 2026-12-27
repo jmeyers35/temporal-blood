@@ -82,7 +82,7 @@ live:
 features *args:
     etc/features-driver "$@"
 
-# Run cross-SDK and upgrade tests with Testcontainers.
+# Run cross-SDK tests with Testcontainers.
 parity:
     etc/verify-parity
 

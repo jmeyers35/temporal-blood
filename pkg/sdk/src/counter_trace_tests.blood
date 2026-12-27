@@ -114,7 +114,7 @@ pub fn trace_counter<R: Registry + std.Clone>(move registry: R, scenario: str, a
         std.sys.Stdio.write_out("$prefix <<\"recorded\", $rank, ${counter_turns(wf)?}, ${pending_owners(wf)}>>\n")?
 
         let completed = proto.Writer.new()
-        completed.message(6, task_metadata(true))
+        if first_workflow_task(wf) { completed.message(6, task_metadata()) }
         env.events.push(runtime_event(env.events.len() + 1, 7, 12, completed.view_of()))
         for attrs in accepted { env.events.push(runtime_event(env.events.len() + 1, 41, 46, attrs)) }
         record_results(mut env, wf)?

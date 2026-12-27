@@ -103,20 +103,12 @@ priv fn offline_workflow(events: Vec<Vec<u8>>, through: u64 = std.u64.MAX, mode:
             wf.order.check_ids_from = std.u64.MAX
         }
         // Core reads the next completion's flags before checking this batch's events.
-        if wf.order.check_ids_from == std.u64.MAX && metadata_flag(metadata, 1, ID_AND_TYPE_DETERMINISM_CHECKS)? {
+        if wf.order.check_ids_from == std.u64.MAX && core_flag(metadata, ID_AND_TYPE_DETERMINISM_CHECKS)? {
             wf.order.check_ids_from = previous
         }
         previous = number_field(event, 1)?
     }
     wf
-}
-
-priv fn same_result(recorded: [u8], generated: [u8], binary: bool) -> bool fails { grpc.Status } {
-    if same_payloads(recorded, generated)? { return true }
-    if !binary { return false }
-    let legacy_json = Arguments.new()
-    legacy_json.json(decode_payloads<Option<Vec<u8>>>(generated)?)
-    same_payloads(recorded, legacy_json.encode())?
 }
 
 /// Check an execution's recorded commands and terminal decision without opening a connection.
@@ -137,10 +129,6 @@ pub fn replay_history<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandl
     let closing = kind == 2 || kind == 3 || kind == 21 || kind == 28
     if !closing && !command_event(kind) {
         replay_committed<T, H>(events, events.len() - 1, handler, kind != 7)?
-        // Legacy handlers persist their responses as part of the recorded task.
-        if kind == 7 && wf.legacy_handlers && !wf.inbox.is_empty() {
-            let _ = decide<T, H>(mut wf, handler)?
-        }
         return
     }
     if !closing {
@@ -170,8 +158,8 @@ pub fn replay_history<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandl
     if next.len() != 1 { fail grpc.Status.failed_precondition("workflow command count changed") }
     let decision = number_field(next[0], 1)?
     let matches = match kind {
-        2 => decision == 4 && same_result(bytes_field(bytes_field(last, 7)?, 1)?,
-            bytes_field(bytes_field(next[0], 4)?, 1)?, temporal.internal.WorkflowHandler.binary_result(handler, wf.name, false))?
+        2 => decision == 4 && same_payloads(bytes_field(bytes_field(last, 7)?, 1)?,
+            bytes_field(bytes_field(next[0], 4)?, 1)?)?
         3 => decision == 5 && same_embedded_payloads("failure.Failure", bytes_field(bytes_field(last, 8)?, 1)?,
             bytes_field(bytes_field(next[0], 5)?, 1)?)?
         21 => decision == 7
@@ -216,21 +204,8 @@ priv struct ReplayOrder {
 priv fn replay_command(mut wf: BaseWorkflowContext, event_id: u64) fails { grpc.Status } {
     if wf.order.mode == .Live { return }
     let task = if wf.tasks.is_empty() { 0 } else { wf.tasks[wf.tasks.len() - 1].id }
-    if event_id != 0 && event_id < task {
-        // Staged handlers already checked these commands during reconstruction.
-        if wf.staged { return }
-        // Legacy handlers run to suspension one at a time. Their visits to
-        // older tasks can interleave, but each task still has one wire order.
-        if wf.legacy_handlers && !wf.inbox.is_empty() {
-            let i = wf.tasks.len() - 1
-            while i > 0 && wf.tasks[i].id > event_id { i -= 1 }
-            if event_id <= wf.tasks[i].last_command {
-                fail grpc.Status.failed_precondition("workflow command order changed at event $event_id")
-            }
-            wf.tasks[i].last_command = event_id
-            return
-        }
-    }
+    // Staged handlers already checked earlier commands during reconstruction.
+    if wf.staged && event_id != 0 && event_id < task { return }
     if event_id != 0 && (event_id <= wf.order.last || !wf.commands.is_empty()) {
         fail grpc.Status.failed_precondition("workflow command order changed at event $event_id")
     }

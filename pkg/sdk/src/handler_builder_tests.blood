@@ -344,6 +344,7 @@ test "deferred admission validates before accepting and applies only the success
     let accepted = trace_update(mut wf, r, "good", "later", 123)?
     assert accepted.matches("temporal.api.update.v1.Acceptance")
     assert wf.inbox.len() == 1 && wf.completions.is_empty()
+    wf.staged = true
     let ctx = WorkflowContext { workflow: wf }
     assert r.state(ctx)?.amount == 5
     ctx.run_handler(0, r, .Wait)?
@@ -360,6 +361,7 @@ test "only matching deferred handlers resume and updates may omit the reducer" {
     assert !Registry.deferred(r, "Later", m)
     wf.inbox.push(WorkflowMessage { kind: .Update, name: "double", args: payloads(4i64), id: "a", visible_at: 1 })
     wf.inbox.push(WorkflowMessage { kind: .Update, name: "echo", args: payloads(5i64), id: "b", visible_at: 1 })
+    wf.staged = true
     let ctx = WorkflowContext { workflow: wf }
     let suspended: Option<std.json.Value> = try Registry.execute(r, mut ctx)
     assert suspended.is_none() && ctx.policy == .Wait

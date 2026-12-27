@@ -77,7 +77,7 @@ priv fn resume_task(move history: TaskHistory, move name: str, queue: str) -> Ex
         }
         .None => replay_state(move name, queue, history.events)?
     }
-    if history.concurrent && !state.wf.legacy_handlers {
+    if history.concurrent {
         state.wf.history_events.append_move(move history.events)
     }
     state.bytes = history.bytes

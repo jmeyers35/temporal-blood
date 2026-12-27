@@ -9,29 +9,11 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from tempfile import TemporaryDirectory
 
 from testcontainers.core.container import DockerContainer
 
 
 ROOT = Path(__file__).resolve().parents[1]
-LEGACY = "18b11d305461a2fd81b0a0e9353be53ce04eb66d"
-
-
-def verify_upgrade(port):
-    with TemporaryDirectory() as old:
-        archive = subprocess.check_output(["git", "archive", LEGACY], cwd=ROOT)
-        subprocess.run(["tar", "-x"], input=archive, cwd=old, check=True)
-        old_env = dict(os.environ, BLOOD_TOOLCHAIN="0.0.19")
-        subprocess.run(["blood", "pkg", "fetch"], cwd=old, check=True, env=old_env)
-        worker = Path(old) / "shop"
-        subprocess.run(["blood", "build", "--dev", "shop.main", "-o", worker],
-                       cwd=old, check=True, env=old_env)
-        subprocess.run(
-            [sys.executable, "pkg/sdk-core/tests/upgrade_handlers.py", worker,
-             "--use-running-server", "--port", str(port)],
-            cwd=ROOT, check=True, env=dict(os.environ, PYTHONOPTIMIZE="0"),
-        )
 
 
 def wait_for_temporal(port):
@@ -68,7 +50,6 @@ def temporal_server(*settings):
 
 
 subprocess.run([sys.executable, "pkg/sdk-core/tests/check_parity.py"], cwd=ROOT, check=True)
-subprocess.run(["git", "cat-file", "-e", LEGACY], cwd=ROOT, check=True)
 subprocess.run([ROOT / "pkg/sdk-core/tests/integ_tests/local_env.sh"], cwd=ROOT, check=True)
 with temporal_server(
     "limit.historyCount.suggestContinueAsNew=5",
@@ -105,4 +86,3 @@ with temporal_server(
         [sys.executable, ROOT / "pkg/sdk-core/tests/integ_tests/lambda_worker.py", str(port)],
         cwd=ROOT, check=True, env=dict(os.environ, PYTHONOPTIMIZE="0"),
     )
-    verify_upgrade(port)
