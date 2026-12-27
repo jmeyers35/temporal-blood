@@ -27,9 +27,182 @@ test "side effects replay recorded values in order without rerunning the callbac
 test "a side effect cannot consume a timer or a marker with no data" {
     let events = timer_prefix(1)
     let wf = replay("Sample", "queue", events)?
-    assert (try wf.side_effect<str> { => "unexpected" }) is .Err(e) && e.code is .FailedPrecondition
+    let mismatch = try {
+        let _ = wf.side_effect<str> { => "unexpected" }?
+        false
+    } catch {
+        grpc.Status { code, .. } => code is .FailedPrecondition
+        _ => ?
+    }
+    assert mismatch
     let marker = proto.Writer.new()
     marker.string(1, "SideEffect")
     events[4] = runtime_event(5, 25, 25, marker.view_of())
     assert (try replay("Sample", "queue", events)) is .Err(e) && e.code is .DataLoss
+}
+
+@derive(Copy)
+priv struct EffectProbe {
+    admission: bool = false
+    deferred: bool = false
+}
+
+priv fn counted_effect(mut ctx: WorkflowContext, allowed: bool, mut calls: u64) -> u64 fails { WorkflowError } {
+    ctx.side_effect<u64> { => assert allowed; calls += 1; calls }?
+}
+
+impl Registry for EffectProbe {
+    fn dispatch(r: Self, wf: BaseWorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
+        let _ = wf.project(r)?
+        temporal.internal.Answer.deferred()
+    }
+    fn resume_handler(r: Self, mut ctx: WorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
+        let calls: u64 = 0
+        let live = !ctx.is_replaying()
+        let value = !r.deferred || counted_effect(mut ctx, live, mut calls)? == 1
+        temporal.internal.Answer.json(value)
+    }
+    fn execute(r: Self, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
+        for i in 0..ctx.base().inbox.len() { ctx.run_handler(i, r, .Wait)? }
+        if r.deferred { return output(true)? }
+        let allowed = !ctx.is_replaying() && (!r.admission || !ctx.base().inbox.is_empty())
+        let calls: u64 = 0
+        let a = counted_effect(mut ctx, allowed, mut calls)?
+        let b = counted_effect(mut ctx, allowed, mut calls)?
+        output(a + b)?
+    }
+}
+
+test "admitting an update on the first task does not compute projected side effects" {
+    let wf = offline_workflow(first_completed_task().slice(0, 3))?
+    let probe = EffectProbe { admission: true }
+    assert trace_update(mut wf, probe, "5", "compute", 0)?.matches("temporal.api.update.v1.Acceptance")
+    let commands = decide<std.json.Value, Registered<EffectProbe>>(mut wf, register(probe))?
+    assert commands.len() == 3
+}
+
+test "the test environment records side effects once and replays every cut between markers" {
+    let probe = EffectProbe {}
+    let env = test_workflow(probe, "Sample", true)?
+    let result: u64 = env.result()?
+    assert result == 3
+    let worker = register(probe)
+    for end in 1..=env.events.len() { worker.replay(env.events.slice(0, end))? }
+}
+
+priv fn effect_event(id: u64, value: u64) -> Vec<u8> {
+    let marker = proto.Writer.new()
+    marker.string(1, "SideEffect")
+    local_detail(mut marker, "data", payloads(value))
+    runtime_event(id, 25, 25, marker.view_of())
+}
+
+test "only a partial batch may end before a requested side effect" {
+    let events = first_completed_task()
+    events.push(effect_event(5, 0))
+    let worker = register(EffectProbe {})
+    worker.replay(events)?
+    let close = proto.Writer.new()
+    close.message(1, payloads(3u64))
+    events.push(runtime_event(6, 2, 7, close.view_of()))
+    assert (try worker.replay(events)).is_err()
+}
+
+@derive(Copy)
+priv struct SignalEffect { early: bool }
+
+priv fn signal_value(mut wf: BaseWorkflowContext) -> u64 fails { grpc.Status, temporal.internal.Suspended } {
+    wf.side_effect<u64> { => 0u64 }?
+}
+
+impl temporal.internal.WorkflowHandler<u64> for SignalEffect {
+    fn run(h: Self, mut wf: BaseWorkflowContext) -> u64 fails { grpc.Status, temporal.internal.Suspended, Failure } {
+        if !h.early { let _ = wf.signal<bool>("go")? }
+        let value = signal_value(mut wf)?
+        if h.early { let _ = wf.signal<bool>("go")? }
+        value
+    }
+}
+
+test "ordinary replay cannot move a side effect before its signal" {
+    let events = first_completed_task()
+    let signal = proto.Writer.new()
+    signal.string(1, "go")
+    signal.message(2, payloads(true))
+    events.push(runtime_event(5, 26, 26, signal.view_of()))
+    events.push(runtime_event(6, 6, 11, b""))
+    events.push(runtime_event(7, 7, 12, b""))
+    events.push(effect_event(8, 42))
+    let close = proto.Writer.new()
+    close.message(1, payloads(42u64))
+    events.push(runtime_event(9, 2, 7, close.view_of()))
+    replay_history<u64, SignalEffect>(events, SignalEffect { early: false })?
+    let changed = try replay_history<u64, SignalEffect>(events, SignalEffect { early: true })
+    assert changed is .Err(e) && e.code is .FailedPrecondition
+}
+
+test "a deferred update replays the worker's side effect and response in wire order" {
+    provide { std.sys.Host, std.Log.Null } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 1)
+        defer { client.close() }
+        let jobs = std.sync.Channel.unbounded<LocalJob>()
+        defer { close_jobs(move jobs) }
+        let eager = new_eager_pool()
+        defer { close_eager_pool(move eager) }
+        let events = reply_task("compute")
+        let request = bytes_field(bytes_field(events[4], 46)?, 4)?
+        let task = proto.Writer.new()
+        task.message(3, named("Sample"))
+        let message = task.begin_message(15)
+        task.string(1, "request-5")
+        task.string(2, "5")
+        task.message(5, wellknown.Any.pack("temporal.api.update.v1.Request", request).encode())
+        task.end_message(15, message)
+        let worker = register(EffectProbe { deferred: true })
+        let history = TaskHistory { events: events.slice(0, 3) }
+        let _ = respond_workflow<std.json.Value, Registered<EffectProbe>, Registered<EffectProbe>>(
+            mut client, "queue", worker, worker, task.view_of(), [1], jobs, eager, move history, proto.Writer.new())?
+        let reply = sent_payload(calls, "RespondWorkflowTaskCompleted")?
+        let commands = fields(reply, 2)?
+        assert commands.len() == 4 && number_field(commands[0], 1)? == 14
+        let response = wellknown.Any.decode(bytes_field(fields(reply, 11)?[1], 5)?)?
+        let completed = proto.Writer.new()
+        completed.raw(response.value)
+        completed.uint64(3, 5)
+        for i in 1..commands.len() {
+            let cmd = commands[i]
+            events.push(match number_field(cmd, 1)? {
+                9 => runtime_event(5 + i, 25, 25, bytes_field(cmd, 10)?)
+                14 => runtime_event(5 + i, 43, 48, completed.view_of())
+                4 => runtime_event(5 + i, 2, 7, bytes_field(cmd, 4)?)
+                _ => fail grpc.Status.internal("unexpected command")
+            })
+        }
+        worker.replay(events)?
+    }
+}
+
+test "a local activity heartbeat can delay a side effect marker until the renewed task" {
+    let events = first_completed_task()
+    let wf = offline_workflow(events.slice(0, 3))?
+    let _ = wf.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+    let _ = wf.side_effect<u64> { => 42u64 }?
+    let commands = std.mem.take(mut wf.commands)
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let renewals: u64 = 0
+        let started = std.sys.Clock.now()
+        assert with_local_workers<str, bool>({ _ => .Complete("ready") }) { jobs =>
+            try run_local_batch(wf, mut commands, jobs, started - 9_000_000_000, { => renewals += 1; .Ok(true) })
+        }?
+        assert renewals == 1
+    }
+    events.push(runtime_event(5, 5, 10, b""))
+    events.push(runtime_event(6, 6, 11, b""))
+    events.push(runtime_event(7, 7, 12, b""))
+    for cmd in commands { events.push(local_marker_event(events.len() + 1, cmd)?) }
+    let next = offline_workflow(events)?
+    let _ = next.start_local_activity<str, str>("price", "tea", LocalActivityOptions {})?
+    assert next.side_effect<u64> { => 0u64 }? == 42
 }

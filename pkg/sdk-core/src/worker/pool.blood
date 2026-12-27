@@ -136,8 +136,11 @@ priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance:
         defer { set_poll(poll, .None) }
         provide { InterruptPoll(poll) } { transport_unary(mut c, path, request.view_of(), move options)? }
     }
-    if kind is .Nexus { return (response.payload, std.sys.Clock.now()) }
-    (convert_reply(mut c, method, move response.payload)?, std.sys.Clock.now())
+    // Sticky history conversion needs the pending activities from checkout.
+    if kind is .Nexus || (kind is .Workflow && w.sticky.is_some() && contextual(c.custom)) {
+        return (response.payload, std.sys.Clock.now())
+    }
+    (convert_reply(mut c, method, move response.payload, .None, b"")?, std.sys.Clock.now())
 }
 
 priv fn wait_for_activity_poll(pool: EagerPool, stop: std.tasks.CancelSource,

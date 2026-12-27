@@ -259,3 +259,25 @@ test "rethrowing a failure preserves a nested cause's opaque encoded attributes"
         assert codec.decode(nested)? == opaque
     }
 }
+
+test "default conversion preserves typed and compressed tracer headers across upgrades" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 0)
+        defer { client.close() }
+        let codec = DataConverter {}.then(.Gzip)
+        let legacy = PayloadFields {}
+        let typed = Payload.protobuf("google.protobuf.StringValue", named("legacy"))
+        legacy.values.insert("_tracer-data", codec.encode(typed.encode())?)
+        let (plain, wire) = client.with_payload_converter<str, StringProto, (Vec<u8>, Vec<u8>)>(StringProto {}) { mut c =>
+            try {
+                let plain = convert_message(codec, "common.Header", legacy.encode(), false, 0, c.custom)?
+                let wire = convert_message(codec, "common.Header", plain, true, 0, c.custom)?
+                (plain, wire)
+            }
+        }?
+        assert PayloadFields.decode(plain)?.get<str>("_tracer-data")? == "legacy"
+        assert wire == legacy.encode()
+    }
+}

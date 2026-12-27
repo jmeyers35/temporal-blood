@@ -242,13 +242,17 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
             if marker == "core_local_activity" {
                 read_local_marker(mut local, mut records, event_id, attrs)?
             } else if marker == "SideEffect" {
+                let data: Option<Vec<u8>> = .None
+                let scheduled_at: u64 = 0
                 for entry in fields(attrs, 2)? {
-                    if text_field(entry, 1)? == "data" {
-                        records.push(Record { event_id, kind: .SideEffect, attrs: bytes_field(entry, 2)? })
-                        return
+                    match text_field(entry, 1)? {
+                        "data" => data = .Some(bytes_field(entry, 2)?)
+                        "scheduled_at" => scheduled_at = decode_payloads<u64>(bytes_field(entry, 2)?)?
+                        _ => ()
                     }
                 }
-                fail grpc.Status.data_loss("missing SideEffect data")
+                let .Some(value) = data else { fail grpc.Status.data_loss("missing SideEffect data") }
+                records.push(Record { event_id, kind: .SideEffect, attrs: value, scheduled_at })
             } else if marker == "blood-canceled-before-start" {
                 let details = bytes_field(attrs, 2)?
                 let data = decode_payloads<Vec<u8>>(bytes_field(details, 2)?)?
@@ -317,7 +321,8 @@ priv fn same_embedded_payloads(message: str, a: [u8], b: [u8], depth: u64 = 0) -
             if x.number() != y.number() { return false }
             if std.bytes.eq(x.raw(a), y.raw(b)) { continue }
             let child = codec_child(message, x.number())
-            if message == "command.StartChildWorkflowExecutionCommandAttributes" && x.number() == 16 {
+            if (message == "command.StartChildWorkflowExecutionCommandAttributes" && x.number() == 16) ||
+                (message == "SignalWithStartWorkflowExecutionRequest" && x.number() == 18) {
                 if !same_encoded_fields(left.bytes_view(a, x)?, right.bytes_view(b, y)?, false)? { return false }
             } else if child.is_empty() ||
                 !same_embedded_payloads(child, left.bytes_view(a, x)?, right.bytes_view(b, y)?, depth + 1)? { return false }

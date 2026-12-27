@@ -408,3 +408,49 @@ test "workflow signal with start sends a system protobuf and replays the target 
     let changed = WorkflowContext { workflow: replay("Caller", "q", events)? }
     assert (try changed.signal_with_start_workflow(target, "value", add, 43, options)).is_err()
 }
+
+test "System Nexus replays reordered request fields, headers and search metadata but detects changes" {
+    let target = WorkflowDefinition<str, str, str> { name: "Target" }
+    let add = SignalDefinition<str, u64> { name: "add" }
+    let options = WorkflowStartOptions { workflow_id: "target", task_queue: "jobs" }
+    options.header.put("a", "one")
+    options.header.put("b", "two")
+    options.search_attributes.put_search("Region", .Keyword("west"))
+
+    let headers = fields(options.header.encode(), 1)?
+    let reordered = proto.Writer.new()
+    reordered.message(1, headers[1])
+    reordered.message(1, headers[0])
+    let search = PayloadFields {}
+    search.put("Region", Payload.decode(options.search_attributes.values.lookup("Region") ?? [])?)
+    let request = proto.Writer.new()
+    request.message(19, reordered.view_of())
+    request.message(18, search.encode())
+    request.string(2, "target")
+    request.message(3, named("Target"))
+    request.message(4, named("jobs"))
+    request.message(5, payloads("value"))
+    request.string(12, "add")
+    request.message(13, payloads(42u64))
+    let input = Payload.protobuf("temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest", request.view_of())
+    input.metadata.insert("__temporal_system_payload", std.bytes.of_str("true"))
+    let attrs = proto.Writer.new()
+    attrs.string(1, "__temporal_system")
+    attrs.string(2, "temporal.api.workflowservice.v1.WorkflowService")
+    attrs.string(3, "SignalWithStartWorkflowExecution")
+    attrs.message(4, input.encode())
+    let result = proto.Writer.new()
+    result.uint64(1, 5)
+    result.message(2, Payload.protobuf("temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse", named("run-1")).encode())
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b""), runtime_event(5, 48, 53, attrs.view_of()),
+        runtime_event(8, 50, 55, result.view_of())]
+    let resumed = WorkflowContext { workflow: replay("Caller", "q", events)? }
+    assert resumed.signal_with_start_workflow(target, "value", add, 42, options)?.run_id == "run-1"
+    options.header.put("a", "changed")
+    let changed = WorkflowContext { workflow: replay("Caller", "q", events)? }
+    assert (try changed.signal_with_start_workflow(target, "value", add, 42, options)).is_err()
+    options.header.put("a", "one")
+    options.search_attributes.put_search("Region", .Text("west"))
+    let retyped = WorkflowContext { workflow: replay("Caller", "q", events)? }
+    assert (try retyped.signal_with_start_workflow(target, "value", add, 42, options)).is_err()
+}

@@ -21,6 +21,7 @@ priv struct Completion {
     visible_at: u64
     value: Result<Vec<u8>, str>
     send: bool = false
+    after_commands: u64 = 0
     failure: Option<Vec<u8>> = .None
 }
 
@@ -241,6 +242,7 @@ pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index:
     }
     let result = Completion {
         index, after: ctx.workflow.inbox.len(), visible_at: task.id, value, send, failure
+        after_commands: ctx.workflow.commands.len()
     }
     record_settlement(mut ctx.workflow, move result)
 }

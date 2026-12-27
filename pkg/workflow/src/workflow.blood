@@ -96,6 +96,7 @@ pub struct BaseWorkflowContext {
     priv main_state: Option<WorkflowSnapshot> = .None
     priv committed_state: Option<WorkflowSnapshot> = .None
     priv evaluated: bool = false
+    priv projecting: bool = false
     priv current_details: str = ""
     priv epoch: u64 = 0
     priv patches: Vec<RecordedPatch> = []
@@ -150,7 +151,7 @@ priv fn start_operation<T>(mut wf: BaseWorkflowContext, kind: Operation, move da
     }
     let event_id = wf.records[index].event_id
     if kind != .LocalActivity { replay_command(mut wf, event_id)? }
-    if wf.staged && event_id != 0 {
+    if (wf.staged || kind == .SideEffect) && event_id != 0 {
         let recorded = wf.records[index].scheduled_at
         let scheduled = wf.history_length()
         if recorded != scheduled && !(wf.records[index].renewed_local && scheduled < recorded) {
@@ -166,12 +167,18 @@ priv fn start_operation<T>(mut wf: BaseWorkflowContext, kind: Operation, move da
 }
 
 pub fn BaseWorkflowContext.side_effect<T: std.Json>(mut wf: BaseWorkflowContext, compute: () -> T from {})
-    -> T fails { grpc.Status } {
+    -> T fails { grpc.Status, temporal.internal.Suspended } {
     if wf.cursor < wf.records.len() {
         let handle = start_operation<T>(mut wf, .SideEffect, [])?
         return decode_payloads<T>(wf.records[handle.index].attrs)?
     }
-    if wf.is_replaying() { fail mismatch(wf.cursor) }
+    // Neither a private projection nor a cut through the final command batch
+    // can supply an unrecorded value. Only the live decision may compute it.
+    if wf.is_replaying() {
+        if wf.order.mode == .Partial && wf.epoch + 1 == wf.tasks.len() { fail suspend([]) }
+        fail mismatch(wf.cursor)
+    }
+    if wf.projecting { fail suspend([]) }
     let value = compute()
     let attrs = proto.Writer.new()
     attrs.string(1, "SideEffect")
@@ -447,6 +454,7 @@ pub fn BaseWorkflowContext.signal<T: std.Json>(mut wf: BaseWorkflowContext, name
 priv struct ExecutionState {
     wf: BaseWorkflowContext
     ids: Map<u64, u64> = Map.new()
+    schedules: ScheduleCursor = ScheduleCursor {}
     last: u64 = 0
     bytes: u64 = 0
 }
@@ -569,7 +577,9 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
             _ => apply_event(mut wf.records, mut ids, mut wf.local_history, kind, event_id, event)?
         }
         if wf.records.len() > before {
-            if !wf.tasks.is_empty() { wf.records[before].scheduled_at = wf.tasks[wf.tasks.len() - 1].id }
+            if !wf.tasks.is_empty() && wf.records[before].scheduled_at == 0 {
+                wf.records[before].scheduled_at = wf.tasks[wf.tasks.len() - 1].id
+            }
             // Handlers can revisit commands in a different order. Allocate IDs
             // in schedule order, including timers canceled before submission.
             let op = wf.records[before].kind

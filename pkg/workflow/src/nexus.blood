@@ -117,6 +117,39 @@ pub fn BaseWorkflowContext.nexus_result<T: std.Json>(mut wf: BaseWorkflowContext
     }
 }
 
+// System Nexus reserializes the request before recording it. Group by field
+// number while retaining the order of repeated values such as links.
+priv fn ordered_request(data: [u8]) -> Vec<u8> fails { grpc.Status } {
+    let entries: Vec<proto.Field> = []
+    try {
+        let reader = proto.Reader.new(data, proto.Options.standard())?
+        while reader.next(data)? is .Some(field) { entries.push(field) }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid System Nexus request") }
+    entries.sort_by({ (a: proto.Field, b: proto.Field) -> std.Ordering =>
+        if a.number() < b.number() { .Less }
+        else if a.number() > b.number() { .Greater }
+        else if a.start() < b.start() { .Less }
+        else if a.start() > b.start() { .Greater }
+        else { .Equal }
+    })
+    let out = proto.Writer.new()
+    for field in entries { out.raw(field.raw(data)) }
+    out.finish()
+}
+
+priv fn same_nexus_input(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
+    let left = bytes_field(saved, 4)?
+    let right = bytes_field(wanted, 4)?
+    if same_payload(left, right)? { return true }
+    if text_field(wanted, 1)? != "__temporal_system" ||
+        text_field(wanted, 2)? != "temporal.api.workflowservice.v1.WorkflowService" ||
+        text_field(wanted, 3)? != "SignalWithStartWorkflowExecution" ||
+        !has_metadata(right, "__temporal_system_payload", "true")? ||
+        !same_payload_envelope(left, right, false)? { return false }
+    same_embedded_payloads("SignalWithStartWorkflowExecutionRequest",
+        ordered_request(bytes_field(left, 2)?)?, ordered_request(bytes_field(right, 2)?)?)?
+}
+
 priv fn matches_nexus(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
     let headers = nexus_headers(saved, 6)?
     let expected = nexus_headers(wanted, 6)?
@@ -127,7 +160,7 @@ priv fn matches_nexus(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
     text_field(saved, 1)? == text_field(wanted, 1)? &&
         text_field(saved, 2)? == text_field(wanted, 2)? &&
         text_field(saved, 3)? == text_field(wanted, 3)? &&
-        same_payload(bytes_field(saved, 4)?, bytes_field(wanted, 4)?)? &&
+        same_nexus_input(saved, wanted)? &&
         same_duration(saved, wanted, 5)? &&
         bytes_field(saved, 10)? == bytes_field(wanted, 7)? &&
         bytes_field(saved, 11)? == bytes_field(wanted, 8)?

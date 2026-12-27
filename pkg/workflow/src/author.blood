@@ -172,6 +172,7 @@ pub fn WorkflowContext.side_effect<T: std.Json>(mut ctx: WorkflowContext, comput
     active(ctx)?
     ctx.workflow.side_effect<T>(compute) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+        pause => fail block(mut ctx, .Waiting(pause))
     }
 }
 

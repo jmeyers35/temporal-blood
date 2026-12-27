@@ -210,6 +210,7 @@ priv fn TestEnvironment.step<R: Registry + std.Clone>(mut env: TestEnvironment<R
     let completion = proto.Writer.new()
     if first_workflow_task(wf) { completion.message(6, task_metadata()) }
     env.record(7, 12, completion.view_of())
+    let completed_id = env.events.len()
     if update is .Some(pair) {
         let message = incoming_update(pair.0)?
         message.visible_at = env.events.len() - 1
@@ -231,13 +232,13 @@ priv fn TestEnvironment.step<R: Registry + std.Clone>(mut env: TestEnvironment<R
     if !wf.locals.is_empty() || wf.wake_handlers {
         fail grpc.Status.unimplemented("test environment requires remote activities and synchronous handlers")
     }
-    for cmd in commands { env.apply_command(cmd)? }
+    for cmd in commands { env.apply_command(cmd, completed_id)? }
     // The simulator has applied the entire Blood command batch, even for an open run.
     if env.closed { replay_history<std.json.Value, Registered<R>>(env.events, worker)? }
     else { replay_committed<std.json.Value, Registered<R>>(env.events, env.events.len(), worker)? }
 }
 
-priv fn TestEnvironment.apply_command<R>(mut env: TestEnvironment<R>, cmd: [u8]) fails { grpc.Status } {
+priv fn TestEnvironment.apply_command<R>(mut env: TestEnvironment<R>, cmd: [u8], completed_id: u64) fails { grpc.Status } {
     let kind = number_field(cmd, 1)?
     match kind {
         1 => {
@@ -279,6 +280,18 @@ priv fn TestEnvironment.apply_command<R>(mut env: TestEnvironment<R>, cmd: [u8])
                 }
             }
             fail grpc.Status.failed_precondition("unknown timer $id")
+        }
+        9 => {
+            let attrs = bytes_field(cmd, 10)?
+            let marker = proto.Writer.new()
+            marker.string(1, text_field(attrs, 1)?)
+            for detail in fields(attrs, 2)? { marker.message(2, detail) }
+            marker.uint64(3, completed_id)
+            for tag in [3u32, 4] {
+                let value = bytes_field(attrs, tag)?
+                if !value.is_empty() { marker.message(proto.FieldNumber(tag + 1), value) }
+            }
+            env.record(25, 25, marker.view_of())
         }
         4 => { env.record(2, 7, bytes_field(cmd, 4)?); env.closed = true }
         5 => { env.record(3, 8, bytes_field(cmd, 5)?); env.closed = true }

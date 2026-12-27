@@ -281,8 +281,22 @@ priv fn pooled_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHan
     let claimed = histories.with { mut cache => checkout(mut cache, run.run_id) }
     let ticket = claimed.0
     defer { histories.with { mut cache => release_checkout(mut cache, run.run_id, ticket) } }
-    let delta = task_history(mut c, task)?
-    let history = sticky_history(move claimed.1, move delta, number_field(task, 4)?, number_field(task, 5)?,
+    let cached: Option<ExecutionState> = match move claimed.1 {
+        .Some(state) => {
+            c.schedules = std.mem.replace(mut state.schedules, ScheduleCursor {})
+            .Some(state)
+        }
+        .None => {
+            c.schedules = ScheduleCursor {}
+            .None
+        }
+    }
+    let decoded = if contextual(c.custom) {
+        convert_reply(mut c, "PollWorkflowTaskQueue", std.slice.to_vec(task), .None, b"")?
+    } else { Vec.new<u8>() }
+    let converted = if contextual(c.custom) { decoded.view_of() } else { task }
+    let delta = task_history(mut c, converted)?
+    let history = sticky_history(move cached, move delta, number_field(task, 4)?, number_field(task, 5)?,
         text_field(bytes_field(task, 3)?, 1)?, { =>
             let fetch = std.Log.span_at(.Info, "temporal", .None, "temporal.get_workflow_execution_history", [
                 .Str("temporal.workflow_id", run.workflow_id), .Str("temporal.run_id", run.run_id)
@@ -298,8 +312,9 @@ priv fn pooled_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHan
         attrs.message(2, activity_duration(limits.schedule_to_start_ms)?)
         reply.message(4, attrs.view_of())
     }
-    if respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs,
+    if respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, converted, token, jobs,
         instance.eager, move history, move reply, w.workflow_versioning_behaviors)? is .Some(state) {
+        state.schedules = std.mem.replace(mut c.schedules, ScheduleCursor {})
         let evictions = histories.with { mut cache => save_history(mut cache, limits, run.run_id, ticket, move state) }
         if evictions != 0 { observe(.HistoryEvicted(evictions)) }
     }

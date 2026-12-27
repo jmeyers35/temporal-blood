@@ -161,6 +161,7 @@ priv fn project_registered<R: Registry>(wf: BaseWorkflowContext, handler: Regist
                 grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
             }
         }
+        view_state.projecting = true
         let _ = decide<std.json.Value, Registered<R>>(mut view_state, handler) catch {
             grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message))
         }

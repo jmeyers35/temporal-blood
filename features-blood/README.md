@@ -55,7 +55,9 @@ combined role for drivers that stop the worker or hold a workflow task.
 - `client/http_proxy*` uses one CONNECT tunnel for the client or, for `nativeconn`, the worker. The driver checks the tunnel count and authentication.
 - `worker_shutdown/poll_complete_on_shutdown` runs both server configurations. The driver sets `FEATURE_NAMESPACE_CAPABILITIES` for history assertions.
 
-`tracing/encoded_headers` runs the Blood client and worker pair. `system_nexus/signal_with_start` uses the reserved `__temporal_system` endpoint on a dev server with the upstream configuration variant.
+`tracing/encoded_headers` requires uv 0.13.8 and Python 3.11 or later. It runs the Blood client and worker together, then pairs each with the pinned Python participant on a separate queue. The driver uses the upstream lockfile to install Python dependencies in `bin/features-python`.
+
+`system_nexus/signal_with_start` uses the reserved `__temporal_system` endpoint on a dev server with the upstream configuration variant.
 
 For `nexus/*` selections and `data_converter/transfer_types`, the driver creates an endpoint targeting the feature queue.
 When running the harness directly, pass `name:queue:endpoint`. The transfer feature

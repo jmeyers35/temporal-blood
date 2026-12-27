@@ -57,6 +57,7 @@ priv fn cancel_handler(mut wf: BaseWorkflowContext, index: u64) fails { grpc.Sta
     if wf.inbox[index].kind is .Update && recorded == 0 {
         wf.completions.push(Completion {
             index, after: wf.inbox.len(), visible_at: current_task(wf).id, value: .Err("handler canceled"), send: true
+            after_commands: wf.commands.len()
         })
     }
 }

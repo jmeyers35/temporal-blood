@@ -18,8 +18,8 @@ priv fn PayloadCodec.encoding(stage: PayloadCodec) -> str {
 
 pub struct DataConverter {
     pub codecs: Vec<PayloadCodec> = []
-    /// Apply payload codecs to the W3C carrier on both writes and reads.
-    pub encode_tracing_headers: bool = false
+    /// Set false to pass _tracer-data through unchanged on both writes and reads.
+    pub encode_tracing_headers: bool = true
     pub encode_failure_attributes: bool = false
     pub max_payload_bytes: u64 = 16_777_216
     pub storage: Option<ExternalStorage> = .None
@@ -86,12 +86,12 @@ pub fn Client.set_converter(mut c: Client, converter: DataConverter) fails { grp
 }
 
 priv fn convert_reply(mut c: Client, method: str, move data: Vec<u8>,
-    context: SerializationContext = .None, run_id: str = "") -> Vec<u8>
+    context: SerializationContext, request: [u8]) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if !conversion_active(c) { return data }
     let message = "${method}Response"
     if !contextual(c.custom) { return convert_message(c.converter, message, data, false, 0, c.custom)? }
-    let schedules = history_schedules(mut c, method, data, context, run_id)?
+    let schedules = history_schedules(mut c, method, data, request)?
     let routing = ConversionScope { ns: c.ns.clone(), schedules }
     let owner = context_override(routing, context, message, 0, data)?
     convert_message(c.converter, message, data, false, 0, c.custom, if owner is .None { context } else { owner }, routing)?
@@ -163,9 +163,10 @@ priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool
         return decoded
     }
     let failure = message == "failure.Failure"
-    let tracing = message == "common.Header.FieldsEntry" && text_field(data, 1)? == TRACE_HEADER
-    if tracing && !c.encode_tracing_headers { return std.slice.to_vec(data) }
-    let untyped = skip_typed || tracing || ((failure || message == "common.Memo") &&
+    if !c.encode_tracing_headers && message == "common.Header.FieldsEntry" && text_field(data, 1)? == TRACE_HEADER {
+        return std.slice.to_vec(data)
+    }
+    let untyped = skip_typed || ((failure || message == "common.Memo") &&
         custom.typed is .Some(channel) && channel.stage is .Transfer)
     let hook = failure && !in_failure && custom.hook.is_some()
     let attributes = failure && c.encode_failure_attributes
@@ -213,7 +214,9 @@ priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool
                     key == "input" || key == "result"
                 } else { child == "failure.Failure" }
                 let owner: SerializationContext = if contextual(custom) {
-                    context_override(routing, context, child, tag, nested)?
+                    if message == "history.WorkflowExecutionStartedEventAttributes" && tag == 6 {
+                        scheduled_input_context(context, data)?
+                    } else { context_override(routing, context, child, tag, nested)? }
                 } else { .None }
                 let effective = if local_field { local } else if owner is .None { context } else { owner }
                 out.message(tag, convert_message(c, child, nested, encode, depth + 1, custom, effective, routing,

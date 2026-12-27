@@ -273,6 +273,19 @@ priv fn run_local_batch(wf: BaseWorkflowContext, mut commands: Vec<Vec<u8>>, job
         outputs.push((done.index, done.outcome?))
         pending -= 1
     }
+    // A heartbeat committed the original task without its command batch.
+    // Keep the activation that computed each value on the delayed marker.
+    if activation == 0 {
+        for record in wf.records {
+            if record.kind != .SideEffect || record.event_id != 0 { continue }
+            let i = record.command_index
+            let attrs = proto.Writer.new()
+            attrs.raw(bytes_field(commands[i], 10)?)
+            local_detail(mut attrs, "scheduled_at", payloads(wf.tasks[wf.tasks.len() - 1].id))
+            commands[i] = command(9, 10, attrs)
+            if wf.command_groups.lookup(i) is .Some(group) { commands[i].append_move(group) }
+        }
+    }
     let extra: Vec<Vec<u8>> = []
     let wake = false
     // Only new activities occupy command slots. Retry resolutions may

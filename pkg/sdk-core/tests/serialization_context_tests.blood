@@ -121,3 +121,173 @@ test "a later history page resolves activity identity from the same run's schedu
         }
     }
 }
+
+priv fn activity_result_event(id: u64, scheduled: u64 = 7, name: str = "ship") -> Vec<u8> fails { grpc.Status } {
+    let complete = proto.Writer.new()
+    let p = Payload.decode(payload("sent"))?
+    p.metadata.insert("owner", std.bytes.of_str("ns/order/$name/false"))
+    complete.message(1, payloads(p))
+    complete.uint64(2, scheduled)
+    runtime_event(id, 12, 17, complete.view_of())
+}
+
+priv fn history_reader(calls: std.sync.Channel<RpcRequest>, pages: Vec<Vec<u8>>) -> Client {
+    let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+    for i in 0..pages.len() {
+        let history = proto.Writer.new()
+        history.message(1, pages[i])
+        let reply = proto.Writer.new()
+        reply.message(1, history.view_of())
+        if i + 1 < pages.len() { reply.string(3, "page-${i + 1}") }
+        let _ = replies.send(.Ok(grpc.UnaryReply {
+            payload: reply.finish(), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+        }))
+    }
+    replies.close()
+    Client { ns: "ns", identity: "reader", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+}
+
+test "paged current-run history decodes activity results without rereading history" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let started = proto.Writer.new()
+        started.uint64(1, 7)
+        let client = history_reader(calls, [
+            runtime_event(7, 10, 15, named("ship")),
+            runtime_event(8, 11, 16, started.view_of()),
+            activity_result_event(9)?
+        ])
+        defer { client.close() }
+        let run = WorkflowExecutionInfo.current("order")
+        let events = client.with_context_conversion<Vec<Vec<u8>>>(context_payload) { mut c =>
+            try c.fetch_history(run)
+        }?
+        assert events.len() == 3
+        assert decode_payloads<str>(bytes_field(bytes_field(events[2], 17)?, 1)?)? == "sent"
+        for token in ["", "page-1", "page-2"] {
+            assert text_field(sent_payload(calls, "GetWorkflowExecutionHistory")?, 4)? == token
+        }
+    }
+}
+
+test "a detached pinned page rebuilds pending activities once and stops before the suffix" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = history_reader(calls, [
+            activity_result_event(9)?, runtime_event(7, 10, 15, named("ship")),
+            runtime_event(8, 10, 15, named("track")), activity_result_event(10, 8, "track")?
+        ])
+        defer { client.close() }
+        let run = WorkflowExecutionInfo { workflow_id: "order", run_id: "original" }
+        let last = client.with_context_conversion<HistoryPage>(context_payload) { mut c =>
+            try {
+                let first = c.fetch_history_page(run, HistoryOptions {}, b"detached")?
+                c.fetch_history_page(run, HistoryOptions {}, first.next_page_token)?
+            }
+        }?
+        assert decode_payloads<str>(bytes_field(bytes_field(last.events[0], 17)?, 1)?)? == "sent"
+        for token in ["detached", "", "page-2", "page-1"] {
+            let request = sent_payload(calls, "GetWorkflowExecutionHistory")?
+            assert text_field(request, 4)? == token && bytes_field(request, 2)? == execution_data(run)?
+        }
+    }
+}
+
+test "a detached history token never resolves an activity under a different current run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = history_reader(calls, [activity_result_event(9)?, runtime_event(7, 10, 15, named("ship"))])
+        defer { client.close() }
+        let run = WorkflowExecutionInfo.current("order")
+        let result = try client.with_context_conversion<HistoryPage>(context_payload) { mut c =>
+            try c.fetch_history_page(run, HistoryOptions {}, b"detached")
+        }
+        assert result is .Err(e) && e.code is .DataLoss
+    }
+}
+
+test "an activity start without a last failure needs no schedule lookup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let started = proto.Writer.new()
+        started.uint64(1, 7)
+        let event = runtime_event(8, 11, 16, started.view_of())
+        let client = history_reader(calls, [event.clone()])
+        defer { client.close() }
+        let run = WorkflowExecutionInfo { workflow_id: "order", run_id: "original" }
+        let page = client.with_context_conversion<HistoryPage>(context_payload) { mut c =>
+            try c.fetch_history_page(run, HistoryOptions {}, b"next")
+        }?
+        assert page.events == [event]
+    }
+}
+
+@derive(Copy)
+priv struct Shipping {}
+
+impl temporal.internal.WorkflowHandler<str> for Shipping {
+    fn run(_h: Self, mut wf: BaseWorkflowContext) -> str fails { grpc.Status, temporal.internal.Suspended, Failure } {
+        let options = ActivityOptions { activity_id: "ship", start_to_close_seconds: 8 }
+        let handle = wf.start_activity<str, str>("Ship", "item", options)?
+        wf.wait(handle)?
+    }
+}
+
+test "a sticky activity result uses the schedule from the previous poller's checkout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let w = WorkerOptions.local(7233, "orders")
+        w.sticky = .Some(StickyOptions { max_cached_workflows: 2 })
+        let instance = new_worker_instance(w, ResourceBasedTuner {})?
+        defer { release_instance(move instance) }
+        let histories = std.sync.Mutex.new(HistoryCache {})
+        defer { let _ = histories.into_inner() }
+        let jobs = std.sync.Channel.unbounded<LocalJob>()
+        defer { close_jobs(move jobs) }
+        let run = WorkflowExecutionInfo { workflow_id: "order", run_id: "original" }
+        let p = Payload.decode(payload("item"))?
+        p.metadata.insert("owner", std.bytes.of_str("ns/order/ship/false"))
+        let scheduled = schedule(1, "Ship", "orders", payloads(p), ActivityOptions {
+            activity_id: "ship", start_to_close_seconds: 8
+        })?
+        let first = proto.Writer.new()
+        for event in [runtime_event(1, 1, 6, b""), runtime_event(2, 26, 26, named("signal")),
+            runtime_event(3, 26, 26, named("signal")), runtime_event(4, 5, 10, b""),
+            runtime_event(5, 6, 11, b""), runtime_event(6, 7, 12, b""),
+            runtime_event(7, 10, 15, bytes_field(scheduled, 2)?), runtime_event(8, 5, 10, b""),
+            runtime_event(9, 6, 11, b"")] { first.message(1, event) }
+        let next = proto.Writer.new()
+        for event in [runtime_event(10, 7, 12, b""), activity_result_event(11)?,
+            runtime_event(12, 5, 10, b""), runtime_event(13, 6, 11, b"")] { next.message(1, event) }
+        for i in 0..2 {
+            let calls = std.sync.Channel.unbounded<RpcRequest>()
+            defer { calls.release() }
+            let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+            assert replies.send(.Ok(grpc.UnaryReply {
+                payload: [], headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+            })).is_ok()
+            replies.close()
+            let client = Client { ns: "ns", identity: "worker", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+            defer { client.close() }
+            let task = proto.Writer.new()
+            task.message(2, execution_data(run)?)
+            task.message(3, named("Shipping"))
+            if i == 1 { task.uint64(4, 9) }
+            task.uint64(5, if i == 0 { 9 } else { 13 })
+            task.message(8, if i == 0 { first.view_of() } else { next.view_of() })
+            client.with_context_conversion<()>(context_payload) { mut c =>
+                try pooled_workflow<str, Shipping, NoMessages>(mut c, w, instance, histories,
+                    Shipping {}, NoMessages {}, task.view_of(), b"token", jobs, { _ => () })
+            }?
+            let reply = sent_payload(calls, "RespondWorkflowTaskCompleted")?
+            if i == 1 {
+                let result = bytes_field(bytes_field(bytes_field(reply, 2)?, 4)?, 1)?
+                assert decode_payloads<str>(result)? == "sent"
+                assert has_metadata(bytes_field(result, 1)?, "owner", "ns/order")?
+            }
+        }
+    }
+}

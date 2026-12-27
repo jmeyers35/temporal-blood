@@ -163,11 +163,6 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             span.end_with(if result.is_ok() { .Ok } else { .Error }, [])
             result?
         } else { decide<T, H>(mut wf, handler)? }
-        for result in wf.completions {
-            if result.send {
-                complete_update(mut reply, wf.inbox[result.index], result.value, result.failure)
-            }
-        }
         answer_queries(mut reply, messages, wf, task)?
         for index in wf.command_groups.keys_view() {
             if index < next.len() && wf.command_groups.lookup(index) is .Some(markers) {
@@ -184,7 +179,18 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             }?
             if wake { reply.bool(6, true) }
         }
-        for item in next {
+        // Update responses share the command stream with the operations
+        // their handlers issued. A response can also end an open batch.
+        let completion: u64 = 0
+        for i in 0..=next.len() {
+            while completion < wf.completions.len() {
+                let result = wf.completions[completion]
+                if result.send && result.after_commands > i { break }
+                if result.send { complete_update(mut reply, wf.inbox[result.index], result.value, result.failure) }
+                completion += 1
+            }
+            if i == next.len() { break }
+            let item = next[i]
             match number_field(item, 1)? {
                 1 => {
                     if request_eager(item, queue, wf.skip_eager, eager, mut reserved, std.sys.Clock.now())? is .Some(request) {
