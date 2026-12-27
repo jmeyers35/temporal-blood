@@ -403,24 +403,31 @@ impl Registry for ReplyOrder {
     }
 }
 
-priv fn reply_batch(first: str, second: str = "deposit") -> Vec<Vec<u8>> {
+priv fn reply_task(first: str) -> Vec<Vec<u8>> {
     let events = first_completed_task()
     let completed = proto.Writer.new()
     completed.message(6, task_metadata(true))
     events[3] = runtime_event(4, 7, 12, completed.view_of())
-    for name in [first.clone(), second.clone()] {
-        let id = events.len() + 1
-        let input = proto.Writer.new()
-        input.string(2, name)
-        let request = proto.Writer.new()
-        request.message(1, named("$id"))
-        request.message(2, input.view_of())
-        let accepted = proto.Writer.new()
-        accepted.string(1, "$id")
-        accepted.message(4, request.view_of())
-        events.push(runtime_event(id, 41, 46, accepted.view_of()))
-    }
+    events.push(accept_event(5, first))
     events
+}
+
+priv fn reply_batch(first: str, second: str = "deposit") -> Vec<Vec<u8>> {
+    let events = reply_task(first)
+    events.push(accept_event(6, second))
+    events
+}
+
+priv fn accept_event(id: u64, name: str) -> Vec<u8> {
+    let input = proto.Writer.new()
+    input.string(2, name)
+    let request = proto.Writer.new()
+    request.message(1, named("$id"))
+    request.message(2, input.view_of())
+    let accepted = proto.Writer.new()
+    accepted.string(1, "$id")
+    accepted.message(4, request.view_of())
+    runtime_event(id, 41, 46, accepted.view_of())
 }
 
 priv fn reply_event(id: u64, accepted: u64) -> Vec<u8> {
@@ -440,17 +447,33 @@ priv fn deposit_timer(id: u64, ordinal: u64) -> Vec<u8> {
     runtime_event(id, 17, 20, attrs.view_of())
 }
 
+test "two synchronous updates can each complete immediately in one workflow task" {
+    let events = reply_task("set")
+    events.push(reply_event(6, 5))
+    events.push(accept_event(7, "set"))
+    events.push(reply_event(8, 7))
+    register(ReplyOrder {}).replay(events)?
+}
+
+test "an update cannot be accepted after a handler timer" {
+    let events = reply_task("deposit")
+    events.push(deposit_timer(6, 1))
+    events.push(accept_event(7, "deposit"))
+    events.push(deposit_timer(8, 2))
+    assert (try register(ReplyOrder {}).replay(events)).is_err()
+}
+
 test "a synchronous update reply must precede the next handler timer" {
     let worker = register(ReplyOrder {})
     let events = reply_batch("set")
     worker.replay(events)?
     let gap = events.clone()
     gap.push(deposit_timer(7, 1))
-    let late = events.slice(0, 5)
-    late.push(reply_event(6, 5))
-    late.push(runtime_event(7, 41, 46, bytes_field(events[5], 46)?))
-    late.push(deposit_timer(8, 1))
-    assert (try worker.replay(late)).is_err()
+    let immediate = reply_task("set")
+    immediate.push(reply_event(6, 5))
+    immediate.push(accept_event(7, "deposit"))
+    immediate.push(deposit_timer(8, 1))
+    worker.replay(immediate)?
     events.push(reply_event(7, 5))
     events.push(deposit_timer(8, 1))
     worker.replay(events)?
