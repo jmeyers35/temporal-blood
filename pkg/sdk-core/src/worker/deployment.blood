@@ -11,10 +11,21 @@ pub enum VersioningBehavior {
     AutoUpgrade
 }
 
-pub enum WorkerDeploymentOptions {
-    Disabled
-    Unversioned { build_id: str }
-    Versioned { version: WorkerDeploymentVersion, behavior: VersioningBehavior }
+pub struct WorkerDeploymentOptions {
+    pub version: WorkerDeploymentVersion
+    pub use_worker_versioning: bool = false
+    pub default_versioning_behavior: Option<VersioningBehavior> = .None
+}
+
+pub fn WorkerDeploymentOptions.from_build_id(move build_id: str) -> WorkerDeploymentOptions {
+    WorkerDeploymentOptions { version: WorkerDeploymentVersion { deployment_name: "", build_id } }
+}
+
+pub enum WorkerVersioningStrategy {
+    None { build_id: str }
+    WorkerDeploymentBased(WorkerDeploymentOptions)
+    /// Opt in to deprecated task queue build ID version sets.
+    LegacyBuildIdBased { build_id: str }
 }
 
 pub enum VersioningOverride {
@@ -29,35 +40,54 @@ priv fn WorkerDeploymentVersion.validate(v: WorkerDeploymentVersion) fails { grp
     }
 }
 
-priv fn validate_deployment(options: WorkerDeploymentOptions) fails { grpc.Status } {
-    match options {
-        .Disabled => {}
-        .Unversioned(build_id) => {
-            if build_id.is_empty() { fail grpc.Status.invalid_argument("expected a build ID") }
+priv fn validate_versioning(strategy: WorkerVersioningStrategy) fails { grpc.Status } {
+    match strategy {
+        .None(_) => {}
+        .LegacyBuildIdBased(id) => {
+            if id.is_empty() { fail grpc.Status.invalid_argument("expected a build ID") }
         }
-        .Versioned { version, .. } => version.validate()?
+        .WorkerDeploymentBased(d) => {
+            if d.use_worker_versioning { d.version.validate()? }
+            else if d.default_versioning_behavior.is_some() {
+                fail grpc.Status.invalid_argument("default versioning behavior requires a versioned worker")
+            }
+        }
     }
 }
 
 /// Set the version advertised by manual polling and task responses on this client.
-pub fn Client.set_worker_deployment(mut c: Client, move options: WorkerDeploymentOptions) fails { grpc.Status } {
-    validate_deployment(options)?
-    c.deployment_options = options
+pub fn Client.set_worker_versioning_strategy(mut c: Client, move strategy: WorkerVersioningStrategy) fails { grpc.Status } {
+    validate_versioning(strategy)?
+    c.versioning_strategy = strategy
 }
 
-priv fn write_deployment(options: WorkerDeploymentOptions, mut request: proto.Writer, tag: proto.FieldNumber) {
+@derive(Copy)
+priv enum BuildIdField {
+    Capabilities(proto.FieldNumber)
+    Stamp(proto.FieldNumber)
+}
+
+priv fn write_worker_version(strategy: WorkerVersioningStrategy, mut request: proto.Writer,
+    build: BuildIdField, deployment: proto.FieldNumber) {
+    let id = match strategy {
+        .None(build_id) | .LegacyBuildIdBased(build_id) => build_id.clone()
+        .WorkerDeploymentBased(d) => {
+            let data = proto.Writer.new()
+            data.string(1, d.version.deployment_name)
+            data.string(2, d.version.build_id)
+            data.enum_i32(3, if d.use_worker_versioning { 2 } else { 1 })
+            request.message(deployment, data.view_of())
+            d.version.build_id.clone()
+        }
+    }
+    if id.is_empty() { return }
     let data = proto.Writer.new()
-    match options {
-        .Disabled => return
-        .Unversioned(build_id) => {
-            data.string(2, build_id)
-            data.enum_i32(3, 1)
-        }
-        .Versioned { version, .. } => {
-            data.string(1, version.deployment_name)
-            data.string(2, version.build_id)
-            data.enum_i32(3, 2)
-        }
+    data.string(1, id)
+    let legacy = strategy is .LegacyBuildIdBased(_)
+    // WorkerVersionCapabilities and WorkerVersionStamp use different tags for use_versioning.
+    let tag = match build {
+        .Capabilities(tag) => { data.bool(2, legacy); tag }
+        .Stamp(tag) => { data.bool(3, legacy); tag }
     }
     request.message(tag, data.view_of())
 }

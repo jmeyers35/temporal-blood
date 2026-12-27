@@ -38,7 +38,9 @@ priv fn prepare_invocation(worker: LambdaWorker, invocation: LambdaInvocation, r
     }
     let options = worker.options.clone()
     if options.task_queue.trim().is_empty() { fail grpc.Status.invalid_argument("missing Lambda task queue") }
-    options.deployment_options = .Versioned { version: worker.version.clone(), behavior: worker.behavior }
+    options.versioning_strategy = .WorkerDeploymentBased(WorkerDeploymentOptions {
+        version: worker.version.clone(), use_worker_versioning: true, default_versioning_behavior: .Some(worker.behavior)
+    })
     options.max_eager_activity_reservations_per_workflow_task = 0
     if options.connection.identity.is_empty() || options.connection.identity == BLOOD_SDK_NAME {
         options.connection.identity = "${invocation.request_id}@${invocation.function_arn}"

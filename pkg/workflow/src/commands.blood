@@ -48,12 +48,30 @@ pub enum ActivityCancellationType {
     Abandon
 }
 
+@derive(Copy, Eq)
+pub enum VersioningIntent {
+    /// Inherit the workflow's build ID when targeting its own task queue.
+    Unspecified
+    /// Request a worker compatible with the current worker.
+    Compatible
+    /// Use the target task queue's default version.
+    Default
+}
+
+priv fn use_compatible_build(intent: Option<VersioningIntent>, target: str, queue: str) -> bool {
+    match intent ?? .Unspecified {
+        .Unspecified => target.is_empty() || target == queue
+        .Compatible => true
+        .Default => false
+    }
+}
+
 pub struct ActivityOptions {
     pub cancellation_type: ActivityCancellationType = .WaitCancellationCompleted
     pub do_not_eagerly_execute: bool = false
     pub priority: Priority = Priority {}
     pub headers: PayloadFields = PayloadFields {}
-    pub use_workflow_build_id: Option<bool> = .None
+    pub versioning_intent: Option<VersioningIntent> = .None
     pub activity_id: str = ""
     pub task_queue: str = ""
     pub schedule_to_close_seconds: u64 = 0
@@ -88,7 +106,7 @@ pub struct ChildWorkflowOptions {
     pub headers: PayloadFields = PayloadFields {}
     pub memo: PayloadFields = PayloadFields {}
     pub search_attributes: PayloadFields = PayloadFields {}
-    pub inherit_build_id: Option<bool> = .None
+    pub versioning_intent: Option<VersioningIntent> = .None
     pub workflow_id: str = ""
     pub task_queue: str = ""
     pub execution_timeout_seconds: u64 = 0
@@ -109,7 +127,7 @@ pub struct ContinueAsNewOptions {
     pub search_attributes: Option<PayloadFields> = .None
     /// Omit to carry the current memo into the new run. A supplied memo replaces it.
     pub memo: Option<PayloadFields> = .None
-    pub inherit_build_id: Option<bool> = .None
+    pub versioning_intent: Option<VersioningIntent> = .None
     pub workflow_type: str = ""
     pub task_queue: str = ""
     pub run_timeout_seconds: u64 = 0
@@ -143,7 +161,7 @@ priv fn schedule(index: u64, name: str, queue: str, input: [u8], options: Activi
     write_timeout(mut attrs, 9, options.start_to_close_seconds, options.start_to_close)?
     write_timeout(mut attrs, 10, options.heartbeat_seconds, options.heartbeat)?
     if options.retry_policy is .Some(policy) { attrs.message(11, retry_policy(policy)?) }
-    attrs.bool(13, options.use_workflow_build_id ?? (options.task_queue.is_empty() || options.task_queue == queue))
+    attrs.bool(13, use_compatible_build(options.versioning_intent, options.task_queue, queue))
     write_activity_priority(mut attrs, 14, options.priority)
     command(1, 2, attrs)
 }
@@ -171,7 +189,7 @@ priv fn child_command(name: str, id: str, queue: str, input: [u8], options: Chil
     attrs.message(14, options.headers.encode())
     attrs.message(15, options.memo.encode())
     if !options.search_attributes.is_empty() { attrs.message(16, options.search_attributes.encode()) }
-    attrs.bool(17, options.inherit_build_id ?? (options.task_queue.is_empty() || options.task_queue == queue))
+    attrs.bool(17, use_compatible_build(options.versioning_intent, options.task_queue, queue))
     command(11, 12, attrs)
 }
 
@@ -191,7 +209,7 @@ pub fn BaseWorkflowContext.continue_as_new<T: std.Json>(wf: BaseWorkflowContext,
     else if !wf.info.memo.is_empty() { attrs.message(13, wf.info.memo.encode()) }
     if options.search_attributes is .Some(fields) { attrs.message(14, fields.encode()) }
     else if !wf.info.search_attributes.is_empty() { attrs.message(14, wf.info.search_attributes.encode()) }
-    attrs.bool(15, options.inherit_build_id ?? (options.task_queue.is_empty() || options.task_queue == wf.queue))
+    attrs.bool(15, use_compatible_build(options.versioning_intent, options.task_queue, wf.queue))
     fail suspend(command(10, 11, attrs))
 }
 

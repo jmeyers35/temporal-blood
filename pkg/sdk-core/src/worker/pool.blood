@@ -20,7 +20,7 @@ pub struct WorkerOptions {
     pub workflows: WorkerLimits = WorkerLimits { slots: 2, pollers: 2 }
     pub activities: WorkerLimits = WorkerLimits { slots: 4, pollers: 2 }
     pub local_activity_slots: u64 = 4
-    pub deployment_options: WorkerDeploymentOptions = .Disabled
+    pub versioning_strategy: WorkerVersioningStrategy = .None { build_id: "" }
     /// Override the versioned worker's default behavior by workflow type name.
     pub workflow_versioning_behaviors: Map<str, VersioningBehavior> = Map.new()
     pub poll_timeout_ms: u64 = 60_000
@@ -72,8 +72,8 @@ priv fn validate_worker(w: WorkerOptions, services: Vec<str>) fails { grpc.Statu
     if w.graceful_shutdown_period is .Some(period) && period.ns < 0 {
         fail grpc.Status.invalid_argument("negative graceful shutdown period")
     }
-    validate_deployment(w.deployment_options)?
-    if !w.workflow_versioning_behaviors.is_empty() && !(w.deployment_options is .Versioned { .. }) {
+    validate_versioning(w.versioning_strategy)?
+    if !w.workflow_versioning_behaviors.is_empty() && !(w.versioning_strategy is .WorkerDeploymentBased(d) && d.use_worker_versioning) {
         fail grpc.Status.invalid_argument("workflow versioning requires a versioned worker")
     }
     if w.workflow_versioning_behaviors.contains("") {
@@ -171,7 +171,7 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
     observe: (WorkerEvent) -> ())
     needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { grpc.Status } {
-    c.deployment_options = w.deployment_options.clone()
+    c.versioning_strategy = w.versioning_strategy.clone()
     if kind is .Activity {
         let shutdown = WorkerShutdown { requested: stop.share(), expired: instance.shutdown_expired.share() }
         close_shutdown(std.mem.replace(mut c.shutdown, .Some(move shutdown)))
@@ -309,7 +309,7 @@ priv fn worker_slot<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
                 grpc.Status { code, message, .. } => {
                     let error = grpc.Status.new(code, message)
                     match code {
-                        .Unavailable | .DeadlineExceeded | .ResourceExhausted | .Aborted | .Internal | .Cancelled => {
+                        .Unavailable | .DeadlineExceeded | .ResourceExhausted | .Aborted | .Internal | .OutOfRange | .Cancelled => {
                             if stop.is_cancelled() { break }
                             observe(.Retrying { kind, error, delay_ms })
                             worker_backoff(stop, mut delay_ms)

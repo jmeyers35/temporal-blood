@@ -19,7 +19,7 @@ priv fn queue_request(c: Client, queue: [u8]) -> proto.Writer {
     request.string(1, c.ns)
     request.message(2, queue)
     request.string(3, c.identity)
-    write_deployment(c.deployment_options, mut request, 6)
+    write_worker_version(c.versioning_strategy, mut request, .Capabilities(5), 6)
     request
 }
 
@@ -220,7 +220,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             error.message(3, application_failure(status.message))
             error.string(4, c.identity)
             error.string(6, c.ns)
-            write_deployment(c.deployment_options, mut error, 10)
+            write_worker_version(c.versioning_strategy, mut error, .Stamp(8), 10)
             let _ = call(mut c, "RespondWorkflowTaskFailed", error, .None, context)?
             fail status
         }
@@ -271,13 +271,16 @@ priv fn complete_workflow_task(mut c: Client, token: [u8], move reply: proto.Wri
     let capabilities = reply.begin_message(14)
     reply.bool(1, true)
     reply.end_message(14, capabilities)
-    if c.deployment_options is .Versioned { behavior, .. } {
-        reply.enum_i32(16, match workflow_behavior ?? behavior {
-            .Pinned => 1
-            .AutoUpgrade => 2
-        })
+    if c.versioning_strategy is .WorkerDeploymentBased(d) && d.use_worker_versioning {
+        let selected = if workflow_behavior.is_some() { workflow_behavior } else { d.default_versioning_behavior }
+        if selected is .Some(behavior) {
+            reply.enum_i32(16, match behavior {
+                .Pinned => 1
+                .AutoUpgrade => 2
+            })
+        }
     }
-    write_deployment(c.deployment_options, mut reply, 17)
+    write_worker_version(c.versioning_strategy, mut reply, .Stamp(10), 17)
     call(mut c, "RespondWorkflowTaskCompleted", reply, .None, context)?
 }
 

@@ -276,7 +276,11 @@ priv fn deployment_worker(opts: Options, ctx: features.FeatureContext, build: st
         poll_timeout_ms: 10_000
         workflows: temporal.WorkerLimits { slots: 1, pollers: 1 }
         activities: temporal.WorkerLimits { slots: 0, pollers: 0 }
-        deployment_options: .Versioned { version: features.deployment_version(ctx, build), behavior: .AutoUpgrade }
+        versioning_strategy: .WorkerDeploymentBased(temporal.WorkerDeploymentOptions {
+            version: features.deployment_version(ctx, build)
+            use_worker_versioning: true
+            default_versioning_behavior: .Some(.AutoUpgrade)
+        })
     }
 }
 

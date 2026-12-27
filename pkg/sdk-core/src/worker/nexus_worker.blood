@@ -123,7 +123,7 @@ priv fn nexus_poll_request(c: Client, queue: str) -> proto.Writer {
     request.string(1, queue)
     request.uint32(2, 1)
     request.end_message(3, target)
-    write_deployment(c.deployment_options, mut request, 6)
+    write_worker_version(c.versioning_strategy, mut request, .Capabilities(4), 6)
     request
 }
 

@@ -10,7 +10,7 @@ pub struct Client {
     priv custom: ConverterStages = ConverterStages {}
     priv schedules: ScheduleCursor = ScheduleCursor {}
     priv converter: DataConverter = DataConverter {}
-    priv deployment_options: WorkerDeploymentOptions = .Disabled
+    priv versioning_strategy: WorkerVersioningStrategy = .None { build_id: "" }
     priv rpc: RpcOptions = RpcOptions {}
     priv grpc_compression: grpc.Compression = .Gzip
     priv secure: bool = false
