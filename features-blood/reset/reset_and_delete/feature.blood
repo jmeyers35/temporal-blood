@@ -77,7 +77,6 @@ pub fn run_reset_and_delete(ctx: FeatureContext, mut client: temporal.Client) ->
     // If all five signals arrive before the first task starts, there may never be a second task.
     let _ = completed_task(mut client, original.info, 1)?
     for _ in 0..5 { original.signal(mut client, ResetAndDelete.drive(), "")? }
-    // Let the worker commit the final signal before resetting to the second completed task.
     let finish_id = completed_task(mut client, original.info, 2, 5)?
     let new_run = client.reset_workflow_execution(original.info, finish_id, "because I feel like it")?
     require(new_run.run_id != original.info.run_id, "reset did not create a new run")?

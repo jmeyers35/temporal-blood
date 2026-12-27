@@ -229,6 +229,10 @@ let result = review.get_result(mut client)?
 
 The returned `WorkflowHandle<Approval, Approval>` targets the started run. Use `client.get_workflow_handle(Approval.definition(), "release-42")` to target the current run. Pass a run ID as the third argument to select a specific run.
 
+Use `client.reset_workflow_execution(run.info, finish_event_id, reason)?` to reset to a workflow task finish event. The returned `WorkflowExecutionInfo` identifies the new run. Use its run ID for subsequent calls. The original handle still targets the old run. The SDK preserves random draws before the reset and uses the new run ID after the reset event.
+
+`client.delete_workflow_execution(info)?` requests asynchronous deletion. Pass an explicit run ID to delete a particular execution. The [reset and delete example](../features-blood/reset/reset_and_delete/feature.blood) waits for `describe` to return `NotFound` and checks visibility separately.
+
 Set `WorkflowQueryOptions.rpc_options` to override the deadline, retry policy, or headers for one query. The [query timeout example](../features-blood/query/timeout_due_to_no_active_workers/feature.blood) sets a one-second deadline.
 
 The caller owns the connection and passes it to each operation as `mut client`. Workflow, update, schedule, and async activity handles reject clients in another namespace before sending an RPC.
@@ -313,13 +317,36 @@ Async activity handles also take a client. If you complete an activity after the
 
 ### Worker deployments
 
-Set `WorkerOptions.deployment_options` to `.Versioned { version, behavior }`. Polls register the deployment name and build ID with Temporal. The default behavior is either `.Pinned` or `.AutoUpgrade`. To override it for one workflow type, call `options.workflow_versioning_behaviors.insert("WaitForSignal", .Pinned)`. Use the registered workflow name.
+Set `WorkerOptions.versioning_strategy` to `.WorkerDeploymentBased(options)`. Supply a `WorkerDeploymentOptions` with `version`, `use_worker_versioning: true`, and an optional `default_versioning_behavior` of `.Some(.Pinned)` or `.Some(.AutoUpgrade)`. Polls register the deployment name and build ID with Temporal. To override the default behavior for one workflow type, call `options.workflow_versioning_behaviors.insert("WaitForSignal", .Pinned)`. Use the registered workflow name.
 
 Use `WorkflowStartOptions.versioning_override` to route a single start. For example, `.Some(.Pinned(version))` selects a specific build even when another build is current. See the [deployment example](../pkg/sdk/examples/deployment/main.blood).
 
 [Deployment client methods](../pkg/client/src/deployment_client.blood) include `list_worker_deployments` and `list_worker_deployments_page`. Use the conflict token from `describe_worker_deployment` for `set_worker_deployment_current_version` or `set_worker_deployment_ramping_version`. Check `routing_update_complete` before relying on the new route.
 
 Clear routing before you call `delete_worker_deployment_version`. Its `skip_drainage` argument defaults to false. Skipping drainage can strand pinned workflows. After you delete all versions, call `delete_worker_deployment`.
+
+### Build ID version sets
+
+For the deprecated version set API, set `WorkerOptions.versioning_strategy` to `.LegacyBuildIdBased { build_id: "1.0" }`. Use `.None { build_id: "1.0" }` to identify an unversioned worker. For manual polling, call `client.set_worker_versioning_strategy(strategy)?`.
+
+Use [`update_worker_build_id_compatibility`](../pkg/client/src/build_id.blood) to add, promote, or merge versions. In the result of `get_worker_build_id_compatibility(queue)?`, the last set is the queue default. The last ID in each set is its default. Call `reset_sticky_task_queue(run.info)?` to clear a run's sticky assignment after stopping a worker.
+
+Activities, child workflows, and continue-as-new inherit the compatible set on the same task queue by default. On another queue they use that queue's default. Set `versioning_intent` to `.Some(.Compatible)` or `.Some(.Default)` to choose explicitly.
+
+### Metrics
+
+Create a meter with `let meter = temporal.MetricsMeter.new()` and set `connection.metrics_meter = .Some(meter)` before opening clients and workers. Keep the meter alive for their lifetime and call `meter.close()` when done. Each RPC attempt increments `temporal_request` with namespace and operation tags. Task queue polls use `temporal_long_request`. Activity responses include the workflow type when the activity supplies it.
+
+Use `client.metrics_handler()` on a client or `ctx.metrics_handler()` on an activity context. Workflow code uses a scoped handler that suppresses increments during replay.
+
+```blood
+wf.with_metrics_handler { metrics =>
+	let tagged = metrics.with_tags([("region", "west")])
+	tagged.counter("processed").add(2)
+}
+```
+
+Read tagged totals with `meter.snapshot()`. Pass `.Some(meter)` to `WorkerMetrics.prometheus` to include the counters alongside the worker observer's metrics. The [metrics example](../features-blood/telemetry/metrics/feature.blood) checks both custom and RPC counters.
 
 ### Codecs and extensions
 
