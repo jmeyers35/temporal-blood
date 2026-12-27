@@ -33,7 +33,7 @@ pub fn BuildWorkflows.new(build: str) -> BuildWorkflows {
     }
 }
 
-priv fn with_build(options: temporal.WorkerOptions, build: str, body: (std.sync.Semaphore) -> Result<(), grpc.Status>) -> bool
+priv fn with_build(options: temporal.WorkerOptions, build: str, body: () -> Result<(), grpc.Status>) -> bool
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
     let worker = options.clone()
@@ -43,7 +43,6 @@ priv fn with_build(options: temporal.WorkerOptions, build: str, body: (std.sync.
     defer { stop.close() }
     let polling = std.sync.Semaphore.new(0)
     let received = std.sync.Atomic.new(false)
-    let superseded = std.sync.Semaphore.new(0)
     scope {
         let task = fork {
             try registered.run_with_profile(worker, stop, { mut client, activity =>
@@ -52,12 +51,10 @@ priv fn with_build(options: temporal.WorkerOptions, build: str, body: (std.sync.
             }) { event =>
                 if event is .Polling(.Workflow) { polling.release(1) }
                 if event is .Received(.Workflow) { received.store(true, .Relaxed) }
-                if event is .Retrying { kind: .Workflow, error, .. } && error.code is .OutOfRange {
-                    superseded.release(1)
-                } else if event.task_error() is .Some(message) { std.sys.Stdio.eprintln("build $build: $message") }
+                if event.task_error() is .Some(message) { std.sys.Stdio.eprintln("build $build: $message") }
             }
         }
-        let result: Result<(), grpc.Status> = if polling.acquire_timeout(1, std.time.seconds(5)) { body(superseded) }
+        let result: Result<(), grpc.Status> = if polling.acquire_timeout(1, std.time.seconds(5)) { body() }
             else { .Err(grpc.Status.deadline_exceeded("worker $build did not poll")) }
         stop.cancel()
         if task.join_ok() is .Err(error) { fail grpc.Status.internal("worker $build: ${error.message}") }
@@ -120,9 +117,9 @@ pub fn BuildScenario.run(scenario: BuildScenario, ctx: FeatureContext, mut clien
         .Children | .Continue => {
             if scenario is .Children { options.activities = temporal.WorkerLimits { slots: 1, pollers: 1 } }
             add_build(mut client, ctx.task_queue, "1.0")?
-            let _ = with_build(options, "1.0") { _ =>
+            let _ = with_build(options, "1.0") { =>
                 try {
-                    let _ = with_build(options, "2.0") { _ =>
+                    let _ = with_build(options, "2.0") { =>
                         if scenario is .Children { try route_children(ctx, mut client) }
                         else { try route_continue(ctx, mut client) }
                     }?

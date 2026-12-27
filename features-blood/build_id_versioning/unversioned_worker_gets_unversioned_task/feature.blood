@@ -4,10 +4,10 @@ priv fn unversioned_task(ctx: FeatureContext, mut client: temporal.Client, optio
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
     let run = temporal.WorkflowExecutionInfo { workflow_id: ctx.task_queue.clone(), run_id: "" }
-    let _ = with_build(options, "") { _ => try { run = wait_for_build(ctx, mut client)? } }?
+    let _ = with_build(options, "") { => try { run = wait_for_build(ctx, mut client)? } }?
     client.reset_sticky_task_queue(run)?
     add_versions(mut client, ctx.task_queue)?
-    let received = with_build(options, "") { _ =>
+    let received = with_build(options, "") { =>
         try {
             client.signal(run, "unblocker", temporal.Arguments.new())?
             finish_build(mut client, run)?

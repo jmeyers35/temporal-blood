@@ -34,15 +34,15 @@ priv fn eligible_build(ctx: FeatureContext, mut client: temporal.Client, options
         std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
     add_versions(mut client, ctx.task_queue)?
     let run = temporal.WorkflowExecutionInfo { workflow_id: ctx.task_queue.clone(), run_id: "" }
-    let _ = with_build(options, "2.1") { _ => try { run = wait_for_build(ctx, mut client)? } }?
+    let _ = with_build(options, "2.1") { => try { run = wait_for_build(ctx, mut client)? } }?
     client.reset_sticky_task_queue(run)?
     client.signal(run, "unblocker", temporal.Arguments.new())?
     for build in ["2.0", "1.0"] {
-        let received = with_build(options, build) { _ => try expect_query_timeout(mut client, run, "waiting") }?
+        let received = with_build(options, build) { => try expect_query_timeout(mut client, run, "waiting") }?
         if received {
             fail grpc.Status.failed_precondition("worker $build received a task for 2.1")
         }
         client.reset_sticky_task_queue(run)?
     }
-    let _ = with_build(options, "2.1") { _ => try finish_build(mut client, run) }?
+    let _ = with_build(options, "2.1") { => try finish_build(mut client, run) }?
 }
