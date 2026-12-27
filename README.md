@@ -4,15 +4,13 @@ Write Temporal workflows and activities in [Blood](https://github.com/anomalyco/
 
 You need [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang, and a Temporal Server. The [Temporal CLI](https://github.com/temporalio/cli/releases) includes a local development server.
 
-The [Rust SDK 1.4.0 comparison](docs/parity.md) covers 159 behaviors. Blood supports 157 as described. AWS Lambda and WebAssembly have partial support.
+See the [Rust SDK 1.4.0 comparison](docs/parity.md) for coverage and [limits on AWS Lambda and WebAssembly](docs/parity.md#remaining-gaps).
 
 ## Quick start
 
 The [hello example](pkg/sdk/examples/hello/) runs a workflow that greets someone by name.
 
 ### Activities
-
-Use `@derive(temporal.activity)` to make `greet` an activity.
 
 ```rust
 @derive(temporal.activity)
@@ -23,7 +21,7 @@ pub fn greet(name: str) -> str {
 
 ### Workflows
 
-`GreetingWorkflow` calls `greet` with a 10-second start-to-close timeout and returns the greeting.
+The last argument to `greet.call` sets a 10-second start-to-close timeout.
 
 ```rust
 @derive(temporal.workflow)
@@ -36,7 +34,7 @@ Temporal records the function names `GreetingWorkflow` and `greet` in the workfl
 
 ### Run a worker
 
-The [worker](pkg/sdk/examples/hello/main.blood) polls the `greetings` task queue. The SDK generates the `greet.remote` callback that runs the activity.
+The [worker](pkg/sdk/examples/hello/main.blood) polls the `greetings` task queue and runs the activity through the generated `greet.remote` callback.
 
 ```rust
 let options = temporal.WorkerOptions.local(7233, "greetings")
@@ -44,11 +42,11 @@ let registered = temporal.register(GreetingWorkflow.Registry {})
 registered.worker(options, greet.remote, temporal.unknown_local_activity)?
 ```
 
-For [mutual TLS](docs/reference.md#tls-and-client-certificates), configure a TLS connection with `client_tls` and use `registered.run_with_profile(options, stop, greet.remote, observe)`. This entry point requires `grpcmtls.Native` and OpenSSL. Ordinary workers keep their existing dependencies.
+For [mutual TLS](docs/reference.md#tls-and-client-certificates), use `registered.run_with_profile`.
 
 ### Start a workflow
 
-The client starts `GreetingWorkflow` on the same queue. `Client.start_workflow` returns a `WorkflowHandle<GreetingWorkflow.Registry, str>`. Call `get_result` to wait for the greeting.
+Start the workflow on the worker's queue. Call `get_result` to wait for the greeting.
 
 ```rust
 let client = temporal.Client.connect_local(7233, "default", "hello-client")?
@@ -109,11 +107,11 @@ test "GreetingWorkflow greets the supplied name" {
 just test pkg/sdk/examples/hello/
 ```
 
-For integration tests, [`LocalWorkflowEnvironment.with_client`](pkg/sdk-core/tests/fixtures/localenv/main.blood) starts a fresh CLI server and stops it when the callback returns.
+For integration tests, use a [temporary CLI server](docs/reference.md#local-workflow-tests).
 
 ## Guides
 
-- Register [workflows and activities](docs/reference.md#worker-registration) and add [signal, query, and update handlers](HANDLERS.md).
+- Register [workflows and activities](docs/reference.md#worker-registration) and add [signal, query, and update handlers](docs/reference.md#workflow-handlers).
 - [Validate an update](pkg/sdk-core/tests/fixtures/approval/workflows.blood) or [intercept workflow calls](pkg/sdk-core/tests/fixtures/parity/main.blood).
 - Use [typed handles](docs/reference.md#client-handles) to call a running workflow. Load connection settings from [client profiles](docs/reference.md#client-profiles).
 - Configure [activity cancellation and rate limits](docs/reference.md#activity-dispatch), [save progress with heartbeats](pkg/sdk/examples/activity_heartbeating/main.blood), or [tune worker slots](pkg/sdk/examples/worker_tuning/main.blood).
@@ -122,7 +120,6 @@ For integration tests, [`LocalWorkflowEnvironment.with_client`](pkg/sdk-core/tes
 
 ## Examples
 
-- [Hello](pkg/sdk/examples/hello/) runs one workflow and one activity.
 - [Counter](pkg/sdk/examples/shop/workflows.blood) changes the count on signals and updates. A query reads the count.
 - [Approval](pkg/sdk-core/tests/fixtures/approval/main.blood) shows how to query a workflow and send an update.
 

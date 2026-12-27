@@ -1,10 +1,10 @@
 # Temporal SDK parity for Blood and Rust
 
-Blood is experimental. Compare the behavior you need with [Rust SDK 1.4.0](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6), the version in the [Rust test worker](../pkg/sdk-core/tests/integ_tests/rust/Cargo.toml). The Rust column links to the corresponding API or test at that revision. It includes experimental Nexus APIs and low-level deployment RPCs.
+The [Rust test worker](../pkg/sdk-core/tests/integ_tests/rust/Cargo.toml) uses [Rust SDK 1.4.0](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6). The Rust column links to that revision, including experimental Nexus APIs and low-level deployment RPCs.
 
-**Yes** covers the behavior in that row. **Partial** identifies a narrower implementation or a different result. **Unverified** means the live suite does not establish support. **No** means Blood lacks the listed API. Only **Yes** and **Partial** claim support.
+**Yes** means Blood supports the listed behavior. **Partial** marks a narrower implementation or a different result.
 
-**Paired** links point to scenarios that compare results and histories from Blood and Rust workers on the same Temporal server. Other links point to Blood tests, including the two tests that pair one SDK's client with the other's worker. A row can cite both kinds of evidence.
+**Paired** tests compare Blood and Rust results and histories on the same Temporal server. Other tests exercise Blood, sometimes with a Rust client or worker.
 
 - [Clients](#workflow-clients), [connections and payloads](#connections-and-payloads)
 - [Workflows](#workflow-definitions-and-lifecycle), [messages](#signals-queries-and-updates), [timers and children](#timers-and-child-workflows), [context](#workflow-context-and-versioning), [replay](#replay-and-testing)
@@ -13,10 +13,10 @@ Blood is experimental. Compare the behavior you need with [Rust SDK 1.4.0](https
 
 ## Remaining gaps
 
-156 of 158 rows are marked **Yes**. The two **Partial** rows cover optional runtimes.
+The matrix marks 156 of 158 rows **Yes**. The two **Partial** rows cover optional runtimes.
 
-- [AWS Lambda](reference.md#lambda-shutdown) supports repeated invocation IDs, ordered cleanup and retirement of an unresponsive process in the local Runtime API test. Hooks must respect their shared budget. Hosted cleanup and redelivery across execution environments remain unverified.
-- [WebAssembly](../pkg/wasmtime/README.md) supports remote activities, timers, validated updates, queries, signals, patch markers and named random streams. Child workflows, local activities, guest cancellation commands, continue-as-new and some start metadata are unavailable.
+- [AWS Lambda](reference.md#lambda-shutdown) tests use a local Runtime API. Hosted cleanup and redelivery across execution environments remain unverified.
+- [WebAssembly](../pkg/wasmtime/README.md) lacks child workflows, local activities, guest cancellation commands, continue-as-new, and some start metadata.
 
 ## Run the tests
 
@@ -27,15 +27,15 @@ blood pkg fetch
 just parity
 ```
 
-The local environment test runs the installed Temporal CLI twice and checks that both ports close. [Testcontainers](../etc/verify-parity) then starts `temporalio/temporal:1.11.0` on a random loopback port and waits for cluster health. The [live suite](../etc/verify-live) builds the clients and workers on the host. It includes a local mTLS proxy and an HTTP payload store. The continue-as-new, priority, eager decline and rate checks run first on a separate server with a single matching partition. Its low history threshold can interrupt schedule backfills. The second server enables standalone activities and Nexus operations. The Lambda test drives a local Runtime API. Both servers stop after their checks. Paired histories and worker logs remain under `bin/parity/`.
+[Testcontainers](../etc/verify-parity) starts two disposable Temporal servers in sequence. The first uses a low history threshold that can interrupt schedule backfills. The second runs the [live suite](../etc/verify-live) with standalone activities and Nexus enabled. Clients and workers run on the host. Find paired histories and worker logs in `bin/parity/`.
 
 With the Rust `wasm32-unknown-unknown` target installed, run `WASM_TEST=1 just parity` to include the optional [Wasmtime host](../pkg/wasmtime/README.md).
 
-Run `just lint` to check local test links and paired case names without Docker. Add an assertion to the live suite before marking a row **Yes** or **Partial**. Start each link label with the case name for [paired cases](../pkg/sdk-core/tests/parity.py). See [handler compatibility](../HANDLERS.md) for replay limits.
+Run `just lint` to check test links and [paired cases](../pkg/sdk-core/tests/parity.py) without Docker. Add a live assertion before claiming support. See [workflow handlers](reference.md#workflow-handlers) for validation, state visibility, and completion rules.
 
 ## Workflow clients
 
-The Blood client shares typed workflow and message definitions with the worker. As in Rust, `WorkflowExecutionInfo` identifies the target of a handle and `WorkflowExecution` describes a listed execution. Blood handles take `mut client` because the connection owns its transport. The client generates a UUID v4 for each start, signal, or cancellation unless you supply a request ID.
+As in Rust, `WorkflowExecutionInfo` identifies the target of a handle and `WorkflowExecution` describes a listed execution. Blood [workflow handles](reference.md#client-handles) borrow the client for each RPC.
 
 | Feature | Blood | Rust 1.4.0 | What the test observes | Test |
 | --- | --- | --- | --- | --- |
@@ -260,16 +260,15 @@ A queue rate limit disables eager dispatch in both SDKs. With only a worker rate
 | Start workflows and attach callbacks | Yes | [start_workflow](https://github.com/temporalio/sdk-rust/blob/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6/crates/sdk/src/nexus.rs#L245) | Two linked workflows point back to the caller's scheduled operations in their completion callbacks. | [links](../pkg/sdk-core/tests/integ_tests/nexus.sh#L37), [callbacks](../pkg/sdk-core/tests/integ_tests/nexus.sh#L42) |
 | Cancel a running operation | Yes | [cancel](https://github.com/temporalio/sdk-rust/blob/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6/crates/workflow/src/workflow_context/nexus.rs#L138) | History records one cancellation request, one acknowledgment, and one canceled operation. | Paired [nexus](../pkg/sdk-core/tests/parity.py#L382) |
 
-
 ## Generated parity checks
 
-The optional [Ephyra](https://github.com/datadog-labs/ephyra) runner uses the same Rust SDK version and history converters as the fixed cases. Point it at a running local Temporal dev server with the default namespace. From the repository root, run
+To run [Ephyra](https://github.com/datadog-labs/ephyra) against a local Temporal dev server on port 7233, use the default namespace and run these commands at the repository root.
 
 ```sh
 blood pkg fetch
 EPHYRA_TESTS=16 EPHYRA_SEED=435 just generated 7233
 ```
 
-The [generator](../pkg/sdk-core/tests/integ_tests/ephyra/src/main.rs) varies the number of preceding signals, discarded UUIDs, the update ID format and duplicate delivery. The [driver](../pkg/sdk-core/tests/generated_parity.py) derives the update ID from the actual signal event on each server run. Each worker checks that an update UUID differs from prior signal UUIDs. The driver compares update replies and the final count against the expected result, then replays both raw histories in both SDKs. A consistent replay alone can miss a repeated UUID.
+The [generator](../pkg/sdk-core/tests/integ_tests/ephyra/src/main.rs) varies preceding signals, discarded UUIDs, update ID format, and duplicate delivery. The [driver](../pkg/sdk-core/tests/generated_parity.py) derives each update ID from a live signal event. Both workers check for UUID reuse, which replay alone can miss. The driver checks replies and the final count, then replays both histories in both SDKs.
 
-After the generated trials pass, the script also runs the minimal signal and update case. Ephyra shrinks failing generated inputs and prints a seed and iteration. To rerun the original regression, set `EPHYRA_REPLAY=435:4` on the same command. Histories, observations, input tuples and worker logs live in `bin/ephyra/<trial>/`. Each trial starts fresh workers and queues. To run the smallest case directly after building, use `TEMPORAL_PORT=7233 python3 pkg/sdk-core/tests/generated_parity.py 0 0 0 false`.
+Ephyra shrinks failures and prints a seed and iteration. Set `EPHYRA_REPLAY` to that pair, such as `435:4`, to rerun a trial. Find histories, observations, inputs, and logs in `bin/ephyra/<trial>/`. After a successful run, the script checks the smallest case. To run it separately after building, use `TEMPORAL_PORT=7233 python3 pkg/sdk-core/tests/generated_parity.py 0 0 0 false`.
