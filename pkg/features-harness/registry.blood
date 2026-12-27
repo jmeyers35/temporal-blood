@@ -46,6 +46,9 @@ priv enum Feature {
     External
     PreventClose
     SignalWithStart
+    SystemSignalWithStart
+    EncodedHeaders
+    CancelReason
     UpdateActivities
     AsyncAccepted
     Update
@@ -135,6 +138,9 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("signal/external", .External)
     registry.insert("signal/prevent_close", .PreventClose)
     registry.insert("signal/signal_with_start", .SignalWithStart)
+    registry.insert("system_nexus/signal_with_start", .SystemSignalWithStart)
+    registry.insert("tracing/encoded_headers", .EncodedHeaders)
+    registry.insert("workflow_cancellation/reason", .CancelReason)
     registry.insert("update/activities", .UpdateActivities)
     registry.insert("update/async_accepted", .AsyncAccepted)
     registry.insert("update/basic", .Update)
@@ -197,6 +203,13 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .External => features.run_external(ctx, mut client)?
             .PreventClose => features.run_prevent_close(ctx, mut client, control.gate)?
             .SignalWithStart => features.run_signal_with_start(ctx, mut client)?
+            .SystemSignalWithStart => features.run_system_signal_with_start(ctx, mut client)?
+            .EncodedHeaders => {
+                let spans = log.Ring.Buffer.new(4)
+                defer { spans.close() }
+                provide { std.Log.Null, log.Ring(spans) } { features.run_encoded_headers(ctx, mut client)? }
+            }
+            .CancelReason => features.run_cancel_reason(ctx, mut client)?
             .UpdateActivities => features.run_update_activities(ctx, mut client)?
             .AsyncAccepted => features.run_async_accepted(ctx, mut client)?
             .Update => features.run_update(ctx, mut client)?
@@ -283,6 +296,9 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .SignalChild => supervise(feature, opts, ctx, features.SignaledChildren {}, 2)?
         .PreventClose => supervise(feature, opts, ctx, features.PendingSignals.registry(), 2)?
         .SignalWithStart => supervise(feature, opts, ctx, features.SignalWithStart.registry(), 2)?
+        .SystemSignalWithStart => supervise(feature, opts, ctx, features.SystemSignalWithStart {}, 2)?
+        .EncodedHeaders => supervise(feature, opts, ctx, features.workflow.Registry {}, 1)?
+        .CancelReason => supervise(feature, opts, ctx, features.CancelReason.registry(), 1)?
         .UpdateActivities => supervise(feature, opts, ctx, features.UpdateActivities.registry(), 1)?
         .AsyncAccepted => supervise(feature, opts, ctx, features.AsyncAccepted.registry(), 1)?
         .Update | .BasicAsync | .ValidationReplay =>

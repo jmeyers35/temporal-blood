@@ -293,3 +293,29 @@ pub fn WorkflowContext.nexus_outcome<T: std.Json>(mut ctx: WorkflowContext, hand
             .Err(nexus_error(mut ctx, handle.index, message)?)
     }
 }
+
+/// Signal the target in this namespace, starting it if needed. The server supplies
+/// the request ID for the System Nexus operation.
+pub fn WorkflowContext.signal_with_start_workflow<W, I: std.Json, O, S: std.Json>(
+    mut ctx: WorkflowContext, workflow: WorkflowDefinition<W, I, O>, input: I, signal: SignalDefinition<W, S>,
+    signal_input: S, options: WorkflowStartOptions
+) -> WorkflowExecutionInfo fails { WorkflowError } {
+    active(ctx)?
+    try {
+        if signal.name.is_empty() { fail grpc.Status.invalid_argument("signal requires a name") }
+        if !options.request_id.is_empty() { fail grpc.Status.invalid_argument("System Nexus supplies the request ID") }
+        let request = encode_start_request(workflow.name, payloads(input), options,
+            .Some(StartSignal { name: signal.name.clone(), input: payloads(signal_input) }))?
+        let p = Payload.protobuf("temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest", request.view_of())
+        p.metadata.insert("__temporal_system_payload", std.bytes.of_str("true"))
+        let operation = ctx.start_nexus_operation<Payload, Payload>("SignalWithStartWorkflowExecution", p, NexusOperationOptions {
+            endpoint: "__temporal_system"
+            service: "temporal.api.workflowservice.v1.WorkflowService"
+        })?
+        let response = ctx.wait(operation)?
+        started_run(options, response.message("temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse")?)?
+    } catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+        _ => ?
+    }
+}

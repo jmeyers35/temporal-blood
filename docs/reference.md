@@ -87,6 +87,8 @@ Workflow functions and deferred handlers receive `temporal.WorkflowContext`. Cal
 
 `wf.wait_condition(seconds, predicate)` checks the predicate on each activation through the deadline. It returns false on timeout. Zero seconds checks once.
 
+Read `wf.cancellation_reason()` in a cancellation handler. It returns `.None` if no reason was supplied or the request has yet to arrive. Use [`Handlers.complete_on_cancel`](../features-blood/workflow_cancellation/reason/feature.blood) to return a successful workflow result on cancellation.
+
 ### Child and external workflows
 
 Use `Inspection.start_child_workflow_with_options(mut wf, input, options)` to pass [child timeouts](../pkg/sdk/examples/timer_examples/workflows.blood). Use `Inspection.start_child_workflow(mut wf, input, id)` to supply only the child workflow ID.
@@ -96,6 +98,8 @@ To [signal a child](../features-blood/child_workflow/signal/feature.blood), call
 Call `child.cancel(mut wf, reason)` to cancel a started child. `ChildWorkflowOptions.cancel_type` defaults to `.WaitCancellationCompleted`. Use `.WaitCancellationRequested` to wait for acknowledgment or `.TryCancel` to return immediately. `.Abandon` resolves the handle as canceled without sending a request. Set `parent_close_policy` separately to control what happens when the parent closes.
 
 Use `wf.signal_workflow` and `wf.cancel_external_workflow` to contact another execution. Pass the returned `CancellableFuture<bool>` to `wf.wait` or `wf.race`. Before dispatch, `wf.cancel` replaces the request with a cancellation marker. Canceling a sent request that still awaits acknowledgment fails the workflow task with `external request already sent`. Canceling a completed request has no effect.
+
+[`wf.signal_with_start_workflow`](../features-blood/system_nexus/signal_with_start/feature.blood) returns the target execution in the same namespace. Set `id_conflict_policy: .UseExisting` to signal a running workflow. Leave `request_id` empty for System Nexus. The server must enable `history.enableSignalWithStartFromWorkflow`.
 
 ### Continue-as-new
 
@@ -330,6 +334,8 @@ Register [typed interceptors](../pkg/client/src/workflow_operations.blood) once 
 `before_operation` runs in registration order before encoding. It can change arguments and options, return a local result, or fail. Each hook that ran receives the decoded result or error in reverse order through `after_operation`. The [counter client](../pkg/sdk-core/tests/fixtures/clientdemo/main.blood) checks that retries repeat the RPC hooks and run the typed hooks once.
 
 Use `InterceptedClient.call` for other operations, including schedules, standalone activities, and Nexus. To intercept a single operation on an ordinary client, use `Client.intercept`. The [schedule example](../pkg/sdk/examples/schedules/main.blood) adds a memo before creation and reads it back from Temporal.
+
+Pass `span.context()` as the parent of a [`TracingInterceptor<W, I, O>`](../features-blood/tracing/encoded_headers/feature.blood) when starting a workflow. It writes a W3C `traceparent` to `_tracer-data`. Set `DataConverter.encode_tracing_headers` on the client and worker to apply payload codecs to this header. `Registered.run_with_services_logged` emits child spans through `std.Log`. `wf.trace_id()` returns the inherited trace ID, including on replay.
 
 ### Payloads and failures
 

@@ -61,10 +61,15 @@ priv fn with_client(feature: Feature, counts: features.NexusCounts, options: tem
     if feature is .EncodedFailure || feature is .Sync(.FailureCodec) {
         profile.converter.encode_failure_attributes = true
     }
+    if feature is .EncodedHeaders { profile.converter.encode_tracing_headers = true }
     temporal.Client.with_profile(profile) { mut client =>
         if feature is .Sync(scenario) && scenario.service() == "codec-service" {
             try client.with_conversion<()>(
                 { op, data => try scenario.convert(counts, op, data) },
+                { mut converted => body(mut converted).clone() })
+        } else if feature is .EncodedHeaders {
+            try client.with_conversion<()>(
+                { op, data => try features.tracing_codec(op, data) },
                 { mut converted => body(mut converted).clone() })
         } else if feature is .Codec {
             try client.with_conversion<()>(
@@ -102,7 +107,28 @@ priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Re
     control: features.WorkerControl, polling: Pollers)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { temporal.Failure } {
-    registered.run_with_services(options, stop, nexus_services(feature), { connection, body =>
+    provide { std.Log.Null } {
+        if !(feature is .EncodedHeaders) {
+            return poll_worker(registered, options, stop, feature, control, polling)?
+        }
+        let spans = log.Ring.Buffer.new(32)
+        defer { spans.close() }
+        provide { log.Ring(spans) } {
+            poll_worker(registered, options, stop, feature, control, polling)?
+        }
+        for record in spans.snapshot() {
+            if record.kind == .SpanEnd && record.msg == "temporal.workflow" && record.parent_id.is_some() { return }
+        }
+        fail temporal.Failure { message: "missing child workflow span" }
+    }
+}
+
+priv fn poll_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Registered<R>,
+    options: temporal.WorkerOptions, stop: std.tasks.CancelSource, feature: Feature,
+    control: features.WorkerControl, polling: Pollers)
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { temporal.Failure } {
+    registered.run_with_services_logged(options, stop, nexus_services(feature), { connection, body =>
         try with_client(feature, control.nexus, connection, body)
     }, { task =>
         match feature {

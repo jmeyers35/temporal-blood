@@ -372,3 +372,39 @@ test "a failed Nexus cancellation acknowledgement preserves its cause before a l
     assert error.message == "cancel rejected"
     assert error.info is .NexusHandler(info) && info.error_type == "BAD_REQUEST"
 }
+
+test "workflow signal with start sends a system protobuf and replays the target run" {
+    let target = WorkflowDefinition<str, str, str> { name: "Target" }
+    let add = SignalDefinition<str, u64> { name: "add" }
+    let options = WorkflowStartOptions { workflow_id: "target", task_queue: "jobs", id_conflict_policy: .UseExisting }
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+    let pending = WorkflowContext { workflow: replay("Caller", "q", events)? }
+    assert (try pending.signal_with_start_workflow(target, "value", add, 42, options)).is_err()
+    assert pending.workflow.commands.len() == 1
+    let attrs = bytes_field(pending.workflow.commands[0], 18)?
+    assert text_field(attrs, 1)? == "__temporal_system"
+    assert text_field(attrs, 2)? == "temporal.api.workflowservice.v1.WorkflowService"
+    assert text_field(attrs, 3)? == "SignalWithStartWorkflowExecution"
+    let input = Payload.decode(bytes_field(attrs, 4)?)?
+    assert input.metadata.lookup("__temporal_system_payload") == .Some(std.bytes.of_str("true"))
+    let request = input.message("temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest")?
+    assert text_field(request, 2)? == "target"
+    assert text_field(bytes_field(request, 3)?, 1)? == "Target"
+    assert text_field(bytes_field(request, 4)?, 1)? == "jobs"
+    assert decode_payloads<str>(bytes_field(request, 5)?)? == "value"
+    assert text_field(request, 12)? == "add"
+    assert decode_payloads<u64>(bytes_field(request, 13)?)? == 42
+    assert number_field(request, 22)? == 2
+
+    events.push(runtime_event(5, 48, 53, attrs))
+    let result = proto.Writer.new()
+    result.uint64(1, 5)
+    result.message(2, Payload.protobuf("temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse", named("run-1")).encode())
+    events.push(runtime_event(8, 50, 55, result.view_of()))
+    let resumed = WorkflowContext { workflow: replay("Caller", "q", events)? }
+    let run = resumed.signal_with_start_workflow(target, "value", add, 42, options)?
+    assert run.workflow_id == "target" && run.run_id == "run-1"
+    assert resumed.workflow.commands.is_empty()
+    let changed = WorkflowContext { workflow: replay("Caller", "q", events)? }
+    assert (try changed.signal_with_start_workflow(target, "value", add, 43, options)).is_err()
+}

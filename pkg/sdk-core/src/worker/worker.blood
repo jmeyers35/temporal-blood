@@ -59,7 +59,9 @@ pub fn Client.work_with_messages<T: std.Json, H: ?Discard + temporal.internal.Wo
     defer { close_jobs(move jobs) }
     let eager = new_eager_pool()
     defer { close_eager_pool(move eager) }
-    let _ = respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token, jobs, eager, TaskHistory { events }, proto.Writer.new())?
+    provide { std.Log.Null } {
+        let _ = respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token, jobs, eager, TaskHistory { events }, proto.Writer.new())?
+    }
     true
 }
 
@@ -71,7 +73,9 @@ priv fn respond_with_local_activities<T: std.Json, H: ?Discard + temporal.intern
     let eager = new_eager_pool()
     defer { close_eager_pool(move eager) }
     let _ = with_local_workers<U, Option<ExecutionState>>(local) { jobs =>
-        try respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token, jobs, eager, TaskHistory { events: events.clone() }, proto.Writer.new())
+        provide { std.Log.Null } {
+            try respond_workflow<T, H, M>(mut c, queue, handler, messages, task, token, jobs, eager, TaskHistory { events: events.clone() }, proto.Writer.new())
+        }
     }?
 }
 
@@ -115,7 +119,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
     jobs: std.sync.Channel<LocalJob>, eager: EagerPool, move history: TaskHistory, move reply: proto.Writer,
     behaviors: Map<str, VersioningBehavior> = Map.new()
-) -> Option<ExecutionState> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> Option<ExecutionState> needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let reserved = Vec.new<u64>()
     defer {
         if !reserved.is_empty() { release_eager(eager, reserved, []) }
@@ -147,7 +151,15 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
         }
         if first_workflow_task(wf) { reply.message(12, task_metadata()) }
         handle_updates(mut reply, messages, mut wf, task)?
-        let next = decide<T, H>(mut wf, handler)?
+        let next = if wf.trace_context.is_some() {
+            let span = std.Log.span_at(.Info, "temporal", wf.trace_context, "temporal.workflow", [
+                .Str("temporal.workflow_id", wf.info.workflow_id), .Str("temporal.workflow_type", wf.name)
+            ])
+            if span.context() is .Some(child) { wf.trace_context = .Some(child) }
+            let result = try decide<T, H>(mut wf, handler)
+            span.end_with(if result.is_ok() { .Ok } else { .Error }, [])
+            result?
+        } else { decide<T, H>(mut wf, handler)? }
         for result in wf.completions {
             if result.send {
                 complete_update(mut reply, wf.inbox[result.index], result.value, result.failure)

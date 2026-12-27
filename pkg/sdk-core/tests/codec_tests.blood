@@ -84,7 +84,7 @@ test "request conversion excludes searchable values and preserves unknown bytes"
         let options = WorkflowStartOptions { workflow_id: "id", task_queue: "q" }
         options.search_attributes.put_search("Category", .Keyword("tea"))
         options.memo.put("name", "tea")
-        let req = start_request("ns", "me", "Brew", payloads("tea"), options, false)?
+        let req = start_request("ns", "me", "Brew", payloads("tea"), options)?
         req.bytes(1000, b"\xff")
         let c = DataConverter {}.then(.Zlib)
         let encoded = convert_fields(c, "StartWorkflowExecutionRequest", req.view_of(), true, 0)?

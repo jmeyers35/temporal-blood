@@ -390,6 +390,38 @@ test "cancellation settles pending updates and preserves the callback's context 
     assert wf.completions.len() == 1 && wf.completions[0].value == .Err("handler canceled")
 }
 
+@derive(Copy, Eq, std.Json)
+priv struct CancelReply {}
+
+impl Workflow<Arguments, str> for CancelReply {
+    fn handlers(mut h: Handlers<CancelReply, Arguments, str>) {
+        h.init0 { => CancelReply {} }
+        h.complete_on_cancel { mut ctx => .Ok(ctx.cancellation_reason() ?? "no reason") }
+    }
+}
+
+test "cancellation completion returns the recorded cause and replays without a cause" {
+    let registration = register_workflow(WorkflowDefinition<CancelReply, Arguments, str> { name: "CancelReply" })
+    for reason in ["order withdrawn", ""] {
+        let env = test_workflow(registration.clone(), "CancelReply", Arguments.new())?
+        assert !env.is_closed()
+        let attrs = proto.Writer.new()
+        attrs.string(1, reason)
+        attrs.string(4, "client")
+        let id = env.events.len() + 1
+        env.events.push(runtime_event(id, 20, 28, attrs.view_of()))
+        env.events.push(runtime_event(id + 1, 6, 11, b""))
+        env.events.push(runtime_event(id + 2, 7, 12, b""))
+        let result = proto.Writer.new()
+        result.message(1, payloads(if reason.is_empty() { "no reason" } else { reason }))
+        env.events.push(runtime_event(id + 3, 2, 7, result.view_of()))
+        let worker = register(registration.clone())
+        worker.replay(env.events)?
+        env.events[id - 1] = runtime_event(id, 20, 28, named("other"))
+        assert (try worker.replay(env.events)).is_err()
+    }
+}
+
 priv struct Notes { text: str = "" }
 
 impl Workflow<Arguments, str> for Notes {

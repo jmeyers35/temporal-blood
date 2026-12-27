@@ -1,0 +1,63 @@
+namespace features
+
+@derive(Eq, std.Json)
+pub struct SystemTarget {
+    messages: Vec<str>
+}
+
+priv fn SystemTarget.definition() -> temporal.WorkflowDefinition<SystemTarget, str, Vec<str>> {
+    temporal.WorkflowDefinition { name: "SystemTarget" }
+}
+
+priv fn SystemTarget.add() -> temporal.SignalDefinition<SystemTarget, str> {
+    temporal.SignalDefinition { name: "add" }
+}
+
+impl temporal.Workflow<str, Vec<str>> for SystemTarget {
+    fn handlers(mut h: temporal.Handlers<SystemTarget, str, Vec<str>>) {
+        h.init { input => SystemTarget { messages: ["started: $input"] } }
+        h.signal(SystemTarget.add(), "str") { mut state, value => state.messages.push("signal: $value") }
+        h.run { mut wf =>
+            let target = temporal.register_workflow(SystemTarget.definition())
+            try { target.wait_until(mut wf) { state => state.messages.len() == 3 }?.messages }
+        }
+    }
+}
+
+@derive(temporal.workflow)
+pub fn SystemCaller(mut wf: temporal.WorkflowContext, target_id: str) -> temporal.WorkflowExecutionInfo fails { temporal.WorkflowError } {
+    let options = temporal.WorkflowStartOptions {
+        workflow_id: target_id.clone()
+        task_queue: wf.info().task_queue.clone()
+        execution_timeout_seconds: 60
+        id_conflict_policy: .UseExisting
+    }
+    let target = SystemTarget.definition()
+    let add = SystemTarget.add()
+    let first = wf.signal_with_start_workflow(target, "start-value", add, "signal-one", options)?
+    if first.run_id.is_empty() { fail temporal.WorkflowError.application("first SignalWithStart returned no run ID") }
+    let second = wf.signal_with_start_workflow(target, "unused-start-value", add, "signal-two", options)?
+    if first.run_id != second.run_id { fail temporal.WorkflowError.application("SignalWithStart targeted different runs") }
+    first
+}
+
+@derive(temporal.registry)
+pub struct SystemSignalWithStart {
+    @temporal.registry(workflow: "SystemCaller")
+    caller: SystemCaller.Registry = SystemCaller.Registry {}
+    @temporal.registry(workflow: "SystemTarget")
+    target: temporal.WorkflowRegistration<SystemTarget, str, Vec<str>> = temporal.register_workflow(SystemTarget.definition())
+}
+
+pub fn run_system_signal_with_start(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let caller = temporal.WorkflowDefinition<SystemCaller.Registry, str, temporal.WorkflowExecutionInfo> { name: "SystemCaller" }
+    let target_id = "system-nexus-signal-with-start-${ctx.task_queue}"
+    let run = client.start_workflow(caller, target_id, ctx.start_options()?)?
+    let execution = run.get_result(mut client)?
+    require(execution.workflow_id == target_id, "SignalWithStart targeted a different workflow")?
+    let target = client.get_workflow_handle(SystemTarget.definition(), execution.workflow_id, execution.run_id)
+    require(target.get_result(mut client)? == ["started: start-value", "signal: signal-one", "signal: signal-two"],
+        "unexpected start input or signal order")?
+    .Passed
+}

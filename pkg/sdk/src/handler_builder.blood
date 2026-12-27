@@ -191,6 +191,20 @@ pub fn Handlers.on_cancel<S, I, O>(mut h: Handlers<S, I, O>, f: (mut WorkflowCon
     if h.op is .Cancel && f(mut h.ctx) is .Err(e) { h.error = .Some(e) }
 }
 
+/// Handle a cancellation request by returning a successful workflow result.
+pub fn Handlers.complete_on_cancel<S, I, O: std.Json>(mut h: Handlers<S, I, O>,
+    f: (mut WorkflowContext) -> Result<O, WorkflowError> from {}) {
+    h.on_cancel { mut ctx =>
+        match f(mut ctx) {
+            .Err(error) => .Err(error)
+            .Ok(value) => match (try complete(value, byte_result<O>())) {
+                .Ok(cmd) => .Err(block(mut ctx, .Waiting(suspend(move cmd))))
+                .Err(status) => .Err(status_error(move status))
+            }
+        }
+    }
+}
+
 /// Enable main workflow writes through WorkflowRegistration.modify.
 pub fn Handlers.main_writes<S, I, O>(mut h: Handlers<S, I, O>) {
     if h.mode is .Inbox { h.mode = .Projected }

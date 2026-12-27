@@ -18,6 +18,8 @@ priv fn PayloadCodec.encoding(stage: PayloadCodec) -> str {
 
 pub struct DataConverter {
     pub codecs: Vec<PayloadCodec> = []
+    /// Apply payload codecs to the W3C carrier on both writes and reads.
+    pub encode_tracing_headers: bool = false
     pub encode_failure_attributes: bool = false
     pub max_payload_bytes: u64 = 16_777_216
     pub storage: Option<ExternalStorage> = .None
@@ -154,7 +156,9 @@ priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool
         return decoded
     }
     let failure = message == "failure.Failure"
-    let untyped = skip_typed || ((failure || message == "common.Memo") &&
+    let tracing = message == "common.Header.FieldsEntry" && text_field(data, 1)? == TRACE_HEADER
+    if tracing && !c.encode_tracing_headers { return std.slice.to_vec(data) }
+    let untyped = skip_typed || tracing || ((failure || message == "common.Memo") &&
         custom.typed is .Some(channel) && channel.stage is .Transfer)
     let hook = failure && !in_failure && custom.hook.is_some()
     let attributes = failure && c.encode_failure_attributes

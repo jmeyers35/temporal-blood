@@ -1,0 +1,49 @@
+namespace temporal
+
+test "start interceptor preserves other headers and propagates the caller through optional codecs" {
+    provide { std.sys.Host } {
+        let raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let .Some(parent) = std.log.parse_traceparent(raw) else { assert false; return }
+        let hook = TracingInterceptor<str, str, str> { parent: .Some(parent) }
+        let start = StartWorkflowInput<str, str, str> {
+            workflow: WorkflowDefinition { name: "Echo" }, input: "hello"
+            options: WorkflowStartOptions { workflow_id: "test", task_queue: "jobs" }
+        }
+        start.options.header.put("other", "keep")
+        assert hook.before_operation(mut start)?.is_none()
+        for encode in [false, true] {
+            let codec = DataConverter { encode_tracing_headers: encode }.then(.Gzip)
+            let request = start_request("ns", "client", start.workflow.name, payloads(start.input), start.options)?
+            let wire = convert_fields(codec, "StartWorkflowExecutionRequest", request.view_of(), true, 0)?
+            let fields = PayloadFields.decode(bytes_field(wire, 16)?)?
+            let tracer = fields.values.get("_tracer-data")?
+            let other = fields.values.get("other")?
+            assert has_metadata(tracer, "encoding", "binary/gzip")? == encode
+            assert has_metadata(other, "encoding", "binary/gzip")?
+            let attrs = proto.Writer.new()
+            attrs.message(25, fields.encode())
+            let decoded = convert_fields(codec, "history.WorkflowExecutionStartedEventAttributes", attrs.view_of(), false, 0)?
+            let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, decoded)]
+            let wf = WorkflowContext { workflow: replay("Echo", "jobs", events)? }
+            assert wf.header<str>("other")? == "keep"
+            assert wf.header<Map<str, str>>("_tracer-data")?.lookup("traceparent") == .Some(raw.clone())
+            assert wf.trace_id() == .Some(parent.trace_id)
+        }
+    }
+}
+
+test "missing and invalid W3C parents leave workflows untraced" {
+    let header = PayloadFields {}
+    for value in ["", "bad", "00-00000000000000000000000000000000-00f067aa0ba902b7-01"] {
+        if !value.is_empty() {
+            let carrier = Map.new<str, str>()
+            carrier.insert("traceparent", value.clone())
+            header.put("_tracer-data", carrier)
+        }
+        let attrs = proto.Writer.new()
+        attrs.message(25, header.encode())
+        let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, attrs.view_of())]
+        let wf = WorkflowContext { workflow: replay("Echo", "jobs", events)? }
+        assert wf.trace_id().is_none()
+    }
+}

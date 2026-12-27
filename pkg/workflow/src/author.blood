@@ -76,6 +76,14 @@ priv fn active(ctx: WorkflowContext) fails { WorkflowError } {
 }
 
 pub fn WorkflowContext.workflow_id(ctx: WorkflowContext) -> str { ctx.workflow.info.workflow_id.clone() }
+
+/// The request's cause, if supplied and delivered to this workflow task.
+pub fn WorkflowContext.cancellation_reason(ctx: WorkflowContext) -> Option<str> {
+    let wf = ctx.workflow
+    if wf.cancellation_reason.is_empty() || wf.canceled_at > ctx.history_length() { return .None }
+    .Some(wf.cancellation_reason.clone())
+}
+
 pub fn WorkflowContext.workflow_time(ctx: WorkflowContext) -> WorkflowTime { ctx.workflow.workflow_time() }
 pub fn WorkflowContext.random_u64(mut ctx: WorkflowContext) -> u64 { ctx.workflow.random_u64() }
 

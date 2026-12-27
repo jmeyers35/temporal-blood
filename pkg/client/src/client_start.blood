@@ -50,8 +50,19 @@ priv fn start_duration(mut request: proto.Writer, tag: proto.FieldNumber, second
     if seconds > 0 { request.message(tag, duration(seconds)) }
 }
 
+priv struct StartSignal {
+    name: str
+    input: Vec<u8>
+}
+
 priv fn start_request(ns: str, identity: str, workflow_type: str, input: [u8], options: WorkflowStartOptions,
-                      with_signal: bool) -> proto.Writer needs { std.sys.Random } fails { grpc.Status } {
+    signal: Option<StartSignal> = .None) -> proto.Writer needs { std.sys.Random } fails { grpc.Status } {
+    encode_start_request(workflow_type, input, options, signal,
+        ns, identity, client_request_id(options.request_id)?)?
+}
+
+priv fn encode_start_request(workflow_type: str, input: [u8], options: WorkflowStartOptions,
+    signal: Option<StartSignal>, ns: str = "", identity: str = "", request_id: str = "") -> proto.Writer fails { grpc.Status } {
     if options.workflow_id.is_empty() || workflow_type.is_empty() || options.task_queue.is_empty() {
         fail grpc.Status.invalid_argument("start requires a workflow ID, workflow type and task queue")
     }
@@ -68,14 +79,19 @@ priv fn start_request(ns: str, identity: str, workflow_type: str, input: [u8], o
     write_timeout(mut request, 7, options.run_timeout_seconds, options.run_timeout)?
     write_timeout(mut request, 8, options.task_timeout_seconds, options.task_timeout)?
     request.string(9, identity)
-    request.string(10, client_request_id(options.request_id)?)
+    request.string(10, request_id)
     request.enum_i32(11, match options.id_reuse_policy {
         .Default => 0
         .AllowDuplicate => 1
         .AllowDuplicateFailedOnly => 2
         .RejectDuplicate => 3
     })
-    // SignalWithStart reserves fields 12 through 14 for the signal and control.
+    // The server reserializes System Nexus inputs in field order before recording them.
+    let with_signal = signal.is_some()
+    if signal is .Some(value) {
+        request.string(12, value.name)
+        request.message(13, value.input)
+    }
     if options.retry_policy is .Some(policy) {
         request.message(if with_signal { 15 } else { 12 }, retry_policy(policy)?)
     }
@@ -102,6 +118,7 @@ priv fn start_request(ns: str, identity: str, workflow_type: str, input: [u8], o
         if !options.static_details.is_empty() { request.message(2, payload(options.static_details)) }
         request.end_message(23, metadata)
     }
+    write_start_links(mut request, options, with_signal)?
     if options.versioning_override is .Some(routing) { request.message(25, encode_override(routing)?) }
     if options.priority is .Some(priority) {
         let p = proto.Writer.new()
@@ -110,7 +127,6 @@ priv fn start_request(ns: str, identity: str, workflow_type: str, input: [u8], o
         p.float(3, priority.fairness_weight)
         request.message(if with_signal { 26 } else { 27 }, p.view_of())
     }
-    write_start_links(mut request, options, with_signal)?
     request
 }
 
@@ -123,7 +139,7 @@ priv fn started_run(options: WorkflowStartOptions, reply: [u8]) -> WorkflowExecu
 pub fn Client.start_workflow<W, I: std.Json, O>(mut c: Client, workflow: WorkflowDefinition<W, I, O>,
     input: I, options: WorkflowStartOptions) -> WorkflowHandle<W, O>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
-    let request = start_request(c.ns, c.identity, workflow.name, payloads(input), options, false)?
+    let request = start_request(c.ns, c.identity, workflow.name, payloads(input), options)?
     let info = started_run(options, call(mut c, "StartWorkflowExecution", request)?)?
     WorkflowHandle { ns: c.ns.clone(), info }
 }
@@ -133,9 +149,8 @@ pub fn Client.signal_with_start_workflow<W, I: std.Json, O, S: std.Json>(
     signal_input: S, options: WorkflowStartOptions
 ) -> WorkflowHandle<W, O> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     if signal.name.is_empty() { fail grpc.Status.invalid_argument("signal requires a name") }
-    let request = start_request(c.ns, c.identity, workflow.name, payloads(input), options, true)?
-    request.string(12, signal.name)
-    request.message(13, payloads(signal_input))
+    let request = start_request(c.ns, c.identity, workflow.name, payloads(input), options,
+        .Some(StartSignal { name: signal.name.clone(), input: payloads(signal_input) }))?
     let info = started_run(options, call(mut c, "SignalWithStartWorkflowExecution", request)?)?
     WorkflowHandle { ns: c.ns.clone(), info }
 }
