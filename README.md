@@ -14,7 +14,7 @@ The [hello example](pkg/sdk/examples/hello/) runs a workflow that greets someone
 
 Use `@derive(temporal.activity)` to make `greet` an activity.
 
-```blood
+```rust
 @derive(temporal.activity)
 pub fn greet(name: str) -> str {
 	"Hello, $name!"
@@ -25,7 +25,7 @@ pub fn greet(name: str) -> str {
 
 `GreetingWorkflow` calls `greet` with a 10-second start-to-close timeout and returns the greeting.
 
-```blood
+```rust
 @derive(temporal.workflow)
 pub fn GreetingWorkflow(mut wf: temporal.WorkflowContext, name: str) -> str fails { temporal.WorkflowError } {
 	greet.call(mut wf, name, 10)?
@@ -38,7 +38,7 @@ Temporal records the function names `GreetingWorkflow` and `greet` in the workfl
 
 The [worker](pkg/sdk/examples/hello/main.blood) polls the `greetings` task queue. The SDK generates the `greet.remote` callback that runs the activity.
 
-```blood
+```rust
 let options = temporal.WorkerOptions.local(7233, "greetings")
 let registered = temporal.register(GreetingWorkflow.Registry {})
 registered.worker(options, greet.remote, temporal.unknown_local_activity)?
@@ -48,7 +48,7 @@ registered.worker(options, greet.remote, temporal.unknown_local_activity)?
 
 The client starts `GreetingWorkflow` on the same queue. `Client.start_workflow` returns a `WorkflowHandle<GreetingWorkflow.Registry, str>`. Call `get_result` to wait for the greeting.
 
-```blood
+```rust
 let client = temporal.Client.connect_local(7233, "default", "hello-client")?
 defer { client.close() }
 let workflow = temporal.WorkflowDefinition<GreetingWorkflow.Registry, str, str> {
@@ -92,7 +92,7 @@ The client prints `Hello, Ada!`. Press Ctrl+C in the worker and server terminals
 
 The [workflow test](pkg/sdk/examples/hello/hello_tests.blood) uses `temporal.test_workflow` to supply the activity result without a server.
 
-```blood
+```rust
 test "GreetingWorkflow greets the supplied name" {
 	let env = temporal.test_workflow(GreetingWorkflow.Registry {}, "GreetingWorkflow", "Ada")?
 	assert env.activity_count("greet") == 1
