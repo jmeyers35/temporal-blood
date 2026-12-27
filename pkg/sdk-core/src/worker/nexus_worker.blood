@@ -87,7 +87,8 @@ priv fn poll_nexus_raw(mut c: Client, queue: str) -> Option<NexusTask>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if queue.is_empty() { fail grpc.Status.invalid_argument("expected Nexus task queue") }
     let request = poll_request(mut c, .Nexus, queue)?
-    let reply = rpc_call(mut c, "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue", request.view_of(), .None)?
+    let reply = rpc_call(mut c, "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue",
+        request.view_of(), .None, RpcMetrics { task_queue: .Some(queue), long_poll: true })?
     nexus_task(reply, std.sys.Clock.now())?
 }
 

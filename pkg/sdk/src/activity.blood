@@ -155,7 +155,7 @@ priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: Activ
             ns: c.ns.clone(), workflow_id: "", activity_id: activity.id.clone(), is_local: false
         }
     }
-    call(mut c, method, request, .None, context, handle.workflow_type)?
+    call(mut c, method, request, .None, context, RpcMetrics { workflow_type: .Some(handle.workflow_type) })?
 }
 
 pub fn AsyncActivityHandle.heartbeat<T: std.Json>(handle: AsyncActivityHandle, mut c: Client, details: T) -> ActivityHeartbeat

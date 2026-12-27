@@ -103,17 +103,17 @@ pub fn Client.check_connection(mut c: Client)
 }
 
 priv fn call(mut c: Client, method: str, request: proto.Writer, default_retry: Option<RpcRetry> = .None,
-    context: SerializationContext = .None, workflow_type: str = "") -> Vec<u8>
+    context: SerializationContext = .None, metrics: RpcMetrics = RpcMetrics {}) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
     if !conversion_active(c) {
-        return rpc_call(mut c, path, request.view_of(), default_retry, workflow_type)?
+        return rpc_call(mut c, path, request.view_of(), default_retry, metrics)?
     }
     let scope_id = if contextual(c.custom) && context is .None {
         request_context(c.ns, method, request.view_of())?
     } else { context.clone() }
     let body = convert_message(c.converter, "${method}Request", request.view_of(), true, 0, c.custom, scope_id, ConversionScope { ns: c.ns.clone() })?
-    let reply = rpc_call(mut c, path, body, default_retry, workflow_type)?
+    let reply = rpc_call(mut c, path, body, default_retry, metrics)?
     convert_reply(mut c, method, move reply, scope_id, request.view_of())?
 }
 

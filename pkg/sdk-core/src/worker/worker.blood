@@ -5,7 +5,7 @@ priv fn poll(mut c: Client, kind: WorkerTask, queue: str) -> Vec<u8>
     if queue.is_empty() { fail grpc.Status.invalid_argument("expected a task queue") }
     let request = poll_request(mut c, kind, queue)?
     let method = poll_method(kind)
-    call(mut c, method, request)?
+    call(mut c, method, request, .None, .None, RpcMetrics { task_queue: .Some(queue), long_poll: true })?
 }
 
 priv fn poll_method(kind: WorkerTask) -> str {

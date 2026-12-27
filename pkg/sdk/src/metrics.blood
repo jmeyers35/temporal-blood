@@ -35,30 +35,31 @@ pub fn WorkerMetrics.observe(m: WorkerMetrics, event: WorkerEvent) {
     }
 }
 
-priv fn write_counter(mut text: str, name: str, n: u64) {
-    text.push("# TYPE temporal_$name counter\ntemporal_$name $n\n")
-}
-
-priv fn write_tasks(mut text: str, name: str, c: TaskCounters) {
-    write_counter(mut text, "${name}_received_total", c.received.load(.Relaxed))
-    write_counter(mut text, "${name}_finished_total", c.finished.load(.Relaxed))
-    write_counter(mut text, "${name}_errors_total", c.errors.load(.Relaxed))
-    write_counter(mut text, "${name}_retries_total", c.retries.load(.Relaxed))
+priv fn task_counters(mut counters: Map<str, u64>, name: str, c: TaskCounters) {
+    counters.insert("temporal_${name}_received_total", c.received.load(.Relaxed))
+    counters.insert("temporal_${name}_finished_total", c.finished.load(.Relaxed))
+    counters.insert("temporal_${name}_errors_total", c.errors.load(.Relaxed))
+    counters.insert("temporal_${name}_retries_total", c.retries.load(.Relaxed))
 }
 
 /// Prometheus text exposition for an application-owned endpoint.
-/// Pass the connection meter to include RPC and custom counters with Prometheus-compatible names.
+/// The worker's counter names are reserved. Other compatible counters come from the connection meter.
 pub fn WorkerMetrics.prometheus(m: WorkerMetrics, meter: Option<view MetricsMeter> = .None) -> str {
+    let worker = Map.new<str, u64>()
+    task_counters(mut worker, "workflow_task", m.workflow)
+    task_counters(mut worker, "activity_task", m.activity)
+    worker.insert("temporal_history_hits_total", m.hits.load(.Relaxed))
+    worker.insert("temporal_history_misses_total", m.misses.load(.Relaxed))
+    worker.insert("temporal_history_evictions_total", m.evicted.load(.Relaxed))
+
     let text = ""
-    write_tasks(mut text, "workflow_task", m.workflow)
-    write_tasks(mut text, "activity_task", m.activity)
-    write_counter(mut text, "history_hits_total", m.hits.load(.Relaxed))
-    write_counter(mut text, "history_misses_total", m.misses.load(.Relaxed))
-    write_counter(mut text, "history_evictions_total", m.evicted.load(.Relaxed))
+    worker.for_each { name, n => text.push("# TYPE $name counter\n$name $n\n") }
     if meter is .Some(source) {
-        let seen = Set.new<str>()
-        for counter in source.snapshot() {
-            if !prometheus_name(counter.name) { continue }
+        let counters = source.snapshot()
+        counters.sort_by({ (a: CounterValue, b: CounterValue) -> std.Ordering => std.text.cmp(a.name, b.name) })
+        let previous = ""
+        for counter in counters {
+            if worker.contains(counter.name) || !prometheus_name(counter.name) { continue }
             let labels = Vec.new<str>()
             let valid = for key in counter.tags.keys_view() {
                 if !prometheus_name(key) || key.starts_with("__") { break false }
@@ -67,7 +68,10 @@ pub fn WorkerMetrics.prometheus(m: WorkerMetrics, meter: Option<view MetricsMete
                 labels.push("${key}=\"$escaped\"")
             } else { true }
             if !valid { continue }
-            if seen.insert(counter.name.clone()) { text.push("# TYPE ${counter.name} counter\n") }
+            if previous != counter.name {
+                text.push("# TYPE ${counter.name} counter\n")
+                previous = counter.name.clone()
+            }
             text.push(counter.name)
             if !labels.is_empty() { text.push("{${std.text.join(labels, ",")}}") }
             text.push(" ${counter.value}\n")

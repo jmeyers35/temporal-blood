@@ -48,7 +48,7 @@ pub fn Client.update_worker_build_id_compatibility(mut c: Client, queue: str, op
             request.end_message(7, merge)
         }
     }
-    let _ = call(mut c, "UpdateWorkerBuildIdCompatibility", request)?
+    let _ = call(mut c, "UpdateWorkerBuildIdCompatibility", request, .None, .None, RpcMetrics { task_queue: .Some(queue) })?
 }
 
 /// Returns sets oldest first, with the task queue default last. Zero requests all sets.
@@ -57,7 +57,7 @@ pub fn Client.get_worker_build_id_compatibility(mut c: Client, queue: str, max_s
     let request = build_id_request(c.ns, queue)?
     if max_sets < 0 { fail grpc.Status.invalid_argument("negative set limit") }
     request.int32(3, max_sets)
-    let reply = call(mut c, "GetWorkerBuildIdCompatibility", request)?
+    let reply = call(mut c, "GetWorkerBuildIdCompatibility", request, .None, .None, RpcMetrics { task_queue: .Some(queue) })?
     let sets: Vec<CompatibleVersionSet> = []
     for version in fields(reply, 1)? {
         let build_ids: Vec<str> = []

@@ -335,9 +335,13 @@ Activities, child workflows, and continue-as-new inherit the compatible set on t
 
 ### Metrics
 
-Create a meter with `let meter = temporal.MetricsMeter.new()` and set `connection.metrics_meter = .Some(meter)` before opening clients and workers. Keep the meter alive for their lifetime and call `meter.close()` when done. Each RPC attempt increments `temporal_request` with namespace and operation tags. Task queue polls use `temporal_long_request`. Activity responses include the workflow type when the activity supplies it.
+Create a meter with `let meter = temporal.MetricsMeter.new()` and set `connection.metrics_meter = .Some(meter)` before opening clients and workers. Keep the meter alive for their lifetime and call `meter.close()` when done.
 
-Use `client.metrics_handler()` on a client or `ctx.metrics_handler()` on an activity context. Workflow code uses a scoped handler that suppresses increments during replay.
+Each RPC attempt includes `namespace` and `operation` tags. Task queue polls, blocking history reads, `UpdateWorkflowExecution`, and `ExecuteMultiOperation` increment `temporal_long_request`. Other attempts increment `temporal_request`.
+
+Workflow starts, task polls, and Build ID compatibility calls include the `task_queue` tag. Sticky polls use the normal queue name. Activity responses include the workflow type when the activity supplies it.
+
+Use `client.metrics_handler()` on a client or `ctx.metrics_handler()` on an activity context. Workflow code uses a scoped handler that suppresses increments during replay. The worker publishes workflow counters only after the server accepts the task completion.
 
 ```blood
 wf.with_metrics_handler { metrics =>
@@ -346,7 +350,7 @@ wf.with_metrics_handler { metrics =>
 }
 ```
 
-Read tagged totals with `meter.snapshot()`. Pass `.Some(meter)` to `WorkerMetrics.prometheus` to include the counters alongside the worker observer's metrics. The [metrics example](../features-blood/telemetry/metrics/feature.blood) checks both custom and RPC counters.
+Read tagged totals with `meter.snapshot()`. Pass `.Some(meter)` to `WorkerMetrics.prometheus` to include the counters alongside the worker observer's metrics. The exporter omits custom counters that reuse a worker counter name. The [metrics example](../features-blood/telemetry/metrics/feature.blood) checks both custom and RPC counters.
 
 ### Codecs and extensions
 

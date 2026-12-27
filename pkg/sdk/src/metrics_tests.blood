@@ -43,3 +43,72 @@ test "request counters count attempts, including retried RPCs" {
         assert snapshot[0].tags.lookup("namespace") == .Some("ns")
     }
 }
+
+test "Prometheus reserves worker counter names and keeps custom families together" {
+    let meter = MetricsMeter.new()
+    defer { meter.close() }
+    let worker = WorkerMetrics.new()
+    worker.observe(.Received(.Workflow))
+    let root = meter.handler([])
+    let east = meter.handler([("region", "east")])
+    let west = meter.handler([("region", "west")])
+    root.counter("temporal_workflow_task_received_total").add(9)
+    east.counter("jobs").add(1)
+    root.counter("errors").add(3)
+    west.counter("jobs").add(2)
+
+    let text = worker.prometheus(.Some(meter))
+    assert text.split("temporal_workflow_task_received_total").len() == 3
+    assert text.contains("temporal_workflow_task_received_total 1\n")
+    assert text.contains("# TYPE errors counter\nerrors 3\n")
+    assert text.split("# TYPE jobs counter").len() == 2
+    assert text.contains("# TYPE jobs counter\njobs{region=\"east\"} 1\njobs{region=\"west\"} 2\n")
+}
+
+priv fn rpc_count(counters: [CounterValue], name: str, operation: str, queue: Option<str> = .None) -> u64 {
+    for counter in counters {
+        if counter.name == name && counter.tags.lookup("operation") == .Some(operation.clone()) &&
+            counter.tags.lookup("task_queue") == queue {
+            return counter.value
+        }
+    }
+    0
+}
+
+test "RPC metrics separate blocking calls and label the task queue" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+        assert replies.send(worker_reply(named("run"))).is_ok()
+        assert replies.send(worker_reply(b"")).is_ok()
+        assert replies.send(worker_reply(b"\x0a\x04\x0a\x02\x18\x02")).is_ok()
+        assert replies.send(worker_reply(b"\x18\x02")).is_ok()
+        assert replies.send(worker_reply(b"\x0a\x07\x0a\x05\x0a\x03run\x0a\x04\x12\x02\x18\x02")).is_ok()
+        assert replies.send(worker_reply(b"")).is_ok()
+        replies.close()
+        let c = Client {
+            ns: "ns", identity: "client", metrics_meter: MetricsMeter.new()
+            channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies })
+        }
+        defer { c.close() }
+        let workflow = WorkflowDefinition<i64, i64, i64> { name: "Counter" }
+        let options = WorkflowStartOptions { workflow_id: "counter", task_queue: "orders", id_conflict_policy: .UseExisting }
+        let run = c.start_workflow(workflow, 0, options)?
+        let _ = c.fetch_history(run.info)?
+        let _ = c.close_event(run.info)?
+        let update = UpdateDefinition<i64, i64, i64> { name: "add" }
+        let _ = run.start_update(mut c, update, 1, WorkflowUpdateOptions { update_id: "a" })?
+        let _ = c.start_update_with_start_workflow(workflow, 0, update, 2, options, WorkflowUpdateOptions { update_id: "b" })?
+        assert c.poll_activity("billing")?.is_none()
+
+        let snapshot = c.metrics_meter.snapshot()
+        assert snapshot.len() == 6
+        assert rpc_count(snapshot, "temporal_request", "StartWorkflowExecution", .Some("orders")) == 1
+        assert rpc_count(snapshot, "temporal_request", "GetWorkflowExecutionHistory") == 1
+        assert rpc_count(snapshot, "temporal_long_request", "GetWorkflowExecutionHistory") == 1
+        assert rpc_count(snapshot, "temporal_long_request", "UpdateWorkflowExecution") == 1
+        assert rpc_count(snapshot, "temporal_long_request", "ExecuteMultiOperation", .Some("orders")) == 1
+        assert rpc_count(snapshot, "temporal_long_request", "PollActivityTaskQueue", .Some("billing")) == 1
+    }
+}
