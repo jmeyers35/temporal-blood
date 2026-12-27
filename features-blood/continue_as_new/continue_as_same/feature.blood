@@ -1,0 +1,25 @@
+namespace features
+
+@derive(temporal.workflow)
+pub fn ContinueAsSame(mut wf: temporal.WorkflowContext, input: str) -> str fails { temporal.WorkflowError } {
+    if wf.info().continued_from.is_empty() {
+        wf.continue_as_new(input, temporal.ContinueAsNewOptions {})?
+    }
+    input.clone()
+}
+
+pub fn run_continue(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<ContinueAsSame.Registry, str, str> { name: "ContinueAsSame" }
+    let options = ctx.start_options()?
+    options.workflow_id = "TestID"
+    options.memo.put("MemoKey", "MemoValue")
+    let run = client.start_workflow(workflow, "InputData", options)?
+    require(run.get_result(mut client)? == "InputData", "continue as new changed the workflow input")?
+    let current = client.get_workflow_handle(workflow, run.info.workflow_id)
+    let info = current.describe(mut client)?.info
+    require(info.run.workflow_id == "TestID", "continue as new changed the workflow ID")?
+    require(info.run.run_id != run.info.run_id, "workflow did not continue as new")?
+    require(info.memo.get<str>("MemoKey")? == "MemoValue", "continue as new changed the memo")?
+    .Passed
+}

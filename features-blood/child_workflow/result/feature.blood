@@ -1,0 +1,30 @@
+namespace features
+
+@derive(temporal.workflow)
+pub fn ChildWorkflow(mut _wf: temporal.WorkflowContext, input: str) -> str { input.clone() }
+
+@derive(temporal.workflow)
+pub fn ParentWorkflow(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let child = ChildWorkflow.start_child_workflow_with_options(mut wf, "test", temporal.ChildWorkflowOptions {
+        execution_timeout_seconds: 600
+        task_timeout_seconds: 60
+    })?
+    wf.wait(child)?
+}
+
+@derive(temporal.registry)
+pub struct Children {
+    @temporal.registry(workflow: "ParentWorkflow")
+    parent: ParentWorkflow.Registry = ParentWorkflow.Registry {}
+    @temporal.registry(workflow: "ChildWorkflow")
+    child: ChildWorkflow.Registry = ChildWorkflow.Registry {}
+}
+
+pub fn run_child(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<ParentWorkflow.Registry, temporal.Arguments, str> { name: "ParentWorkflow" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    let result = run.get_result(mut client)?
+    require(result == "test", "unexpected child workflow result: $result")?
+    .Passed
+}

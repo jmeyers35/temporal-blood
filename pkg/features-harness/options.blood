@@ -1,0 +1,218 @@
+namespace features_harness
+
+priv struct Options {
+    connection: temporal.ConnectionOptions
+    selections: Vec<features.FeatureContext>
+    summary: Option<std.url.Url>
+    replay: bool
+}
+
+priv fn selection(value: str, ns: str, role: features.Role) -> features.FeatureContext fails { grpc.Status } {
+    let parts = value.split(":")
+    if parts.len() < 2 || parts[0].is_empty() || parts[1].is_empty() {
+        fail grpc.Status.invalid_argument("expected feature/path:task-queue[:nexus-endpoint]")
+    }
+    let endpoint = if parts.len() > 2 {
+        let offset = parts[0].len() + parts[1].len() + 2
+        if offset == value.len() { fail grpc.Status.invalid_argument("empty Nexus endpoint") }
+        value[offset..value.len()].clone()
+    } else { "" }
+    features.FeatureContext {
+        name: parts[0].clone(), namespace_name: ns.clone(), task_queue: parts[1].clone()
+        nexus_endpoint: endpoint, role
+    }
+}
+
+priv fn authority(value: str, flag: str) -> std.url.Url fails { grpc.Status } {
+    let url = std.url.parse(value) ?? fail grpc.Status.invalid_argument("invalid $flag URL")
+    if url.host.is_empty() || url.query.is_some() || url.fragment.is_some() ||
+        (!url.path.is_empty() && url.path != "/") || url.port == .Some(0) ||
+        (flag != "--http-proxy-url" && value.contains("@")) {
+        fail grpc.Status.invalid_argument("invalid $flag authority")
+    }
+    url
+}
+
+priv fn proxy_options(value: str) -> temporal.HttpConnectProxyOptions fails { grpc.Status } {
+    let url = authority(value, "--http-proxy-url")?
+    if !value.starts_with("http://") {
+        fail grpc.Status.invalid_argument("HTTP CONNECT proxy requires an http:// URL")
+    }
+    let proxy = temporal.HttpConnectProxyOptions { host: url.host.clone(), port: url.port ?? 80 }
+    if !url.userinfo.is_empty() {
+        let parts = url.userinfo.split(":")
+        if parts[0].is_empty() { fail grpc.Status.invalid_argument("proxy password requires a username") }
+        let user = ""
+        let password = ""
+        try {
+            std.enc.push_percent_decode(mut user, parts[0])?
+            if parts.len() > 1 { std.enc.push_percent_decode(mut password, parts[1])? }
+        } catch {
+            std.Malformed { .. } => fail grpc.Status.invalid_argument("invalid proxy credentials")
+        }
+        proxy.basic_auth = .Some((user, password))
+    }
+    proxy
+}
+
+priv fn read_tls(path: str) -> Vec<u8> needs { std.sys.Fs } fails { grpc.Status } {
+    std.sys.Fs.read(path) ?? fail grpc.Status.invalid_argument("cannot read TLS file $path")
+}
+
+priv fn connection_options(flags: Map<str, str>, ns: str, role: features.Role) -> temporal.ConnectionOptions
+    needs { std.sys.Fs } fails { grpc.Status } {
+    let server = flags.get("--server") ?? fail grpc.Status.invalid_argument("missing --server")
+    if flags.contains("--client-cert-path") != flags.contains("--client-key-path") {
+        fail grpc.Status.invalid_argument("--client-cert-path and --client-key-path must be paired")
+    }
+    let tls = flags.contains("--client-cert-path") || flags.contains("--ca-cert-path") || flags.contains("--tls-server-name")
+    let scheme = if tls { "https" } else { "http" }
+    let url = authority(if server.contains("://") { server.clone() } else { "$scheme://$server" }, "--server")?
+    if url.scheme != "https" && (tls || url.scheme != "http") {
+        fail grpc.Status.invalid_argument("expected HTTP(S) server, TLS options require HTTPS")
+    }
+    let secure = url.scheme == "https"
+    let connection = temporal.ConnectionOptions {
+        host: url.host.clone(), port: url.port ?? (if secure { 443 } else { 80 })
+        namespace_name: ns.clone(), allow_private_ips: true, connect_timeout_ms: 15_000
+        security: if secure { .SystemRoots } else { .Cleartext }
+        tls_server_name: flags.lookup("--tls-server-name")
+    }
+    if flags.lookup("--client-cert-path") is .Some(cert) {
+        if role != .Client {
+            fail grpc.Status.invalid_argument("Blood workers do not support mTLS client certificates. Use --role client")
+        }
+        connection.client_tls = .Some(grpcmtls.Identity {
+            certificate: read_tls(cert)?
+            private_key: read_tls(flags.get("--client-key-path") ?? "")?
+        })
+    }
+    if flags.lookup("--ca-cert-path") is .Some(ca) { connection.security = .Pem(read_tls(ca)?) }
+    if flags.lookup("--http-proxy-url") is .Some(proxy) { connection.http_connect_proxy = .Some(proxy_options(proxy)?) }
+    connection
+}
+
+priv fn parse_options(args: Vec<str>) -> Options needs { std.sys.Fs } fails { grpc.Status } {
+    let flags = Map.new<str, str>()
+    let selections: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !arg.starts_with("-") { selections.push(arg.clone()); continue }
+        let end = arg.find("=") ?? arg.len()
+        let key = arg[0..end].clone()
+        if flags.contains(key) { fail grpc.Status.invalid_argument("duplicate flag $key") }
+        match key {
+            "--no-history-check" if end == arg.len() => { flags.insert(key, ""); continue }
+            "--server" | "--namespace" | "--role" | "--client-cert-path" | "--client-key-path" |
+            "--ca-cert-path" | "--tls-server-name" | "--http-proxy-url" | "--summary-uri" => {}
+            _ => fail grpc.Status.invalid_argument("unknown flag $key")
+        }
+        let value = if end < arg.len() { arg[end + 1..arg.len()].clone() }
+        else {
+            if i == args.len() || args[i].starts_with("--") {
+                fail grpc.Status.invalid_argument("missing value for $key")
+            }
+            i += 1
+            args[i - 1].clone()
+        }
+        if value.is_empty() { fail grpc.Status.invalid_argument("empty value for $key") }
+        flags.insert(key, value)
+    }
+    let role: features.Role = match flags.get("--role") ?? "" {
+        "worker" => .Worker
+        "client" => .Client
+        "" => .Both
+        _ => fail grpc.Status.invalid_argument("--role must be worker or client")
+    }
+    let ns = flags.get("--namespace") ?? fail grpc.Status.invalid_argument("missing --namespace")
+    let summary: Option<std.url.Url> = .None
+    if flags.lookup("--summary-uri") is .Some(uri) {
+        let target = authority(uri, "--summary-uri")?
+        if !uri.starts_with("tcp://") || target.port.is_none() {
+            fail grpc.Status.invalid_argument("--summary-uri must be tcp://host:port")
+        }
+        summary = .Some(target)
+    }
+    if selections.is_empty() { fail grpc.Status.invalid_argument("expected at least one feature selection") }
+    if role == .Worker && selections.len() > 1 {
+        fail grpc.Status.invalid_argument("--role worker requires exactly one feature selection")
+    }
+    let contexts: Vec<features.FeatureContext> = []
+    for item in selections { contexts.push(selection(item, ns, role)?) }
+    let connection = connection_options(flags, ns, role)?
+    Options { connection, selections: contexts, summary, replay: !flags.contains("--no-history-check") }
+}
+
+test "options preserve an endpoint with colons and configure the selected transports" {
+    provide { std.sys.MemFs } {
+        let options = parse_options([
+            "--server", "localhost:7233", "--namespace=default", "--role", "client",
+            "--tls-server-name", "temporal.test", "--http-proxy-url", "http://a%40b:p%3Ass@[::1]:8080",
+            "--summary-uri", "tcp://127.0.0.1:12345", "--no-history-check", "a/b:q:endpoint:part", "c/d:q2"
+        ])?
+        assert options.selections.len() == 2
+        assert options.selections[0].nexus_endpoint == "endpoint:part"
+        assert options.selections[1].role == .Client
+        assert options.connection.security is .SystemRoots
+        assert options.connection.tls_server_name == .Some("temporal.test")
+        assert options.connection.host == "localhost" && options.connection.port == 7233
+        assert !options.replay
+        assert options.summary is .Some(target) && target.port == .Some(12345)
+        assert options.connection.http_connect_proxy is .Some(proxy) && proxy.basic_auth == .Some(("a@b", "p:ss"))
+    }
+}
+
+test "worker role requires exactly one feature selection" {
+    provide { std.sys.MemFs } {
+        let args: Vec<str> = [
+            "--server", "localhost:7233", "--namespace", "default", "--role", "worker", "signal/basic:q"
+        ]
+        assert (try parse_options(args)).is_ok()
+        args.push("query/successful_query:q2")
+        assert (try parse_options(args)).is_err()
+    }
+}
+
+test "options reject incomplete selections, conflicting TLS and invalid transport URLs" {
+    provide { std.sys.MemFs } {
+        for invalid in ["a", ":q", "a:", "a:q:"] {
+            assert (try selection(invalid, "default", .Both)).is_err()
+        }
+        let args: Vec<str> = ["--server", "http://localhost", "--namespace", "default", "a:q"]
+        let plain = parse_options(args)?
+        assert plain.connection.security is .Cleartext
+        assert plain.replay
+        for extra in [
+            ["--unknown", "value"], ["--role", "driver"], ["--tls-server-name", "temporal.test"],
+            ["--client-cert-path", "file"], ["--client-key-path", "file"], ["--http-proxy-url", "https://proxy"],
+            ["--summary-uri", "http://localhost:80"], ["--summary-uri", "tcp://localhost"],
+            ["--summary-uri", "tcp://host:1/path"], ["--summary-uri", "tcp://user@host:1"]
+        ] {
+            let invalid = args.clone()
+            invalid.push(extra[0].clone())
+            invalid.push(extra[1].clone())
+            assert (try parse_options(invalid)).is_err()
+        }
+    }
+}
+
+test "mutual TLS configures the scoped client and fails explicitly for workers" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("roots", "root bytes")?
+        std.sys.write_text("cert", "certificate bytes")?
+        std.sys.write_text("key", "placeholder bytes")?
+        let args: Vec<str> = [
+            "--server", "localhost:7233", "--namespace", "default", "--ca-cert-path", "roots",
+            "--client-cert-path", "cert", "--client-key-path", "key", "a:q"
+        ]
+        assert (try parse_options(args)) is .Err(e) && e.message.contains("workers")
+        args.push("--role")
+        args.push("client")
+        let options = parse_options(args)?
+        assert options.connection.security is .Pem(roots) && std.bytes.eq(roots, b"root bytes")
+        assert options.connection.client_tls is .Some(identity) &&
+            std.bytes.eq(identity.certificate, b"certificate bytes") && std.bytes.eq(identity.private_key, b"placeholder bytes")
+    }
+}

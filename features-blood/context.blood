@@ -1,0 +1,36 @@
+namespace features
+
+pub enum Outcome {
+    Passed
+    Skipped(str)
+}
+
+@derive(Copy, Eq)
+pub enum Role {
+    Both
+    Worker
+    Client
+}
+
+// The SDK lends the client to the driver separately for the lifetime of with_profile.
+pub struct FeatureContext {
+    pub name: str
+    pub namespace_name: str
+    pub task_queue: str
+    pub nexus_endpoint: str
+    pub role: Role
+}
+
+pub fn FeatureContext.start_options(ctx: FeatureContext) -> temporal.WorkflowStartOptions
+    needs { std.sys.Random } fails { grpc.Status } {
+    temporal.WorkflowStartOptions {
+        workflow_id: ctx.task_queue.clone()
+        task_queue: ctx.task_queue.clone()
+        request_id: temporal.request_id()?
+        execution_timeout_seconds: 60
+    }
+}
+
+pub fn require(condition: bool, message: str) fails { temporal.Failure } {
+    if !condition { fail temporal.Failure { message: message.clone() } }
+}

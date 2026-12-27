@@ -1,0 +1,52 @@
+namespace features
+
+@derive(Eq, std.Json)
+pub struct BasicUpdate { value: str = "" }
+
+priv fn BasicUpdate.definition() -> temporal.WorkflowDefinition<BasicUpdate, temporal.Arguments, str> {
+    temporal.WorkflowDefinition { name: "BasicUpdate" }
+}
+
+pub fn BasicUpdate.registry() -> temporal.WorkflowRegistration<BasicUpdate, temporal.Arguments, str> {
+    temporal.register_workflow(BasicUpdate.definition())
+}
+
+priv fn BasicUpdate.update() -> temporal.UpdateDefinition<BasicUpdate, str, str> {
+    temporal.UpdateDefinition { name: "myUpdate" }
+}
+
+priv fn BasicUpdate.run(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    BasicUpdate.registry().wait_until(mut wf) { state => !state.value.is_empty() }?.value
+}
+
+priv fn BasicUpdate.validate(_state: BasicUpdate, arg: str) -> Result<(), temporal.Failure> {
+    if arg == "invalid-arg" { return .Err(temporal.Failure { message: "Invalid Update argument" }) }
+    .Ok(())
+}
+
+impl temporal.Workflow<temporal.Arguments, str> for BasicUpdate {
+    fn handlers(mut h: temporal.Handlers<BasicUpdate, temporal.Arguments, str>) {
+        h.init0 { => BasicUpdate {} }
+        h.validated_update(BasicUpdate.update(), BasicUpdate.validate) { mut state, arg =>
+            state.value = arg.clone()
+            "update-result"
+        }
+        h.run { mut wf => try BasicUpdate.run(mut wf) }
+    }
+}
+
+pub fn run_update(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = client.start_workflow(BasicUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    let invalid = run.start_update(mut client, BasicUpdate.update(), "invalid-arg",
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    let .Err(error) = invalid.get_outcome(mut client)? else {
+        fail temporal.Failure { message: "expected the validator to reject invalid-arg" }
+    }
+    require(error.message == "Invalid Update argument", "unexpected update rejection: ${error.message}")?
+    let reply = run.execute_update(mut client, BasicUpdate.update(), "update-arg",
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    require(reply == "update-result", "unexpected update result: $reply")?
+    require(run.get_result(mut client)? == "update-arg", "workflow did not return the accepted argument")?
+    .Passed
+}

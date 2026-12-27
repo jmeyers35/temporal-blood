@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Run the registered Blood ports against the pinned temporalio/features suite."""
+
+import argparse
+import base64
+from collections import defaultdict
+from contextlib import contextmanager, ExitStack, nullcontext
+from fnmatch import fnmatchcase
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryFile
+from threading import Lock, Thread
+import time
+import uuid
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PORTS = ROOT / "features-blood"
+HARNESS = ROOT / "bin/features-harness"
+LOCAL = "127.0.0.1"
+
+
+def checkout(path):
+    pin = (ROOT / "etc/temporalio-features.pin").read_text().strip()
+    if not re.fullmatch("[0-9a-f]{40}", pin):
+        raise ValueError("invalid etc/temporalio-features.pin")
+    if path is None:
+        path = ROOT / ".cache/temporalio-features" / pin
+        if not (path / ".git").exists():
+            subprocess.run(["git", "init", "-q", path], check=True)
+        # A failed fetch leaves an unborn HEAD. A deleted features/ is a dirty checkout.
+        if subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+                          cwd=path, stdout=subprocess.DEVNULL).returncode:
+            subprocess.run(["git", "fetch", "--depth=1",
+                            "https://github.com/temporalio/features", pin], cwd=path, check=True)
+            subprocess.run(["git", "checkout", "-q", "--detach", pin], cwd=path, check=True)
+    actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+    if actual != pin:
+        raise ValueError(f"{path} is at {actual}, expected {pin}")
+    changes = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=all", "--ignored", "--",
+         "features/", "dockerfiles/dynamicconfig/"], cwd=path, text=True)
+    if changes:
+        raise ValueError(f"{path} has changes to pinned inputs:\n{changes.rstrip()}")
+    return path
+
+
+def unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def feature_dirs(root, pattern):
+    return {file.parent.relative_to(root).as_posix()
+            for file in root.rglob(pattern) if file.is_file()}
+
+
+def coverage(features, registry):
+    upstream = {name for name in feature_dirs(features, "feature.*")
+                if not name.startswith("bugs/go/")}
+    expected = json.loads((PORTS / "expected.json").read_text(), object_pairs_hook=unique_keys)
+    if not isinstance(expected, dict) or not all(
+            isinstance(v, str) and v.strip() for v in expected.values()):
+        raise ValueError("expected.json must map feature names to non-empty reasons")
+    if not isinstance(registry, list) or not all(isinstance(name, str) for name in registry):
+        raise ValueError("invalid --list-features response")
+    implemented = set(registry)
+    if len(implemented) != len(registry):
+        raise ValueError("duplicate feature in registry")
+    files = feature_dirs(PORTS, "feature.blood")
+    accounted = implemented | expected.keys()
+    errors = {
+        "registered without feature.blood": implemented - files,
+        "feature.blood missing from registry": files - implemented,
+        "implemented but in expected.json": implemented & expected.keys(),
+        "unaccounted upstream feature": upstream - accounted,
+        "missing upstream feature": accounted - upstream,
+    }
+    problems = [f"{label}: {', '.join(sorted(names))}" for label, names in errors.items() if names]
+    if problems:
+        raise ValueError("\n".join(problems))
+    return len(upstream)
+
+
+def matches(name, pattern):
+    parts = pattern.removeprefix("features/").split("/")
+    for path in (name, name + "/feature.blood"):
+        fields = path.split("/")
+        if len(fields) == len(parts) and all(fnmatchcase(x, p) for x, p in zip(fields, parts)):
+            return True
+    return False
+
+
+def batches(features, selected):
+    groups = defaultdict(list)
+    for name in selected:
+        path = features / name / "config.json"
+        config = json.loads(path.read_text()) if path.exists() else {}
+        for variant in config.get("runVariants") or [{}]:
+            key = json.dumps(variant.get("dynamicConfig", {}), sort_keys=True)
+            groups[key].append((name, config, variant))
+    return groups
+
+
+def dynamic_config(path):
+    # The pinned YAML uses one unconstrained JSON scalar per key. Refuse new shapes.
+    config = {"history.enableChasm": True, "activity.enableStandalone": True}
+    lines = [s.strip() for s in path.read_text().splitlines() if s.strip() and not s.lstrip().startswith("#")]
+    while lines:
+        if (len(lines) < 3 or not re.fullmatch(r"[\w.]+:", lines[0])
+                or not lines[1].startswith("- value: ") or lines[2] != "constraints: {}"):
+            raise ValueError(f"unsupported dynamic config in {path} near {lines[0]!r}")
+        config[lines[0][:-1]] = json.loads(lines[1].removeprefix("- value: "))
+        lines = lines[3:]
+    return config
+
+
+@contextmanager
+def process(args, **kwargs):
+    child = subprocess.Popen(args, **kwargs)
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+@contextmanager
+def dev_server(config, namespace):
+    with socket.socket() as sock:
+        sock.bind((LOCAL, 0))
+        port = str(sock.getsockname()[1])
+    address = f"{LOCAL}:{port}"
+    args = ["temporal", "server", "start-dev", "--headless", "--ip", LOCAL, "--port", port,
+            "--namespace", namespace]
+    for key, value in config.items():
+        args.extend(["--dynamic-config-value", f"{key}={json.dumps(value)}"])
+    with TemporaryFile(dir=HARNESS.parent) as log, process(args, stdout=log, stderr=log) as server:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and server.poll() is None:
+            health = subprocess.run(
+                ["temporal", "operator", "cluster", "health", "--address", address,
+                 "--command-timeout", "2s"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if health.returncode == 0:
+                yield address
+                return
+            time.sleep(0.25)
+        log.seek(0)
+        raise RuntimeError(f"Temporal failed to start on {address}\n{log.read().decode(errors='replace')}")
+
+
+@contextmanager
+def nexus_endpoint(address, namespace, queue):
+    name = "features-" + uuid.uuid4().hex
+    args = ["temporal", "operator", "nexus", "endpoint"]
+    flags = ["--address", address, "--name", name]
+    subprocess.run([*args, "create", *flags, "--target-namespace", namespace,
+                    "--target-task-queue", queue], check=True, stdout=subprocess.DEVNULL)
+    try:
+        yield name
+    finally:
+        subprocess.run([*args, "delete", *flags], check=True, stdout=subprocess.DEVNULL)
+
+
+class ConnectHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    rbufsize = 0
+
+    def do_CONNECT(self):
+        if self.path != self.server.target:
+            return self.send_error(403)
+        auth = self.headers.get("Proxy-Authorization")
+        # Public test fixture in harness/go/harness/httpproxy.go.
+        if auth and auth != "Basic " + base64.b64encode(b"proxy-user:proxy-pass").decode():
+            return self.send_error(407)
+        host, port = self.path.rsplit(":", 1)
+        with socket.create_connection((host.strip("[]"), int(port))) as remote:
+            self.close_connection = True
+            self.send_response_only(200, "Connection established")
+            self.end_headers()
+            with self.server.lock:
+                self.server.counts[bool(auth)] += 1
+            # As in upstream httpproxy.go, wait for the client preface before
+            # forwarding server HTTP/2 frames alongside the CONNECT response.
+            first = self.connection.recv(32768)
+            if not first:
+                return
+            remote.sendall(first)
+            peers = {self.connection: remote, remote: self.connection}
+            while True:
+                ready, _, _ = select.select(list(peers), [], [])
+                for source in ready:
+                    block = source.recv(32768)
+                    if not block:
+                        return
+                    peers[source].sendall(block)
+
+
+@contextmanager
+def connect_proxy(address, expected):
+    with ThreadingHTTPServer((LOCAL, 0), ConnectHandler) as proxy:
+        proxy.target = address
+        proxy.counts = [0, 0]
+        proxy.lock = Lock()
+        thread = Thread(target=proxy.serve_forever)
+        thread.start()
+        try:
+            yield f"http://{LOCAL}:{proxy.server_port}"
+        finally:
+            proxy.shutdown()
+            thread.join()
+        if proxy.counts != expected:
+            raise ValueError(f"CONNECT counts [plain, authenticated] {proxy.counts}, expected {expected}")
+
+
+def summary(command, env, name, selection):
+    with socket.create_server((LOCAL, 0)) as listener:
+        uri = f"tcp://{LOCAL}:{listener.getsockname()[1]}"
+        listener.settimeout(0.25)
+        with process([*command, "--summary-uri", uri, selection], env=env) as harness:
+            deadline = time.monotonic() + 210
+            while True:
+                try:
+                    stream, _ = listener.accept()
+                    break
+                except socket.timeout:
+                    if harness.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("no summary connection")
+            with stream, stream.makefile("rb") as reader:
+                stream.settimeout(210)
+                line = reader.readline()
+                if not line.endswith(b"\n") or reader.read(1):
+                    raise ValueError("expected one complete JSON summary line")
+                entry = json.loads(line, object_pairs_hook=unique_keys)
+            status = harness.wait(timeout=10)
+    if not isinstance(entry, dict) or entry.get("name") != name or not all(
+            isinstance(entry.get(key), str) for key in ("message", "outcome")):
+        raise ValueError(f"invalid summary for {name}: {entry!r}")
+    outcome = {"PASSED": "PASS", "FAILED": "FAIL", "SKIPPED": "SKIP"}.get(entry.get("outcome"))
+    if not outcome or (status and outcome == "PASS"):
+        raise ValueError(f"invalid result with exit status {status}: {entry!r}")
+    return outcome, entry["message"]
+
+
+def run_feature(args, address, name, config, variant):
+    command = [HARNESS, "--server", address, "--namespace", args.namespace]
+    if args.no_history_check:
+        command.append("--no-history-check")
+    env = os.environ.copy()
+    capabilities = variant.get("expectNamespaceCapabilities", {})
+    if capabilities:
+        info = subprocess.check_output(["temporal", "operator", "namespace", "describe",
+                                       "--address", address, "--namespace", args.namespace, "-o", "json"])
+        actual = json.loads(info)["namespaceInfo"].get("capabilities", {})
+        for key, value in capabilities.items():
+            if actual.get(key, False) != value:
+                raise ValueError(f"expected namespace capability {key}={value}, got {actual}")
+    env["FEATURE_NAMESPACE_CAPABILITIES"] = json.dumps(capabilities)
+    queue = f"features-{name}-{uuid.uuid4()}"
+    selection = f"{name}:{queue}"
+    with ExitStack() as resources:
+        if name.startswith("nexus/") or config.get("needsNexusEndpoint"):
+            selection += ":" + resources.enter_context(nexus_endpoint(address, args.namespace, queue))
+        counts = [config.get(key, 0) for key in ("expectUnauthedProxyCount", "expectAuthedProxyCount")]
+        if any(counts):
+            command.extend(["--http-proxy-url", resources.enter_context(connect_proxy(address, counts))])
+        return summary(command, env, name, selection)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--features-dir", type=Path, default=os.getenv("TEMPORALIO_FEATURES_DIR"))
+    parser.add_argument("--server", help="use an existing Temporal host:port")
+    parser.add_argument("--namespace", default="default")
+    parser.add_argument("--no-history-check", action="store_true")
+    parser.add_argument("patterns", nargs="*", help="feature names or globs, e.g. 'activity/*'")
+    args = parser.parse_args()
+
+    upstream = checkout(args.features_dir)
+    HARNESS.parent.mkdir(exist_ok=True)
+    subprocess.run(["blood", "build", "features_harness.main", "-o", HARNESS], cwd=ROOT, check=True)
+    registry = json.loads(subprocess.check_output([HARNESS, "--list-features"]))
+    total = coverage(upstream / "features", registry)
+    selected = sorted(name for name in registry if not args.patterns or any(
+        matches(name, pattern) for pattern in args.patterns))
+    if not selected:
+        raise ValueError("no implemented features matched")
+    groups = batches(upstream / "features", selected)
+    if args.server and any(variant for group in groups.values() for _, _, variant in group):
+        raise ValueError("runVariants require the dev server, omit --server")
+
+    failed = set()
+    for overrides, runs in groups.items():
+        if args.server:
+            server = nullcontext(args.server)
+        else:
+            config = dynamic_config(upstream / "dockerfiles/dynamicconfig/docker.yaml")
+            server = dev_server(config | json.loads(overrides), args.namespace)
+        with server as address:
+            for name, config, variant in runs:
+                label = name + (f" [{variant['name']}]" if variant else "")
+                try:
+                    outcome, message = run_feature(args, address, name, config, variant)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
+                    outcome, message = "FAIL", str(err)
+                print(f"{outcome}  {label}" + (f": {message}" if message else ""), flush=True)
+                if outcome != "PASS":
+                    failed.add(name)
+    print(f"{len(selected) - len(failed)}/{total} passing")
+    return int(bool(failed))
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"features-driver: {error}")

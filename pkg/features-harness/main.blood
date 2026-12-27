@@ -1,0 +1,86 @@
+namespace features_harness
+
+@derive(std.Json)
+priv struct Entry {
+    name: str
+    outcome: str
+    message: str
+}
+
+priv fn connect_summary(url: std.url.Url) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns } fails { grpc.Status } {
+    let host = url.host.replace("[", "").replace("]", "")
+    let addresses: Vec<str> = if http.parse_ip(host).is_some() { [host.clone()] }
+        else { std.sys.Dns.resolve(host) ?? fail grpc.Status.unavailable("summary DNS lookup failed") }
+    for address in addresses {
+        let ip = std.sys.IpAddr.parse(address) ?? continue
+        let addr = std.sys.SocketAddr.from_ip(ip, url.port ?? 0)
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10, nsec: 0 })) ?? continue
+        return http.Socket.from_fd(move fd) ?? fail grpc.Status.unavailable("opening summary socket failed")
+    }
+    fail grpc.Status.unavailable("could not connect to summary listener")
+}
+
+priv fn timed_run(feature: Feature, options: Options, ctx: features.FeatureContext) -> features.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
+    if ctx.role == .Worker { return run_feature(feature, options, ctx)? }
+    try {
+        with_timeout(std.time.seconds(180)) { run_feature(feature, options, ctx)? }
+    } catch {
+        std.tasks.Timeout { .. } => fail grpc.Status.deadline_exceeded("feature timed out after 180s")
+        _ => ?
+    }
+}
+
+priv fn run(options: Options, write: (str) -> Result<(), grpc.Status>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
+    let registry = registrations()
+    let status: u8 = 0
+    for ctx in options.selections {
+        let entry = try {
+            let feature = registry.get(ctx.name) ?? fail grpc.Status.invalid_argument("unknown Blood feature ${ctx.name}")
+            match timed_run(feature, options, ctx)? {
+                .Passed => Entry { name: ctx.name.clone(), outcome: "PASSED", message: "" }
+                .Skipped(message) => Entry { name: ctx.name.clone(), outcome: "SKIPPED", message }
+            }
+        } catch {
+            grpc.Status { message, .. } => Entry { name: ctx.name.clone(), outcome: "FAILED", message }
+        }
+        if entry.outcome == "FAILED" { status = 1 }
+        write("${std.json.encode(entry)}\n")?
+    }
+    status
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
+        let args = std.os.args()
+        try {
+            if args.len() == 1 && args[0] == "--list-features" {
+                let names: Vec<str> = []
+                let registry = registrations()
+                for name in registry.keys_view() { names.push(name.clone()) }
+                std.sys.Stdio.write_out("${std.json.encode(names)}\n") ?? return 1
+                return 0
+            }
+            let options = parse_options(args)?
+            if options.summary is .Some(url) {
+                let socket = connect_summary(url)?
+                defer { socket.close() }
+                return run(options) { line =>
+                    try { socket.write_all(line, http.read_deadline(std.sys.Clock.now(), 10_000)) ?? fail grpc.Status.unavailable("writing summary failed") }
+                }?
+            }
+            run(options) { line =>
+                try { std.sys.Stdio.write_out(line) ?? fail grpc.Status.unavailable("writing stdout failed") }
+            }?
+        } catch {
+            grpc.Status { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+        }
+    }
+}

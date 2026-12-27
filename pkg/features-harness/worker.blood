@@ -1,0 +1,127 @@
+namespace features_harness
+
+priv fn replay<R: temporal.Registry>(registered: temporal.Registered<R>, mut client: temporal.Client,
+    queue: str, minimum: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { grpc.Status } {
+    let escaped = queue.replace("\\", "\\\\").replace("'", "''")
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let executions = client.list_workflows("TaskQueue = '$escaped'", 100)?
+        let ready = executions.len() >= minimum
+        for execution in executions {
+            if execution.status == .Running { ready = false }
+        }
+        if ready {
+            for execution in executions {
+                let run = execution.run
+                if run.workflow_id.is_empty() || run.run_id.is_empty() {
+                    fail grpc.Status.data_loss("visibility returned an empty workflow or run ID")
+                }
+                let events = client.fetch_history(run)?
+                std.sys.Stdio.eprintln("Replaying ${run.workflow_id} (${run.run_id})")
+                registered.replay(events) catch {
+                    temporal.Failure { message } => fail grpc.Status.failed_precondition("replay ${run.run_id}: $message")
+                }
+            }
+            return
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail grpc.Status.deadline_exceeded("expected at least $minimum closed workflows on $queue, found ${executions.len()} executions")
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+priv struct Pollers {
+    workflow: std.sync.Atomic<bool>
+    activity: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+priv fn await_shutdown(stop: std.tasks.CancelSource, move watcher: std.sys.SignalWatcher, polling: Pollers)
+    needs { std.sys.Signals, std.sys.Stdio } fails { grpc.Status } {
+    defer { watcher.close() ?? () }
+    let announced = false
+    while !stop.is_cancelled() {
+        if !announced && polling.workflow.load(.Relaxed) && polling.activity.load(.Relaxed) {
+            std.sys.Stdio.write_out("FEATURE_WORKER_READY\n") ?? fail grpc.Status.internal("writing ready marker failed")
+            announced = true
+        }
+        let signal = std.sys.Signals.wait(watcher, .Some(100_000_000)) ?? fail grpc.Status.internal("signal wait failed")
+        if signal.is_some() { return }
+    }
+    fail grpc.Status.internal("worker exited unexpectedly")
+}
+
+priv fn drive(feature: Feature, opts: Options, ctx: features.FeatureContext) -> features.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
+    let outcome: features.Outcome = .Passed
+    temporal.Client.with_profile(opts.connection) { mut client =>
+        try { outcome = execute(feature, ctx, mut client)? }
+    }?
+    outcome
+}
+
+priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: Options, ctx: features.FeatureContext, move registry: R,
+    minimum: u64) -> features.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
+    if ctx.role == .Client { return drive(feature, opts, ctx)? }
+    let options = temporal.WorkerOptions {
+        connection: opts.connection.clone()
+        task_queue: ctx.task_queue.clone()
+        poll_timeout_ms: 10_000
+        workflows: temporal.WorkerLimits { slots: 1, pollers: 1 }
+        activities: temporal.WorkerLimits { slots: 1, pollers: 1 }
+    }
+    if minimum == 0 { options.workflows = temporal.WorkerLimits { slots: 0, pollers: 0 } }
+    let registered = temporal.register(move registry)
+    let stop = std.tasks.CancelSource.new()
+    defer { stop.close() }
+    // Linux pollers must inherit the blocked signal mask when the pool starts.
+    let watcher: Option<std.sys.SignalWatcher> = if ctx.role == .Worker {
+        .Some(std.sys.Signals.open([.Int, .Term]) ?? fail grpc.Status.internal("cannot watch worker signals"))
+    } else { .None }
+    let polling = Pollers { workflow: std.sync.Atomic.new(options.workflows.pollers == 0) }
+    let outcome = scope {
+        let parent = std.tasks.scope_token()
+        let worker = fork {
+            let result = try registered.run(options, stop, { mut client, task => activity(feature, mut client, task) }) { event =>
+                // Started precedes connection setup. Each poller connects before its first Polling event.
+                if ctx.role == .Worker {
+                    match event {
+                        .Polling(.Workflow) => polling.workflow.store(true, .Relaxed)
+                        .Polling(.Activity) => polling.activity.store(true, .Relaxed)
+                        _ => {}
+                    }
+                }
+                if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
+            }
+            // Wake a client blocked in get_result if a poller fails.
+            if result.is_err() || !stop.is_cancelled() { parent.cancel() }
+            stop.cancel()
+            result
+        }
+        let result = try {
+            match watcher {
+                .Some(signals) => {
+                    await_shutdown(stop, move signals, polling)?
+                    features.Outcome.Passed
+                }
+                .None => drive(feature, opts, ctx)?
+            }
+        }
+        let exited = stop.is_cancelled()
+        stop.cancel()
+        if worker.join_ok() is .Err(error) { fail grpc.Status.internal("worker: ${error.message}") }
+        let outcome = result?
+        if exited { fail grpc.Status.internal("worker exited before feature completed") }
+        outcome
+    }
+    if outcome is .Passed && opts.replay && ctx.role == .Both && minimum > 0 {
+        temporal.Client.with_profile(opts.connection) { mut client =>
+            try replay(registered, mut client, ctx.task_queue, minimum)
+        }?
+    }
+    outcome
+}

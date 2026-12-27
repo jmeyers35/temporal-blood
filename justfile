@@ -11,8 +11,8 @@ _default:
 # Run the main CI suite, including formal checks when TLC is installed.
 verify: checks _if-tlc live
 
-# Run the main CI suite and Docker parity in sequence.
-verify-all: verify parity
+# Run the main CI suite with Docker parity and the pinned upstream features.
+verify-all: verify parity features
 
 # Run workspace checks, compile-fail tests, native replay and TLC.
 offline: checks trybuild replay formal
@@ -25,7 +25,7 @@ lint:
     mkdir -p bin
     python3 pkg/sdk-core/tests/check_parity.py
     blood check
-    find pkg -type f -name '*.blood' ! -name package.blood -print0 | xargs -0 blood lint
+    find pkg features-blood -type f -name '*.blood' ! -name package.blood -print0 | xargs -0 blood lint
 
 # Run Blood tests for the workspace or the supplied paths and flags.
 test *args:
@@ -77,6 +77,10 @@ formal-traces:
 # Start a fresh Temporal dev server and run the live suite.
 live:
     etc/verify-live
+
+# Run the pinned upstream feature suite or selected paths.
+features *args:
+    etc/features-driver "$@"
 
 # Run cross-SDK and upgrade tests with Testcontainers.
 parity:
