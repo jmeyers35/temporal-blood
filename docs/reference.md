@@ -341,7 +341,7 @@ Activities, child workflows, and continue-as-new inherit the compatible set on t
 
 Create a meter with `let meter = temporal.MetricsMeter.new()` and set `connection.metrics_meter = .Some(meter)` before opening clients and workers. Keep the meter alive for their lifetime and call `meter.close()` when done.
 
-Each RPC attempt includes `namespace` and `operation` tags. Task queue polls, blocking history reads, `UpdateWorkflowExecution`, and `ExecuteMultiOperation` increment `temporal_long_request`. Other attempts increment `temporal_request`.
+Each RPC attempt includes `namespace` and `operation` tags. Task queue polls, Nexus operation polls, blocking history reads, `UpdateWorkflowExecution`, and `ExecuteMultiOperation` increment `temporal_long_request`. Other attempts increment `temporal_request`.
 
 Workflow starts, task polls, and Build ID compatibility calls include the `task_queue` tag. Sticky polls use the normal queue name. Activity responses include the workflow type when the activity supplies it.
 

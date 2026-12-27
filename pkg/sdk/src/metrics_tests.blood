@@ -86,6 +86,7 @@ test "RPC metrics separate blocking calls and label the task queue" {
         assert replies.send(worker_reply(b"\x18\x02")).is_ok()
         assert replies.send(worker_reply(b"\x0a\x07\x0a\x05\x0a\x03run\x0a\x04\x12\x02\x18\x02")).is_ok()
         assert replies.send(worker_reply(b"")).is_ok()
+        assert replies.send(worker_reply(b"\x0a\x03run\x10\x01")).is_ok()
         replies.close()
         let c = Client {
             ns: "ns", identity: "client", metrics_meter: MetricsMeter.new()
@@ -101,14 +102,16 @@ test "RPC metrics separate blocking calls and label the task queue" {
         let _ = run.start_update(mut c, update, 1, WorkflowUpdateOptions { update_id: "a" })?
         let _ = c.start_update_with_start_workflow(workflow, 0, update, 2, options, WorkflowUpdateOptions { update_id: "b" })?
         assert c.poll_activity("billing")?.is_none()
+        let _ = c.poll_nexus_operation<i64>(NexusOperationHandle { id: "id" }, .Started)?
 
         let snapshot = c.metrics_meter.snapshot()
-        assert snapshot.len() == 6
+        assert snapshot.len() == 7
         assert rpc_count(snapshot, "temporal_request", "StartWorkflowExecution", .Some("orders")) == 1
         assert rpc_count(snapshot, "temporal_request", "GetWorkflowExecutionHistory") == 1
         assert rpc_count(snapshot, "temporal_long_request", "GetWorkflowExecutionHistory") == 1
         assert rpc_count(snapshot, "temporal_long_request", "UpdateWorkflowExecution") == 1
         assert rpc_count(snapshot, "temporal_long_request", "ExecuteMultiOperation", .Some("orders")) == 1
         assert rpc_count(snapshot, "temporal_long_request", "PollActivityTaskQueue", .Some("billing")) == 1
+        assert rpc_count(snapshot, "temporal_long_request", "PollNexusOperationExecution") == 1
     }
 }
