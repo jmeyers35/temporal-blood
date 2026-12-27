@@ -38,7 +38,7 @@ priv fn same_completion(previous: Completion, value: Result<Vec<u8>, str>, failu
         .Ok(a) => value is .Ok(b) && (same_payloads(a, b) ?? false)
         .Err(a) => {
             let .Err(b) = value else { return false }
-            let .Some(saved) = previous.failure else { return a == b }
+            let saved = previous.failure ?? application_failure(a)
             let wire = failure ?? application_failure(b)
             same_embedded_payloads("failure.Failure", saved, wire) ?? false
         }
@@ -58,14 +58,6 @@ priv fn boxed_update_failure(message: str) -> Vec<u8> {
 
 priv fn complete_update(mut reply: proto.Writer, m: WorkflowMessage, value: Result<Vec<u8>, str>,
     failure: Option<Vec<u8>> = .None) {
-    if m.kind is .Signal {
-        let marker = proto.Writer.new()
-        marker.string(1, "blood-signal")
-        local_detail(mut marker, "id", payloads(m.visible_at))
-        if value is .Ok(data) { local_detail(mut marker, "result", data) }
-        reply.message(2, command(9, 10, marker))
-        return
-    }
     let response = proto.Writer.new()
     response.message(1, m.meta)
     let outcome = response.begin_message(2)
@@ -93,10 +85,8 @@ priv fn restore_completion(mut wf: BaseWorkflowContext, event_id: u64, attrs: [u
             .Ok(bytes_field(outcome, 1)?)
         } else {
             let message = text_field(failure, 1)?
-            if wf.typed_update_failures || (failure != application_failure(message) &&
-                failure != boxed_update_failure(message) && failure != named(message)) {
-                recorded = .Some(failure)
-            }
+            // Python adds a traceback that Blood cannot reproduce. Keep the cause and all failure details.
+            recorded = .Some(if wf.python_replay { failure_extras(failure, [3])? } else { failure })
             .Err(message)
         }
         if wf.order.in_protocol && wf.inbox[i].visible_at == wf.tasks[wf.tasks.len() - 1].id && value is .Ok(data) {
@@ -146,6 +136,9 @@ pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index:
         !ctx.workflow.owner.is_empty() {
         fail block(mut ctx, .Status(grpc.Status.invalid_argument("invalid handler context")))
     }
+    if !ctx.workflow.staged {
+        fail block(mut ctx, .Status(grpc.Status.failed_precondition("run_handler requires concurrent and deferred replay")))
+    }
     ctx.handlers.push(index)
     ctx.policy = policy
     let m = ctx.workflow.inbox[index].clone()
@@ -169,7 +162,7 @@ pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index:
     let finished = ctx.history_length()
     ctx.workflow.owner = ""
     ctx.workflow.turn = std.u64.MAX - 1
-    if ctx.workflow.staged { ctx.workflow.main_state = .None }
+    ctx.workflow.main_state = .None
     ctx.workflow.cursor = 0
     ctx.workflow.epoch = epoch
     restore_metadata(mut ctx.workflow)
@@ -227,11 +220,11 @@ pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index:
                 grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
             }
         }
-        if ctx.workflow.staged && m.kind is .Update && finished == ctx.workflow.tasks[ctx.workflow.tasks.len() - 1].id {
+        if m.kind is .Update && finished == ctx.workflow.tasks[ctx.workflow.tasks.len() - 1].id {
             if i < ctx.response_cursor { fail block(mut ctx, .Status(mismatch(index))) }
             ctx.response_cursor = i + 1
         }
-        if !same_completion(previous, value, failure) || (ctx.workflow.staged && previous.visible_at != finished) {
+        if !same_completion(previous, value, failure) || previous.visible_at != finished {
             fail block(mut ctx, .Status(mismatch(index)))
         }
         return
@@ -240,8 +233,8 @@ pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index:
     // more activation after the service commits the result, even with no timers.
     if ctx.has_state_waiter && value is .Ok(_) { ctx.workflow.wake_handlers = true }
     let task = ctx.workflow.tasks[ctx.workflow.tasks.len() - 1]
-    let send = !ctx.workflow.staged || !(m.kind is .Signal)
-    if task.recorded && send && ctx.workflow.order.mode == .Partial && m.kind is .Update && finished == task.id {
+    let send = m.kind is .Update
+    if task.recorded && send && ctx.workflow.order.mode == .Partial && finished == task.id {
         ctx.workflow.order.last = std.u64.MAX
     } else if task.recorded && send {
         fail block(mut ctx, .Status(grpc.Status.failed_precondition("missing recorded handler completion")))

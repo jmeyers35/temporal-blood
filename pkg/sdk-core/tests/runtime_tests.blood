@@ -162,22 +162,21 @@ test "a child start failure resumes both start and result waiters" {
     assert result is .Err(e) && e.child() is .Some(c) && c.kind == .StartFailed(.WorkflowAlreadyExists) &&
         c.workflow_id == "child" && c.workflow_type == "Review" && c.namespace_name == "warehouse"
     assert ctx.history_length() == 8
-    for flagged in [false, true] {
-        let completed = proto.Writer.new()
-        if flagged { completed.message(6, task_metadata(false, false, true)) }
+    let rust = proto.Writer.new()
+    rust.string(3, "temporal-rust")
+    for metadata in [task_metadata(), rust.finish()] {
+        let first = proto.Writer.new()
+        first.message(6, metadata)
+        let start = proto.Writer.new()
+        start.message(5, named("batch"))
         let history = events.clone()
-        history.push(runtime_event(9, 7, 12, completed.view_of()))
-        let old = WorkflowContext { workflow: replay("Batch", "batch", history)? }
-        let h = old.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
-        assert (try old.child_run(h)).is_err()
-        let expected: u64 = if flagged { 8 } else { 3 }
-        assert old.history_length() == expected
-        assert (try old.wait(h)).is_err() && old.history_length() == 8
-        // Rust histories never carry Blood's SDK language flags.
-        let rust = WorkflowContext { workflow: replay("Batch", "batch", history)? }
-        rust.workflow.rust_replay = true
-        let child = rust.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
-        assert (try rust.child_run(child)).is_err() && rust.history_length() == 8
+        history[0] = runtime_event(1, 1, 6, start.view_of())
+        history[2] = runtime_event(4, 7, 12, first.view_of())
+        history.push(runtime_event(9, 7, 12, b""))
+        let recorded = WorkflowContext { workflow: offline_workflow(history)? }
+        let h = recorded.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+        assert (try recorded.child_run(h)).is_err() && recorded.history_length() == 8
+        assert (try recorded.wait(h)).is_err() && recorded.history_length() == 8
     }
     assert (try ctx.wait(handle)) is .Err(err) && err.failure() is .Some(f) && f.message == "child start failed (1)"
     let wf = replay("Batch", "batch", events)?
@@ -200,7 +199,7 @@ test "a child start failure resumes both start and result waiters" {
 
 test "waiting on a canceled timer does not need an extra workflow task" {
     let a = proto.Writer.new()
-    a.string(1, "timer-0")
+    a.string(1, "1")
     a.message(2, duration(30))
     let events: Vec<Vec<u8>> = [
         runtime_event(1, 1, 6, b"")
@@ -218,7 +217,7 @@ test "waiting on a canceled timer does not need an extra workflow task" {
         Failure { .. } => true
         _ => ?
     }
-    assert text_field(bytes_field(wf.commands[0], 7)?, 1)? == "timer-0"
+    assert text_field(bytes_field(wf.commands[0], 7)?, 1)? == "1"
 }
 
 test "an external cancellation waits for the acknowledgment and matches its target on replay" {
@@ -639,13 +638,13 @@ test "a caught child failure uses the first task's SDK run ID rules on the worke
     failure.message(1, application_failure("declined"))
     failure.message(3, execution_data(WorkflowExecutionInfo { workflow_id: "child", run_id: "failed-run" })?)
     failure.uint64(5, 5)
-    let old = proto.Writer.new()
-    old.string(3, BLOOD_SDK_NAME)
+    let python = proto.Writer.new()
+    python.string(3, "temporal-python")
     let rust = proto.Writer.new()
     rust.string(3, "temporal-rust")
     let upgraded = proto.Writer.new()
     upgraded.message(6, task_metadata())
-    for (metadata, expected) in [(old.finish(), "run"), (rust.finish(), "run"), (task_metadata(), "failed-run")] {
+    for (metadata, expected) in [(python.finish(), "failed-run"), (rust.finish(), "run"), (task_metadata(), "failed-run")] {
         let first = proto.Writer.new()
         first.message(6, metadata)
         let closed = proto.Writer.new()
@@ -682,14 +681,6 @@ test "uncaught child failures preserve the execution identity and application ca
     events.push(runtime_event(10, 33, 38, attrs.view_of()))
     events.push(runtime_event(12, 6, 11, b""))
     let worker = register(FailedReview.Registry {})
-    let old = proto.Writer.new()
-    old.string(3, BLOOD_SDK_NAME)
-    let previous = proto.Writer.new()
-    previous.message(6, old.view_of())
-    events[3] = runtime_event(4, 7, 12, previous.view_of())
-    let legacy = replay("FailedReview", "batch", events)?
-    let flattened = decide<std.json.Value, Registered<FailedReview.Registry>>(mut legacy, worker)?
-    assert flattened[0] == failed("declined")
     let current = proto.Writer.new()
     current.message(6, task_metadata())
     events[3] = runtime_event(4, 7, 12, current.view_of())

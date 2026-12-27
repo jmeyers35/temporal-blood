@@ -54,6 +54,8 @@ Register exactly one `init` or `init0` and at most one `run` and `on_cancel` eac
 | `deferred_update` | Return the result without a reducer. Use `modify` for explicit writes. |
 | `on_cancel` | Run cleanup with the workflow context on cancellation. |
 
+If you implement `Registry` directly, the worker retains history and reconstructs handler turns for any inbox message by default. This lets `WorkflowContext.run_handler` replay operations without ownership markers. You can narrow `deferred` to the messages you pass to `run_handler`, or return `false` from `concurrent` for workflows that never call it. Calling `run_handler` outside staged replay fails the task before the handler runs.
+
 Synchronous handlers use inbox state by default. Call `h.main_writes()` to project main workflow writes, as in Approval. Any deferred handler selects concurrent execution regardless of registration order. Counter sets `h.policy(.Wait)` and calls `wf.wait_for_handlers()?`. The default policy is `.Abandon`.
 
 The builder runs validators only on admission. Restoration decodes accepted messages again without validation and checks synchronous replies against history. The SDK resumes deferred handlers in inbox order and folds successful completions into the timeline. With `WorkflowRegistration`, queries and validators see committed `modify` writes.
@@ -86,7 +88,7 @@ Keep `apply_*` for success-only changes, as in `apply_deposit`. Adding both a pr
 | Reserve −1, then fail | Blood stayed at 5. Rust published 4 and retained it. | Blood, Rust and Python retain 4 after failure and restart. Go’s virtual test observes 4 while pending and at exit. |
 | Two updates and a signal | A prototype assigning one command per handler passed the three original Rust cases but failed the multi-wait history at step 0. | Accept +10 then +15, signal +2. Timer IDs start 1, 2, 3 with delays 4, 1, 1 seconds and fire 2, 1, 3. The second update returns 33, then the first returns 34. The final query and result are 34. |
 | Deposit, overlap, delayed signal | All three passed the original trace comparison. All six opposite-SDK replays failed. Rust saw a private marker where it expected a timer. Blood rejected step 0. | The handler cases require zero markers, raw timer IDs, observations, ordered traces and replay of untouched exports in both directions. |
-| Remove a recorded response after its workflow task committed | The old replayer accepted this open prefix. | Blood reports `missing recorded handler completion`. Separate tests change timer order, update payloads and a legacy signal result. |
+| Remove a recorded response after its workflow task committed | The old replayer accepted this open prefix. | Blood reports `missing recorded handler completion`. Separate tests change timer order, update payloads and the delayed signal input. |
 | Patch and visibility upsert | Even with a matching trace Rust rejected the upsert in the Blood export, the sole failure in a 68-export replay sweep after the handler fix. | First-task Core flag 2 enables the existing upsert on Core replay. The harness checks both metadata and adjacency to the patch marker. |
 
 The [runtime](pkg/workflow/src/turns.blood) replays committed task prefixes on isolated copies. It carries forward operation ownership, completion order and writes visible to later turns. Each turn must match the next available operation in its own scheduling task. Searching for a matching payload would conceal reordered commands. A signal has no wire response, so its local result is inserted among that task’s update responses at its actual turn. Appending it at the end broke a cold query after three timers fired in a batch, even though the workflow had already returned 38. A standalone query excludes inputs awaiting their workflow task.
@@ -99,13 +101,13 @@ This trades CPU and memory for replayability. The worker retains event bytes for
 * Go [validates in read-only mode on initial delivery, accepts, then executes](https://github.com/temporalio/sdk-go/blob/3ae8992c1694dac097f7f7b7abbf474bf8cf8aa7/internal/internal_update.go#L298-L341). Its [order](https://github.com/temporalio/sdk-go/blob/3ae8992c1694dac097f7f7b7abbf474bf8cf8aa7/internal/workflow_testsuite_test.go#L597) and [overlap tests](https://github.com/temporalio/sdk-go/blob/3ae8992c1694dac097f7f7b7abbf474bf8cf8aa7/internal/workflow_testsuite_test.go#L766-L850) distinguish acceptance from completion. Go receives signals over channels. Application code must account for work it starts after receiving a signal.
 * Python [validates and accepts before awaiting](https://github.com/temporalio/sdk-python/blob/93fc7628e7dffbc14f5e97157a7af50a7bada570/temporalio/worker/_workflow_instance.py#L764-L859). Its tests distinguish [task failure](https://github.com/temporalio/sdk-python/blob/93fc7628e7dffbc14f5e97157a7af50a7bada570/tests/worker/test_workflow.py#L6495), [abandonment and explicit draining](https://github.com/temporalio/sdk-python/blob/93fc7628e7dffbc14f5e97157a7af50a7bada570/tests/worker/test_workflow.py#L7636) and [application locking](https://github.com/temporalio/sdk-python/blob/93fc7628e7dffbc14f5e97157a7af50a7bada570/tests/worker/test_workflow.py#L9098). Python and Rust share Core, so Go’s independent scheduler is a useful check on semantics.
 * All three allow progress by other work at a wait. Exact scheduling ties, exception conversion and how to drain signal work differ. Blood keeps explicit `wf.wait_for_handlers()?` and `.Wait` for workflows needing delivery guarantees. I recommend retaining the current `.Abandon` default for compatibility and considering a warning on unfinished close. Implicit waiting could keep a workflow open indefinitely.
-* The decline fixture raises an application failure after acceptance. Blood matches Rust's [boxed execution error conversion](https://github.com/temporalio/sdk-rust/blob/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6/crates/workflow/src/runtime/instance.rs#L484-L492). The failure and its cause both carry the message `reservation declined` and empty application failure information. Clients that inspect `UpdateFailure` now see an empty type and a false `non_retryable` flag for these errors. Earlier histories with a non-retryable `BloodError` still replay. Validation rejections and handler cancellation keep their existing error types.
+* The decline fixture raises an application failure after acceptance. Blood matches Rust's [boxed execution error conversion](https://github.com/temporalio/sdk-rust/blob/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6/crates/workflow/src/runtime/instance.rs#L484-L492). The failure and its cause both carry the message `reservation declined` and empty application failure information. Clients that inspect `UpdateFailure` now see an empty type and a false `non_retryable` flag for these errors. Validation rejections and handler cancellation keep their existing error types.
 
-## Upgrade
+## Replay compatibility
 
-Keep the wire names, modes and handler definitions stable when upgrading workers. Rebuild and replay saved histories. A concurrent workflow stamps its first successful task with SDK name `temporal-blood` and internal version `0.0.0+handlers.1`. Versionless Blood runs stay on the marker path even if their first deferred message comes later. Runs without SDK metadata retain legacy timer naming. Rust and Python histories use Core’s numeric timer IDs. Do not edit history to manufacture these distinctions.
+Blood records `temporal-blood` and `0.0.0+handlers.1` on the first successful workflow task. That task sets Core flags 2 and 3 for patch visibility and terminal command order. Blood leaves `lang_used_flags` empty.
 
-The upgrade test stops an old worker after `delayed_add(3)` has scheduled its timer with balance 5. The new worker replays that open prefix, answers 8, processes `deposit(10)` and closes at 18. The export must contain exactly `blood-signal-owner`, `blood-signal`, `blood-update` in that order and replay on both workers. Keep old definitions for these runs. Introduce pre-wait mutations on new executions or a separately versioned workflow type. Avoid routing new histories back to old workers. Older private markers and missing Core flags can still block Rust replay.
+Blood, Rust and Python use numeric timer IDs starting at 1. Replay uses the same sequence when SDK metadata is absent. Blood reconstructs handler ownership and signal results from task order. Histories that depend on earlier Blood markers or replay modes are unsupported.
 
 Scope is the tested workflows and command sequences. Go was checked using its virtual scheduler, without a live Go worker or Go history interchange. The Blood virtual runner still handles synchronous updates only. The suite exercises restart, cancellation, early finish and overlapping waits on a live server. It does not establish universal portability of arbitrary application histories, cancellation orders or every SDK failure payload.
 
@@ -119,22 +121,7 @@ just verify
 D=$(ls -td bin/parity/* | head -1)
 just pairs --replay-pairs "$D"
 # Standalone focused rerun on a fresh server
-just pairs --strict-markers --cross-replay deposit overlap async-signal reserve decline patch
-```
-
-To reproduce the original six replay failures, build the archived worker from `18b11d3` with Blood 0.0.19. The original harness reports success on the live comparisons and fails the offline command. Keep the original binary for the upgrade test.
-
-```bash
-OLD=$(mktemp -d)
-git archive 18b11d3 | tar -x -C "$OLD"
-(
-  cd "$OLD"
-  export BLOOD_TOOLCHAIN=0.0.19
-  blood pkg fetch
-  python3 pkg/sdk-core/tests/parity.py deposit overlap async-signal
-  python3 pkg/sdk-core/tests/parity.py --replay-pairs "$(ls -td bin/parity/* | head -1)" deposit overlap async-signal
-)
-python3 pkg/sdk-core/tests/upgrade_handlers.py "$OLD/bin/shop"
+just pairs --cross-replay deposit overlap async-signal reserve decline patch
 ```
 
 Optional Python interop, using the complete run saved in `D`.

@@ -27,7 +27,6 @@ pub struct WorkflowTime {
 @derive(Copy)
 priv struct Activation {
     id: u64 = 0
-    last_command: u64 = 0
     time: WorkflowTime = WorkflowTime {}
     suggest: bool = false
     size: u64 = 0
@@ -107,33 +106,17 @@ pub fn BaseWorkflowContext.random_stream_u64(mut wf: BaseWorkflowContext, name: 
 }
 
 priv fn draw_random(mut wf: BaseWorkflowContext, name: Option<str>) -> u64 {
-    let legacy = name is .None && wf.is_replaying() && wf.history_length() < wf.shared_random_from
     let run = wf.info.original_run_id.clone()
     for reset in wf.random_resets {
-        if legacy { break }
         if reset.event_id >= wf.history_length() { break }
         run = reset.run_id.clone()
     }
     // Cleanup replaces the body on replay, so it cannot resume the body's cursor.
-    let cleanup = wf.canceled && !(wf.cleanup is .Legacy)
-    let seed = match name {
-        .Some(label) => if cleanup { "cleanup-stream/$run/$label" } else { "stream/$run/0//$label" }
-        .None => if cleanup { "cleanup/$run" } else { run.clone() }
+    let key = match name {
+        .Some(label) => if wf.canceled { "cleanup-stream/$run/$label" } else { "stream/$run/0//$label" }
+        .None => if wf.canceled { "cleanup/$run" } else { run }
     }
-    let key = seed.clone()
-    if legacy && !wf.owner.is_empty() {
-        // Old Blood runs seeded handlers individually. Preserve even aliased
-        // seeds on replay, but never share a cursor between those handlers.
-        let suffix = if wf.owner.starts_with("s") { wf.owner.clone() } else { wf.owner[1..].clone() }
-        seed = "$run/$suffix"
-        key = "legacy/$run/${wf.owner}"
-    } else if name is .None && !wf.owner.is_empty() && wf.legacy_handlers && wf.shared_random_from > wf.tasks[0].id {
-        // Pre-staging runs cannot reconstruct interleaving. Keep new handler
-        // draws away from already committed body draws, with the typed owner.
-        seed = "handler/$run/${wf.owner}"
-        key = seed.clone()
-    }
-    let stream = wf.streams.remove(key) ?? RandomStream { rng: std.rand.seeded(std.hash.fnv1a(seed)) }
+    let stream = wf.streams.remove(key) ?? RandomStream { rng: std.rand.seeded(std.hash.fnv1a(key)) }
     // Staged execution re-enters the handler from its beginning. Return its
     // previous draws by position and advance the shared generator only for new calls.
     let value = if wf.staged {

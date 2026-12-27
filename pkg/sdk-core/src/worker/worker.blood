@@ -76,7 +76,6 @@ priv fn respond_with_local_activities<T: std.Json, H: ?Discard + temporal.intern
 }
 
 priv const BLOOD_SDK_NAME: str = "temporal-blood"
-// Versionless Blood workers wrote explicit ownership and signal markers.
 priv const BLOOD_SDK_VERSION: str = "0.0.0+handlers.1"
 
 // Blood emits TemporalChangeVersion immediately after core_patch, just
@@ -88,54 +87,24 @@ priv const UPSERT_SEARCH_ATTRIBUTE_ON_PATCH: u32 = 2
 // can truncate the cancellation when replaying a task that also closes the run.
 priv const MOVE_TERMINAL_COMMANDS: u32 = 3
 
-priv const ISOLATED_CLEANUP_RANDOM: u32 = 1
-
-priv const TYPED_ACTIVITY_ERRORS: u32 = 2
-
-// Record the first task using a shared default stream, including worker upgrades.
-priv const SHARED_WORKFLOW_RANDOM: u32 = 3
-priv const ADVANCE_FAILED_CHILD_START: u32 = 4
-// Previously each replay traversed all metadata in message arrival order.
-priv const ORDERED_HANDLER_METADATA: u32 = 6
-priv const TYPED_CHILD_ERRORS: u32 = 7
-priv const TYPED_UPDATE_FAILURES: u32 = 8
-
-priv fn blood_flag(metadata: [u8], flag: u32) -> bool fails { grpc.Status } {
-    text_field(metadata, 3)? == BLOOD_SDK_NAME && metadata_flag(metadata, 2, flag)?
-}
-
-priv fn metadata_flag(metadata: [u8], tag: u32, flag: u32) -> bool fails { grpc.Status } {
+priv fn core_flag(metadata: [u8], flag: u32) -> bool fails { grpc.Status } {
     let flags: Vec<u32> = []
     try {
         let reader = proto.Reader.new(metadata, proto.Options.standard())?
         while reader.next(metadata)? is .Some(field) {
-            if field.number() == tag { reader.read_repeated_uint32(metadata, field, mut flags)? }
+            if field.number() == 1 { reader.read_repeated_uint32(metadata, field, mut flags)? }
         }
     } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid SDK metadata flags") }
     flags.contains(flag)
 }
 
-priv fn task_metadata(concurrent: bool = false, cleanup: bool = false, failed_start: bool = false) -> Vec<u8> {
+priv fn task_metadata() -> Vec<u8> {
     let metadata = proto.Writer.new()
     metadata.uint32(1, UPSERT_SEARCH_ATTRIBUTE_ON_PATCH)
     metadata.uint32(1, MOVE_TERMINAL_COMMANDS)
-    metadata.uint32(2, TYPED_ACTIVITY_ERRORS)
-    metadata.uint32(2, TYPED_CHILD_ERRORS)
-    metadata.uint32(2, TYPED_UPDATE_FAILURES)
-    metadata.uint32(2, SHARED_WORKFLOW_RANDOM)
-    if cleanup { metadata.uint32(2, ISOLATED_CLEANUP_RANDOM) }
-    if failed_start { metadata.uint32(2, ADVANCE_FAILED_CHILD_START) }
     metadata.string(3, BLOOD_SDK_NAME)
-    if concurrent {
-        metadata.uint32(2, ORDERED_HANDLER_METADATA)
-        metadata.string(4, BLOOD_SDK_VERSION)
-    }
+    metadata.string(4, BLOOD_SDK_VERSION)
     metadata.finish()
-}
-
-priv fn needs_task_metadata(wf: BaseWorkflowContext, concurrent: bool, cleanup: bool) -> bool {
-    first_workflow_task(wf) || wf.shared_random_from == std.u64.MAX || !wf.typed_update_failures || cleanup ||
-        (concurrent && wf.legacy_metadata) || !wf.failed_child_starts.is_empty()
 }
 
 priv fn first_workflow_task(wf: BaseWorkflowContext) -> bool {
@@ -152,8 +121,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
     }
     let saved: Option<ExecutionState> = .None
     let name = text_field(bytes_field(task, 3)?, 1)?
-    let concurrent = temporal.internal.WorkflowHandler.concurrent(handler, name)
-    history.concurrent = concurrent
+    history.concurrent = temporal.internal.WorkflowHandler.concurrent(handler, name)
     let closed = false
     let started = std.sys.Clock.now()
     let current = token.clone()
@@ -175,10 +143,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             saved = .Some(state)
             working
         }
-        let cleanup = wf.canceled && wf.cleanup is .Unrecorded
-        if needs_task_metadata(wf, concurrent, cleanup) {
-            reply.message(12, task_metadata(concurrent, cleanup, !wf.failed_child_starts.is_empty()))
-        }
+        if first_workflow_task(wf) { reply.message(12, task_metadata()) }
         handle_updates(mut reply, messages, mut wf, task)?
         let next = decide<T, H>(mut wf, handler)?
         for result in wf.completions {

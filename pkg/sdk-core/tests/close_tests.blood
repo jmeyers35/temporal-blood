@@ -23,7 +23,7 @@ priv fn first_completed_task() -> Vec<Vec<u8>> {
 
 priv fn timer_prefix(seconds: u64) -> Vec<Vec<u8>> {
     let attrs = proto.Writer.new()
-    attrs.string(1, "timer-0")
+    attrs.string(1, "1")
     attrs.message(2, duration(seconds))
     let events = first_completed_task()
     events.push(runtime_event(5, 17, 20, attrs.view_of()))
@@ -35,7 +35,7 @@ test "external close checks the last committed timer even with undelivered input
         let seconds = 1 + t.draw<u64>() % 600
         let events = timer_prefix(seconds)
         let fire = proto.Writer.new()
-        fire.string(1, "timer-0")
+        fire.string(1, "1")
         fire.uint64(2, 5)
         events.push(runtime_event(6, 18, 21, fire.view_of()))
         events.push(runtime_event(7, 5, 10, b""))
@@ -63,25 +63,24 @@ test "cancellation cleanup cannot mask earlier timer drift" {
     assert changed is .Err(e) && e.code is .FailedPrecondition
 }
 
-test "offline worker metadata selects the timer sequence without accepting arbitrary IDs" {
-    let sdk = proto.Writer.new()
-    sdk.string(3, "temporal-rust")
-    let completed = proto.Writer.new()
-    completed.message(6, sdk.view_of())
-    let attrs = proto.Writer.new()
-    attrs.string(1, "1")
-    attrs.message(2, duration(3))
-    let events = timer_prefix(3)
-    events[4] = runtime_event(5, 17, 20, attrs.view_of())
+test "numeric timers replay with Core or missing SDK metadata and reject ID drift" {
     let handler = PendingTimer { seconds: 3 }
-    assert (try replay_history<str, PendingTimer>(events, handler)) is .Err(_)
-    events[3] = runtime_event(4, 7, 12, completed.view_of())
-    replay_history<str, PendingTimer>(events, handler)?
-    let drift = proto.Writer.new()
-    drift.string(1, "2")
-    drift.message(2, duration(3))
-    events[4] = runtime_event(5, 17, 20, drift.view_of())
-    assert (try replay_history<str, PendingTimer>(events, handler)) is .Err(_)
+    for sdk in ["", "temporal-rust", "temporal-python"] {
+        let events = timer_prefix(3)
+        if !sdk.is_empty() {
+            let metadata = proto.Writer.new()
+            metadata.string(3, sdk)
+            let completed = proto.Writer.new()
+            completed.message(6, metadata.view_of())
+            events[3] = runtime_event(4, 7, 12, completed.view_of())
+        }
+        replay_history<str, PendingTimer>(events, handler)?
+        let drift = proto.Writer.new()
+        drift.string(1, "2")
+        drift.message(2, duration(3))
+        events[4] = runtime_event(5, 17, 20, drift.view_of())
+        assert (try replay_history<str, PendingTimer>(events, handler)) is .Err(_)
+    }
 }
 
 test "a nested scope preserves outer operations and leaves suspension pending" {
@@ -170,21 +169,6 @@ test "a canceled timer consumes an ordinal even before submission" {
     assert wf.commands.is_empty()
 }
 
-test "the first completed task pins timer IDs for upgraded runs" {
-    let completed = proto.Writer.new()
-    completed.message(6, task_metadata())
-    let events = timer_prefix(3)
-    events.push(runtime_event(7, 6, 11, b""))
-    events.push(runtime_event(8, 7, 12, completed.view_of()))
-    let legacy = replay("Timers", "batch", events)?
-    let _ = legacy.timer(3)?
-    let _ = legacy.timer(4)?
-    assert text_field(bytes_field(legacy.commands[0], 3)?, 1)? == "timer-1"
-    events[3] = runtime_event(4, 7, 12, completed.view_of())
-    let numeric = replay("Timers", "batch", events)?
-    assert (try numeric.timer(3)) is .Err(e) && e.code is .FailedPrecondition
-}
-
 @derive(Copy)
 priv struct CancelProbe {}
 
@@ -227,22 +211,13 @@ test "cleanup reads earlier memo writes and has distinct replayable random draws
     let original_draw = body.random_stream_u64("ledger")
     assert changes.get<str>("request")? != original_request
     assert changes.get<u64>("draw")? != original_draw
-    let done = proto.Writer.new()
-    done.message(6, task_metadata(false, true))
     let recorded = proto.Writer.new()
     recorded.message(2, payload)
-    events.push(runtime_event(9, 7, 12, done.view_of()))
+    events.push(runtime_event(9, 7, 12, b""))
     events.push(runtime_event(10, 46, 51, recorded.view_of()))
     let again = replay("Trial", "q", events)?
     let close = decide<str, CancelProbe>(mut again, CancelProbe {})?
     assert close.len() == 1 && number_field(close[0], 1)? == 7
-
-    events[6] = runtime_event(9, 7, 12, b"")
-    let legacy = replay("Trial", "q", events.slice(0, 7))?
-    let old = decide<str, CancelProbe>(mut legacy, CancelProbe {})?
-    let prior = PayloadFields.decode(bytes_field(bytes_field(old[0], 17)?, 1)?)?
-    assert prior.get<str>("request")? == original_request
-    assert prior.get<u64>("draw")? == original_draw
 }
 
 test "patch indexes appear on their first call and never reveal a later patch" {
@@ -268,9 +243,9 @@ test "patch indexes appear on their first call and never reveal a later patch" {
     assert wf.patched("z")?
     assert wf.info.search_attributes.get<Vec<str>>("TemporalChangeVersion")? == ["a", "z"]
     assert wf.commands.is_empty()
-    let legacy = replay("Price", "q", events.slice(0, 4))?
-    assert legacy.patched("z")?
-    assert legacy.info.search_attributes.is_empty()
+    let marker_only = replay("Price", "q", events.slice(0, 4))?
+    assert marker_only.patched("z")?
+    assert marker_only.info.search_attributes.is_empty()
 }
 
 test "remote activity cancellation distinguishes request, immediate resolution and late outcomes" {
@@ -319,7 +294,7 @@ test "an unsolicited update rejection cannot precede a recorded timer" {
     pending.push(runtime_event(5, 42, 47, b""))
     pending.push(runtime_event(6, 17, 20, bytes_field(events[4], 20)?))
     let fire = proto.Writer.new()
-    fire.string(1, "timer-0")
+    fire.string(1, "1")
     fire.uint64(2, 6)
     pending.push(runtime_event(7, 18, 21, fire.view_of()))
     pending.push(runtime_event(8, 5, 10, b""))
@@ -331,7 +306,7 @@ test "an open export checks only the timers committed before pending work" {
     let handler = PendingTimer { seconds: 3 }
     for end in 2..=4 { replay_history<str, PendingTimer>(events.slice(0, end), handler)? }
     let fire = proto.Writer.new()
-    fire.string(1, "timer-0")
+    fire.string(1, "1")
     fire.uint64(2, 5)
     events.push(runtime_event(6, 18, 21, fire.view_of()))
     events.push(runtime_event(7, 5, 10, b""))
@@ -348,7 +323,7 @@ test "an interrupted workflow task validates only committed decisions and still 
     for kind in [8u64, 9] {
         let events = timer_prefix(3)
         let fire = proto.Writer.new()
-        fire.string(1, "timer-0")
+        fire.string(1, "1")
         fire.uint64(2, 5)
         events.push(runtime_event(6, 18, 21, fire.view_of()))
         events.push(runtime_event(7, 5, 10, b""))
@@ -399,14 +374,14 @@ test "only an unrecorded suffix may follow the last replayed command" {
     replay_history<str, MemoTimer>(events, after)?
     assert (try replay_history<str, MemoTimer>(events, before)) is .Err(e) && e.code is .FailedPrecondition
     let fire = proto.Writer.new()
-    fire.string(1, "timer-0")
+    fire.string(1, "1")
     fire.uint64(2, 5)
     events.push(runtime_event(6, 18, 21, fire.view_of()))
     events.push(runtime_event(7, 5, 10, b""))
     events.push(runtime_event(8, 6, 11, b""))
     events.push(runtime_event(9, 7, 12, b""))
     let timer = proto.Writer.new()
-    timer.string(1, "timer-1")
+    timer.string(1, "2")
     timer.message(2, duration(3))
     events.push(runtime_event(10, 17, 20, timer.view_of()))
     assert (try replay_history<str, MemoTimer>(events, after)) is .Err(e) && e.code is .FailedPrecondition

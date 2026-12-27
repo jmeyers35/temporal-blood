@@ -67,8 +67,8 @@ priv fn operation_error(wf: BaseWorkflowContext, index: u64, move message: str) 
         return error
     }
     let child = saved.clone()
-    if wf.child_errors != .TypedTerminalRun { child.run_id = record.child_run_id.clone() }
-    if wf.child_errors != .Legacy && child.cause is .Some(cause) {
+    if wf.child_errors == .InitialRun { child.run_id = record.child_run_id.clone() }
+    if child.cause is .Some(cause) {
         let detail = FailureDetail.new(child.message, .ChildWorkflow(ChildWorkflowExecutionFailureInfo {
             namespace_name: child.namespace_name.clone()
             workflow_id: child.workflow_id.clone()

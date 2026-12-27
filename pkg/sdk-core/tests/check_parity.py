@@ -33,7 +33,7 @@ def check(matrix):
     scripts = re.findall(r'"\$suite"/(\w+)\.sh "\$port"', commands)
     parity = (ROOT / "etc/verify-parity").read_text()
     scripts += re.findall(r'ROOT / "pkg/sdk-core/tests/integ_tests/(\w+)\.sh"', parity)
-    sources = {live, TESTS / "upgrade_handlers.py"}
+    sources = {live}
     sources.update(SUITE / name for name in re.findall(r'ROOT / "pkg/sdk-core/tests/integ_tests/(\w+\.py)"', parity))
     for script in scripts:
         sources.add(SUITE / f"{script}.sh")

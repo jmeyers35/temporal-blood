@@ -116,7 +116,7 @@ fn LabelBytes(mut _ctx: WorkflowContext, exists: bool) -> Option<Vec<u8>> {
     if exists { .Some([255, 0]) } else { .None }
 }
 
-test "registered bytes preserve encoding and replay legacy JSON without accepting drift" {
+test "registered bytes preserve encoding and reject replay drift" {
     let handler = register(LabelBytes.Registry {})
     for exists in [true, false] {
         let start = proto.Writer.new()
@@ -130,13 +130,6 @@ test "registered bytes preserve encoding and replay legacy JSON without acceptin
         if exists { expected.binary(b"\xff\x00") } else { expected.null() }
         assert bytes_field(decision, 1)? == expected.encode()
         events.push(runtime_event(2, 2, 7, decision))
-        handler.replay(events)?
-        let previous = Arguments.new()
-        let old: Option<Vec<u8>> = if exists { .Some([255, 0]) } else { .None }
-        previous.json(old)
-        let legacy = proto.Writer.new()
-        legacy.message(1, previous.encode())
-        events[1] = runtime_event(2, 2, 7, legacy.view_of())
         handler.replay(events)?
         let changed = proto.Writer.new()
         let numbers: Vec<u64> = [254, 0]
