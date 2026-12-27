@@ -46,6 +46,8 @@ and restart it. The third pauses a polled workflow task until the server accepts
 
 For split roles, start `--role worker` with exactly one selection.
 Wait for `FEATURE_WORKER_READY`, which the worker prints once all enabled pollers have connected.
+For TLS connections, the worker first calls `GetSystemInfo` with the configured credentials.
+If the call fails, the worker exits with a failed result and never prints the marker.
 Run `--role client` with the same queue, then send SIGTERM to the worker.
 Split roles omit replay.
 
