@@ -1,0 +1,21 @@
+namespace features
+
+priv fn query_echo() -> temporal.QueryDefinition<QueryChecks, i64, str> {
+    temporal.QueryDefinition { name: "the_query" }
+}
+
+pub fn run_unexpected_arguments(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = start_query_checks(ctx, mut client)?
+    let query = query_echo()
+    require(run.query(mut client, query, 123)? == "got 123", "valid query argument failed")?
+    let wrong = temporal.QueryDefinition<QueryChecks, bool, str> { name: query.name.clone() }
+    expect_query_error(try run.query(mut client, wrong, true), "Invalid JSON for requested payload type")?
+    let positional = temporal.QueryDefinition<QueryChecks, temporal.Arguments, str> { name: query.name.clone() }
+    let args = temporal.Arguments.new()
+    expect_query_error(try run.query(mut client, positional, args), "Missing payload")?
+    args.push<i64>(123)
+    args.push(true)
+    expect_query_error(try run.query(mut client, positional, args), "Expected one payload")?
+    finish_query_checks(run, mut client)?
+}

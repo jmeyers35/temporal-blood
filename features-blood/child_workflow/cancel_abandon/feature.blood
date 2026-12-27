@@ -1,0 +1,141 @@
+namespace features
+
+@derive(Eq, std.Json)
+pub struct AbandonedChild {
+    value: str
+    exit: bool = false
+}
+
+priv fn AbandonedChild.definition() -> temporal.WorkflowDefinition<AbandonedChild, str, str> {
+    temporal.WorkflowDefinition { name: "AbandonedChild" }
+}
+
+priv fn AbandonedChild.exit_signal() -> temporal.SignalDefinition<AbandonedChild, temporal.Arguments> {
+    temporal.SignalDefinition { name: "exit" }
+}
+
+priv fn AbandonedChild.run(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let registration = temporal.register_workflow(AbandonedChild.definition())
+    registration.wait_until(mut wf) { state => state.exit }?.value
+}
+
+impl temporal.Workflow<str, str> for AbandonedChild {
+    fn handlers(mut h: temporal.Handlers<AbandonedChild, str, str>) {
+        h.init { input => AbandonedChild { value: input.clone() } }
+        h.signal0(AbandonedChild.exit_signal()) { mut state => state.exit = true }
+        h.run { mut wf => try AbandonedChild.run(mut wf) }
+    }
+}
+
+priv fn start_abandoned_child(mut wf: temporal.WorkflowContext, input: str)
+    -> temporal.CancellableFuture<str> fails { temporal.WorkflowError } {
+    let child = AbandonedChild.definition().start_child_workflow(mut wf, input, temporal.ChildWorkflowOptions {
+        run_timeout_seconds: 20
+        parent_close_policy: .Abandon
+        cancel_type: .Abandon
+    })?
+    child.result()
+}
+
+@derive(temporal.workflow)
+pub fn AbandonMain(mut wf: temporal.WorkflowContext, input: str) -> str fails { temporal.WorkflowError } {
+    let child = start_abandoned_child(mut wf, input)?
+    let timer = wf.timer(5)?
+    let _ = wf.race(child, timer)?
+    fail temporal.WorkflowError.application("expected cancellation before the child or timer completed")
+}
+
+@derive(Eq, std.Json)
+pub struct AbandonScope {
+    value: str
+    close: bool = false
+}
+
+priv fn AbandonScope.definition() -> temporal.WorkflowDefinition<AbandonScope, str, str> {
+    temporal.WorkflowDefinition { name: "AbandonScope" }
+}
+
+priv fn AbandonScope.close_signal() -> temporal.SignalDefinition<AbandonScope, temporal.Arguments> {
+    temporal.SignalDefinition { name: "close" }
+}
+
+priv fn AbandonScope.run(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let registration = temporal.register_workflow(AbandonScope.definition())
+    let child = wf.scoped<temporal.CancellableFuture<str>> { mut scope =>
+        let input = registration.state(scope)?.value
+        let result = start_abandoned_child(mut scope, input)?
+        if !registration.wait_for(mut scope, 5, { state => state.close })? {
+            fail temporal.WorkflowError.application("expected cancellation before the timer completed")
+        }
+        result
+    }?
+    let task = wf.history_length()
+    let outcome = try wf.wait(child)
+    if !(outcome is .Err(error) && error.child() is .Some(detail) && detail.kind == .Canceled && wf.history_length() == task) {
+        fail temporal.WorkflowError.application("abandon did not immediately cancel the child result")
+    }
+    wf.sleep(1)?
+    "cancelled"
+}
+
+impl temporal.Workflow<str, str> for AbandonScope {
+    fn handlers(mut h: temporal.Handlers<AbandonScope, str, str>) {
+        h.init { input => AbandonScope { value: input.clone() } }
+        h.signal0(AbandonScope.close_signal()) { mut state => state.close = true }
+        h.run { mut wf => try AbandonScope.run(mut wf) }
+        h.on_cancel { mut wf => try wf.sleep(1) }
+    }
+}
+
+@derive(temporal.registry)
+pub struct AbandonChildren {
+    @temporal.registry(workflow: "AbandonMain")
+    main: AbandonMain.Registry = AbandonMain.Registry {}
+    @temporal.registry(workflow: "AbandonScope")
+    scoped: temporal.WorkflowRegistration<AbandonScope, str, str> = temporal.register_workflow(AbandonScope.definition())
+    @temporal.registry(workflow: "AbandonedChild")
+    child: temporal.WorkflowRegistration<AbandonedChild, str, str> = temporal.register_workflow(AbandonedChild.definition())
+}
+
+priv fn find_abandoned_child(mut client: temporal.Client, parent: temporal.WorkflowExecutionInfo)
+    -> temporal.WorkflowHandle<AbandonedChild, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        for child in client.list_workflows("ParentRunId = '${parent.run_id}'", 10)? {
+            if child.workflow_type == "AbandonedChild" && child.status == .Running {
+                return client.get_workflow_handle(AbandonedChild.definition(), child.run.workflow_id, child.run.run_id)
+            }
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    fail grpc.Status.deadline_exceeded("child did not start")
+}
+
+pub fn run_child_abandon(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let empty = temporal.Arguments.new()
+    let main = temporal.WorkflowDefinition<AbandonMain.Registry, str, str> { name: "AbandonMain" }
+    let parent = client.start_workflow(main, "test 42", ctx.start_options()?)?
+    let child = find_abandoned_child(mut client, parent.info)?
+    parent.cancel(mut client, temporal.request_id()?)?
+    require(client.close_event(parent.info)?.outcome is .Canceled(_), "expected main cancellation")?
+    child.signal(mut client, AbandonedChild.exit_signal(), empty, temporal.request_id()?)?
+    require(child.get_result(mut client)? == "test 42", "main cancellation affected child")?
+    for signal in [false, true] {
+        let options = ctx.start_options()?
+        options.workflow_id = "${ctx.task_queue}-scope-$signal"
+        let value = if signal { "foo bar" } else { "baz" }
+        let scoped = client.start_workflow(AbandonScope.definition(), value, options)?
+        let inner = find_abandoned_child(mut client, scoped.info)?
+        if signal {
+            scoped.signal(mut client, AbandonScope.close_signal(), empty, temporal.request_id()?)?
+            require(scoped.get_result(mut client)? == "cancelled", "scope did not observe cancellation")?
+        } else {
+            scoped.cancel(mut client, temporal.request_id()?)?
+            require(client.close_event(scoped.info)?.outcome is .Canceled(_), "expected parent cancellation")?
+        }
+        inner.signal(mut client, AbandonedChild.exit_signal(), empty, temporal.request_id()?)?
+        require(inner.get_result(mut client)? == value, "cancellation affected scoped child")?
+    }
+    .Passed
+}

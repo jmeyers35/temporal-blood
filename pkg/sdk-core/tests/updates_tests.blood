@@ -1,5 +1,38 @@
 namespace temporal
 
+@derive(Copy, Eq, std.Json)
+priv struct CreditLimit { limit: i64 }
+
+impl Workflow<i64, i64> for CreditLimit {
+    fn handlers(mut h: Handlers<CreditLimit, i64, i64>) {
+        h.init { n: i64 => CreditLimit { limit: n } }
+        h.deferred_update(UpdateDefinition<CreditLimit, i64, i64> { name: "charge" }, { mut _ctx, amount =>
+            .Err(WorkflowError.application_with_info("declined", ApplicationFailureInfo {
+                error_type: "LimitExceeded", details: payloads(amount)
+            }))
+        })
+    }
+}
+
+test "an accepted deferred update preserves its application failure on the wire" {
+    let registry = register_workflow(WorkflowDefinition<CreditLimit, i64, i64> { name: "CreditLimit" })
+    let wf = BaseWorkflowContext { name: "CreditLimit", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    assert trace_update(mut wf, registry, "a", "charge", 9)?.matches("temporal.api.update.v1.Acceptance")
+    let ctx = WorkflowContext { workflow: wf }
+    ctx.run_handler(0, registry, .Wait)?
+    let reply = proto.Writer.new()
+    let result = ctx.base().completions[0]
+    assert result.send
+    complete_update(mut reply, ctx.base().inbox[0], result.value, result.failure)
+    let response = wellknown.Any.decode(bytes_field(bytes_field(reply.view_of(), 11)?, 5)?)?
+    assert response.matches("temporal.api.update.v1.Response")
+    let .Err(failure) = decode_update<i64>(bytes_field(response.value, 2)?)? else { assert false; return }
+    assert failure.message == "declined"
+    assert failure.error_type == "LimitExceeded"
+    assert !failure.non_retryable
+    assert decode_payloads<i64>(failure.details)? == 9
+}
+
 test "update replay selects only the owner's records in original order" {
     verify.property(name: "update.ownership", seed: 726, trials: 256) { mut t =>
         let mask = t.draw<u64>()

@@ -25,6 +25,7 @@ priv fn heartbeat_trace(mut tape: std.Tape) -> bool fails { grpc.Status, Failure
         }
         if tape.draw<bool>() { cancelled.cancel() }
         if ctx.is_cancelled() != cancelled.is_cancelled() || ctx.heartbeat_details<u64>()? != saved { return false }
+        if cancelled.is_cancelled() && ctx.cancellation_reason() != .Some(.Cancelled) { return false }
         let data = heartbeat_snapshot(checkpoint)
         let request = activity_rpc(task.async_handle().identifier, .Heartbeat, "default", "worker", data, b"")?
         if bytes_field(request.view_of(), 2)? != expected { return false }
@@ -70,4 +71,38 @@ test "ordinary activity metadata uses the same ID and attempt fields locally and
     assert b.scheduled_time.is_none() && b.current_attempt_scheduled_time.is_none() && b.started_time.is_none()
     assert b.deadline.is_none() && b.heartbeat_timeout.is_none() && b.retry_policy.is_none()
     assert b.priority.key == 0 && b.headers.is_empty()
+}
+
+test "worker shutdown allows the handler to complete or fail after grace expires" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.new<RpcRequest>(1)
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(1)
+        replies.close()
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        let grace = std.tasks.CancelSource.new()
+        defer { grace.close() }
+        let client = Client {
+            ns: "default", identity: "worker"
+            channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies })
+            shutdown: .Some(WorkerShutdown { requested: stop.share(), expired: grace.share() })
+        }
+        defer { client.close() }
+        let .Some(task) = activity_task(b"\x0a\x01x", "default", "q")? else { assert false; return }
+        let success = client.with_heartbeat<bool>(task) { ctx =>
+            let running = !ctx.is_worker_shutdown() && !ctx.is_cancelled()
+            stop.cancel()
+            let draining = ctx.is_worker_shutdown() && !ctx.wait_cancelled(0) && ctx.cancellation_reason().is_none()
+            grace.cancel()
+            let expired = ctx.wait_cancelled(0) && ctx.cancellation_reason() == .Some(.WorkerShutdown)
+            .Ok(running && draining && expired)
+        }
+        assert success is .Complete(true)
+        let failure = client.with_heartbeat<bool>(task) { ctx =>
+            if !ctx.is_cancelled() { return .Ok(false) }
+            .Err(Failure { message: "shutdown" })
+        }
+        assert failure is .Failed(error) && error.message == "shutdown"
+    }
 }

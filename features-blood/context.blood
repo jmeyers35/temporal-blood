@@ -34,3 +34,42 @@ pub fn FeatureContext.start_options(ctx: FeatureContext) -> temporal.WorkflowSta
 pub fn require(condition: bool, message: str) fails { temporal.Failure } {
     if !condition { fail temporal.Failure { message: message.clone() } }
 }
+
+// The combined runner owns both worker lifetimes. A driver can drain the
+// initial worker once and resume polling with a fresh instance.
+pub struct WorkerControl {
+    pub stop: std.tasks.CancelSource
+    pub gate: TaskGate = TaskGate {}
+    pub drained: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    pub restart: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    pub activities: std.sync.Semaphore = std.sync.Semaphore.new(0)
+}
+
+pub fn WorkerControl.await_activities(control: WorkerControl, count: u64) fails { grpc.Status } {
+    if !control.activities.acquire_timeout(count, std.time.seconds(10)) {
+        fail grpc.Status.deadline_exceeded("waiting for $count activities on the original worker")
+    }
+}
+
+pub fn WorkerControl.stop_worker(control: WorkerControl) fails { grpc.Status } {
+    control.stop.cancel()
+    if !control.drained.acquire_timeout(1, std.time.seconds(30)) {
+        fail grpc.Status.deadline_exceeded("waiting for worker shutdown")
+    }
+}
+
+pub fn WorkerControl.start_worker(control: WorkerControl) { control.restart.release(1) }
+
+// Hold the next workflow task between polling and processing.
+pub struct TaskGate {
+    pub pause: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    pub received: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    pub resume: std.sync.Semaphore = std.sync.Semaphore.new(0)
+}
+
+pub fn TaskGate.on_task(gate: TaskGate) {
+    if gate.pause.try_acquire_one() {
+        gate.received.release(1)
+        let _ = gate.resume.acquire_timeout(1, std.time.seconds(5))
+    }
+}

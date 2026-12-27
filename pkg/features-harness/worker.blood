@@ -52,29 +52,58 @@ priv fn await_shutdown(stop: std.tasks.CancelSource, move watcher: std.sys.Signa
     fail grpc.Status.internal("worker exited unexpectedly")
 }
 
-priv fn drive(feature: Feature, opts: Options, ctx: features.FeatureContext) -> features.Outcome
+priv fn drive(control: features.WorkerControl, feature: Feature, opts: Options, ctx: features.FeatureContext) -> features.Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
     let outcome: features.Outcome = .Passed
     temporal.Client.with_profile(opts.connection) { mut client =>
-        try { outcome = execute(feature, ctx, mut client)? }
+        try { outcome = execute(feature, ctx, mut client, control)? }
     }?
     outcome
+}
+
+priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Registered<R>,
+    options: temporal.WorkerOptions, stop: std.tasks.CancelSource, feature: Feature,
+    control: features.WorkerControl, polling: Pollers)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio } fails { temporal.Failure } {
+    registered.run(options, stop, { mut client, task =>
+        if feature is .Shutdown { control.activities.release(1) }
+        activity(feature, mut client, task)
+    }) { event =>
+        match event {
+            .Polling(.Workflow) => polling.workflow.store(true, .Relaxed)
+            .Polling(.Activity) => polling.activity.store(true, .Relaxed)
+            .Received(.Workflow) => if feature is .PreventClose { control.gate.on_task() }
+            _ => {}
+        }
+        if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
+    }?
 }
 
 priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: Options, ctx: features.FeatureContext, move registry: R,
     minimum: u64) -> features.Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
-    if ctx.role == .Client { return drive(feature, opts, ctx)? }
+    let control = features.WorkerControl { stop: std.tasks.CancelSource.new() }
+    defer { control.stop.close() }
+    if ctx.role == .Client && (feature is .QueryTimeout || feature is .Shutdown || feature is .PreventClose) {
+        fail grpc.Status.failed_precondition("this driver requires a local worker")
+    }
+    if ctx.role == .Client { return drive(control, feature, opts, ctx)? }
     let options = temporal.WorkerOptions {
         connection: opts.connection.clone()
         task_queue: ctx.task_queue.clone()
         poll_timeout_ms: 10_000
+        graceful_shutdown_period: .Some(std.time.seconds(5))
         workflows: temporal.WorkerLimits { slots: 1, pollers: 1 }
         activities: temporal.WorkerLimits { slots: 1, pollers: 1 }
     }
     if minimum == 0 { options.workflows = temporal.WorkerLimits { slots: 0, pollers: 0 } }
+    if feature is .Shutdown {
+        options.activities = temporal.WorkerLimits { slots: 3, pollers: 3 }
+        options.graceful_shutdown_period = .Some(std.time.seconds(1))
+    }
     let registered = temporal.register(move registry)
     let stop = std.tasks.CancelSource.new()
     defer { stop.close() }
@@ -86,16 +115,14 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
     let outcome = scope {
         let parent = std.tasks.scope_token()
         let worker = fork {
-            let result = try registered.run(options, stop, { mut client, task => activity(feature, mut client, task) }) { event =>
-                // Started precedes connection setup. Each poller connects before its first Polling event.
-                if ctx.role == .Worker {
-                    match event {
-                        .Polling(.Workflow) => polling.workflow.store(true, .Relaxed)
-                        .Polling(.Activity) => polling.activity.store(true, .Relaxed)
-                        _ => {}
-                    }
+            let result = try run_worker(registered, options, control.stop, feature, control, polling)
+            // Only a driver-requested stop leaves the supervisor running.
+            if result.is_ok() && control.stop.is_cancelled() && !stop.is_cancelled() {
+                control.drained.release(1)
+                control.restart.acquire(1)
+                if !stop.is_cancelled() {
+                    result = try run_worker(registered, options, stop, feature, control, polling)
                 }
-                if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
             }
             // Wake a client blocked in get_result if a poller fails.
             if result.is_err() || !stop.is_cancelled() { parent.cancel() }
@@ -108,11 +135,13 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
                     await_shutdown(stop, move signals, polling)?
                     features.Outcome.Passed
                 }
-                .None => drive(feature, opts, ctx)?
+                .None => drive(control, feature, opts, ctx)?
             }
         }
         let exited = stop.is_cancelled()
         stop.cancel()
+        control.stop.cancel()
+        control.restart.release(1)
         if worker.join_ok() is .Err(error) { fail grpc.Status.internal("worker: ${error.message}") }
         let outcome = result?
         if exited { fail grpc.Status.internal("worker exited before feature completed") }

@@ -1,0 +1,38 @@
+namespace temporal
+
+/// A started child can receive signals declared for its workflow type.
+pub struct StartedChildWorkflow<W, O> {
+    pub run_id: str
+    priv workflow_id: str
+    priv handle: CancellableFuture<O>
+}
+
+pub fn WorkflowDefinition.start_child_workflow<W, I: std.Json, O: std.Json>(definition: WorkflowDefinition<W, I, O>,
+    mut ctx: WorkflowContext, input: I, options: ChildWorkflowOptions = ChildWorkflowOptions {})
+    -> StartedChildWorkflow<W, O> fails { WorkflowError } {
+    let handle = ctx.start_child_workflow<I, O>(definition.name, input, options)?
+    let info = ctx.child_run(handle)?
+    StartedChildWorkflow { run_id: info.run_id, workflow_id: info.workflow_id, handle }
+}
+
+pub fn StartedChildWorkflow.result<W, O>(child: StartedChildWorkflow<W, O>) -> CancellableFuture<O> {
+    child.handle
+}
+
+pub fn StartedChildWorkflow.signal<W, O, I: std.Json>(child: StartedChildWorkflow<W, O>, mut ctx: WorkflowContext,
+    signal: SignalDefinition<W, I>, input: I, options: SignalWorkflowOptions = SignalWorkflowOptions {})
+    -> CancellableFuture<bool> fails { WorkflowError } {
+    active(ctx)?
+    let target = WorkflowExecutionInfo.current(child.workflow_id)
+    send_signal(mut ctx.workflow, target, signal.name, input, true, options) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}
+
+pub fn StartedChildWorkflow.cancel<W, O>(child: StartedChildWorkflow<W, O>, mut ctx: WorkflowContext,
+    reason: str) fails { WorkflowError } {
+    active(ctx)?
+    cancel_operation(mut ctx.workflow, child.handle, reason) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}

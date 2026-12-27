@@ -4,6 +4,7 @@ pub struct Client {
     priv ns: str
     priv identity: str
     priv channel: Transport
+    priv shutdown: Option<WorkerShutdown> = .None
     priv custom: Option<ConverterChannel> = .None
     priv converter: DataConverter = DataConverter {}
     priv deployment_options: WorkerDeploymentOptions = .Disabled
@@ -29,6 +30,7 @@ pub fn Client.connect_local(port: u16, ns: str, identity: str) -> Client
 }
 
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    close_shutdown(move c.shutdown)
     release_converter(move c.custom)
     close_transport(move c.channel)
 }

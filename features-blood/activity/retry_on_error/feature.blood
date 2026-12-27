@@ -1,0 +1,35 @@
+namespace features
+
+@derive(temporal.activity)
+pub fn AlwaysFail(info: temporal.ActivityInfo) -> str fails { temporal.ActivityFailure } {
+    fail temporal.ActivityFailure.retryable("AttemptError", "activity attempt ${info.attempt} failed")
+}
+
+@derive(temporal.workflow)
+pub fn RetryOnError(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let activity = AlwaysFail.start(mut wf, temporal.ActivityOptions {
+        schedule_to_close_seconds: 60
+        retry_policy: .Some(temporal.RetryPolicy {
+            maximum_attempts: 5
+            initial_interval: .Some(std.time.millis(1))
+            backoff_coefficient: 1.0
+        })
+    })?
+    wf.wait(activity)?
+}
+
+pub fn run_retry_on_error(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<RetryOnError.Registry, temporal.Arguments, str> { name: "RetryOnError" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    let .Failed(data) = client.close_event(run.info)?.outcome else {
+        fail temporal.Failure { message: "expected workflow failure" }
+    }
+    let failure = temporal.FailureDetail.decode(data)?
+    require(failure.info is .Activity(info) && info.retry_state == .MaximumAttemptsReached,
+        "expected activity retry exhaustion, got ${failure.message}")?
+    let .Some(cause) = failure.cause()? else { fail temporal.Failure { message: "missing activity cause" } }
+    require(cause.info is .Application(_) && cause.message == "activity attempt 5 failed",
+        "unexpected activity failure: ${cause.message}")?
+    .Passed
+}

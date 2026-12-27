@@ -85,6 +85,10 @@ Workflow functions and deferred handlers receive `temporal.WorkflowContext`. Cal
 
 Use `Inspection.start_child_workflow_with_options(mut wf, input, options)` to pass [child timeouts](../pkg/sdk/examples/timer_examples/workflows.blood). Use `Inspection.start_child_workflow(mut wf, input, id)` to supply only the child workflow ID.
 
+To [signal a child](../features-blood/child_workflow/signal/feature.blood), call `definition.start_child_workflow(mut wf, input, options)`. The returned `StartedChildWorkflow` exposes the initial `run_id`. Wait for `child.signal(mut wf, signal, input)?` and then for `child.result()`. The signal follows the child across continue-as-new.
+
+Call `child.cancel(mut wf, reason)` to cancel a started child. `ChildWorkflowOptions.cancel_type` defaults to `.WaitCancellationCompleted`. Use `.WaitCancellationRequested` to wait for acknowledgment or `.TryCancel` to return immediately. `.Abandon` resolves the handle as canceled without sending a request. Set `parent_close_policy` separately to control what happens when the parent closes.
+
 Use `wf.signal_workflow` and `wf.cancel_external_workflow` to contact another execution. Pass the returned `CancellableFuture<bool>` to `wf.wait` or `wf.race`. Before dispatch, `wf.cancel` replaces the request with a cancellation marker. Canceling a sent request that still awaits acknowledgment fails the workflow task with `external request already sent`. Canceling a completed request has no effect.
 
 ### Continue-as-new
@@ -132,6 +136,10 @@ Set `ActivityOptions.cancellation_type` before scheduling a remote activity. Can
 | `.Abandon` | Resolve the handle as canceled without sending a request. |
 
 The activity can continue in either immediate mode. [Rust defaults to TryCancel](https://github.com/temporalio/sdk-rust/blob/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6/crates/workflow/src/workflow_context/options.rs#L54-L62).
+
+### Worker shutdown
+
+`ActivityContext.is_worker_shutdown()` becomes true when shutdown starts. After `WorkerOptions.graceful_shutdown_period` expires, `cancellation_reason()` returns `.Some(.WorkerShutdown)`. A server cancellation returns `.Some(.Cancelled)`. The default grace period is zero. Set `.None` to disable cancellation on shutdown. The worker waits for running handlers to return and reports their results.
 
 ### Rate limits
 
@@ -210,6 +218,8 @@ let result = review.get_result(mut client)?
 ```
 
 The returned `WorkflowHandle<Approval, Approval>` targets the started run. Use `client.get_workflow_handle(Approval.definition(), "release-42")` to target the current run. Pass a run ID as the third argument to select a specific run.
+
+Set `WorkflowQueryOptions.rpc_options` to override the deadline, retry policy, or headers for one query. The [query timeout example](../features-blood/query/timeout_due_to_no_active_workers/feature.blood) sets a one-second deadline.
 
 The caller owns the connection and passes it to each operation as `mut client`. Workflow, update, schedule, and async activity handles reject clients in another namespace before sending an RPC.
 

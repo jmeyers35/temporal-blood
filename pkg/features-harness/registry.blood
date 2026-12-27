@@ -3,39 +3,84 @@ namespace features_harness
 @derive(Copy)
 priv enum Feature {
     Activity
+    CancelTryCancel
+    RetryOnError
+    Shutdown
     Standalone
+    ChildAbandon
     Child
+    ChildSignal
+    ChildThrow
     Continue
     Query
+    QueryTimeout
+    QueryArguments
+    QueryName
+    QueryReturn
     Schedule
+    SignalActivities
     Signal
+    SignalChild
+    External
+    PreventClose
+    SignalWithStart
     Update
 }
 
 priv fn registrations() -> Map<str, Feature> {
     let registry = Map.new<str, Feature>()
     registry.insert("activity/basic_no_workflow_timeout", .Activity)
+    registry.insert("activity/cancel_try_cancel", .CancelTryCancel)
+    registry.insert("activity/retry_on_error", .RetryOnError)
+    registry.insert("activity/shutdown", .Shutdown)
     registry.insert("activity/standalone", .Standalone)
+    registry.insert("child_workflow/cancel_abandon", .ChildAbandon)
     registry.insert("child_workflow/result", .Child)
+    registry.insert("child_workflow/signal", .ChildSignal)
+    registry.insert("child_workflow/throws_on_execute", .ChildThrow)
     registry.insert("continue_as_new/continue_as_same", .Continue)
     registry.insert("query/successful_query", .Query)
+    registry.insert("query/timeout_due_to_no_active_workers", .QueryTimeout)
+    registry.insert("query/unexpected_arguments", .QueryArguments)
+    registry.insert("query/unexpected_query_type_name", .QueryName)
+    registry.insert("query/unexpected_return_type", .QueryReturn)
     registry.insert("schedule/basic", .Schedule)
+    registry.insert("signal/activities", .SignalActivities)
     registry.insert("signal/basic", .Signal)
+    registry.insert("signal/child_workflow", .SignalChild)
+    registry.insert("signal/external", .External)
+    registry.insert("signal/prevent_close", .PreventClose)
+    registry.insert("signal/signal_with_start", .SignalWithStart)
     registry.insert("update/basic", .Update)
     registry
 }
 
-priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temporal.Client) -> features.Outcome
+priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temporal.Client, control: features.WorkerControl) -> features.Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     try {
         match feature {
             .Activity => features.run_activity(ctx, mut client)?
+            .CancelTryCancel => features.run_cancel_try_cancel(ctx, mut client)?
+            .RetryOnError => features.run_retry_on_error(ctx, mut client)?
+            .Shutdown => features.run_shutdown(ctx, mut client, control)?
             .Standalone => features.run_standalone(ctx, mut client)?
+            .ChildAbandon => features.run_child_abandon(ctx, mut client)?
             .Child => features.run_child(ctx, mut client)?
+            .ChildSignal => features.run_child_signal(ctx, mut client)?
+            .ChildThrow => features.run_child_throw(ctx, mut client)?
             .Continue => features.run_continue(ctx, mut client)?
             .Query => features.run_query(ctx, mut client)?
+            .QueryTimeout => features.run_query_timeout(ctx, mut client, control)?
+            .QueryArguments => features.run_unexpected_arguments(ctx, mut client)?
+            .QueryName => features.run_unexpected_query_type_name(ctx, mut client)?
+            .QueryReturn => features.run_unexpected_return_type(ctx, mut client)?
             .Schedule => features.run_schedule(ctx, mut client)?
+            .SignalActivities => features.run_signal_activities(ctx, mut client)?
             .Signal => features.run_signal(ctx, mut client)?
+            .SignalChild => features.run_signal_child(ctx, mut client)?
+            .External => features.run_external(ctx, mut client)?
+            .PreventClose => features.run_prevent_close(ctx, mut client, control.gate)?
+            .SignalWithStart => features.run_signal_with_start(ctx, mut client)?
             .Update => features.run_update(ctx, mut client)?
         }
     } catch {
@@ -45,10 +90,14 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
 }
 
 priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.Activity)
-    -> temporal.ActivityOutcome<std.json.Value> {
+    -> temporal.ActivityOutcome<std.json.Value> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     match feature {
         .Activity => features.Echo.remote(mut client, task)
+        .CancelTryCancel => features.cancellable_activity(mut client, task)
+        .RetryOnError => features.AlwaysFail.remote(mut client, task)
+        .Shutdown => features.ShutdownActivity.remote(mut client, task)
         .Standalone => features.StandaloneEcho.remote(mut client, task)
+        .SignalActivities => features.SignalActivity.remote(mut client, task)
         _ => temporal.unknown_activity(mut client, task)
     }
 }
@@ -58,12 +107,25 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
     match feature {
         .Activity => supervise(feature, opts, ctx, features.BasicActivity.Registry {}, 1)?
+        .CancelTryCancel => supervise(feature, opts, ctx, features.CancelTryCancel.registry(), 1)?
+        .RetryOnError => supervise(feature, opts, ctx, features.RetryOnError.Registry {}, 1)?
+        .Shutdown => supervise(feature, opts, ctx, features.Shutdown.Registry {}, 1)?
         .Standalone => supervise(feature, opts, ctx, features.Standalone {}, 0)?
+        .ChildAbandon => supervise(feature, opts, ctx, features.AbandonChildren {}, 6)?
         .Child => supervise(feature, opts, ctx, features.Children {}, 2)?
+        .ChildSignal => supervise(feature, opts, ctx, features.SignalChildren {}, 2)?
+        .ChildThrow => supervise(feature, opts, ctx, features.ThrowingChildren {}, 2)?
         .Continue => supervise(feature, opts, ctx, features.ContinueAsSame.Registry {}, 2)?
         .Query => supervise(feature, opts, ctx, features.QueryCounter.registry(), 1)?
+        .QueryTimeout | .QueryArguments | .QueryName | .QueryReturn =>
+            supervise(feature, opts, ctx, features.QueryChecks.registry(), 1)?
         .Schedule => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 2)?
-        .Signal => supervise(feature, opts, ctx, features.BasicSignal.registry(), 1)?
+        .SignalActivities => supervise(feature, opts, ctx, features.SignalActivities.registry(), 1)?
+        .Signal | .External =>
+            supervise(feature, opts, ctx, features.BasicSignal.registry(), 1)?
+        .SignalChild => supervise(feature, opts, ctx, features.SignaledChildren {}, 2)?
+        .PreventClose => supervise(feature, opts, ctx, features.PendingSignals.registry(), 2)?
+        .SignalWithStart => supervise(feature, opts, ctx, features.SignalWithStart.registry(), 2)?
         .Update => supervise(feature, opts, ctx, features.BasicUpdate.registry(), 1)?
     }
 }

@@ -1,0 +1,49 @@
+namespace features
+
+@derive(temporal.activity)
+pub fn SignalActivity() -> u64 { 6 }
+
+@derive(Copy, Eq, std.Json)
+pub struct SignalActivities { total: u64 = 0 }
+
+priv fn SignalActivities.definition() -> temporal.WorkflowDefinition<SignalActivities, temporal.Arguments, u64> {
+    temporal.WorkflowDefinition { name: "SignalActivities" }
+}
+
+pub fn SignalActivities.registry() -> temporal.WorkflowRegistration<SignalActivities, temporal.Arguments, u64> {
+    temporal.register_workflow(SignalActivities.definition())
+}
+
+priv fn SignalActivities.trigger() -> temporal.SignalDefinition<SignalActivities, temporal.Arguments> {
+    temporal.SignalDefinition { name: "mySignal" }
+}
+
+priv fn collect_results(mut wf: temporal.WorkflowContext) -> u64 fails { temporal.WorkflowError } {
+    let pending: Vec<temporal.CancellableFuture<u64>> = []
+    for _i in 0..5 {
+        pending.push(SignalActivity.start(mut wf, temporal.ActivityOptions { start_to_close_seconds: 5 })?)
+    }
+    let total: u64 = 0
+    for task in pending { total += wf.wait(task)? }
+    total
+}
+
+impl temporal.Workflow<temporal.Arguments, u64> for SignalActivities {
+    fn handlers(mut h: temporal.Handlers<SignalActivities, temporal.Arguments, u64>) {
+        h.init0 { => SignalActivities {} }
+        h.deferred_signal(SignalActivities.trigger(), "Arguments",
+            { mut wf, _ => try collect_results(mut wf) }, { mut state, total => state.total = total })
+        h.run { mut wf =>
+            try { SignalActivities.registry().wait_until(mut wf) { state => state.total > 0 }?.total }
+        }
+    }
+}
+
+pub fn run_signal_activities(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let empty = temporal.Arguments.new()
+    let run = client.start_workflow(SignalActivities.definition(), empty, ctx.start_options()?)?
+    run.signal(mut client, SignalActivities.trigger(), empty, temporal.request_id()?)?
+    require(run.get_result(mut client)? == 30, "expected five activity results of 6")?
+    .Passed
+}

@@ -30,8 +30,12 @@ priv fn complete<T: std.Json>(value: T, binary: bool) -> Vec<u8> fails { grpc.St
 }
 
 priv fn failed(message: str, retryable: bool = false) -> Vec<u8> {
+    failed_command(application_failure(message, retryable))
+}
+
+priv fn failed_command(failure: [u8]) -> Vec<u8> {
     let attrs = proto.Writer.new()
-    attrs.message(1, application_failure(message, retryable))
+    attrs.message(1, failure)
     command(5, 5, attrs)
 }
 
@@ -72,7 +76,17 @@ pub enum ParentClosePolicy {
     RequestCancel
 }
 
+/// Controls explicit cancellation, independently of the parent close policy.
+@derive(Copy, Eq)
+pub enum ChildWorkflowCancellationType {
+    Abandon
+    TryCancel
+    WaitCancellationCompleted
+    WaitCancellationRequested
+}
+
 pub struct ChildWorkflowOptions {
+    pub cancel_type: ChildWorkflowCancellationType = .WaitCancellationCompleted
     pub headers: PayloadFields = PayloadFields {}
     pub memo: PayloadFields = PayloadFields {}
     pub search_attributes: PayloadFields = PayloadFields {}

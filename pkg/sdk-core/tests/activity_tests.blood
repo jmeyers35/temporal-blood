@@ -190,3 +190,20 @@ test "workflow sees a server's non-retryable flag independently of retry exhaust
         assert (try old.wait(previous)) is .Err(err) && err.activity() is .Some(detail) && !detail.non_retryable
     }
 }
+
+test "activity timeout preserves its server timeout type for workflow code" {
+    for kind in [TimeoutType.ScheduleToClose, .StartToClose, .Heartbeat] {
+        let attrs = proto.Writer.new()
+        attrs.message(1, FailureDetail.new("timed out", .Timeout(TimeoutFailureInfo { timeout_type: kind })).encode())
+        attrs.uint64(2, 5)
+        let events: Vec<Vec<u8>> = [
+            runtime_event(1, 1, 6, b""), recorded_activity(5, "Print", "label"), runtime_event(7, 14, 19, attrs.view_of())
+        ]
+        let ctx = WorkflowContext { workflow: replay("Fulfill", "batch", events)? }
+        let task = ctx.start_activity<str, str>("Print", "item", ActivityOptions {
+            activity_id: "label", start_to_close_seconds: 8
+        })?
+        let result = try ctx.wait(task)
+        assert result is .Err(error) && error.activity() is .Some(a) && a.kind == .TimedOut && a.timeout_type == .Some(kind)
+    }
+}

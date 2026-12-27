@@ -1,0 +1,49 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct QueryChecks { done: bool = false }
+
+priv fn QueryChecks.definition() -> temporal.WorkflowDefinition<QueryChecks, temporal.Arguments, Option<str>> {
+    temporal.WorkflowDefinition { name: "QueryChecks" }
+}
+
+pub fn QueryChecks.registry() -> temporal.WorkflowRegistration<QueryChecks, temporal.Arguments, Option<str>> {
+    temporal.register_workflow(QueryChecks.definition())
+}
+
+priv fn QueryChecks.finish() -> temporal.SignalDefinition<QueryChecks, temporal.Arguments> {
+    temporal.SignalDefinition { name: "finish" }
+}
+
+priv fn QueryChecks.run(mut wf: temporal.WorkflowContext) -> Option<str> fails { temporal.WorkflowError } {
+    let _ = QueryChecks.registry().wait_until(mut wf) { state => state.done }?
+    .None
+}
+
+impl temporal.Workflow<temporal.Arguments, Option<str>> for QueryChecks {
+    fn handlers(mut h: temporal.Handlers<QueryChecks, temporal.Arguments, Option<str>>) {
+        h.init0 { => QueryChecks {} }
+        h.signal0(QueryChecks.finish()) { mut state => state.done = true }
+        h.query(query_ready()) { _state => true }
+        h.query(query_greeting()) { _state => "hi bob" }
+        h.query_with(query_echo()) { _state, n: i64 => "got $n" }
+        h.run { mut wf => try QueryChecks.run(mut wf) }
+    }
+}
+
+priv fn start_query_checks(ctx: FeatureContext, mut client: temporal.Client) -> temporal.WorkflowHandle<QueryChecks, Option<str>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    client.start_workflow(QueryChecks.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+}
+
+priv fn finish_query_checks(run: temporal.WorkflowHandle<QueryChecks, Option<str>>, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    run.signal(mut client, QueryChecks.finish(), temporal.Arguments.new(), temporal.request_id()?)?
+    require(run.get_result(mut client)?.is_none(), "expected an empty workflow result")?
+    .Passed
+}
+
+priv fn expect_query_error<T>(result: Result<T, grpc.Status>, reason: str) fails { temporal.Failure, grpc.Status } {
+    let .Err(error) = result else { fail temporal.Failure { message: "query succeeded, expected $reason" } }
+    if !(error.code is .InvalidArgument && error.message.contains(reason)) { fail error.clone() }
+}

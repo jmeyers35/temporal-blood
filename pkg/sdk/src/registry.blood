@@ -107,11 +107,8 @@ impl<R: Registry> temporal.internal.WorkflowHandler<std.json.Value> for Register
             }
         }
         match cause {
-            .Activity(error) => {
-                let attrs = proto.Writer.new()
-                attrs.message(1, error.wire)
-                fail suspend(command(5, 5, attrs))
-            }
+            .Activity(error) => fail suspend(failed_command(error.wire))
+            .Detailed(error) => fail suspend(failed_command(error.encode()))
             .Application(error) => fail error
             .Retryable(error) => fail suspend(failed(error.message, true))
             .Waiting(pause) => {
@@ -148,6 +145,7 @@ impl<R: Registry> temporal.internal.MessageHandler for Registered<R> {
             h.registry.dispatch(wf, m)?
         } catch {
             WorkflowError { cause, .. } => match cause {
+                .Detailed(error) => fail Failure { message: error.message }
                 .Activity(error) => fail Failure { message: error.message }
                 .Application(error) | .Retryable(error) => fail error
                 .Waiting(_) => fail grpc.Status.invalid_argument("message handler cannot block")

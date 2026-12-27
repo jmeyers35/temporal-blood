@@ -39,6 +39,11 @@ selected ports that passed every variant. A failure or skip fails the run.
 The driver runs one selection per process so a crash or missing summary identifies
 the affected feature. Combined and client modes accept multiple selections and write
 one JSON line per selection. Use `bin/features-harness --list-features` to inspect the registry.
+
+Use the default combined role for `activity/shutdown`, `query/timeout_due_to_no_active_workers`,
+and `signal/prevent_close`. The first two drivers stop the worker, wait for it to drain,
+and restart it. The third pauses a polled workflow task until the server accepts a second signal.
+
 For split roles, start `--role worker` with exactly one selection.
 Wait for `FEATURE_WORKER_READY`, which the worker prints once all enabled pollers have connected.
 Run `--role client` with the same queue, then send SIGTERM to the worker.

@@ -1,0 +1,50 @@
+namespace features
+
+@derive(temporal.heartbeat_activity)
+pub fn ShutdownActivity(ctx: temporal.ActivityContext, behavior: str) -> str
+    needs { std.tasks.Tasks, std.sys.Clock } fails { temporal.ActivityFailure } {
+    if behavior == "ignore" {
+        std.time.sleep(std.time.seconds(15))
+        return "ignored"
+    }
+    if !ctx.wait_cancelled(20_000) || ctx.cancellation_reason() != .Some(.WorkerShutdown) {
+        fail temporal.ActivityFailure.permanent("expected cancellation by worker shutdown")
+    }
+    if behavior == "failure" { fail temporal.ActivityFailure.permanent("worker is shutting down") }
+    "done"
+}
+
+@derive(temporal.workflow)
+pub fn Shutdown(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let options = temporal.ActivityOptions {
+        schedule_to_close_seconds: 30
+        retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 1 })
+    }
+    let success = ShutdownActivity.start(mut wf, "success", options)?
+    let failure = ShutdownActivity.start(mut wf, "failure", options)?
+    options.schedule_to_close_seconds = 10
+    let ignored = ShutdownActivity.start(mut wf, "ignore", options)?
+
+    let result = wf.wait(success)?
+    let .Err(error) = try wf.wait(failure) else { fail temporal.WorkflowError.application("expected activity failure") }
+    if !(error.activity() is .Some(detail) && detail.kind == .Failed && detail.message == "worker is shutting down") {
+        fail error
+    }
+    let .Err(timeout) = try wf.wait(ignored) else { fail temporal.WorkflowError.application("expected activity timeout") }
+    if !(timeout.activity() is .Some(detail) && detail.kind == .TimedOut && detail.timeout_type == .Some(.ScheduleToClose)) {
+        fail timeout
+    }
+    result
+}
+
+pub fn run_shutdown(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<Shutdown.Registry, temporal.Arguments, str> { name: "Shutdown" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    control.await_activities(3)?
+    control.stop_worker()?
+    control.start_worker()
+    require(run.get_result(mut client)? == "done", "unexpected shutdown result")?
+    .Passed
+}

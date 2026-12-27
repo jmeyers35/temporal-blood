@@ -22,11 +22,17 @@ priv enum Cause {
     Application(Failure)
     Retryable(Failure)
     Activity(ActivityExecutionError)
+    Detailed(FailureDetail)
 }
 
 /// Fail the execution without retry, even from a signal handler. An update fails only its request.
 pub fn WorkflowError.application(move message: str) -> WorkflowError {
     WorkflowError { cause: .Application(Failure { message }) }
+}
+
+/// Preserve the application error type, retry behavior, and payload details on the wire.
+pub fn WorkflowError.application_with_info(message: str, info: ApplicationFailureInfo) -> WorkflowError {
+    WorkflowError { cause: .Detailed(FailureDetail.new(message, .Application(info.clone()))) }
 }
 
 /// Fail the execution and let its workflow retry policy decide whether to start a new run.
@@ -41,6 +47,7 @@ pub fn WorkflowError.task(move message: str) -> WorkflowError {
 }
 
 pub fn WorkflowError.failure(e: WorkflowError) -> Option<Failure> {
+    if e.cause is .Detailed(f) { return .Some(Failure { message: f.message.clone() }) }
     if e.cause is .Activity(a) { return .Some(Failure { message: a.message.clone() }) }
     if e.cause is .Retryable(f) { return .Some(f.clone()) }
     if e.cause is .Application(f) { .Some(f.clone()) } else { .None }
@@ -116,7 +123,7 @@ pub fn WorkflowContext.wait<T: std.Json>(mut ctx: WorkflowContext, handle: Cance
             if ctx.workflow.records[handle.index].error is .Some(error) {
                 fail WorkflowError { cause: .Activity(error.clone()) }
             }
-            fail operation_error(ctx.workflow.records[handle.index], message)
+            fail operation_error(ctx.workflow, handle.index, message)
         }
         pause => fail block(mut ctx, .Waiting(pause))
     }
@@ -229,10 +236,10 @@ pub fn WorkflowContext.deprecate_patch(mut ctx: WorkflowContext, id: str) fails 
     }
 }
 
-pub fn WorkflowContext.signal_workflow<T: std.Json>(mut ctx: WorkflowContext, target: WorkflowExecutionInfo, name: str, input: T)
-    -> CancellableFuture<bool> fails { WorkflowError } {
+pub fn WorkflowContext.signal_workflow<T: std.Json>(mut ctx: WorkflowContext, target: WorkflowExecutionInfo, name: str,
+    input: T, options: SignalWorkflowOptions = SignalWorkflowOptions {}) -> CancellableFuture<bool> fails { WorkflowError } {
     active(ctx)?
-    ctx.workflow.signal_workflow(target, name, input) catch {
+    ctx.workflow.signal_workflow(target, name, input, options) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
     }
 }
@@ -249,7 +256,7 @@ pub fn WorkflowContext.child_run<T>(mut ctx: WorkflowContext, handle: Cancellabl
     active(ctx)?
     ctx.workflow.child_run(handle) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
-        Failure { message } => fail operation_error(ctx.workflow.records[handle.index], message)
+        Failure { message } => fail operation_error(ctx.workflow, handle.index, message)
         pause => fail block(mut ctx, .Waiting(pause))
     }
 }

@@ -88,6 +88,7 @@ pub enum QueryRejectCondition {
 pub struct WorkflowQueryOptions {
     pub reject_condition: QueryRejectCondition = .Default
     pub header: PayloadFields = PayloadFields {}
+    pub rpc_options: RpcOptions = RpcOptions {}
 }
 
 pub fn Client.query<I: std.Json, O: std.Json>(mut c: Client, run: WorkflowExecutionInfo, name: str, input: I) -> O
@@ -111,7 +112,10 @@ pub fn Client.query_with_options<I: std.Json, O: std.Json>(
         .NotOpen => 2
         .NotCompletedCleanly => 3
     })
-    let reply = call(mut c, "QueryWorkflow", request)?
+    let rpc = options.rpc_options.clone()
+    if rpc.timeout_ms.is_none() { rpc.timeout_ms = c.rpc.timeout_ms }
+    if rpc.retry_options.is_none() { rpc.retry_options = c.rpc.retry_options }
+    let reply = c.with_rpc<Vec<u8>>(rpc) { mut scoped => call(mut scoped, "QueryWorkflow", request)? }?
     let rejected = fields(reply, 2)?
     if !rejected.is_empty() {
         let status = execution_status(number_field(rejected[0], 1)?)

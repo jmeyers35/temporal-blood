@@ -131,6 +131,7 @@ priv struct WorkerInstance {
     activities: std.sync.Atomic<u64>
     sticky_poll: std.sync.Semaphore
     eager: EagerPool
+    shutdown_expired: std.tasks.CancelSource = std.tasks.CancelSource.new()
 }
 
 priv fn workflow_floor(w: WorkerOptions, tuner: ResourceBasedTuner) -> u64 {
@@ -155,7 +156,8 @@ priv fn new_worker_instance(w: WorkerOptions, tuner: ResourceBasedTuner) -> Work
 }
 
 priv fn release_instance(move instance: WorkerInstance) {
-    let WorkerInstance { eager, .. } = move instance
+    let WorkerInstance { eager, shutdown_expired, .. } = move instance
+    shutdown_expired.close()
     close_eager_pool(move eager)
 }
 

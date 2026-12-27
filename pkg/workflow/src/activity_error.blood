@@ -10,6 +10,7 @@ pub struct ActivityExecutionError {
     pub name: str
     pub id: str
     pub retry_state: u64
+    pub timeout_type: Option<TimeoutType>
     pub error_type: str
     pub non_retryable: bool
     priv wire: Vec<u8>
@@ -57,6 +58,7 @@ priv fn activity_error(record: Record, attrs: [u8], kind: ActivityExit, legacy_e
     ActivityExecutionError {
         kind, id, name: text_field(name, 1)?, retry_state: retry
         message: if canceled { "activity canceled" } else { detail.message.clone() }
+        timeout_type: if detail.info is .Timeout(timeout) { .Some(timeout.timeout_type) } else { .None }
         error_type: if detail.info is .Application(app) { app.error_type.clone() } else { "" }
         non_retryable: !(legacy_errors && detail.info is .Server(_)) && failure_non_retryable(detail.info)
         wire: failure.finish()
@@ -74,6 +76,7 @@ priv fn local_activity_error(meta: LocalMarker, data: [u8]) -> ActivityExecution
     ActivityExecutionError {
         kind, name: meta.activity_type.clone(), id: meta.activity_id.clone(), retry_state: 0
         message: failure.message.clone()
+        timeout_type: if failure.info is .Timeout(timeout) { .Some(timeout.timeout_type) } else { .None }
         error_type: if failure.info is .Application(app) { app.error_type.clone() } else { "" }
         non_retryable: failure_non_retryable(failure.info)
         wire: workflow_failure

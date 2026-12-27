@@ -42,7 +42,7 @@ priv fn record_results<R>(mut env: TestEnvironment<R>, wf: BaseWorkflowContext) 
         if !c.send { continue }
         let reply = proto.Writer.new()
         let m = wf.inbox[c.index]
-        complete_update(mut reply, m, c.value, c.wrap_application_error)
+        complete_update(mut reply, m, c.value, c.failure)
         let response = wellknown.Any.decode(bytes_field(bytes_field(reply.view_of(), 11)?, 5)?)?
         let completed = proto.Writer.new()
         completed.message(1, bytes_field(response.value, 1)?)

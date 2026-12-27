@@ -1,0 +1,52 @@
+namespace features
+
+@derive(Eq, std.Json)
+pub struct PendingSignals { values: Vec<i64> = [] }
+
+priv fn PendingSignals.definition() -> temporal.WorkflowDefinition<PendingSignals, temporal.Arguments, Vec<i64>> {
+    temporal.WorkflowDefinition { name: "PendingSignals" }
+}
+
+pub fn PendingSignals.registry() -> temporal.WorkflowRegistration<PendingSignals, temporal.Arguments, Vec<i64>> {
+    temporal.register_workflow(PendingSignals.definition())
+}
+
+priv fn PendingSignals.add() -> temporal.SignalDefinition<PendingSignals, i64> {
+    temporal.SignalDefinition { name: "add" }
+}
+
+impl temporal.Workflow<temporal.Arguments, Vec<i64>> for PendingSignals {
+    fn handlers(mut h: temporal.Handlers<PendingSignals, temporal.Arguments, Vec<i64>>) {
+        h.init0 { => PendingSignals {} }
+        h.signal(PendingSignals.add(), "i64") { mut state, value => state.values.push(value) }
+        h.run { mut wf =>
+            try { PendingSignals.registry().wait_until(mut wf) { state => !state.values.is_empty() }?.values }
+        }
+    }
+}
+
+pub fn run_prevent_close(ctx: FeatureContext, mut client: temporal.Client, gate: TaskGate) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = PendingSignals.definition()
+    let empty = temporal.Arguments.new()
+    let add = PendingSignals.add()
+    let closed = client.start_workflow(workflow, empty, ctx.start_options()?)?
+    closed.signal(mut client, add, 1, temporal.request_id()?)?
+    require(closed.get_result(mut client)? == [1], "expected only the first signal")?
+    let late = try closed.signal(mut client, add, 2, temporal.request_id()?)
+    require(late is .Err(status) && status.code is .NotFound, "expected NotFound after close")?
+
+    // The first task already contains add(1). Hold it after polling so the
+    // server must reject its close command when add(2) arrives.
+    let options = ctx.start_options()?
+    options.workflow_id.push("-pending")
+    gate.pause.release(1)
+    let run = client.signal_with_start_workflow(workflow, empty, add, 1, options)?
+    if !gate.received.acquire_timeout(1, std.time.seconds(5)) {
+        fail temporal.Failure { message: "worker did not receive the first task" }
+    }
+    run.signal(mut client, add, 2, temporal.request_id()?)?
+    gate.resume.release(1)
+    require(run.get_result(mut client)? == [1, 2], "workflow closed without processing both signals")?
+    .Passed
+}

@@ -24,6 +24,7 @@ pub enum ChildExit { StartFailed(StartChildWorkflowExecutionFailedCause), Failed
 
 pub struct ChildWorkflowExecutionError {
     pub kind: ChildExit
+    pub namespace_name: str = ""
     pub workflow_id: str
     pub workflow_type: str
     pub run_id: str
@@ -58,8 +59,22 @@ pub fn WorkflowError.external(error: WorkflowError) -> Option<ExternalError> {
     if error.operation_failure is .Some(.External(external)) { .Some(external) } else { .None }
 }
 
-priv fn operation_error(record: Record, move message: str) -> WorkflowError {
+priv fn operation_error(wf: BaseWorkflowContext, index: u64, move message: str) -> WorkflowError {
+    let record = wf.records[index]
     let error = WorkflowError.application(message)
+    if !wf.legacy_child_errors && record.operation_failure is .Some(.Child(child)) && child.cause is .Some(cause) {
+        let detail = FailureDetail.new(child.message, .ChildWorkflow(ChildWorkflowExecutionFailureInfo {
+            namespace_name: child.namespace_name.clone()
+            workflow_id: child.workflow_id.clone()
+            workflow_type: child.workflow_type.clone()
+            run_id: child.run_id.clone()
+            initiated_event_id: record.event_id
+            started_event_id: record.child_started
+            retry_state: child.retry_state
+        }))
+        detail.set_cause(cause)
+        error.cause = .Detailed(detail)
+    }
     error.operation_failure = record.operation_failure.clone()
     error
 }
@@ -86,8 +101,10 @@ priv fn child_error(start: [u8], run: str, kind: ChildExit, move message: str) -
 
 priv fn child_execution_error(record: Record, attrs: [u8], event: u64) -> ChildWorkflowExecutionError fails { grpc.Status } {
     let start = record.attrs
-    let run = record.child_run_id
-    match event {
+    let execution = bytes_field(attrs, if event < 35 { 3 } else { 2 })?
+    let terminal_run = text_field(execution, 2)?
+    let run = if terminal_run.is_empty() { record.child_run_id } else { terminal_run }
+    let error = match event {
         33 => {
             let cause = FailureDetail.decode(bytes_field(attrs, 1)?)?
             let error = child_error(start, run, .Failed, cause.message.clone())?
@@ -107,4 +124,6 @@ priv fn child_execution_error(record: Record, attrs: [u8], event: u64) -> ChildW
         }
         _ => child_error(start, run, .Terminated, "child terminated")?
     }
+    error.namespace_name = text_field(attrs, if event < 35 { 2 } else { 1 })?
+    error
 }

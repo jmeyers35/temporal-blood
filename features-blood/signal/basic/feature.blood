@@ -3,7 +3,7 @@ namespace features
 @derive(Eq, std.Json)
 pub struct BasicSignal { value: str = "" }
 
-priv fn BasicSignal.definition() -> temporal.WorkflowDefinition<BasicSignal, temporal.Arguments, str> {
+pub fn BasicSignal.definition() -> temporal.WorkflowDefinition<BasicSignal, temporal.Arguments, str> {
     temporal.WorkflowDefinition { name: "BasicSignal" }
 }
 
