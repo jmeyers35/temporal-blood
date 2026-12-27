@@ -10,6 +10,7 @@ pub struct Client {
     priv custom: ConverterStages = ConverterStages {}
     priv schedules: ScheduleCursor = ScheduleCursor {}
     priv converter: DataConverter = DataConverter {}
+    priv build_id_based_versioning: Option<bool> = .None
     priv versioning_strategy: WorkerVersioningStrategy = .None { build_id: "" }
     priv rpc: RpcOptions = RpcOptions {}
     priv grpc_compression: grpc.Compression = .Gzip
@@ -86,7 +87,19 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.C
 /// Confirm a round trip to WorkflowService with GetSystemInfo.
 pub fn Client.check_connection(mut c: Client)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let _ = call(mut c, "GetSystemInfo", proto.Writer.new())?
+    let reply = call(mut c, "GetSystemInfo", proto.Writer.new()) catch {
+        grpc.Status { code: .Unimplemented, message, details_bin } => {
+            let msg = std.text.lower(message)
+            if msg.contains("unknown method") || msg.contains("unknown service") || msg.contains("method not found") ||
+                (msg.contains("getsysteminfo") && (msg.contains("is unimplemented") || msg.contains("not implement"))) {
+                c.build_id_based_versioning = .Some(false)
+                return
+            }
+            fail grpc.Status { code: .Unimplemented, message, details_bin }
+        }
+        _ => ?
+    }
+    c.build_id_based_versioning = .Some(number_field(bytes_field(reply, 2)?, 6)? != 0)
 }
 
 priv fn call(mut c: Client, method: str, request: proto.Writer, default_retry: Option<RpcRetry> = .None,

@@ -134,8 +134,8 @@ priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: Activ
     let request = activity_rpc(handle.identifier, kind, c.ns, c.identity, data, heartbeat)?
     if handle.identifier is .Token(_) {
         match kind {
-            .Complete | .Cancel => write_worker_version(c.versioning_strategy, mut request, .Stamp(5), 7)
-            .Fail => write_worker_version(c.versioning_strategy, mut request, .Stamp(6), 8)
+            .Complete | .Cancel => write_worker_version(mut c, mut request, .Stamp(5), 7)?
+            .Fail => write_worker_version(mut c, mut request, .Stamp(6), 8)?
             .Heartbeat => {}
         }
     } else {

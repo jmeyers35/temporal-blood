@@ -96,8 +96,10 @@ test "a pinned workflow leaves the worker default intact for the next type" {
     provide { std.sys.Host, std.Log.Null } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
-        let client = recording_client(calls, 2)
+        let client = build_id_client(calls, 2)
         defer { client.close() }
+        client.check_connection()?
+        let _ = sent_payload(calls, "GetSystemInfo")?
         client.set_worker_versioning_strategy(w.versioning_strategy.clone())?
         let instance = new_worker_instance(w, ResourceBasedTuner {})?
         defer { release_instance(move instance) }

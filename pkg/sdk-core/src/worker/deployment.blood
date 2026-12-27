@@ -67,9 +67,10 @@ priv enum BuildIdField {
     Stamp(proto.FieldNumber)
 }
 
-priv fn write_worker_version(strategy: WorkerVersioningStrategy, mut request: proto.Writer,
-    build: BuildIdField, deployment: proto.FieldNumber) {
-    let id = match strategy {
+priv fn write_worker_version(mut c: Client, mut request: proto.Writer,
+    build: BuildIdField, deployment: proto.FieldNumber, checksum: Option<proto.FieldNumber> = .None)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let id = match c.versioning_strategy {
         .None(build_id) | .LegacyBuildIdBased(build_id) => build_id.clone()
         .WorkerDeploymentBased(d) => {
             let data = proto.Writer.new()
@@ -81,9 +82,14 @@ priv fn write_worker_version(strategy: WorkerVersioningStrategy, mut request: pr
         }
     }
     if id.is_empty() { return }
+    if c.build_id_based_versioning.is_none() { c.check_connection()? }
+    if c.build_id_based_versioning == .Some(false) {
+        if checksum is .Some(tag) { request.string(tag, id) }
+        return
+    }
     let data = proto.Writer.new()
     data.string(1, id)
-    let legacy = strategy is .LegacyBuildIdBased(_)
+    let legacy = c.versioning_strategy is .LegacyBuildIdBased(_)
     // WorkerVersionCapabilities and WorkerVersionStamp use different tags for use_versioning.
     let tag = match build {
         .Capabilities(tag) => { data.bool(2, legacy); tag }

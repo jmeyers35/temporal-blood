@@ -1,25 +1,40 @@
 namespace temporal
 
-priv fn poll(mut c: Client, method: str, queue: str) -> Vec<u8>
+priv fn poll(mut c: Client, kind: WorkerTask, queue: str) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if queue.is_empty() { fail grpc.Status.invalid_argument("expected a task queue") }
-    let request = poll_request(c, queue)
+    let request = poll_request(mut c, kind, queue)?
+    let method = poll_method(kind)
     call(mut c, method, request)?
 }
 
-priv fn poll_request(c: Client, queue: str) -> proto.Writer {
-    let task_queue = proto.Writer.new()
-    task_queue.string(1, queue)
-    task_queue.uint32(2, 1)
-    queue_request(c, task_queue.view_of())
+priv fn poll_method(kind: WorkerTask) -> str {
+    match kind {
+        .Workflow => "PollWorkflowTaskQueue"
+        .Activity => "PollActivityTaskQueue"
+        .Nexus => "PollNexusTaskQueue"
+    }
 }
 
-priv fn queue_request(c: Client, queue: [u8]) -> proto.Writer {
+priv fn poll_request(mut c: Client, kind: WorkerTask, queue: str, sticky_name: str = "") -> proto.Writer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, c.ns)
-    request.message(2, queue)
-    request.string(3, c.identity)
-    write_worker_version(c.versioning_strategy, mut request, .Capabilities(5), 6)
+    let target = if sticky_name.is_empty() {
+        let task_queue = proto.Writer.new()
+        task_queue.string(1, queue)
+        task_queue.uint32(2, 1)
+        task_queue.finish()
+    } else { sticky_queue(sticky_name, queue) }
+    if kind is .Nexus {
+        request.string(2, c.identity)
+        request.message(3, target)
+        write_worker_version(mut c, mut request, .Capabilities(4), 6)?
+    } else {
+        request.message(2, target)
+        request.string(3, c.identity)
+        write_worker_version(mut c, mut request, .Capabilities(5), 6, if kind is .Workflow { .Some(4) } else { .None })?
+    }
     request
 }
 
@@ -50,7 +65,7 @@ pub fn Client.work_once<T: std.Json, H: ?Discard + temporal.internal.WorkflowHan
 pub fn Client.work_with_messages<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: ?Discard + temporal.internal.MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let task = poll(mut c, "PollWorkflowTaskQueue", queue)?
+    let task = poll(mut c, .Workflow, queue)?
     let token = bytes_field(task, 1)?
     if token.is_empty() { return false }
     let events = task_history(mut c, task)?
@@ -214,7 +229,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             error.message(3, application_failure(status.message))
             error.string(4, c.identity)
             error.string(6, c.ns)
-            write_worker_version(c.versioning_strategy, mut error, .Stamp(8), 10)
+            write_worker_version(mut c, mut error, .Stamp(8), 10, .Some(5))?
             let _ = call(mut c, "RespondWorkflowTaskFailed", error, .None, context)?
             fail status
         }
@@ -281,7 +296,7 @@ priv fn complete_workflow_task(mut c: Client, token: [u8], move reply: proto.Wri
             })
         }
     }
-    write_worker_version(c.versioning_strategy, mut reply, .Stamp(10), 17)
+    write_worker_version(mut c, mut reply, .Stamp(10), 17, .Some(7))?
     call(mut c, "RespondWorkflowTaskCompleted", reply, .None, context)?
 }
 
@@ -363,6 +378,6 @@ priv fn activity_task(task: [u8], ns: str, queue: str) -> Option<Activity> fails
 
 pub fn Client.poll_activity(mut c: Client, queue: str) -> Option<Activity>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let task = poll(mut c, "PollActivityTaskQueue", queue)?
+    let task = poll(mut c, .Activity, queue)?
     activity_task(task, c.ns, queue)?
 }
