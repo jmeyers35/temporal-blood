@@ -14,6 +14,7 @@ pub struct ActivityExecutionError {
     pub error_type: str
     pub non_retryable: bool
     priv wire: Vec<u8>
+    priv local_failure: Option<Vec<u8>> = .None
 }
 
 pub fn WorkflowError.activity(error: WorkflowError) -> Option<ActivityExecutionError> {
@@ -65,7 +66,7 @@ priv fn activity_error(record: Record, attrs: [u8], kind: ActivityExit)
     }
 }
 
-priv fn local_activity_error(meta: LocalMarker, data: [u8]) -> ActivityExecutionError fails { grpc.Status } {
+priv fn local_activity_error(meta: LocalMarker, move data: Vec<u8>) -> ActivityExecutionError fails { grpc.Status } {
     let failure = FailureDetail.decode(data)?
     let kind: ActivityExit = match failure.info {
         .Timeout(_) => .TimedOut
@@ -80,5 +81,11 @@ priv fn local_activity_error(meta: LocalMarker, data: [u8]) -> ActivityExecution
         error_type: if failure.info is .Application(app) { app.error_type.clone() } else { "" }
         non_retryable: failure_non_retryable(failure.info)
         wire: workflow_failure
+        local_failure: .Some(data)
     }
+}
+
+pub fn ActivityExecutionError.cause(error: ActivityExecutionError) -> Option<FailureDetail> fails { grpc.Status } {
+    if error.local_failure is .Some(data) { return .Some(FailureDetail.decode(data)?) }
+    FailureDetail.decode(error.wire)?.cause()?
 }

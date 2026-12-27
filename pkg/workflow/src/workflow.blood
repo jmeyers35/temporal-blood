@@ -169,8 +169,7 @@ pub fn BaseWorkflowContext.timer(mut wf: BaseWorkflowContext, seconds: u64) -> C
 pub fn BaseWorkflowContext.start_activity<I: std.Json, O: std.Json>(mut wf: BaseWorkflowContext, name: str, input: I, options: ActivityOptions)
     -> CancellableFuture<O> fails { grpc.Status } {
     let configured = options.clone()
-    if configured.activity_id.is_empty() && (wf.rust_replay || (wf.order.mode != .Live && !wf.tasks.is_empty() &&
-        wf.cursor < wf.records.len() && wf.records[wf.cursor].kind == .Activity)) {
+    if configured.activity_id.is_empty() && wf.order.numeric_activity_ids {
         configured.activity_id = "${wf.activity_sequence + 1}"
     }
     let data = schedule(wf.cursor, name, wf.queue, payloads(input), configured)?

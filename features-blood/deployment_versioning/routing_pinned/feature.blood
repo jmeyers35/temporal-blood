@@ -1,0 +1,5 @@
+namespace features
+
+pub fn routing_pinned() -> Routing {
+    Routing { change: .Promote, first: .Pinned, expected: 1 }
+}

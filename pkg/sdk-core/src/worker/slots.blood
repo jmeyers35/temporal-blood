@@ -126,6 +126,7 @@ priv fn save_history(mut cache: HistoryCache, limits: StickyOptions, id: str, ti
 
 priv struct WorkerInstance {
     key: str
+    graceful_poll_shutdown: std.sync.Mutex<Option<bool>> = std.sync.Mutex.new<Option<bool>>(.None)
     nexus_services: Vec<str> = []
     sticky_name: str
     workflows: std.sync.Atomic<u64>
@@ -158,7 +159,8 @@ priv fn new_worker_instance(w: WorkerOptions, tuner: ResourceBasedTuner, service
 }
 
 priv fn release_instance(move instance: WorkerInstance) {
-    let WorkerInstance { eager, shutdown_expired, .. } = move instance
+    let WorkerInstance { eager, shutdown_expired, graceful_poll_shutdown, .. } = move instance
+    let _ = graceful_poll_shutdown.into_inner()
     shutdown_expired.close()
     close_eager_pool(move eager)
 }
@@ -175,6 +177,19 @@ priv fn tune_slots(i: WorkerInstance, w: WorkerOptions, tuner: ResourceBasedTune
         i.activities.store(activities, .Release)
         observe(.SlotsChanged { workflows, activities })
     }
+}
+
+priv fn graceful_poll_shutdown(mut c: Client) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.bool(3, true)
+    let reply = call(mut c, "DescribeNamespace", request) catch {
+        grpc.Status { code: .Unimplemented, .. } => return false
+        _ => ?
+    }
+    let capabilities = bytes_field(bytes_field(reply, 1)?, 7)?
+    number_field(capabilities, 8)? != 0
 }
 
 priv fn shutdown_worker(mut c: Client, i: WorkerInstance, w: WorkerOptions)
@@ -256,7 +271,8 @@ priv fn pooled_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHan
     reply.string(19, instance.key)
     let .Some(limits) = w.sticky else {
         let events = task_history(mut c, task)?
-        let _ = respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs, instance.eager, TaskHistory { events }, move reply)?
+        let _ = respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs,
+            instance.eager, TaskHistory { events }, move reply, w.workflow_versioning_behaviors)?
         return
     }
     let execution = bytes_field(task, 2)?
@@ -282,7 +298,8 @@ priv fn pooled_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHan
         attrs.message(2, activity_duration(limits.schedule_to_start_ms)?)
         reply.message(4, attrs.view_of())
     }
-    if respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs, instance.eager, move history, move reply)? is .Some(state) {
+    if respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs,
+        instance.eager, move history, move reply, w.workflow_versioning_behaviors)? is .Some(state) {
         let evictions = histories.with { mut cache => save_history(mut cache, limits, run.run_id, ticket, move state) }
         if evictions != 0 { observe(.HistoryEvicted(evictions)) }
     }

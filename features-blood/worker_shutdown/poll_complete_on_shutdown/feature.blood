@@ -1,0 +1,82 @@
+namespace features
+
+@derive(temporal.activity)
+pub fn Noop() -> bool { true }
+
+@derive(temporal.workflow)
+pub fn PollShutdown(mut wf: temporal.WorkflowContext) -> bool fails { temporal.WorkflowError } {
+    loop {
+        wf.sleep_for(std.time.millis(20))?
+        let task = Noop.start(mut wf, temporal.ActivityOptions {
+            schedule_to_close_seconds: 10
+            start_to_close_seconds: 5
+            retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 1 })
+        })?
+        if !wf.wait(task)? { return false }
+    }
+}
+
+priv fn terminate_runs(mut client: temporal.Client, runs: Vec<temporal.WorkflowExecutionInfo>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for run in runs { client.terminate(run, "feature cleanup") ?? () }
+}
+
+pub fn run_poll_shutdown(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let capabilities = std.json.decode<Map<str, bool>>(ctx.namespace_capabilities)
+        ?? fail grpc.Status.invalid_argument("invalid FEATURE_NAMESPACE_CAPABILITIES")
+    let graceful = capabilities.get("workerPollCompleteOnShutdown")
+        ?? fail grpc.Status.invalid_argument("missing workerPollCompleteOnShutdown")
+    let workflow = temporal.WorkflowDefinition<PollShutdown.Registry, temporal.Arguments, bool> { name: "PollShutdown" }
+    let runs: Vec<temporal.WorkflowExecutionInfo> = []
+    defer { terminate_runs(mut client, runs) }
+    for i in 0..5 {
+        let opts = ctx.start_options()?
+        opts.workflow_id = "${ctx.task_queue}-$i"
+        opts.task_timeout_seconds = 5
+        let run = client.start_workflow(workflow, temporal.Arguments.new(), opts)?
+        runs.push(run.info)
+    }
+    control.await_activities(runs.len())?
+    let scheduled: Vec<u64> = []
+    let baseline: Vec<u64> = []
+    for run in runs {
+        let events = client.fetch_raw_history(run)?
+        let id: u64 = 0
+        for event in events {
+            if pb_number(event, 3)? == 10 { id = pb_number(event, 1)? }
+        }
+        require(id != 0, "activity was not scheduled in ${run.workflow_id}")?
+        scheduled.push(id)
+        baseline.push(events.len())
+    }
+    let start = std.sys.Clock.now()
+    control.stop_worker()?
+    require(std.sys.Clock.now() - start <= 5_000_000_000, "worker shutdown exceeded 5s")?
+    // A poll that took a task and dropped it at shutdown leaves no failure until its 5s timeout.
+    if graceful { std.time.sleep(std.time.seconds(6)) }
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        let problem = false
+        for i in 0..runs.len() {
+            let run = runs[i]
+            let events = client.fetch_raw_history(run)?
+            let completed = false
+            for j in baseline[i]..events.len() {
+                let event = events[j]
+                match pb_number(event, 3)? {
+                    12 => if pb_number(pb_bytes(event, 17)?, 2)? == scheduled[i] { completed = true }
+                    8 | 9 => {
+                        require(!graceful, "workflow task failed or timed out in ${run.workflow_id}")?
+                        problem = true
+                    }
+                    _ => {}
+                }
+            }
+            require(completed, "held activity did not complete in ${run.workflow_id}")?
+        }
+        if graceful || problem { return .Passed }
+        if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("expected a workflow task failure or timeout") }
+        std.time.sleep(std.time.millis(200))
+    }
+}

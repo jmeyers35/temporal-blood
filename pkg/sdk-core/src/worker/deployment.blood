@@ -62,7 +62,7 @@ priv fn write_deployment(options: WorkerDeploymentOptions, mut request: proto.Wr
     request.message(tag, data.view_of())
 }
 
-priv fn WorkerDeploymentVersion.encode(v: WorkerDeploymentVersion) -> Vec<u8> fails { grpc.Status } {
+priv fn encode_deployment_version(v: WorkerDeploymentVersion) -> Vec<u8> fails { grpc.Status } {
     v.validate()?
     let data = proto.Writer.new()
     data.string(1, v.build_id)
@@ -76,13 +76,13 @@ priv fn encode_override(routing: VersioningOverride) -> Vec<u8> fails { grpc.Sta
         .Pinned(version) => {
             let pinned = data.begin_message(3)
             data.enum_i32(1, 1)
-            data.message(2, version.encode()?)
+            data.message(2, encode_deployment_version(version)?)
             data.end_message(3, pinned)
         }
         .AutoUpgrade => data.bool(4, true)
         .OneTime(version) => {
             let once = data.begin_message(5)
-            data.message(1, version.encode()?)
+            data.message(1, encode_deployment_version(version)?)
             data.end_message(5, once)
         }
     }

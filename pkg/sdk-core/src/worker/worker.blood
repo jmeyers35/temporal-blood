@@ -113,7 +113,8 @@ priv fn first_workflow_task(wf: BaseWorkflowContext) -> bool {
 
 priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: ?Discard + temporal.internal.MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
-    jobs: std.sync.Channel<LocalJob>, eager: EagerPool, move history: TaskHistory, move reply: proto.Writer
+    jobs: std.sync.Channel<LocalJob>, eager: EagerPool, move history: TaskHistory, move reply: proto.Writer,
+    behaviors: Map<str, VersioningBehavior> = Map.new()
 ) -> Option<ExecutionState> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let reserved = Vec.new<u64>()
     defer {
@@ -121,6 +122,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
     }
     let saved: Option<ExecutionState> = .None
     let name = text_field(bytes_field(task, 3)?, 1)?
+    let behavior = behaviors.lookup(name)
     history.concurrent = temporal.internal.WorkflowHandler.concurrent(handler, name)
     let closed = false
     let started = std.sys.Clock.now()
@@ -163,7 +165,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             }
             let initial = number_field(task, 5)?
             let wake = run_local_batch(wf, mut next, jobs, started) {
-                try renew_workflow_task(mut c, mut current, mut reply, wf, messages, initial)
+                try renew_workflow_task(mut c, mut current, mut reply, wf, messages, initial, behavior)
             }?
             if wake { reply.bool(6, true) }
         }
@@ -182,19 +184,19 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
         }
         if !closed && wf.wake_handlers { reply.bool(6, true) }
     } catch {
-        grpc.Status { code, message, .. } => {
+        status => {
             let error = proto.Writer.new()
             error.bytes(1, current)
-            error.uint32(2, if code is .FailedPrecondition { 24 } else { 14 })
-            error.message(3, application_failure(message))
+            error.uint32(2, if status.code is .FailedPrecondition { 24 } else { 14 })
+            error.message(3, application_failure(status.message))
             error.string(4, c.identity)
             error.string(6, c.ns)
             write_deployment(c.deployment_options, mut error, 10)
             let _ = call(mut c, "RespondWorkflowTaskFailed", error)?
-            fail grpc.Status.new(code, message)
+            fail status
         }
     }
-    let completion = try complete_workflow_task(mut c, current, move reply)
+    let completion = try complete_workflow_task(mut c, current, move reply, behavior)
     if closed && completion is .Err(status) && status.code is .InvalidArgument && status.message == "UnhandledCommand" {
         return .None
     }
@@ -209,7 +211,8 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
 }
 
 priv fn renew_workflow_task<M: ?Discard + temporal.internal.MessageHandler>(mut c: Client, mut token: Vec<u8>, mut reply: proto.Writer,
-    wf: BaseWorkflowContext, messages: M, previous: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    wf: BaseWorkflowContext, messages: M, previous: u64, behavior: Option<VersioningBehavior>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let heartbeat = std.mem.replace(mut reply, proto.Writer.new())
     let sticky = bytes_field(heartbeat.view_of(), 4)?
     if !sticky.is_empty() { reply.message(4, sticky) }
@@ -217,7 +220,7 @@ priv fn renew_workflow_task<M: ?Discard + temporal.internal.MessageHandler>(mut 
     if !instance.is_empty() { reply.string(19, instance) }
     heartbeat.bool(5, true)
     heartbeat.bool(6, true)
-    let response = complete_workflow_task(mut c, token, move heartbeat)?
+    let response = complete_workflow_task(mut c, token, move heartbeat, behavior)?
     let task = bytes_field(response, 1)?
     token = bytes_field(task, 1)?
     if token.is_empty() { fail grpc.Status.aborted("server did not return a new workflow task") }
@@ -228,7 +231,8 @@ priv fn renew_workflow_task<M: ?Discard + temporal.internal.MessageHandler>(mut 
     true
 }
 
-priv fn complete_workflow_task(mut c: Client, token: [u8], move reply: proto.Writer) -> Vec<u8>
+priv fn complete_workflow_task(mut c: Client, token: [u8], move reply: proto.Writer,
+    workflow_behavior: Option<VersioningBehavior> = .None) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     reply.bytes(1, token)
     reply.string(3, c.identity)
@@ -239,7 +243,7 @@ priv fn complete_workflow_task(mut c: Client, token: [u8], move reply: proto.Wri
     reply.bool(1, true)
     reply.end_message(14, capabilities)
     if c.deployment_options is .Versioned { behavior, .. } {
-        reply.enum_i32(16, match behavior {
+        reply.enum_i32(16, match workflow_behavior ?? behavior {
             .Pinned => 1
             .AutoUpgrade => 2
         })

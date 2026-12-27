@@ -18,6 +18,42 @@ priv fn envelope(encoding: str, data: [u8]) -> Vec<u8> {
     out.finish()
 }
 
+/// A converted temporal.api.common.v1.Payload. Passing a Payload preserves its
+/// metadata and data through typed calls, before codecs and external storage.
+@derive(std.Json)
+pub struct Payload {
+    pub metadata: Map<str, Vec<u8>> = Map.new()
+    pub data: Vec<u8> = []
+}
+
+pub fn Payload.encode(p: Payload) -> Vec<u8> {
+    let out = proto.Writer.new()
+    p.metadata.for_each { key, value => metadata(mut out, key, value) }
+    out.bytes(2, p.data)
+    out.finish()
+}
+
+pub fn Payload.decode(data: [u8]) -> Payload fails { grpc.Status } {
+    let p = read_envelope(data, false)?
+    Payload { metadata: PayloadFields.decode(data)?.values, data: p.data }
+}
+
+pub fn Payload.protobuf(name: str, data: [u8], json: bool = false) -> Payload {
+    let p = Payload { data: std.slice.to_vec(data) }
+    p.metadata.insert("encoding", std.bytes.of_str(if json { "json/protobuf" } else { "binary/protobuf" }))
+    p.metadata.insert("messageType", std.bytes.of_str(name))
+    p
+}
+
+pub fn Payload.message(p: Payload, name: str, json: bool = false) -> Vec<u8> fails { grpc.Status } {
+    let encoding = if json { "json/protobuf" } else { "binary/protobuf" }
+    if p.metadata.lookup("encoding") != .Some(std.bytes.of_str(encoding)) ||
+        p.metadata.lookup("messageType") != .Some(std.bytes.of_str(name)) {
+        fail grpc.Status.invalid_argument("expected $encoding payload of type $name")
+    }
+    p.data.clone()
+}
+
 /// Positional arguments. Each entry holds one serialized Payload, including its metadata.
 @derive(std.Json)
 pub struct Arguments {
@@ -94,6 +130,9 @@ pub fn payloads<T: std.Json>(value: T) -> Vec<u8> {
 
 pub fn payload<T: std.Json>(value: T) -> Vec<u8> {
     let json = std.json.encode(value)
+    if std.mem.same_type<T, Payload>() && (try std.json.decode<Payload>(json)) is .Ok(p) {
+        return p.encode()
+    }
     if byte_result<T>() {
         if json == "null" { return envelope(NULL_ENCODING, b"") }
         if (try std.json.decode<Vec<u8>>(json)) is .Ok(data) { return envelope(BYTES_ENCODING, data) }
@@ -102,13 +141,18 @@ pub fn payload<T: std.Json>(value: T) -> Vec<u8> {
 }
 
 priv fn byte_result<T>() -> bool {
-    std.mem.same_type<T, Vec<u8>>() || std.mem.same_type<T, Option<Vec<u8>>>()
+    std.mem.same_type<T, Vec<u8>>() || std.mem.same_type<T, Option<Vec<u8>>>() || std.mem.same_type<T, Payload>()
 }
 
 priv fn result_payloads<T: std.Json>(value: T, binary: bool) -> Vec<u8> fails { grpc.Status } {
     if !binary { return payloads(value) }
-    let bytes = std.json.decode<Option<Vec<u8>>>(std.json.encode(value)) catch {
-        std.json.Bad { .. } => fail grpc.Status.invalid_argument("invalid binary result")
+    let json = std.json.encode(value)
+    let bytes = std.json.decode<Option<Vec<u8>>>(json) catch {
+        std.json.Bad { .. } => {
+            let raw = std.json.decode<Payload>(json) ?? fail grpc.Status.invalid_argument("invalid binary result")
+            if !raw.metadata.contains("encoding") { fail grpc.Status.invalid_argument("missing payload encoding") }
+            return payloads(raw)
+        }
     }
     let args = Arguments.new()
     if bytes is .Some(data) { args.binary(data) } else { args.null() }
@@ -199,6 +243,9 @@ pub fn decode_payloads<T: std.Json>(data: [u8]) -> T fails { grpc.Status } {
 }
 
 pub fn decode_payload<T: std.Json>(data: [u8]) -> T fails { grpc.Status } {
+    if std.mem.same_type<T, Payload>() {
+        return std.json.decode<T>(std.json.encode(Payload.decode(data)?)) ?? fail grpc.Status.invalid_argument("invalid payload")
+    }
     let p = read_envelope(data, false)?
     try {
         if p.encoding == JSON_ENCODING { return std.json.decode_bytes<T>(p.data)? }

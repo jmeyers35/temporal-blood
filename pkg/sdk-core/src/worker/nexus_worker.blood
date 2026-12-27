@@ -93,7 +93,7 @@ priv fn poll_nexus_raw(mut c: Client, queue: str) -> Option<NexusTask>
 
 priv fn decode_nexus_input(mut c: Client, move task: NexusTask) -> Option<NexusTask>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    if !converter_active(c.converter) && c.custom.is_none() { return .Some(task) }
+    if !conversion_active(c) { return .Some(task) }
     let start = match task.request {
         .Start(input) => input.clone()
         .Cancel(_) => return .Some(task)
@@ -149,7 +149,7 @@ priv fn nexus_response(mut c: Client, task: NexusTask, data: proto.Writer, succe
 
 priv fn send_nexus_reply(mut c: Client, task: NexusTask, method: str, reply: proto.Writer, success: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    if !converter_active(c.converter) && c.custom.is_none() {
+    if !conversion_active(c) {
         let _ = call(mut c, method, reply)?
         return
     }

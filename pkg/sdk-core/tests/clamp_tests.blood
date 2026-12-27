@@ -87,7 +87,7 @@ test "child replay compares effective timeouts and still rejects a shorter task"
     assert (try changed.start_child_workflow<str, str>("Export", "region", options)) is .Err(e) && e.code is .FailedPrecondition
 }
 
-test "offline replay checks default activity IDs in the final task with Rust numbering" {
+test "offline replay checks final default activity IDs using the recording SDK's numbering" {
     let attrs = greet_history(duration(12), duration(12), duration(12), duration(12), b"")
     let events = first_completed_task()
     events[0] = attrs[0].clone()
@@ -98,21 +98,30 @@ test "offline replay checks default activity IDs in the final task with Rust num
     let handler = GreetWithTimeout { options: ActivityOptions { start_to_close_seconds: 20 } }
     let explicit = handler.clone()
     explicit.options.activity_id = "activity-0"
+    let numeric = greet_history(duration(12), duration(12), duration(12), duration(12), b"", "1")
+    let rust = proto.Writer.new()
+    rust.string(3, "temporal-rust")
+    let core = proto.Writer.new()
+    core.message(6, rust.view_of())
     events.push(runtime_event(6, 5, 10, b""))
     events.push(runtime_event(7, 6, 11, b""))
-    events.push(runtime_event(8, 7, 12, b""))
-    for end in 5..=7 {
+    events.push(runtime_event(8, 27, 27, b""))
+    for end in 5..=8 {
         let prefix = events.slice(0, end)
-        let changed = try replay_history<str, GreetWithTimeout>(prefix, handler)
-        assert changed is .Err(e) && e.code is .FailedPrecondition
+        replay_history<str, GreetWithTimeout>(prefix, handler)?
+        prefix[4] = numeric[1].clone()
+        assert (try replay_history<str, GreetWithTimeout>(prefix, handler)) is .Err(e) && e.code is .FailedPrecondition
+        prefix[3] = runtime_event(4, 7, 12, core.view_of())
+        replay_history<str, GreetWithTimeout>(prefix, handler)?
+        prefix[4] = attrs[1].clone()
+        assert (try replay_history<str, GreetWithTimeout>(prefix, handler)) is .Err(e) && e.code is .FailedPrecondition
         replay_history<str, GreetWithTimeout>(prefix, explicit)?
     }
-    replay_history<str, GreetWithTimeout>(events, handler)?
 }
 
 test "Core flag 1 checks default activity IDs in an earlier task and its lookahead" {
     let metadata = proto.Writer.new()
-    metadata.raw(task_metadata())
+    metadata.string(3, "temporal-rust")
     metadata.uint32(1, 1)
     let completed = proto.Writer.new()
     completed.message(6, metadata.view_of())

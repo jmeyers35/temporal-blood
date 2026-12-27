@@ -1,0 +1,88 @@
+namespace temporal
+
+@derive(Copy)
+pub struct BindingAttrs { transfer: bool = false }
+
+pub fn temporal.internal.transfer_input<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
+    value: Payload) -> M fails { Failure } {
+    transfer_model<P, T, M>(value) catch { grpc.Status { message, .. } => fail Failure { message } }
+}
+
+pub fn temporal.internal.transfer_output<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
+    value: M) -> Payload fails { Failure } {
+    transfer_payload(value) catch { grpc.Status { message, .. } => fail Failure { message } }
+}
+
+pub fn temporal.internal.transfer_command<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
+    value: M) -> Payload fails { WorkflowError } {
+    transfer_payload(value) catch { status => fail status_error(status) }
+}
+
+pub fn temporal.internal.transfer_result<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
+    value: Payload) -> M fails { WorkflowError } {
+    transfer_model<P, T, M>(value) catch { status => fail status_error(status) }
+}
+
+pub fn temporal.internal.start_workflow<W, I: std.Json, O>(mut client: Client, name: str, input: I, options: WorkflowStartOptions)
+    -> WorkflowHandle<W, O> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    client.start_workflow(WorkflowDefinition<W, I, O> { name: name.clone() }, input, options)?
+}
+
+pub fn WorkflowContext.wait_transfer<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
+    mut wf: WorkflowContext, handle: CancellableFuture<Payload>) -> M fails { WorkflowError } {
+    temporal.internal.transfer_result<P, T, M>(wf.wait(handle)?)?
+}
+
+/// The generated start binding selects a model result, while the underlying handle exposes the payload.
+pub struct TransferWorkflowHandle<W, M> {
+    pub handle: WorkflowHandle<W, Payload>
+}
+
+pub fn temporal.internal.start_transfer_workflow<W, I: std.Json, M>(mut client: Client, name: str, input: I, options: WorkflowStartOptions)
+    -> TransferWorkflowHandle<W, M> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    TransferWorkflowHandle { handle: temporal.internal.start_workflow<W, I, Payload>(mut client, name, input, options)? }
+}
+
+pub fn TransferWorkflowHandle.get_result<W, P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
+    h: TransferWorkflowHandle<W, M>, mut client: Client) -> M
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    transfer_model<P, T, M>(h.handle.get_result(mut client)?)?
+}
+
+/// Failures carry the serializer-facing value, even for types with a transfer mapping.
+pub fn ActivityFailure.with_detail<P: PayloadConverter<T>, T: TransferPayload<P>>(
+    move failure: ActivityFailure, value: T) -> ActivityFailure fails { grpc.Status } {
+    let converter: P = TransferPayload.converter<T>()
+    failure.details = payloads(PayloadConverter.to_payload(converter, value)?)
+    failure
+}
+
+pub fn ActivityFailure.with_transfer_detail<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
+    move failure: ActivityFailure, model: M) -> ActivityFailure fails { grpc.Status } {
+    failure.with_detail<P, T>(TransferType.to_transfer(model)?)?
+}
+
+pub fn decode_failure_detail<P: PayloadConverter<T>, T: TransferPayload<P>>(details: [u8]) -> T fails { grpc.Status } {
+    let converter: P = TransferPayload.converter<T>()
+    PayloadConverter.from_payload(converter, decode_payloads<Payload>(details)?)?
+}
+
+pub fn NexusTask.sync_transfer<P: PayloadConverter<T>, T: TransferPayload<P>, I: TransferType<T>,
+    Q: PayloadConverter<U>, U: TransferPayload<Q>, O: TransferType<U>>(
+    task: NexusTask, handler: (I) -> NexusOutcome<O>) -> temporal.nexus.TemporalOperationResult {
+    task.sync<Payload, Payload> { value =>
+        let input = transfer_model<P, T, I>(value) catch {
+            grpc.Status { message, .. } => return .Rejected { error_type: "BAD_REQUEST", message, retryable: false }
+        }
+        match handler(input) {
+            .Completed(output) => .Completed(transfer_payload(output) catch {
+                grpc.Status { message, .. } => return .Unexpected(message)
+            })
+            .Detailed(error) => .Detailed(error.clone())
+            .Unexpected(message) => .Unexpected(message.clone())
+            .Failed(message) => .Failed(message.clone())
+            .Canceled(message) => .Canceled(message.clone())
+            .Rejected { error_type, message, retryable } => .Rejected { error_type: error_type.clone(), message: message.clone(), retryable }
+        }
+    }
+}

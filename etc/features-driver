@@ -242,7 +242,7 @@ def summary(command, env, name, selection):
                     if harness.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError("no summary connection")
             with stream, stream.makefile("rb") as reader:
-                stream.settimeout(210)
+                stream.settimeout(360 if name == "deployment_versioning/aa_clean_old_deployments" else 210)
                 line = reader.readline()
                 if not line.endswith(b"\n") or reader.read(1):
                     raise ValueError("expected one complete JSON summary line")

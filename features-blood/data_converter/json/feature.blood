@@ -1,0 +1,23 @@
+namespace features
+
+@derive(Copy, std.Json)
+pub struct SpecMessage {
+    pub spec: bool
+}
+
+@derive(temporal.workflow)
+pub fn EchoJson(mut _wf: temporal.WorkflowContext, input: SpecMessage) -> SpecMessage { input }
+
+pub fn run_json(ctx: FeatureContext, mut client: temporal.Client, codec: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<EchoJson.Registry, SpecMessage, SpecMessage> { name: "EchoJson" }
+    let run = client.start_workflow(workflow, SpecMessage { spec: true }, ctx.start_options()?)?
+    let result = run.get_result(mut client)?
+    require(result.spec, "unexpected JSON client result")?
+    let p = echo_payload(mut client, run.info, if codec { "my-encoding" } else { "json/plain" })?
+    if codec { p = temporal.Payload.decode(decode_base64(p.data)?)? }
+    require(p.metadata.lookup("encoding") == .Some(std.bytes.of_str("json/plain")), "expected JSON payload")?
+    let value = std.json.decode_bytes<SpecMessage>(p.data) ?? fail grpc.Status.data_loss("invalid JSON history result")
+    require(value.spec == result.spec, "unexpected JSON history result")?
+    .Passed
+}

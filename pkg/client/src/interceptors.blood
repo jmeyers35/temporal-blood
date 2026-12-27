@@ -79,13 +79,15 @@ pub fn Client.with_interceptors<I: RpcInterceptor + std.Shareable, T>(mut c: Cli
     let sink = replies.sink()
     defer { sink.release() }
     let secure = c.secure
+    let poll = share_poll(c.poll)
+    defer { close_poll(move poll) }
     let installed = InterceptedRpc { calls: calls.sink(), replies }
     let prior = std.sync.Mutex.new(std.mem.replace(mut c.channel, .Intercepted(move installed)))
     scope {
         let worker = fork {
             defer { sink.close() }
             while (try calls.recv()) is .Ok(request) {
-                let result = invoke_interceptors<I>(hooks, move request, secure, prior)
+                let result = provide { InterruptPoll(poll) } { invoke_interceptors<I>(hooks, move request, secure, prior) }
                 if sink.send(move result).is_err() { break }
             }
         }

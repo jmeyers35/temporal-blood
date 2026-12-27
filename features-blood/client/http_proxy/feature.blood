@@ -1,0 +1,27 @@
+namespace features
+
+@derive(Copy)
+pub struct ProxyRoute {
+    pub worker: bool = false
+    pub authenticated: bool = false
+}
+
+pub fn http_proxy() -> ProxyRoute { ProxyRoute {} }
+
+@derive(temporal.workflow)
+pub fn ProxyWorkflow(mut _wf: temporal.WorkflowContext) -> str { "done" }
+
+pub fn run_proxy(ctx: FeatureContext, mut client: temporal.Client, mut worker: temporal.Client, replay: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<ProxyWorkflow.Registry, temporal.Arguments, str> { name: "ProxyWorkflow" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    let registered = temporal.register(ProxyWorkflow.Registry {})
+    try {
+        require(registered.work_once(mut worker, ctx.task_queue)?, "proxy workflow poll returned no task")?
+        require(run.get_result(mut client)? == "done", "unexpected proxy workflow result")?
+        if replay { registered.replay(run.fetch_history(mut client)?)? }
+    } catch {
+        temporal.Failure { message } => fail grpc.Status.failed_precondition(message)
+        _ => ?
+    }
+}

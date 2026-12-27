@@ -464,3 +464,52 @@ test "a local activity marker exposes typed failure details to the workflow" {
     assert result is .Err(e) && e.activity() is .Some(a) && a.kind == .Failed && a.non_retryable &&
         a.error_type == "CardDeclined" && a.id == "hold" && a.name == "Charge" && a.message == "declined"
 }
+
+@derive(temporal.workflow)
+fn ChargeLocal(mut ctx: WorkflowContext) -> str fails { WorkflowError } {
+    let handle = ctx.start_local_activity<str, str>("Charge", "order", LocalActivityOptions { activity_id: "hold" })?
+    ctx.wait(handle)?
+}
+
+test "remote and local activities preserve the same failure and nested cause" {
+    let cause = FailureDetail.new("card expired", .Application(ApplicationFailureInfo { error_type: "Expired" }))
+    let failure = activity_failure(ActivityFailure {
+        message: "declined", stack_trace: "charge", details: payloads("order"), cause: .Some(cause.clone())
+    })?
+    for local in [true, false] {
+        let attrs = proto.Writer.new()
+        let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, b"")]
+        if local {
+            attrs.string(1, "core_local_activity")
+            local_detail(mut attrs, "data", payloads(LocalMarker {
+                seq: 1, attempt: 1, activity_id: "hold", activity_type: "Charge",
+                complete_time: .None, original_schedule_time: .None
+            }))
+            attrs.message(5, failure)
+            events.push(runtime_event(5, 25, 25, attrs.view_of()))
+        } else {
+            attrs.message(1, failure)
+            attrs.uint64(2, 5)
+            events.push(recorded_activity(5, "Charge", "hold"))
+            events.push(runtime_event(7, 13, 18, attrs.view_of()))
+        }
+        let ctx = WorkflowContext { workflow: replay("Checkout", "batch", events)? }
+        let result = if local {
+            let wf = replay("ChargeLocal", "batch", events)?
+            let commands = decide<std.json.Value, Registered<ChargeLocal.Registry>>(mut wf, register(ChargeLocal.Registry {}))?
+            assert commands.len() == 1 && commands[0] == failed("declined")
+            try ChargeLocal(mut ctx)
+        } else {
+            let handle = ctx.start_activity<str, str>("Charge", "item", ActivityOptions {
+                activity_id: "hold", start_to_close_seconds: 8
+            })?
+            try ctx.wait(handle)
+        }
+        let .Err(error) = result else { fail grpc.Status.internal("expected activity failure") }
+        let activity = error.activity() ?? fail grpc.Status.internal("missing activity failure")
+        let detail = activity.cause()? ?? fail grpc.Status.internal("missing activity cause")
+        assert detail.message == "declined" && detail.stack_trace == "charge"
+        assert detail.info is .Application(app) && decode_payloads<str>(app.details)? == "order"
+        assert detail.cause()? is .Some(nested) && nested.encode() == cause.encode()
+    }
+}

@@ -1,0 +1,53 @@
+namespace features
+
+priv struct DeploymentCalls {
+    changes: std.sync.Atomic<u64>
+    recreated: bool
+}
+
+impl temporal.RpcInterceptor for DeploymentCalls {
+    fn before_rpc(calls: Self, mut request: temporal.RpcRequest) -> Option<grpc.UnaryReply> fails { grpc.Status } {
+        let reply = proto.Writer.new()
+        if request.path.ends_with("/DescribeWorkerDeployment") {
+            let info = proto.Writer.new()
+            info.string(1, "orders")
+            let created = proto.Writer.new()
+            created.int64(1, 100)
+            created.uint32(2, if calls.recreated && calls.changes.load(.Relaxed) >= 2 { 43 } else { 42 })
+            info.message(3, created.view_of())
+            reply.bytes(1, b"first")
+            reply.message(2, info.view_of())
+        } else {
+            let index = calls.changes.fetch_add(1, .Relaxed)
+            if index == 0 && request.path.ends_with("/SetWorkerDeploymentCurrentVersion") &&
+                pb_bytes(request.payload, 4)? == b"first" {
+                reply.bytes(1, b"second")
+            } else if index == 1 && request.path.ends_with("/SetWorkerDeploymentRampingVersion") &&
+                pb_bytes(request.payload, 5)? == b"second" {
+                reply.bytes(1, b"third")
+            } else if index != 2 || !request.path.ends_with("/DeleteWorkerDeployment") {
+                fail grpc.Status.invalid_argument("unexpected cleanup request or conflict token")
+            }
+        }
+        .Some(grpc.UnaryReply { payload: reply.finish(), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new() })
+    }
+}
+
+test "cleanup ignores a recreated deployment and chains routing tokens for a matching one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let client = temporal.Client.connect_local(std.sys.Net.local_port(listener)?, "default", "cleanup")?
+        defer { client.close() }
+        for (nanos, recreated, expected) in [(41u32, false, 0u64), (42u32, true, 2u64), (42u32, false, 3u64)] {
+            let target = temporal.WorkerDeploymentSummary {
+                name: "orders", create_time: temporal.ExecutionTime { seconds: 100, nanos }
+            }
+            let hooks = [DeploymentCalls { changes: std.sync.Atomic.new<u64>(0), recreated }]
+            client.with_interceptors<DeploymentCalls, ()>(hooks) { mut c =>
+                try delete_deployment(mut c, target)
+            }?
+            assert hooks[0].changes.load(.Relaxed) == expected
+        }
+    }
+}

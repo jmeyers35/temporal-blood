@@ -32,7 +32,7 @@ try:
     client = subprocess.check_output([*args, "--role", "client"], timeout=20)
     assert json.loads(client)["outcome"] == "PASSED", client
     worker.terminate()
-    status = worker.wait(timeout=20)
+    status = worker.wait(timeout=5)
     assert status == 0, status
     assert json.load(worker.stdout)["outcome"] == "PASSED"
 finally:

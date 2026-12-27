@@ -99,7 +99,10 @@ priv fn offline_workflow(events: Vec<Vec<u8>>, through: u64 = std.u64.MAX, mode:
         if kind != 7 { continue }
         let metadata = bytes_field(bytes_field(event, 12)?, 6)?
         if previous == 0 {
-            wf.rust_replay = text_field(metadata, 3)? == "temporal-rust"
+            let sdk = text_field(metadata, 3)?
+            wf.rust_replay = sdk == "temporal-rust"
+            // Blood defaults to activity-<command index>. Core uses a one-based activity sequence.
+            wf.order.numeric_activity_ids = wf.rust_replay || (mode != .Live && sdk != BLOOD_SDK_NAME)
             wf.order.check_ids_from = std.u64.MAX
         }
         // Core reads the next completion's flags before checking this batch's events.
@@ -197,6 +200,7 @@ priv enum ReplayMode { Live, Complete, Partial }
 priv struct ReplayOrder {
     in_protocol: bool = false
     mode: ReplayMode = .Live
+    numeric_activity_ids: bool = false
     check_ids_from: u64 = 0
     last: u64 = 0
 }

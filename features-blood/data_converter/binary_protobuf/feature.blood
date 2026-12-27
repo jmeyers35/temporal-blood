@@ -1,0 +1,54 @@
+namespace features
+
+priv const BLOB_TYPE: str = "temporal.api.common.v1.DataBlob"
+
+@derive(std.Json)
+pub struct DataBlob {
+    pub data: Vec<u8>
+}
+
+priv fn DataBlob.binary(blob: DataBlob) -> Vec<u8> {
+    let out = proto.Writer.new()
+    out.bytes(2, blob.data)
+    out.finish()
+}
+
+priv fn DataBlob.from_binary(data: [u8]) -> DataBlob fails { grpc.Status } {
+    if pb_number(data, 1)? != 0 { fail grpc.Status.data_loss("expected unspecified encoding type") }
+    DataBlob { data: pb_bytes(data, 2)? }
+}
+
+@derive(Copy)
+pub struct BlobConverter {
+    pub json: bool
+}
+
+impl temporal.PayloadConverter<DataBlob> for BlobConverter {
+    fn to_payload(c: BlobConverter, blob: DataBlob) -> temporal.Payload fails { grpc.Status } {
+        let wire = if c.json { blob_json(blob) } else { blob.binary() }
+        temporal.Payload.protobuf(BLOB_TYPE, wire, c.json)
+    }
+
+    fn from_payload(c: BlobConverter, p: temporal.Payload) -> DataBlob fails { grpc.Status } {
+        let wire = p.message(BLOB_TYPE, c.json)?
+        if c.json { parse_blob_json(wire)? } else { DataBlob.from_binary(wire)? }
+    }
+}
+
+@derive(temporal.workflow)
+pub fn EchoBlob(mut _wf: temporal.WorkflowContext, input: DataBlob) -> DataBlob { input.clone() }
+
+pub fn run_protobuf(ctx: FeatureContext, mut client: temporal.Client, json: bool) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<EchoBlob.Registry, DataBlob, DataBlob> { name: "EchoBlob" }
+    let run = client.start_workflow(workflow, DataBlob { data: DEAD_BEEF }, ctx.start_options()?)?
+    let result = run.get_result(mut client)?
+    require(result.data == DEAD_BEEF, "unexpected DataBlob result")?
+    let p = echo_payload(mut client, run.info, if json { "json/protobuf" } else { "binary/protobuf" })?
+    require(p.metadata.lookup("messageType") == .Some(std.bytes.of_str(BLOB_TYPE)), "expected DataBlob message type")?
+    let expected: Vec<u8> = if json { std.bytes.of_str("{\"data\":\"3q2+7w==\"}") } else { [0x12, 0x04, 0xde, 0xad, 0xbe, 0xef] }
+    require(p.data == expected, "unexpected protobuf wire data")?
+    let saved = if json { parse_blob_json(p.data)? } else { DataBlob.from_binary(p.data)? }
+    require(saved.data == result.data, "unexpected DataBlob in history")?
+    .Passed
+}

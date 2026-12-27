@@ -9,12 +9,18 @@ clean, including ignored and untracked files.
 
 ```sh
 just features activity/standalone
+just features 'deployment_versioning/*'
 just features 'nexus/*' 'nexus/standalone/*'
 just features 'activity/*' signal/basic
+just features 'data_converter/*' 'client/http_proxy*' worker_shutdown/poll_complete_on_shutdown
 just features --server 127.0.0.1:7233 --namespace default 'query/*'
 ```
 
-Use a test namespace. The suite starts real executions and the continuation
+Use a disposable test namespace. `deployment_versioning/aa_clean_old_deployments` deletes
+**all deployments older than 24 hours** in that namespace, including on `--server`.
+It clears current and ramping versions and skips drainage.
+
+The suite starts real executions and the continuation
 test uses workflow ID `TestID`. An existing server needs the relevant dynamic
 configuration. Omit `--server` for features with configuration variants.
 
@@ -45,10 +51,14 @@ combined role for drivers that stop the worker or hold a workflow task.
 - `signal/prevent_close` holds a polled workflow task until the server accepts a second signal.
 - `continue_as_new/updates_do_not_block_continue_as_new` holds the first task until a second client confirms that the server admitted the update.
 - `nexus/sync_handler_error_non_retryable`, `nexus/sync_unexpected_handler_error`, and `nexus/sync_success_codec_retry` check counters shared by the driver and worker.
+- `deployment_versioning/routing_*` runs two builds on the same queue. Each registers `WaitForSignal`. The driver checks the first completed task before it changes routing or signals the workflow. Replay uses the build that completed the workflow.
+- `client/http_proxy*` uses one CONNECT tunnel for the client or, for `nativeconn`, the worker. The driver checks the tunnel count and authentication.
+- `worker_shutdown/poll_complete_on_shutdown` runs both server configurations. The driver sets `FEATURE_NAMESPACE_CAPABILITIES` for history assertions.
 
-For Nexus selections, the driver creates an endpoint targeting the feature queue.
-When running the harness directly, pass `name:queue:endpoint`. For standalone Nexus
-on an existing server, enable `history.enableChasm` and `nexusoperation.enableStandalone`.
+For Nexus selections and `data_converter/transfer_types`, the driver creates an endpoint targeting the feature queue.
+When running the harness directly, pass `name:queue:endpoint`. The transfer feature
+skips only its standalone Nexus check if the endpoint is absent or the server returns
+`Unimplemented`. For standalone Nexus on an existing server, enable `history.enableChasm` and `nexusoperation.enableStandalone`.
 
 Split roles skip replay. Give both processes the same `--server`, `--namespace`,
 and `feature/path:task-queue` selection.

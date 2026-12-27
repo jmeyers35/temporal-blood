@@ -92,20 +92,25 @@ pub fn Client.with_mtls(options: ConnectionOptions, identity: grpcmtls.Identity,
         rpc_timeout_ms: options.rpc_timeout_ms
         tunnel: connection_tunnel(options)?
     }
-    grpcmtls.with_channel(config, identity) { move channel =>
-        let client = Client {
-            ns: options.namespace_name.clone()
-            identity: options.identity.clone()
-            rpc: RpcOptions { headers: headers.clone() }
-            grpc_compression: options.grpc_compression
-            secure: true
-            channel: .Mutual(move channel)
-        }
-        defer { client.close() }
-        let configured = try client.set_converter(options.converter)
-        match configured {
-            .Ok(_) => body(mut client)
-            .Err(error) => .Err(error)
-        }
-    }?
+    let poll = new_poll_cancellation()
+    defer { close_poll(move poll) }
+    provide { InterruptPoll(poll) } {
+        grpcmtls.with_channel(config, identity) { move channel =>
+            let client = Client {
+                ns: options.namespace_name.clone()
+                identity: options.identity.clone()
+                rpc: RpcOptions { headers: headers.clone() }
+                grpc_compression: options.grpc_compression
+                secure: true
+                channel: .Mutual(move channel)
+                poll: share_poll(poll)
+            }
+            defer { client.close() }
+            let configured = try client.set_converter(options.converter)
+            match configured {
+                .Ok(_) => body(mut client)
+                .Err(error) => .Err(error)
+            }
+        }?
+    }
 }

@@ -89,7 +89,7 @@ priv fn connection_options(flags: Map<str, str>, ns: str) -> temporal.Connection
     connection
 }
 
-priv fn parse_options(args: Vec<str>) -> Options needs { std.sys.Fs } fails { grpc.Status } {
+priv fn parse_options(args: Vec<str>, capabilities: str = "") -> Options needs { std.sys.Fs } fails { grpc.Status } {
     let flags = Map.new<str, str>()
     let selections: Vec<str> = []
     let i: u64 = 0
@@ -137,7 +137,11 @@ priv fn parse_options(args: Vec<str>) -> Options needs { std.sys.Fs } fails { gr
         fail grpc.Status.invalid_argument("--role worker requires exactly one feature selection")
     }
     let contexts: Vec<features.FeatureContext> = []
-    for item in selections { contexts.push(selection(item, ns, role)?) }
+    for item in selections {
+        let ctx = selection(item, ns, role)?
+        ctx.namespace_capabilities = capabilities.clone()
+        contexts.push(ctx)
+    }
     let connection = connection_options(flags, ns)?
     Options { connection, selections: contexts, summary, replay: !flags.contains("--no-history-check") }
 }
