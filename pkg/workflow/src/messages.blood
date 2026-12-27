@@ -131,9 +131,13 @@ priv fn answer_queries<M: ?Discard + temporal.internal.MessageHandler>(mut respo
 }
 
 priv fn send_update(mut reply: proto.Writer, instance: str, id: str, kind: str, move body: proto.Writer) {
-    let attrs = proto.Writer.new()
-    attrs.string(1, id)
-    reply.message(2, command(14, 15, attrs))
+    // Only durable update transitions need an ordered command. A command
+    // for a rejection would force the server to persist the speculative task.
+    if kind != "Rejection" {
+        let attrs = proto.Writer.new()
+        attrs.string(1, id)
+        reply.message(2, command(14, 15, attrs))
+    }
     let message = reply.begin_message(11)
     reply.string(1, id)
     reply.string(2, instance)

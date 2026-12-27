@@ -1,0 +1,15 @@
+namespace features
+
+pub fn run_basic_async(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = client.start_workflow(BasicUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    let rejected = run.start_update(mut client, BasicUpdate.update(), "invalid-arg",
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    require_update_failure(rejected, mut client, "Invalid Update argument")?
+
+    let accepted = run.start_update(mut client, BasicUpdate.update(), "update-arg",
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    require(accepted.get_result(mut client)? == "update-result", "unexpected update result")?
+    require(run.get_result(mut client)? == "update-arg", "unexpected workflow state")?
+    .Passed
+}

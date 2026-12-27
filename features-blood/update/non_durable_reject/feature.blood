@@ -1,0 +1,55 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct NonDurableReject { count: i64 = 0 }
+
+priv fn NonDurableReject.definition() -> temporal.WorkflowDefinition<NonDurableReject, temporal.Arguments, i64> {
+    temporal.WorkflowDefinition { name: "NonDurableReject" }
+}
+
+pub fn NonDurableReject.registry() -> temporal.WorkflowRegistration<NonDurableReject, temporal.Arguments, i64> {
+    temporal.register_workflow(NonDurableReject.definition())
+}
+
+priv fn NonDurableReject.add() -> temporal.UpdateDefinition<NonDurableReject, i64, i64> {
+    temporal.UpdateDefinition { name: "add" }
+}
+
+priv fn NonDurableReject.validate(_state: NonDurableReject, amount: i64) -> Result<(), temporal.Failure> {
+    if amount < 0 { return .Err(temporal.Failure { message: "expected non-negative value" }) }
+    .Ok(())
+}
+
+impl temporal.Workflow<temporal.Arguments, i64> for NonDurableReject {
+    fn handlers(mut h: temporal.Handlers<NonDurableReject, temporal.Arguments, i64>) {
+        h.init0 { => NonDurableReject {} }
+        h.validated_update(NonDurableReject.add(), NonDurableReject.validate) { mut state, amount =>
+            state.count += amount
+            state.count
+        }
+        h.run { mut wf => try { NonDurableReject.registry().wait_until(mut wf) { state => state.count == 5 }?.count } }
+    }
+}
+
+pub fn run_non_durable_reject(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = client.start_workflow(NonDurableReject.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    for i in 1..=5 {
+        let before = history_event_types(run.fetch_history(mut client)?)?
+        let invalid = run.start_update(mut client, NonDurableReject.add(), -1,
+            temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+        require_update_failure(invalid, mut client, "expected non-negative value")?
+        // The first rejection may share the initial task. Later tasks carry only the rejected update.
+        if i > 1 {
+            let after = history_event_types(run.fetch_history(mut client)?)?
+            require(before == after, "rejection changed history: ${std.json.encode(before)} to ${std.json.encode(after)}")?
+        }
+
+        let count = run.execute_update(mut client, NonDurableReject.add(), 1,
+            temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+        require(count == i.to_i64(), "expected count $i, got $count")?
+    }
+    require(run.get_result(mut client)? == 5, "workflow should return 5")?
+    require_update_history(run.fetch_history(mut client)?, 5)?
+    .Passed
+}

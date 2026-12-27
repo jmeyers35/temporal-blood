@@ -30,8 +30,8 @@ selected ports that passed every variant. A failure or skip fails the run.
    The driver receives [FeatureContext](context.blood) and a client borrowed for the
    duration of `Client.with_profile`.
 3. Add the path, driver, worker registration, and minimum history count to
-   [registry.blood](../pkg/features-harness/registry.blood). Use zero only for
-   activity-only features. Remove the path from [expected.json](expected.json).
+   [registry.blood](../pkg/features-harness/registry.blood). Use zero only when the feature
+   starts no workflows. Remove the path from [expected.json](expected.json).
 4. Run `just features`. After worker shutdown the harness lists executions by task queue
    and replays each history with the live registry. Use `--no-history-check` to isolate
    live execution while debugging.
@@ -40,9 +40,13 @@ The driver runs one selection per process so a crash or missing summary identifi
 the affected feature. Combined and client modes accept multiple selections and write
 one JSON line per selection. Use `bin/features-harness --list-features` to inspect the registry.
 
-Use the default combined role for `activity/shutdown`, `query/timeout_due_to_no_active_workers`,
-and `signal/prevent_close`. The first two drivers stop the worker, wait for it to drain,
-and restart it. The third pauses a polled workflow task until the server accepts a second signal.
+Use the default combined role for drivers that control their local worker.
+
+* `activity/shutdown`, `query/timeout_due_to_no_active_workers`, and `update/worker_restart`
+  stop the worker, wait for it to drain, and restart it.
+* `signal/prevent_close` holds a polled workflow task until the server accepts a second signal.
+* `continue_as_new/updates_do_not_block_continue_as_new` holds the first task until
+  a second client confirms that the server admitted the update.
 
 For split roles, start `--role worker` with exactly one selection.
 Wait for `FEATURE_WORKER_READY`, which the worker prints once all enabled pollers have connected.

@@ -305,3 +305,15 @@ test "every two-update settlement and signal ordering has the correct replay pre
     found.verdict.assert_proved()
     assert found.space.states_len() == 46 && found.space.generated_edges() == 91
 }
+
+test "task completion allows the server to discard speculative tasks with events" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 1)
+        defer { client.close() }
+        let _ = complete_workflow_task(mut client, b"token", proto.Writer.new())?
+        let request = sent_payload(calls, "RespondWorkflowTaskCompleted")?
+        assert number_field(bytes_field(request, 14)?, 1)? == 1
+    }
+}

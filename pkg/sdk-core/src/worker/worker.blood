@@ -268,6 +268,11 @@ priv fn complete_workflow_task(mut c: Client, token: [u8], move reply: proto.Wri
     reply.bytes(1, token)
     reply.string(3, c.identity)
     reply.string(9, c.ns)
+    // Allow discard even when the speculative task delivered command events.
+    // respond_workflow drops the speculative cache on reset_history_event_id.
+    let capabilities = reply.begin_message(14)
+    reply.bool(1, true)
+    reply.end_message(14, capabilities)
     if c.deployment_options is .Versioned { behavior, .. } {
         reply.enum_i32(16, match behavior {
             .Pinned => 1

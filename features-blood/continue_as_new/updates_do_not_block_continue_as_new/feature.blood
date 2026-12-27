@@ -1,0 +1,83 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct ContinueUpdate { received: bool = false }
+
+priv fn ContinueUpdate.definition() -> temporal.WorkflowDefinition<ContinueUpdate, temporal.Arguments, str> {
+    temporal.WorkflowDefinition { name: "ContinueUpdate" }
+}
+
+pub fn ContinueUpdate.registry() -> temporal.WorkflowRegistration<ContinueUpdate, temporal.Arguments, str> {
+    temporal.register_workflow(ContinueUpdate.definition())
+}
+
+priv fn ContinueUpdate.update() -> temporal.UpdateDefinition<ContinueUpdate, temporal.Arguments, str> {
+    temporal.UpdateDefinition { name: "update" }
+}
+
+priv fn ContinueUpdate.run(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    if wf.info().continued_from.is_empty() {
+        wf.continue_as_new(temporal.Arguments.new(), temporal.ContinueAsNewOptions {})?
+    }
+    let _ = ContinueUpdate.registry().wait_until(mut wf) { state => state.received }?
+    wf.info().original_run_id.clone()
+}
+
+impl temporal.Workflow<temporal.Arguments, str> for ContinueUpdate {
+    fn handlers(mut h: temporal.Handlers<ContinueUpdate, temporal.Arguments, str>) {
+        h.init0 { => ContinueUpdate {} }
+        h.deferred_update_apply(ContinueUpdate.update(), { mut wf, _ => .Ok(wf.info().original_run_id.clone()) },
+            { mut state, _ => state.received = true })
+        h.run { mut wf => try ContinueUpdate.run(mut wf) }
+    }
+}
+
+priv fn await_admission(connection: temporal.ConnectionOptions, handle: temporal.WorkflowUpdateHandle<str>, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { grpc.Status } {
+    let observer = temporal.Client.connect(connection)?
+    defer { observer.close() }
+    while std.sys.Clock.now() < deadline {
+        match try handle.poll_stage(mut observer) {
+            .Ok(.Admitted) => if std.sys.Clock.now() < deadline { return }
+            .Ok(_) => fail grpc.Status.failed_precondition("update advanced before the first workflow task resumed")
+            .Err(status) => if !(status.code is .NotFound) { fail status.clone() }
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    fail grpc.Status.deadline_exceeded("update was not admitted during the first workflow task")
+}
+
+pub fn run_continue_update(ctx: FeatureContext, mut client: temporal.Client, gate: TaskGate, connection: temporal.ConnectionOptions)
+    -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { temporal.Failure, grpc.Status } {
+    let workflow = ContinueUpdate.definition()
+    let empty = temporal.Arguments.new()
+    let options = ctx.start_options()?
+    let update = ContinueUpdate.update()
+    let id = temporal.request_id()?
+    let current = client.get_workflow_handle(workflow, options.workflow_id)
+    let handle = current.get_update_handle(update, id)
+    // Start the deadline before polling so it expires before the gate can time out.
+    let deadline = std.sys.Clock.now() + 4_000_000_000
+    gate.pause.release(1)
+    let first = client.start_workflow(workflow, empty, options)?
+    if !gate.received.acquire_timeout(1, std.time.seconds(5)) {
+        fail grpc.Status.deadline_exceeded("worker did not receive the first task")
+    }
+    // Target the workflow ID so the server can deliver the update to the next run.
+    let handled = scope {
+        let observer = fork {
+            defer { gate.resume.release(1) }
+            try await_admission(connection, handle, deadline)
+        }
+        let result = try current.execute_update(mut client, update, empty, temporal.WorkflowUpdateOptions { update_id: id.clone() })
+        observer.join_ok()?
+        result?
+    }
+    require(!handled.is_empty() && handled != first.info.run_id, "update did not run on the continuation")?
+    require(first.get_result(mut client)? == handled, "update and workflow returned different run IDs")?
+    let second = client.get_workflow_handle(workflow, options.workflow_id, handled)
+    require_update_history(first.fetch_history(mut client)?, 0)?
+    require_update_history(second.fetch_history(mut client)?, 1)?
+    .Passed
+}

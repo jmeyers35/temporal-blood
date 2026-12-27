@@ -229,7 +229,11 @@ To retry the same operation across separate client calls, pass the same nonempty
 
 Use `handle.signal_with_header(mut client, signal, input, header)` or `handle.cancel_with_reason(mut client, reason)` to supply a header or reason without a request ID. The corresponding `Client` methods keep their original argument order. Pass `""` before the header or reason to generate the ID.
 
+With an explicit run ID, `start_update` and `execute_update` retry transient submission errors on that run with the same update ID. Without a run ID, they retry by default only when Temporal reports that the workflow is closing before accepting the update. This lets the update follow a continue-as-new. Other errors, including a lost response, leave acceptance uncertain. Temporal deduplicates update IDs within a run, so an explicit retry policy set through `Client.with_rpc` can cause an update to execute again on a successor run.
+
 Use an update ID to retrieve a result later with `review.get_update_handle(Approval.approve(), "review-42").get_result(mut client)?`. To inspect an application failure separately from an RPC failure, call `get_outcome` on the update handle.
+
+Call `handle.poll_stage(mut client)?` to read the current `WorkflowUpdateStage` without waiting for the update to advance. The stages are `.Admitted`, `.Accepted`, and `.Completed`. If the server has no record of the update ID, the RPC returns `NotFound`. A completed update can still have a failed outcome.
 
 Use `client.create_schedule` or `client.get_schedule_handle` to obtain a [schedule handle](../pkg/sdk/examples/schedules/main.blood). Use `client.get_async_activity_handle` with an `ActivityIdentifier` to [complete an activity from another process](../pkg/sdk-core/tests/fixtures/activities/main.blood).
 

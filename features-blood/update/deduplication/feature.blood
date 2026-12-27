@@ -1,0 +1,52 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct Deduplication {
+    count: i64 = 0
+    unblocked: bool = false
+}
+
+priv fn Deduplication.definition() -> temporal.WorkflowDefinition<Deduplication, temporal.Arguments, i64> {
+    temporal.WorkflowDefinition { name: "Deduplication" }
+}
+
+pub fn Deduplication.registry() -> temporal.WorkflowRegistration<Deduplication, temporal.Arguments, i64> {
+    temporal.register_workflow(Deduplication.definition())
+}
+
+priv fn Deduplication.increment() -> temporal.UpdateDefinition<Deduplication, i64, i64> {
+    temporal.UpdateDefinition { name: "incrementCount" }
+}
+
+priv fn Deduplication.unblock() -> temporal.SignalDefinition<Deduplication, temporal.Arguments> {
+    temporal.SignalDefinition { name: "unblock" }
+}
+
+priv fn Deduplication.add(mut wf: temporal.WorkflowContext, amount: i64) -> i64 fails { temporal.WorkflowError } {
+    let registry = Deduplication.registry()
+    registry.modify(mut wf) { mut state => state.count += amount }?
+    registry.wait_until(mut wf) { state => state.unblocked }?.count
+}
+
+impl temporal.Workflow<temporal.Arguments, i64> for Deduplication {
+    fn handlers(mut h: temporal.Handlers<Deduplication, temporal.Arguments, i64>) {
+        h.init0 { => Deduplication {} }
+        h.deferred_update(Deduplication.increment()) { mut wf, amount => try Deduplication.add(mut wf, amount) }
+        h.signal0(Deduplication.unblock()) { mut state => state.unblocked = true }
+        h.run { mut wf => try { Deduplication.registry().wait_until(mut wf) { state => state.unblocked }?.count } }
+    }
+}
+
+pub fn run_deduplication(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = client.start_workflow(Deduplication.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    let options = temporal.WorkflowUpdateOptions { update_id: "incrementer" }
+    let first = run.start_update(mut client, Deduplication.increment(), 1, options)?
+    let second = run.start_update(mut client, Deduplication.increment(), 1, options)?
+    run.signal(mut client, Deduplication.unblock(), temporal.Arguments.new())?
+    require(first.get_result(mut client)? == 1, "first update should return 1")?
+    require(second.get_result(mut client)? == 1, "duplicate update should return 1")?
+    require(run.get_result(mut client)? == 1, "duplicate update changed the counter")?
+    require_update_history(run.fetch_history(mut client)?, 1)?
+    .Passed
+}

@@ -1,0 +1,47 @@
+namespace features
+
+priv fn paused_schedule(ctx: FeatureContext, every_seconds: u64) -> temporal.CreateScheduleOptions
+    needs { std.sys.Random } fails { grpc.Status } {
+    temporal.CreateScheduleOptions {
+        spec: temporal.ScheduleSpec.from_interval(every_seconds)
+        action: temporal.ScheduleAction.start_workflow("BasicScheduleWorkflow", "arg1", ctx.task_queue, temporal.request_id()?)
+        paused: true
+    }
+}
+
+priv fn schedule_remaining_ms(deadline: u64) -> u64 needs { std.sys.Clock } fails { grpc.Status } {
+    let now = std.sys.Clock.now()
+    if now >= deadline || deadline - now < 1_000_000 {
+        fail grpc.Status.deadline_exceeded("scheduled workflows did not finish within 5s")
+    }
+    (deadline - now) / 1_000_000
+}
+
+priv fn wait_schedule_actions(mut client: temporal.Client, handle: temporal.ScheduleHandle, count: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        let rpc = temporal.RpcOptions { timeout_ms: .Some(schedule_remaining_ms(deadline)?) }
+        let desc = client.with_rpc<temporal.ScheduleDescription>(rpc) { mut c => handle.describe(mut c)? }?
+        require(desc.paused, "schedule became unpaused")?
+        require(desc.overlap_skipped == 0, "schedule skipped an overlapping action")?
+        // AllowAll can omit running actions. Poll each run's close event without
+        // long-polling or following a successor beyond the shared deadline.
+        if desc.action_count == count && desc.recent_actions.len() == count {
+            let completed: u64 = 0
+            for action in desc.recent_actions {
+                rpc.timeout_ms = .Some(schedule_remaining_ms(deadline)?)
+                let page = client.with_rpc<temporal.HistoryPage>(rpc) { mut c =>
+                    c.fetch_history_page(action.run, temporal.HistoryOptions { filter: .Close }, [])?
+                }?
+                if page.events.is_empty() { break }
+                require(page.events.len() == 1, "expected one workflow close event")?
+                let event = temporal.CloseEvent.decode(page.events[0])?
+                require(event.result<str>()? == "arg1", "unexpected scheduled workflow result")?
+                completed += 1
+            }
+            if completed == count && std.sys.Clock.now() < deadline { return }
+        }
+        std.time.sleep(std.time.millis(std.num.min(100u64, schedule_remaining_ms(deadline)?).to_i64()))
+    }
+}
