@@ -291,13 +291,23 @@ registered.run_with_profile(options, stop, greet.remote, { _ => {} })?
 
 Each poller session reuses one scoped client for polls, history, heartbeats and task responses. Shutdown opens a separate client with the same identity so a long poll cannot block `ShutdownWorker`. TLS transport failures reported as `Unavailable` follow the worker's retry policy. Observe `WorkerEvent.Retrying` and cancel `stop` to end retries.
 
-Workers read `workerPollCompleteOnShutdown` from `DescribeNamespace` at startup. When enabled, the server ends outstanding polls and the worker finishes tasks already matched. Otherwise the worker interrupts direct gRPC poll waits on shutdown. Separate mTLS and interceptor tasks can wait until the RPC deadline.
+Workers read `workerPollCompleteOnShutdown` from `DescribeNamespace` at startup. When enabled, the server ends outstanding polls and the worker finishes tasks already matched. Otherwise the worker interrupts outstanding poll waits on shutdown, including those in mTLS and RPC interceptor tasks. It leaves task completion RPCs running.
 
 Use [`Registered.run_with_services`](../pkg/sdk/src/registry.blood) to run Nexus handlers on the worker's task queue. Pass distinct service names, a scoped client factory, and a handler that dispatches on `task.service` and `task.operation`. The worker starts one Nexus poller when the list is nonempty. To poll just once, call `client.work_nexus_once` inside the client scope.
 
 A workflow can await `wf.nexus_execution(handle)` for the optional operation token and `wf.nexus_outcome(handle)` for the result. Both return typed failures. Use `FailureDetail.cause()` to inspect each level and `NexusHandlerFailureInfo.effective_retry_behavior()` to resolve the protocol default. For codec diagnostics, `client.fetch_raw_history(run)` returns the history before payload and failure conversion.
 
 Async activity handles also take a client. If you complete an activity after the handler returns, open a new scope and pass its client to the handle.
+
+### Worker deployments
+
+Set `WorkerOptions.deployment_options` to `.Versioned { version, behavior }`. Polls register the deployment name and build ID with Temporal. The default behavior is either `.Pinned` or `.AutoUpgrade`. To override it for one workflow type, call `options.workflow_versioning_behaviors.insert("WaitForSignal", .Pinned)`. Use the registered workflow name.
+
+Use `WorkflowStartOptions.versioning_override` to route a single start. For example, `.Some(.Pinned(version))` selects a specific build even when another build is current. See the [deployment example](../pkg/sdk/examples/deployment/main.blood).
+
+[Deployment client methods](../pkg/client/src/deployment_client.blood) include `list_worker_deployments` and `list_worker_deployments_page`. Use the conflict token from `describe_worker_deployment` for `set_worker_deployment_current_version` or `set_worker_deployment_ramping_version`. Check `routing_update_complete` before relying on the new route.
+
+Clear routing before you call `delete_worker_deployment_version`. Its `skip_drainage` argument defaults to false. Skipping drainage can strand pinned workflows. After you delete all versions, call `delete_worker_deployment`.
 
 ### Codecs and extensions
 
@@ -319,7 +329,11 @@ Use `InterceptedClient.call` for other operations, including schedules, standalo
 
 Use `Client.with_payload_converter` when all payloads in the scope share a model type. Implement `PayloadConverter<T>` to map values to and from `Payload`. For protobuf, `Payload.protobuf` records the encoding and message type. `Payload.message` checks both before returning the bytes.
 
-Implement `TransferType<T>` on a model and wrap the serializer for `T` in a [TransferConverter](../pkg/common/src/transfer.blood). It converts the top-level value once, before payload encoding and after decoding. For [mixed arguments](../features-blood/data_converter/transfer_types/feature.blood), call `encode` and `decode` per model.
+For [mixed arguments](../features-blood/data_converter/transfer_types/feature.blood), implement `TransferType<T>` on the model and `TransferPayload<P>` on its wire type `T`. The latter selects a `PayloadConverter<T>` named `P`. Mark the model with `@temporal.workflow(transfer: true)` or `@temporal.activity(transfer: true)` for each binding that uses it.
+
+Generated workflow starts accept model arguments, as in `TransferWorkflow.start(mut client, first, box, plain, derived, options)`. The handle's `get_result` returns the model. Generated activity calls also convert inputs and results. For asynchronous calls, use `wf.wait_transfer` with a typed result. Use `NexusTask.sync_transfer` for typed Nexus handlers.
+
+`DataConverter.payload_converter<P, T, M>()` returns a [TransferConverter](../pkg/common/src/transfer.blood) for model `M`. Use it directly or pass it to `Client.with_payload_converter` for standalone operations. Transfer conversion runs once per top-level value. Memos and failures bypass it but still use codecs and external storage. `ActivityFailure.with_detail` and `decode_failure_detail` work with the wire type.
 
 Set `DataConverter.encode_failure_attributes` on the worker and client to move each failure's message and stack trace into a `json/plain` payload before codecs run. The client restores both fields after decoding. `ActivityFailure.cause` accepts a nested `FailureDetail`.
 

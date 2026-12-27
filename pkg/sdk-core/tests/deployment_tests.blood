@@ -81,3 +81,92 @@ test "history import accepts the retired deployment change reason and preserves 
     let attrs = bytes_field(events[1], 11)?
     assert number_field(attrs, 4)? == 1 && number_field(attrs, 8)? == 4
 }
+
+test "a pinned workflow leaves the worker default intact for the next type" {
+    let w = WorkerOptions.local(7233, "orders")
+    w.workflow_versioning_behaviors.insert("Invoice", .Pinned)
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    let version = WorkerDeploymentVersion { deployment_name: "workers", build_id: "v1" }
+    w.deployment_options = .Versioned { version, behavior: .AutoUpgrade }
+    w.validate()?
+    provide { std.sys.Host, std.Log.Null } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 2)
+        defer { client.close() }
+        client.set_worker_deployment(w.deployment_options.clone())?
+        let instance = new_worker_instance(w, ResourceBasedTuner {})?
+        defer { release_instance(move instance) }
+        let histories = std.sync.Mutex.new(HistoryCache {})
+        defer { let _ = histories.into_inner() }
+        let jobs = std.sync.Channel.unbounded<LocalJob>()
+        defer { close_jobs(move jobs) }
+        let history = proto.Writer.new()
+        history.message(1, runtime_event(1, 1, 6, b""))
+        history.message(1, runtime_event(2, 6, 11, b""))
+        for name in ["Invoice", "Refund"] {
+            let task = proto.Writer.new()
+            task.message(3, named(name))
+            task.message(8, history.view_of())
+            pooled_workflow<i64, StickySum, NoMessages>(mut client, w, instance, histories,
+                StickySum {}, NoMessages {}, task.view_of(), b"token", jobs, { _ => () })?
+            let reply = sent_payload(calls, "RespondWorkflowTaskCompleted")?
+            assert number_field(reply, 16)? == (if name == "Invoice" { 1 } else { 2 })
+            assert text_field(bytes_field(reply, 17)?, 2)? == "v1"
+        }
+    }
+}
+
+test "deployment listing follows opaque page tokens and returns creation times" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.new<RpcRequest>(2)
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(2)
+        for name in ["old", "new"] {
+            let created = proto.Writer.new()
+            created.int64(1, if name == "old" { 100 } else { 200 })
+            created.uint32(2, 42)
+            let summary = proto.Writer.new()
+            summary.string(1, name)
+            summary.message(2, created.view_of())
+            let page = proto.Writer.new()
+            if name == "old" { page.bytes(1, b"\x00\xff") }
+            page.message(2, summary.view_of())
+            assert replies.send(.Ok(grpc.UnaryReply {
+                payload: page.finish(), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+            })).is_ok()
+        }
+        replies.close()
+        let c = Client { ns: "ns", identity: "client", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { c.close() }
+        let deployments = c.list_worker_deployments(1)?
+        assert deployments.len() == 2
+        assert deployments[0].name == "old" && deployments[0].create_time.seconds == 100
+        assert deployments[1].name == "new" && deployments[1].create_time.nanos == 42
+        let first = sent_payload(calls, "ListWorkerDeployments")?
+        assert text_field(first, 1)? == "ns" && number_field(first, 2)? == 1 && bytes_field(first, 3)?.is_empty()
+        let second = sent_payload(calls, "ListWorkerDeployments")?
+        assert std.bytes.eq(bytes_field(second, 3)?, b"\x00\xff")
+    }
+}
+
+test "deployment deletion waits for drainage unless the caller opts out" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let c = recording_client(calls, 3)
+        defer { c.close() }
+        let version = WorkerDeploymentVersion { deployment_name: "orders", build_id: "1.0" }
+        c.delete_worker_deployment_version(version)?
+        c.delete_worker_deployment_version(version, true)?
+        for skip in 0..2 {
+            let request = sent_payload(calls, "DeleteWorkerDeploymentVersion")?
+            assert text_field(request, 1)? == "ns" && text_field(request, 4)? == "client"
+            assert number_field(request, 3)? == skip
+            assert deployment_build("orders", bytes_field(request, 5)?)? == "1.0"
+        }
+        c.delete_worker_deployment("orders")?
+        let request = sent_payload(calls, "DeleteWorkerDeployment")?
+        assert text_field(request, 1)? == "ns" && text_field(request, 2)? == "orders" && text_field(request, 3)? == "client"
+    }
+}

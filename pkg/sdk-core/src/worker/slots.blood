@@ -270,7 +270,8 @@ priv fn pooled_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHan
     reply.string(19, instance.key)
     let .Some(limits) = w.sticky else {
         let events = task_history(mut c, task)?
-        let _ = respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs, instance.eager, TaskHistory { events }, move reply)?
+        let _ = respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs,
+            instance.eager, TaskHistory { events }, move reply, w.workflow_versioning_behaviors)?
         return
     }
     let execution = bytes_field(task, 2)?
@@ -296,7 +297,8 @@ priv fn pooled_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHan
         attrs.message(2, activity_duration(limits.schedule_to_start_ms)?)
         reply.message(4, attrs.view_of())
     }
-    if respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs, instance.eager, move history, move reply)? is .Some(state) {
+    if respond_workflow<T, H, M>(mut c, w.task_queue, handler, messages, task, token, jobs,
+        instance.eager, move history, move reply, w.workflow_versioning_behaviors)? is .Some(state) {
         let evictions = histories.with { mut cache => save_history(mut cache, limits, run.run_id, ticket, move state) }
         if evictions != 0 { observe(.HistoryEvicted(evictions)) }
     }

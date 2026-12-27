@@ -14,6 +14,7 @@ priv struct ConvertRequest {
 }
 
 priv struct ConverterChannel {
+    transfer: bool
     requests: std.sync.Sink<ConvertRequest>
     replies: std.sync.Channel<Result<Vec<u8>, grpc.Status>>
 }
@@ -43,12 +44,19 @@ pub fn Client.with_conversion<T>(mut c: Client,
     convert: (Conversion, [u8]) -> Result<Vec<u8>, grpc.Status>,
     body: (mut Client) -> Result<T, grpc.Status> from {})
     -> T needs { std.tasks.Tasks } fails { grpc.Status } {
+    with_converter(mut c, false, convert, body)?
+}
+
+priv fn with_converter<T>(mut c: Client, transfer: bool,
+    convert: (Conversion, [u8]) -> Result<Vec<u8>, grpc.Status>,
+    body: (mut Client) -> Result<T, grpc.Status> from {})
+    -> T needs { std.tasks.Tasks } fails { grpc.Status } {
     let requests = std.sync.Channel.new<ConvertRequest>(1)
     defer { requests.release() }
     let replies = std.sync.Channel.new<Result<Vec<u8>, grpc.Status>>(1)
     let sink = replies.sink()
     defer { sink.release() }
-    let previous = std.mem.replace(mut c.custom, .Some(ConverterChannel { requests: requests.sink(), replies }))
+    let previous = std.mem.replace(mut c.custom, .Some(ConverterChannel { transfer, requests: requests.sink(), replies }))
     defer { release_converter(std.mem.replace(mut c.custom, move previous)) }
     scope {
         let worker = fork {
@@ -70,7 +78,7 @@ pub fn Client.with_conversion<T>(mut c: Client,
 pub fn Client.with_payload_converter<T: std.Json, C: PayloadConverter<T> + std.Shareable, R>(
     mut c: Client, converter: C, body: (mut Client) -> Result<R, grpc.Status> from {})
     -> R needs { std.tasks.Tasks } fails { grpc.Status } {
-    c.with_conversion<R>({ op, data =>
+    with_converter<R>(mut c, PayloadConverter.is_transfer(converter), { op, data =>
         try {
             match op {
                 .EncodePayload => PayloadConverter.to_payload(converter, decode_payload<T>(data)?)?.encode()

@@ -5,16 +5,14 @@ pub fn Noop() -> bool { true }
 
 @derive(temporal.workflow)
 pub fn PollShutdown(mut wf: temporal.WorkflowContext) -> bool fails { temporal.WorkflowError } {
-    loop (attempt: u64 = 1) {
+    loop {
         wf.sleep_for(std.time.millis(20))?
         let task = Noop.start(mut wf, temporal.ActivityOptions {
-            activity_id: "$attempt"
             schedule_to_close_seconds: 10
             start_to_close_seconds: 5
             retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 1 })
         })?
         if !wf.wait(task)? { return false }
-        continue(attempt + 1)
     }
 }
 
@@ -51,6 +49,8 @@ pub fn run_poll_shutdown(ctx: FeatureContext, mut client: temporal.Client, contr
     let start = std.sys.Clock.now()
     control.stop_worker()?
     require(std.sys.Clock.now() - start <= 5_000_000_000, "worker shutdown exceeded 5s")?
+    // A poll that took a task and dropped it at shutdown leaves no failure until its 5s timeout.
+    if graceful { std.time.sleep(std.time.seconds(6)) }
     let deadline = std.sys.Clock.now() + 15_000_000_000
     loop {
         for run in runs {

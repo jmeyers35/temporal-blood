@@ -146,6 +146,11 @@ priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool
         return decoded
     }
     let failure = message == "failure.Failure"
+    // Failure details and memos have no declared model type. Keep storage and
+    // codecs active, but never reconstruct a model in these subtrees.
+    if (failure || message == "common.Memo") && custom is .Some(channel) && channel.transfer {
+        return convert_fields(c, message, data, encode, depth)?
+    }
     let hook = failure && !in_failure && custom.is_some()
     let attributes = failure && c.encode_failure_attributes
     let input = if hook && encode { transform(custom, .EncodeFailure, data)? } else { Vec.new<u8>() }

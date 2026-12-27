@@ -256,3 +256,58 @@ priv fn proxy_workflow(route: features.ProxyRoute, opts: Options, ctx: features.
     }?
     .Passed
 }
+
+priv fn deployment_worker(opts: Options, ctx: features.FeatureContext, build: str) -> temporal.WorkerOptions {
+    temporal.WorkerOptions {
+        connection: opts.connection.clone()
+        task_queue: ctx.task_queue.clone()
+        poll_timeout_ms: 10_000
+        workflows: temporal.WorkerLimits { slots: 1, pollers: 1 }
+        activities: temporal.WorkerLimits { slots: 0, pollers: 0 }
+        deployment_options: .Versioned { version: features.deployment_version(ctx, build), behavior: .AutoUpgrade }
+    }
+}
+
+priv fn supervise_versions(scenario: features.Routing, opts: Options, ctx: features.FeatureContext) -> features.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    if ctx.role != .Both { fail grpc.Status.failed_precondition("routing requires both local workers") }
+    let control = features.WorkerControl { stop: std.tasks.CancelSource.new() }
+    defer { control.stop.close() }
+    let first = deployment_worker(opts, ctx, "1.0")
+    first.workflow_versioning_behaviors.insert("WaitForSignal", scenario.first)
+    let second = deployment_worker(opts, ctx, "2.0")
+    let one = temporal.register(features.WaitV1.registry())
+    let two = temporal.register(features.WaitV2.registry())
+    let outcome = scope {
+        let parent = std.tasks.scope_token()
+        let worker1 = fork {
+            let result = try one.run_with_profile(first, control.stop, temporal.unknown_activity) { event =>
+                if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
+            }
+            if !control.stop.is_cancelled() { parent.cancel() }
+            result
+        }
+        let worker2 = fork {
+            let result = try two.run_with_profile(second, control.stop, temporal.unknown_activity) { event =>
+                if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
+            }
+            if !control.stop.is_cancelled() { parent.cancel() }
+            result
+        }
+        let result = try drive(control, .Routing(scenario), opts, ctx)
+        control.stop.cancel()
+        let a = worker1.join_ok()
+        let b = worker2.join_ok()
+        if a is .Err(error) { fail grpc.Status.internal("worker 1.0: ${error.message}") }
+        if b is .Err(error) { fail grpc.Status.internal("worker 2.0: ${error.message}") }
+        result?
+    }
+    if outcome is .Passed && opts.replay {
+        with_client(.Routing(scenario), control.nexus, opts.connection) { mut client =>
+            if scenario.expected == 1 { try replay(one, mut client, ctx.task_queue, 1) }
+            else { try replay(two, mut client, ctx.task_queue, 1) }
+        }?
+    }
+    outcome
+}

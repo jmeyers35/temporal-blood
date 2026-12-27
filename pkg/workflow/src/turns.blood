@@ -11,6 +11,7 @@ priv fn reconstruct<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
     if wf.order.mode != .Live { prefix.wf.order.mode = .Complete }
     prefix.wf.turn = wf.turn
     prefix.wf.rust_replay = wf.rust_replay
+    prefix.wf.order.numeric_activity_ids = wf.order.numeric_activity_ids
     prefix.wf.order.check_ids_from = wf.order.check_ids_from
     let start: u64 = 1
     let committed = false

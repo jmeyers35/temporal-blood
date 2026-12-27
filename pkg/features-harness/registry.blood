@@ -22,6 +22,8 @@ priv enum Feature {
     Json
     JsonProtobuf
     Transfer
+    Cleanup
+    Routing(features.Routing)
     EagerActivity
     EagerWorkflow
     Async(features.AsyncNexus)
@@ -83,6 +85,11 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("data_converter/json", .Json)
     registry.insert("data_converter/json_protobuf", .JsonProtobuf)
     registry.insert("data_converter/transfer_types", .Transfer)
+    registry.insert("deployment_versioning/aa_clean_old_deployments", .Cleanup)
+    registry.insert("deployment_versioning/routing_auto_upgrade", .Routing(features.routing_auto_upgrade()))
+    registry.insert("deployment_versioning/routing_pinned", .Routing(features.routing_pinned()))
+    registry.insert("deployment_versioning/routing_with_override", .Routing(features.routing_with_override()))
+    registry.insert("deployment_versioning/routing_with_ramp", .Routing(features.routing_with_ramp()))
     registry.insert("eager_activity/non_remote_activities_worker", .EagerActivity)
     registry.insert("eager_workflow/successful_start", .EagerWorkflow)
     registry.insert("nexus/async_cancellation", .Async(.Cancellation))
@@ -166,6 +173,8 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .Empty => features.run_empty(ctx, mut client)?
             .EncodedFailure => features.run_encoded_failure(ctx, mut client)?
             .Transfer => features.run_transfers(ctx, mut client)?
+            .Routing(scenario) => scenario.run(ctx, mut client)?
+            .Cleanup => features.run_cleanup(ctx, mut client)?
             .EagerActivity => features.run_eager_activity(ctx, mut client)?
             .EagerWorkflow => features.run_eager_workflow(ctx, mut client)?
             .Async(scenario) => scenario.run(ctx, mut client)?
@@ -211,6 +220,7 @@ priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.A
     -> temporal.ActivityOutcome<std.json.Value> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     match feature {
         .EncodedFailure => features.FailWithCause.remote(mut client, task)
+        .Cleanup => features.cleanup_activity(mut client, task)
         .Empty => features.CheckNull.remote(mut client, task)
         .EagerActivity => features.Dummy.remote(mut client, task)
         .Activity => features.Echo.remote(mut client, task)
@@ -250,6 +260,8 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .Empty => supervise(feature, opts, ctx, features.EmptyResult.Registry {}, 1)?
         .EncodedFailure => supervise(feature, opts, ctx, features.EncodedFailure.Registry {}, 1)?
         .Transfer => supervise(feature, opts, ctx, features.TransferRegistry {}, 1)?
+        .Routing(scenario) => supervise_versions(scenario, opts, ctx)?
+        .Cleanup => supervise(feature, opts, ctx, features.CleanOldDeployments.Registry {}, 1)?
         .EagerActivity => supervise(feature, opts, ctx, features.NonRemoteActivities.Registry {}, 1)?
         .EagerWorkflow => supervise(feature, opts, ctx, features.EagerStart.Registry {}, 1)?
         .Async(_) => supervise(feature, opts, ctx, features.AsyncNexusRegistry {}, 2)?

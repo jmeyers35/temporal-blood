@@ -25,10 +25,11 @@ priv fn timed_run(feature: Feature, options: Options, ctx: features.FeatureConte
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
     if ctx.role == .Worker { return run_feature(feature, options, ctx)? }
+    let seconds: i64 = if feature is .Cleanup { 330 } else { 180 }
     try {
-        with_timeout(std.time.seconds(180)) { run_feature(feature, options, ctx)? }
+        with_timeout(std.time.seconds(seconds)) { run_feature(feature, options, ctx)? }
     } catch {
-        std.tasks.Timeout { .. } => fail grpc.Status.deadline_exceeded("feature timed out after 180s")
+        std.tasks.Timeout { .. } => fail grpc.Status.deadline_exceeded("feature timed out after ${seconds}s")
         _ => ?
     }
 }

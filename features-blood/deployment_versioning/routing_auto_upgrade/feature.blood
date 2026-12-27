@@ -1,0 +1,5 @@
+namespace features
+
+pub fn routing_auto_upgrade() -> Routing {
+    Routing { change: .Promote, expected: 2 }
+}

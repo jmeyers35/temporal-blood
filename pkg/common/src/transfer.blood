@@ -8,6 +8,7 @@ pub trait TransferType<T> {
 }
 
 pub trait PayloadConverter<T> {
+    fn is_transfer(_converter: Self) -> bool { false }
     fn to_payload(converter: Self, value: T) -> Payload fails { grpc.Status }
     fn from_payload(converter: Self, payload: Payload) -> T fails { grpc.Status }
 }
@@ -29,6 +30,7 @@ pub fn TransferConverter.decode<T, P: PayloadConverter<T>, M: TransferType<T>>(
 }
 
 impl<T, P: PayloadConverter<T>, M: TransferType<T>> PayloadConverter<M> for TransferConverter<M, T, P> {
+    fn is_transfer(_converter: Self) -> bool { true }
     fn to_payload(converter: Self, model: M) -> Payload fails { grpc.Status } { converter.encode(model)? }
     fn from_payload(converter: Self, payload: Payload) -> M fails { grpc.Status } { converter.decode(payload)? }
 }
@@ -39,4 +41,25 @@ pub struct DefaultPayloadConverter<T> {}
 impl<T: std.Json> PayloadConverter<T> for DefaultPayloadConverter<T> {
     fn to_payload(_c: Self, value: T) -> Payload fails { grpc.Status } { Payload.decode(payload(value))? }
     fn from_payload(_c: Self, p: Payload) -> T fails { grpc.Status } { decode_payload<T>(p.encode())? }
+}
+
+/// Select the serializer for a transfer type. It only sees serializer-facing values.
+pub trait TransferPayload<P> {
+    fn converter() -> P
+}
+
+/// The typed payload converter runs inside any configured codecs and storage.
+pub fn DataConverter.payload_converter<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
+    _data: DataConverter) -> TransferConverter<M, T, P> {
+    TransferConverter { payload_converter: TransferPayload.converter<T>() }
+}
+
+pub fn transfer_payload<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(model: M)
+    -> Payload fails { grpc.Status } {
+    DataConverter {}.payload_converter<P, T, M>().encode(model)?
+}
+
+pub fn transfer_model<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(value: Payload)
+    -> M fails { grpc.Status } {
+    DataConverter {}.payload_converter<P, T, M>().decode(value)?
 }

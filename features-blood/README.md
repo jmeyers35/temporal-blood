@@ -9,13 +9,19 @@ and untracked files in either directory, including ignored files.
 
 ```sh
 just features activity/standalone
+just features 'deployment_versioning/*'
 just features 'nexus/*' 'nexus/standalone/*'
 just features 'activity/*' signal/basic
 just features 'data_converter/*' 'client/http_proxy*' worker_shutdown/poll_complete_on_shutdown
 just features --server 127.0.0.1:7233 --namespace default 'query/*'
 ```
 
-Use a test namespace. The suite starts real executions, and the continuation test uses
+Use a disposable test namespace. `deployment_versioning/aa_clean_old_deployments` deletes
+**all deployments older than 24 hours** in that namespace, including on `--server`.
+It clears current and ramping versions and skips drainage. A fresh dev server has
+no old deployments, so the cleanup workflow lists deployments and returns `Cleaned 0 deployments`.
+
+The suite starts real executions, and the continuation test uses
 the upstream workflow ID `TestID`. An existing server needs the relevant dynamic
 configuration. Features with server configuration variants require the temporary server.
 
@@ -51,6 +57,9 @@ Use the default combined role for drivers that control their local worker.
   a second client confirms that the server admitted the update.
 * `nexus/sync_handler_error_non_retryable`, `nexus/sync_unexpected_handler_error`, and
   `nexus/sync_success_codec_retry` check counters shared by the driver and worker.
+* `deployment_versioning/routing_*` runs two builds on the same queue. Each registers
+  `WaitForSignal`. The driver checks the first completed task before it changes routing
+  or signals the workflow. Replay uses the build that completed the workflow.
 * `client/http_proxy*` uses one CONNECT tunnel for the client or, for `nativeconn`, the worker.
   The driver checks the tunnel count and authentication.
 * `worker_shutdown/poll_complete_on_shutdown` runs both server configurations.

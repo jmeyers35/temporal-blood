@@ -1,0 +1,133 @@
+namespace features
+
+@derive(Copy)
+pub enum RoutingChange {
+    Promote
+    Override
+    Ramp
+}
+
+@derive(Copy)
+pub struct Routing {
+    pub change: RoutingChange
+    pub first: temporal.VersioningBehavior = .AutoUpgrade
+    pub expected: u64
+}
+
+pub fn deployment_version(ctx: FeatureContext, build: str) -> temporal.WorkerDeploymentVersion {
+    temporal.WorkerDeploymentVersion { deployment_name: ctx.task_queue.clone(), build_id: build.clone() }
+}
+
+@derive(Eq, std.Json)
+pub struct WaitV1 { value: str = "" }
+
+pub fn WaitV1.registry() -> temporal.WorkflowRegistration<WaitV1, temporal.Arguments, str> {
+    temporal.register_workflow(temporal.WorkflowDefinition { name: "WaitForSignal" })
+}
+
+impl temporal.Workflow<temporal.Arguments, str> for WaitV1 {
+    fn handlers(mut h: temporal.Handlers<WaitV1, temporal.Arguments, str>) {
+        h.init0 { => WaitV1 {} }
+        let signal = temporal.SignalDefinition<WaitV1, str> { name: "start-signal" }
+        h.signal(signal, "str") { mut state, arg => state.value = arg.clone() }
+        h.run { mut wf =>
+            try {
+                let state = WaitV1.registry().wait_until(mut wf) { s => !s.value.is_empty() }?
+                "${state.value}_v1"
+            }
+        }
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct WaitV2 { value: str = "" }
+
+pub fn WaitV2.registry() -> temporal.WorkflowRegistration<WaitV2, temporal.Arguments, str> {
+    temporal.register_workflow(temporal.WorkflowDefinition { name: "WaitForSignal" })
+}
+
+impl temporal.Workflow<temporal.Arguments, str> for WaitV2 {
+    fn handlers(mut h: temporal.Handlers<WaitV2, temporal.Arguments, str>) {
+        h.init0 { => WaitV2 {} }
+        let signal = temporal.SignalDefinition<WaitV2, str> { name: "start-signal" }
+        h.signal(signal, "str") { mut state, arg => state.value = arg.clone() }
+        h.run { mut wf =>
+            try {
+                let state = WaitV2.registry().wait_until(mut wf) { s => !s.value.is_empty() }?
+                "${state.value}_v2"
+            }
+        }
+    }
+}
+
+priv fn registered_builds(mut client: temporal.Client, name: str) -> temporal.WorkerDeployment
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        match try client.describe_worker_deployment(name) {
+            .Ok(info) => if info.build_ids.contains("1.0") && info.build_ids.contains("2.0") { return info }
+            .Err(e) => if !(e.code is .NotFound) { fail e }
+        }
+        if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("waiting for both builds on $name") }
+        std.time.sleep(std.time.millis(300))
+    }
+}
+
+priv fn route(mut client: temporal.Client, name: str, build: str, ramp: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let info = registered_builds(mut client, name)?
+    let update = temporal.DeploymentUpdate { target: .Build(build.clone()), conflict_token: info.conflict_token }
+    if ramp {
+        let _ = client.set_worker_deployment_ramping_version(name, update, 100.0)?
+    } else {
+        let _ = client.set_worker_deployment_current_version(name, update)?
+    }
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        let current = client.describe_worker_deployment(name)?
+        if current.routing_update_complete {
+            if ramp {
+                if current.ramping is .Build(id) && id == build && current.ramp_percentage == 100.0 { return }
+            } else if current.current is .Build(id) && id == build { return }
+        }
+        if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("routing did not propagate to $build") }
+        std.time.sleep(std.time.millis(300))
+    }
+}
+
+// A running execution may still be waiting for its first workflow task.
+priv fn Routing.await_first_task(scenario: Routing, mut client: temporal.Client, run: temporal.WorkflowExecutionInfo, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, temporal.Failure } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        for event in client.fetch_raw_history(run)? {
+            if pb_number(event, 3)? != 7 { continue }
+            let completed = pb_bytes(event, 12)?
+            let version = pb_bytes(completed, 11)?
+            require(pb_text(version, 1)? == "1.0" && pb_text(version, 2)? == name, "expected initial build 1.0 on $name")?
+            let behavior = pb_number(completed, 8)?
+            require(behavior == (if scenario.first is .Pinned { 1 } else { 2 }), "unexpected first behavior $behavior")?
+            return
+        }
+        if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("waiting for initial workflow task") }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+pub fn Routing.run(scenario: Routing, ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let _ = client.list_worker_deployments(100)?
+    let options = ctx.start_options()?
+    let pinned = scenario.change is .Override
+    route(mut client, ctx.task_queue, if pinned { "2.0" } else { "1.0" }, false)?
+    if pinned { options.versioning_override = .Some(.Pinned(deployment_version(ctx, "1.0"))) }
+    let workflow = temporal.WorkflowDefinition<WaitV1, temporal.Arguments, str> { name: "WaitForSignal" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), options)?
+    scenario.await_first_task(mut client, run.info, ctx.task_queue)?
+    if !pinned { route(mut client, ctx.task_queue, "2.0", scenario.change is .Ramp)? }
+    let signal = temporal.SignalDefinition<WaitV1, str> { name: "start-signal" }
+    run.signal(mut client, signal, "prefix", temporal.request_id()?)?
+    let result = run.get_result(mut client)?
+    require(result == "prefix_v${scenario.expected}", "unexpected deployment result: $result")?
+    .Passed
+}

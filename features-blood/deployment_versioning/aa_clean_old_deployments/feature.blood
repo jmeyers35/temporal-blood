@@ -1,0 +1,69 @@
+namespace features
+
+priv fn old_deployments(mut client: temporal.Client) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let cutoff = std.sys.Clock.wall().ns - 86_400_000_000_000
+    let names: Vec<str> = []
+    for deployment in client.list_worker_deployments(100)? {
+        let created = deployment.create_time
+        if created.seconds * 1_000_000_000 + created.nanos.to_i64() < cutoff {
+            names.push(deployment.name.clone())
+        }
+    }
+    names
+}
+
+priv fn delete_deployment(mut client: temporal.Client, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let info = client.describe_worker_deployment(name)?
+    let clear = temporal.DeploymentUpdate { target: .Unversioned, ignore_missing_task_queues: true }
+    let _ = client.set_worker_deployment_current_version(name, clear)?
+    let _ = client.set_worker_deployment_ramping_version(name, clear, 0.0)?
+    for id in info.build_ids {
+        let version = temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: id.clone() }
+        client.delete_worker_deployment_version(version, true)?
+    }
+    client.delete_worker_deployment(name)?
+}
+
+pub fn cleanup_activity(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        match task.name {
+            "ListOldDeployments" => .Complete(temporal.output(old_deployments(mut client)?)?)
+            "DeleteDeployment" => {
+                delete_deployment(mut client, task.input<str>()?)?
+                .Complete(.Null)
+            }
+            _ => temporal.unknown_activity(mut client, task)
+        }
+    } catch {
+        grpc.Status { message, .. } => .Failed(temporal.ActivityFailure.retryable("Deployment", message))
+        temporal.Failure { message } => .Failed(temporal.ActivityFailure.permanent(message))
+    }
+}
+
+@derive(temporal.workflow)
+pub fn CleanOldDeployments(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let options = temporal.ActivityOptions { start_to_close_seconds: 60 }
+    let list = wf.start_activity<temporal.Arguments, Vec<str>>("ListOldDeployments", temporal.Arguments.new(), options)?
+    let names = wf.wait(list)?
+    for name in names {
+        let deletion = wf.start_activity<str, std.json.Value>("DeleteDeployment", name, options)?
+        let _ = wf.wait(deletion)?
+    }
+    "Cleaned ${names.len()} deployments"
+}
+
+pub fn run_cleanup(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<CleanOldDeployments.Registry, temporal.Arguments, str> { name: "CleanOldDeployments" }
+    let options = ctx.start_options()?
+    options.execution_timeout_seconds = 300
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), options)?
+    let result = run.get_result(mut client)?
+    let listed = event_payload(run.fetch_history(mut client)?, 12, 17, 1)?
+    let names = std.json.decode_bytes<Vec<str>>(listed.data) ?? fail grpc.Status.data_loss("invalid deployment list")
+    require(result == "Cleaned ${names.len()} deployments", "unexpected cleanup result: $result")?
+    .Passed
+}

@@ -10,15 +10,55 @@ impl TransferType<OffsetValue> for OffsetValue {
     fn from_transfer(v: OffsetValue) -> Self fails { grpc.Status } { OffsetValue { value: v.value - 1 } }
 }
 
+impl TransferPayload<DefaultPayloadConverter<OffsetValue>> for OffsetValue {
+    fn converter() -> DefaultPayloadConverter<OffsetValue> { DefaultPayloadConverter {} }
+}
+
 test "one transfer step around the payload converter, inside codecs" {
-    let converter = TransferConverter<OffsetValue, OffsetValue, DefaultPayloadConverter<OffsetValue>> {
-        payload_converter: DefaultPayloadConverter {}
-    }
     let codec = DataConverter {}.then(.Gzip)
+    let converter = codec.payload_converter<DefaultPayloadConverter<OffsetValue>, OffsetValue, OffsetValue>()
     let model = OffsetValue { value: 8 }
     let wire = codec.encode(converter.encode(model)?.encode())?
     let data = codec.decode(wire)?
     assert decode_payload<OffsetValue>(data)?.value == 9
     let decoded: OffsetValue = converter.decode(Payload.decode(data)?)?
     assert decoded.value == 8
+}
+
+test "transfer conversion skips failures and memos but keeps their codecs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(1)
+        let client = Client { ns: "default", identity: "worker", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { client.close() }
+        let codec = DataConverter {}.then(.Gzip)
+        let converter = codec.payload_converter<DefaultPayloadConverter<OffsetValue>, OffsetValue, OffsetValue>()
+        let model = OffsetValue { value: 8 }
+        let error = ActivityFailure.permanent("failed").with_detail(model)?
+        let memo = PayloadFields {}
+        memo.put("model", model)
+        let (input, wire, restored, encoded, decoded) = client.with_payload_converter<OffsetValue,
+            TransferConverter<OffsetValue, OffsetValue, DefaultPayloadConverter<OffsetValue>>,
+            (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>(converter) { mut c =>
+            try {
+                let input = convert_message(codec, "common.Payload", payload(model), true, 0, c.custom)?
+                let wire = convert_message(codec, "failure.Failure", activity_failure(error)?, true, 0, c.custom)?
+                let restored = convert_message(codec, "failure.Failure", wire, false, 0, c.custom)?
+                let encoded = convert_message(codec, "common.Memo", memo.encode(), true, 0, c.custom)?
+                let decoded = convert_message(codec, "common.Memo", encoded, false, 0, c.custom)?
+                (input, wire, restored, encoded, decoded)
+            }
+        }?
+        assert decode_payload<OffsetValue>(codec.decode(input)?)?.value == 9
+        let detail = bytes_field(bytes_field(bytes_field(wire, 5)?, 3)?, 1)?
+        let entry = bytes_field(bytes_field(encoded, 1)?, 2)?
+        for data in [detail, entry] {
+            assert has_metadata(data, "encoding", "binary/gzip")?
+            assert decode_payload<OffsetValue>(codec.decode(data)?)?.value == 8
+        }
+        let value: OffsetValue = decode_failure_detail(bytes_field(bytes_field(restored, 5)?, 3)?)?
+        assert value.value == 8
+        assert PayloadFields.decode(decoded)?.get<OffsetValue>("model")?.value == 8
+    }
 }

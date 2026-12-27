@@ -21,6 +21,8 @@ pub struct WorkerOptions {
     pub activities: WorkerLimits = WorkerLimits { slots: 4, pollers: 2 }
     pub local_activity_slots: u64 = 4
     pub deployment_options: WorkerDeploymentOptions = .Disabled
+    /// Override the versioned worker's default behavior by workflow type name.
+    pub workflow_versioning_behaviors: Map<str, VersioningBehavior> = Map.new()
     pub poll_timeout_ms: u64 = 60_000
     /// Delay before notifying running activities of cancellation. None disables
     /// shutdown cancellation. The worker always waits for handlers to return.
@@ -71,6 +73,12 @@ priv fn validate_worker(w: WorkerOptions, services: Vec<str>) fails { grpc.Statu
         fail grpc.Status.invalid_argument("negative graceful shutdown period")
     }
     validate_deployment(w.deployment_options)?
+    if !w.workflow_versioning_behaviors.is_empty() && !(w.deployment_options is .Versioned { .. }) {
+        fail grpc.Status.invalid_argument("workflow versioning requires a versioned worker")
+    }
+    if w.workflow_versioning_behaviors.contains("") {
+        fail grpc.Status.invalid_argument("expected a workflow type for versioning")
+    }
     w.workflows.validate()?
     w.activities.validate()?
     if w.sticky is .Some(sticky) {
@@ -92,19 +100,6 @@ priv fn validate_worker(w: WorkerOptions, services: Vec<str>) fails { grpc.Statu
         fail grpc.Status.invalid_argument("expected a positive worker activity poll rate")
     }
     let _ = connection_headers(w.connection)?
-}
-
-// Older servers cannot end the worker's outstanding long polls. Interrupt
-// socket waits only inside poll RPCs, leaving task completion RPCs alone.
-priv layer InterruptPoll(stop: std.tasks.CancelSource): std.sys.Poll needs { std.sys.Poll } {
-    fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>)
-        -> u64 fails { std.sys.IoError } {
-        let slice = std.num.min(timeout_ns ?? std.u64.MAX, 100_000_000)
-        let ready = std.sys.Poll.wait(mut poll, mut events, .Some(slice))?
-        if stop.is_cancelled() { fail std.sys.io(.BrokenPipe, "worker stopped polling") }
-        ready
-    }
-    ..
 }
 
 priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance: WorkerInstance, sticky: bool) -> (Vec<u8>, u64)
@@ -200,7 +195,11 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
                 if instance.graceful_poll_shutdown {
                     poll_worker(mut c, w, kind, instance, sticky)?
                 } else {
-                    provide { InterruptPoll(stop) } { poll_worker(mut c, w, kind, instance, sticky)? }
+                    let poll = share_poll(c.poll)
+                    defer { close_poll(move poll) }
+                    set_poll(poll, .Some(stop.share()))
+                    defer { set_poll(poll, .None) }
+                    provide { InterruptPoll(poll) } { poll_worker(mut c, w, kind, instance, sticky)? }
                 }
             }
         }

@@ -11,6 +11,7 @@ pub struct WorkerDeployment {
     pub current: DeploymentTarget
     pub ramping: DeploymentTarget
     pub ramp_percentage: f32
+    pub routing_update_complete: bool
     pub conflict_token: Vec<u8>
 }
 
@@ -74,6 +75,7 @@ pub fn Client.describe_worker_deployment(mut c: Client, name: str) -> WorkerDepl
         current: deployment_target(name, routing, 7)?
         ramping: deployment_target(name, routing, 9)?
         ramp_percentage: ramp_percentage(routing)?
+        routing_update_complete: match number_field(info, 7)? { 0 | 2 => true, _ => false }
         conflict_token: bytes_field(reply, 1)?
     }
 }
@@ -111,4 +113,61 @@ pub fn Client.set_worker_deployment_ramping_version(mut c: Client, name: str, up
     -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = update_deployment_request(c.ns, c.identity, name, update, .Some(percentage))?
     bytes_field(call(mut c, "SetWorkerDeploymentRampingVersion", request)?, 1)?
+}
+
+pub struct WorkerDeploymentSummary {
+    pub name: str
+    pub create_time: ExecutionTime
+}
+
+pub struct WorkerDeploymentPage {
+    pub deployments: Vec<WorkerDeploymentSummary>
+    pub next_page_token: Vec<u8>
+}
+
+pub fn Client.list_worker_deployments_page(mut c: Client, page_size: u32, token: [u8]) -> WorkerDeploymentPage
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    validate_page_size(page_size)?
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.uint32(2, page_size)
+    request.bytes(3, token)
+    let reply = call(mut c, "ListWorkerDeployments", request)?
+    let deployments: Vec<WorkerDeploymentSummary> = []
+    for summary in fields(reply, 2)? {
+        let name = text_field(summary, 1)?
+        if name.is_empty() { fail grpc.Status.data_loss("missing deployment name") }
+        let create_time = execution_time(summary, 2)? ?? fail grpc.Status.data_loss("missing deployment creation time")
+        deployments.push(WorkerDeploymentSummary { name, create_time })
+    }
+    WorkerDeploymentPage { deployments, next_page_token: bytes_field(reply, 1)? }
+}
+
+pub fn Client.list_worker_deployments(mut c: Client, page_size: u32) -> Vec<WorkerDeploymentSummary>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let deployments: Vec<WorkerDeploymentSummary> = []
+    loop (token: Vec<u8> = []) {
+        let page = c.list_worker_deployments_page(page_size, token)?
+        deployments.append_move(move page.deployments)
+        if page.next_page_token.is_empty() { break deployments }
+        continue(page.next_page_token)
+    }
+}
+
+/// Skipping drainage can strand pinned workflows on the deleted version.
+pub fn Client.delete_worker_deployment_version(mut c: Client, version: WorkerDeploymentVersion, skip_drainage: bool = false)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = proto.Writer.new()
+    request.string(1, c.ns)
+    request.bool(3, skip_drainage)
+    request.string(4, c.identity)
+    request.message(5, encode_deployment_version(version)?)
+    let _ = call(mut c, "DeleteWorkerDeploymentVersion", request)?
+}
+
+pub fn Client.delete_worker_deployment(mut c: Client, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let request = deployment_request(c.ns, name)?
+    request.string(3, c.identity)
+    let _ = call(mut c, "DeleteWorkerDeployment", request)?
 }
