@@ -1,0 +1,58 @@
+namespace features
+
+priv fn succeed_async() -> AsyncOperation {
+    AsyncOperation {
+        name: "say-hello-async"
+        workflow: "NexusGreeting"
+        result: "Hello, world!"
+        history: [48, 49, 50]
+    }
+}
+
+@derive(temporal.workflow)
+pub fn NexusGreeting(mut _wf: temporal.WorkflowContext, name: str) -> str {
+    "Hello, $name!"
+}
+
+priv fn check_event_link(links: Vec<Vec<u8>>, namespace_name: str, run: temporal.WorkflowExecutionInfo,
+    event: [u8]) fails { temporal.Failure, grpc.Status } {
+    let event_type = pb_number(event, 3)?
+    let event_id = pb_number(event, 1)?
+    for link in links {
+        let target = pb_bytes(link, 1)?
+        let reference = pb_bytes(target, 100)?
+        let id = pb_number(reference, 1)?
+        if pb_text(target, 1)? == namespace_name && pb_text(target, 2)? == run.workflow_id &&
+            pb_text(target, 3)? == run.run_id && pb_number(reference, 2)? == event_type &&
+            (id == event_id || (id == 0 && event_type == 1)) {
+            return
+        }
+    }
+    fail temporal.Failure { message: "missing link to ${run.workflow_id}/${run.run_id} event $event_id" }
+}
+
+priv fn check_async_links(mut client: temporal.Client, namespace_name: str, caller: temporal.WorkflowExecutionInfo,
+    events: Vec<Vec<u8>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    let scheduled: Vec<u8> = []
+    let started: Vec<u8> = []
+    for event in events {
+        match pb_number(event, 3)? {
+            48 => scheduled = event.clone()
+            49 => started = event.clone()
+            _ => {}
+        }
+    }
+    let id = pb_text(pb_bytes(scheduled, 53)?, 8)?
+    require(!id.is_empty(), "missing Nexus request ID")?
+    let description = client.describe(temporal.WorkflowExecutionInfo { workflow_id: id, run_id: "" })?
+    let handler = description.info.run
+    let history = client.fetch_history(handler)?
+    require(!history.is_empty() && pb_number(history[0], 3)? == 1, "missing backing workflow start")?
+    check_event_link(pb_fields(started, 302)?, namespace_name, handler, history[0])?
+    let links = pb_fields(history[0], 302)?
+    for info in pb_fields(description.raw, 6)? {
+        let callback = pb_bytes(info, 1)?
+        if !pb_bytes(callback, 2)?.is_empty() { links.append_move(pb_fields(callback, 100)?) }
+    }
+    check_event_link(links, namespace_name, caller, scheduled)?
+}

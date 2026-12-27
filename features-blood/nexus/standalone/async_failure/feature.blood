@@ -1,0 +1,7 @@
+namespace features
+
+@derive(temporal.workflow)
+pub fn StandaloneFail(mut _wf: temporal.WorkflowContext, _name: str) -> str fails { temporal.WorkflowError } {
+    fail temporal.WorkflowError.application_with_info("deliberate backing workflow failure",
+        temporal.ApplicationFailureInfo { error_type: "StandaloneNexusTestFailure" })
+}

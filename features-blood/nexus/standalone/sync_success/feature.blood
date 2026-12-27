@@ -1,0 +1,5 @@
+namespace features
+
+priv fn standalone_greet(name: str) -> temporal.NexusOutcome<str> {
+    .Completed("Hello from the handler, $name!")
+}

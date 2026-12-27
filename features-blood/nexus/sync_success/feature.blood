@@ -1,0 +1,7 @@
+namespace features
+
+priv fn sync_success(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let hello = wf.start_nexus_operation<str, str>("say-hello", "world", options)?
+    wf.wait(hello)?
+}

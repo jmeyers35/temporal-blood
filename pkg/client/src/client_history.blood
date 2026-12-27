@@ -54,6 +54,18 @@ pub fn Client.fetch_history(mut c: Client, run: WorkflowExecutionInfo) -> Vec<Ve
     }
 }
 
+/// Fetch wire payloads and failures before client-side conversion.
+pub fn Client.fetch_raw_history(mut c: Client, run: WorkflowExecutionInfo) -> Vec<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let previous = std.mem.replace(mut c.custom, .None)
+    let converter = std.mem.replace(mut c.converter, DataConverter {})
+    defer {
+        release_converter(std.mem.replace(mut c.custom, move previous))
+        c.converter = move converter
+    }
+    c.fetch_history(run)?
+}
+
 /// The result and details fields are Payloads. A failure is a serialized Temporal Failure.
 pub enum WorkflowClose {
     Completed { result: Vec<u8> }

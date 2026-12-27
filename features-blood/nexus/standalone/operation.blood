@@ -1,0 +1,81 @@
+namespace features
+
+@derive(Copy)
+pub enum StandaloneNexus { AsyncFailure, AsyncSuccess, SyncFailure, HandlerError, SyncSuccess }
+
+@derive(temporal.registry)
+pub struct StandaloneRegistry {
+    @temporal.registry(workflow: "StandaloneGreet")
+    greet: StandaloneGreet.Registry = StandaloneGreet.Registry {}
+    @temporal.registry(workflow: "StandaloneFail")
+    failure: StandaloneFail.Registry = StandaloneFail.Registry {}
+}
+
+priv fn StandaloneNexus.operation(feature: StandaloneNexus) -> str {
+    match feature {
+        .AsyncFailure => "async-failure"
+        .AsyncSuccess => "async-success"
+        .SyncFailure => "sync-failure"
+        .HandlerError => "sync-handler-error"
+        .SyncSuccess => "sync-success"
+    }
+}
+
+pub fn StandaloneNexus.handle(feature: StandaloneNexus, task: temporal.NexusTask, queue: str)
+    -> temporal.nexus.TemporalOperationResult {
+    if task.operation != feature.operation() { return temporal.nexus.TemporalOperationResult.unknown() }
+    match feature {
+        .AsyncFailure | .AsyncSuccess => {
+            let name = if feature is .AsyncFailure { "StandaloneFail" } else { "StandaloneGreet" }
+            task.workflow<str>("", name, queue, temporal.WorkflowStartOptions { workflow_id: "", task_queue: queue.clone() })
+        }
+        .SyncFailure => task.sync<str, str>(standalone_operation_error)
+        .HandlerError => task.sync<str, str>(standalone_handler_error)
+        .SyncSuccess => task.sync<str, str>(standalone_greet)
+    }
+}
+
+priv fn standalone_cause(result: Result<str, temporal.NexusOperationError>) -> temporal.FailureDetail
+    fails { temporal.Failure, grpc.Status } {
+    let .Err(error) = result else { fail temporal.Failure { message: "standalone operation succeeded unexpectedly" } }
+    require(error.kind is .Failed, "expected failed standalone operation, got ${error.message}")?
+    let detail = temporal.FailureDetail.decode(error.failure)?
+    if detail.info is .NexusOperation(_) {
+        return detail.cause()? ?? fail temporal.Failure { message: "missing standalone operation cause" }
+    }
+    detail
+}
+
+priv fn check_standalone_failure(error: temporal.FailureDetail, expected: str) fails { temporal.Failure, grpc.Status } {
+    let cause = error.clone()
+    if cause.info is .Application(app) && app.error_type == "OperationError" {
+        cause = cause.cause()? ?? fail temporal.Failure { message: "missing synchronous operation cause" }
+    }
+    require(cause.info is .Application(info) && info.error_type == "StandaloneNexusTestFailure" &&
+        cause.message == expected, "unexpected standalone application failure: ${cause.message}")?
+}
+
+pub fn StandaloneNexus.run(feature: StandaloneNexus, ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let operation = feature.operation()
+    let options = temporal.StandaloneNexusOptions {
+        id: "$operation-${temporal.request_id()?}"
+        endpoint: ctx.nexus_endpoint.clone()
+        service: "standalone-nexus"
+        operation
+        schedule_to_close_ms: 60_000
+    }
+    let handle = client.start_nexus_operation(options, "world")?
+    let result = client.nexus_operation_result<str>(handle)?
+    match feature {
+        .SyncSuccess => require(result is .Ok("Hello from the handler, world!"), "unexpected standalone handler result")?
+        .AsyncSuccess => {
+            require(result is .Ok("Hello from the workflow, world!"), "unexpected standalone workflow result")?
+            check_standalone_links(ctx, mut client, handle)?
+        }
+        .SyncFailure => check_standalone_failure(standalone_cause(result)?, "deliberate sync handler failure")?
+        .AsyncFailure => check_standalone_failure(standalone_cause(result)?, "deliberate backing workflow failure")?
+        .HandlerError => check_standalone_rejection(standalone_cause(result)?)?
+    }
+    .Passed
+}

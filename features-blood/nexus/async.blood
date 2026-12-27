@@ -1,0 +1,142 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub enum AsyncNexus {
+    Cancellation
+    Abandon
+    TryCancel
+    WaitRequested
+    Failure
+    ScheduleToClose
+    StartToClose
+    Success
+}
+
+@derive(std.Json)
+pub struct AsyncCall {
+    scenario: AsyncNexus
+    endpoint: str
+}
+
+priv struct AsyncOperation {
+    name: str
+    workflow: str
+    cancellation: temporal.NexusCancellation = .WaitCancellationCompleted
+    schedule_to_close: u64 = 60
+    start_to_close: u64 = 0
+    result: str
+    history: Vec<u64>
+}
+
+priv fn AsyncNexus.operation(scenario: AsyncNexus) -> AsyncOperation {
+    match scenario {
+        .Cancellation => cancel_async()
+        .Abandon => abandon_async()
+        .TryCancel => try_cancel_async()
+        .WaitRequested => wait_requested_async()
+        .Failure => fail_async()
+        .ScheduleToClose => async_schedule_timeout()
+        .StartToClose => async_start_timeout()
+        .Success => succeed_async()
+    }
+}
+
+priv fn AsyncNexus.uses_handler_id(scenario: AsyncNexus) -> bool {
+    match scenario {
+        .Abandon | .TryCancel | .WaitRequested | .ScheduleToClose | .StartToClose => true
+        _ => false
+    }
+}
+
+pub fn AsyncNexus.handle(scenario: AsyncNexus, task: temporal.NexusTask, queue: str)
+    -> temporal.nexus.TemporalOperationResult {
+    let op = scenario.operation()
+    if task.operation != op.name { return temporal.nexus.TemporalOperationResult.unknown() }
+    let options = temporal.WorkflowStartOptions { workflow_id: "", task_queue: queue.clone(), execution_timeout_seconds: 60 }
+    if scenario.uses_handler_id() && task.request is .Start(_) {
+        options.workflow_id = task.input<str>() catch {
+            grpc.Status { message, .. } => return temporal.nexus.TemporalOperationResult.reject("BAD_REQUEST", message, false)
+        }
+    }
+    task.workflow<str>("", op.workflow, queue, options)
+}
+
+@derive(temporal.workflow)
+pub fn AsyncNexusCaller(mut wf: temporal.WorkflowContext, call: AsyncCall) -> str fails { temporal.WorkflowError } {
+    let scenario = call.scenario
+    let op = scenario.operation()
+    let input = if scenario.uses_handler_id() { "${wf.workflow_id()}-handler" } else { "world" }
+    let options = temporal.NexusOperationOptions {
+        endpoint: call.endpoint.clone()
+        service: "test-service"
+        schedule_to_close_seconds: op.schedule_to_close
+        start_to_close_seconds: op.start_to_close
+        cancellation: op.cancellation
+    }
+    let handle = wf.start_nexus_operation<str, str>(op.name, input, options)?
+    let .Some(token) = wf.nexus_token(handle)? else { fail temporal.WorkflowError.application("missing async operation token") }
+    if token.is_empty() { fail temporal.WorkflowError.application("empty async operation token") }
+    if scenario == .Success { return wf.wait(handle)? }
+    match scenario {
+        .Cancellation | .Abandon | .TryCancel | .WaitRequested => wf.cancel(handle)?
+        _ => {}
+    }
+    let .Err(error) = wf.nexus_outcome(handle)? else { fail temporal.WorkflowError.application("unexpected async success") }
+    if op.cancellation != .WaitCancellationCompleted {
+        check_async_canceled(error)?
+        return "canceled"
+    }
+    let cause = nexus_cause(error, options, op.name, token)?
+    match scenario {
+        .Cancellation => {
+            check_async_canceled(cause)?
+            "canceled"
+        }
+        .Failure => {
+            check_nexus_application(cause, "TestFailure", "deliberate workflow failure", "application detail")?
+            "failed as expected"
+        }
+        .ScheduleToClose | .StartToClose => {
+            check_nexus_timeout(cause, if scenario == .ScheduleToClose { .ScheduleToClose } else { .StartToClose })?
+            "timed out as expected"
+        }
+        _ => fail temporal.WorkflowError.application("unexpected async failure")
+    }
+}
+
+@derive(temporal.registry)
+pub struct AsyncNexusRegistry {
+    @temporal.registry(workflow: "AsyncNexusCaller")
+    caller: AsyncNexusCaller.Registry = AsyncNexusCaller.Registry {}
+    @temporal.registry(workflow: "NexusGreeting")
+    greeting: NexusGreeting.Registry = NexusGreeting.Registry {}
+    @temporal.registry(workflow: "NexusFailure")
+    failure: NexusFailure.Registry = NexusFailure.Registry {}
+    @temporal.registry(workflow: "NexusBlock")
+    block: NexusBlock.Registry = NexusBlock.Registry {}
+    @temporal.registry(workflow: "NexusRelease")
+    release: temporal.WorkflowRegistration<NexusRelease, str, str> = temporal.register_workflow(NexusRelease.definition())
+}
+
+pub fn AsyncNexus.run(scenario: AsyncNexus, ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<AsyncNexusCaller.Registry, AsyncCall, str> { name: "AsyncNexusCaller" }
+    let call = AsyncCall { scenario, endpoint: ctx.nexus_endpoint.clone() }
+    let run = client.start_workflow(workflow, call, ctx.start_options()?)?
+    let handler = temporal.WorkflowExecutionInfo { workflow_id: "${run.info.workflow_id}-handler", run_id: "" }
+    let op = scenario.operation()
+    let result = try run.get_result(mut client)
+    if scenario == .ScheduleToClose || scenario == .StartToClose {
+        client.cancel(handler, temporal.request_id()?)?
+        require(client.close_event(handler)?.outcome is .Canceled(_), "timeout cleanup did not cancel handler")?
+    }
+    let value = result?
+    require(value == op.result, "unexpected async result: $value")?
+    if scenario == .Abandon || scenario == .TryCancel || scenario == .WaitRequested {
+        release_handler(scenario, mut client, handler)?
+    }
+    let events = client.fetch_history(run.info)?
+    check_nexus_history(events, op.history)?
+    if scenario == .Success { check_async_links(mut client, ctx.namespace_name, run.info, events)? }
+    .Passed
+}

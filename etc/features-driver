@@ -114,7 +114,7 @@ def batches(features, selected):
 
 def dynamic_config(path):
     # The pinned YAML uses one unconstrained JSON scalar per key. Refuse new shapes.
-    config = {"history.enableChasm": True, "activity.enableStandalone": True}
+    config = {"history.enableChasm": True, "activity.enableStandalone": True, "nexusoperation.enableStandalone": True}
     lines = [s.strip() for s in path.read_text().splitlines() if s.strip() and not s.lstrip().startswith("#")]
     while lines:
         if (len(lines) < 3 or not re.fullmatch(r"[\w.]+:", lines[0])

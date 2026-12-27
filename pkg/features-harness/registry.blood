@@ -13,6 +13,11 @@ priv enum Feature {
     ChildThrow
     Continue
     ContinueUpdate
+    EagerActivity
+    EagerWorkflow
+    Async(features.AsyncNexus)
+    Sync(features.SyncNexus)
+    Direct(features.StandaloneNexus)
     Query
     QueryTimeout
     QueryArguments
@@ -56,6 +61,34 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("child_workflow/throws_on_execute", .ChildThrow)
     registry.insert("continue_as_new/continue_as_same", .Continue)
     registry.insert("continue_as_new/updates_do_not_block_continue_as_new", .ContinueUpdate)
+    registry.insert("eager_activity/non_remote_activities_worker", .EagerActivity)
+    registry.insert("eager_workflow/successful_start", .EagerWorkflow)
+    registry.insert("nexus/async_cancellation", .Async(.Cancellation))
+    registry.insert("nexus/async_cancellation_abandon", .Async(.Abandon))
+    registry.insert("nexus/async_cancellation_try_cancel", .Async(.TryCancel))
+    registry.insert("nexus/async_cancellation_wait_requested", .Async(.WaitRequested))
+    registry.insert("nexus/async_operation_error", .Async(.Failure))
+    registry.insert("nexus/async_schedule_to_close_timeout", .Async(.ScheduleToClose))
+    registry.insert("nexus/async_start_to_close_timeout", .Async(.StartToClose))
+    registry.insert("nexus/async_success", .Async(.Success))
+    registry.insert("nexus/operation_not_found", .Sync(.OperationNotFound))
+    registry.insert("nexus/parallel_sync_operations", .Sync(.Parallel))
+    registry.insert("nexus/schedule_to_close_timeout", .Sync(.ScheduleToClose))
+    registry.insert("nexus/schedule_to_start_timeout", .Sync(.ScheduleToStart))
+    registry.insert("nexus/service_not_found", .Sync(.ServiceNotFound))
+    registry.insert("nexus/standalone/async_failure", .Direct(.AsyncFailure))
+    registry.insert("nexus/standalone/async_success", .Direct(.AsyncSuccess))
+    registry.insert("nexus/standalone/sync_failure", .Direct(.SyncFailure))
+    registry.insert("nexus/standalone/sync_handler_error_non_retryable", .Direct(.HandlerError))
+    registry.insert("nexus/standalone/sync_success", .Direct(.SyncSuccess))
+    registry.insert("nexus/sync_handler_error_non_retryable", .Sync(.HandlerError))
+    registry.insert("nexus/sync_operation_canceled", .Sync(.Canceled))
+    registry.insert("nexus/sync_operation_error", .Sync(.Failure))
+    registry.insert("nexus/sync_operation_error_codec", .Sync(.FailureCodec))
+    registry.insert("nexus/sync_success", .Sync(.Success))
+    registry.insert("nexus/sync_success_codec", .Sync(.SuccessCodec))
+    registry.insert("nexus/sync_success_codec_retry", .Sync(.SuccessCodecRetry))
+    registry.insert("nexus/sync_unexpected_handler_error", .Sync(.UnexpectedError))
     registry.insert("query/successful_query", .Query)
     registry.insert("query/timeout_due_to_no_active_workers", .QueryTimeout)
     registry.insert("query/unexpected_arguments", .QueryArguments)
@@ -103,6 +136,11 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .ChildThrow => features.run_child_throw(ctx, mut client)?
             .Continue => features.run_continue(ctx, mut client)?
             .ContinueUpdate => features.run_continue_update(ctx, mut client, control.gate, connection)?
+            .EagerActivity => features.run_eager_activity(ctx, mut client)?
+            .EagerWorkflow => features.run_eager_workflow(ctx, mut client)?
+            .Async(scenario) => scenario.run(ctx, mut client)?
+            .Sync(scenario) => scenario.run(ctx, mut client, control.nexus)?
+            .Direct(scenario) => scenario.run(ctx, mut client)?
             .Query => features.run_query(ctx, mut client)?
             .QueryTimeout => features.run_query_timeout(ctx, mut client, control)?
             .QueryArguments => features.run_unexpected_arguments(ctx, mut client)?
@@ -141,6 +179,7 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
 priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.Activity)
     -> temporal.ActivityOutcome<std.json.Value> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     match feature {
+        .EagerActivity => features.Dummy.remote(mut client, task)
         .Activity => features.Echo.remote(mut client, task)
         .CancelTryCancel => features.cancellable_activity(mut client, task)
         .RetryOnError => features.AlwaysFail.remote(mut client, task)
@@ -168,6 +207,14 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .ChildThrow => supervise(feature, opts, ctx, features.ThrowingChildren {}, 2)?
         .Continue => supervise(feature, opts, ctx, features.ContinueAsSame.Registry {}, 2)?
         .ContinueUpdate => supervise(feature, opts, ctx, features.ContinueUpdate.registry(), 2)?
+        .EagerActivity => supervise(feature, opts, ctx, features.NonRemoteActivities.Registry {}, 1)?
+        .EagerWorkflow => supervise(feature, opts, ctx, features.EagerStart.Registry {}, 1)?
+        .Async(_) => supervise(feature, opts, ctx, features.AsyncNexusRegistry {}, 2)?
+        .Sync(_) => supervise(feature, opts, ctx, features.SyncWorkflow.Registry {}, 1)?
+        .Direct(scenario) => {
+            let backing = scenario is .AsyncSuccess || scenario is .AsyncFailure
+            supervise(feature, opts, ctx, features.StandaloneRegistry {}, if backing { 1 } else { 0 })?
+        }
         .Query => supervise(feature, opts, ctx, features.QueryCounter.registry(), 1)?
         .QueryTimeout | .QueryArguments | .QueryName | .QueryReturn =>
             supervise(feature, opts, ctx, features.QueryChecks.registry(), 1)?

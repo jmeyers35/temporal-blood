@@ -1,0 +1,6 @@
+namespace features
+
+priv fn check_codec_retry(result: str) -> str fails { temporal.WorkflowError } {
+    if result != "result" { fail temporal.WorkflowError.application("unexpected result after retry: $result") }
+    "ok"
+}

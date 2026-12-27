@@ -1,0 +1,12 @@
+namespace features
+
+priv fn retry_once(counts: NexusCounts) -> temporal.NexusOutcome<str> {
+    if counts.calls.fetch_add(1, .Relaxed) == 0 { return .Unexpected("unexpected implementation failure") }
+    .Completed("recovered")
+}
+
+priv fn unexpected_handler(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let retry = wf.start_nexus_operation<str, str>("retry", "world", options)?
+    wf.wait(retry)?
+}

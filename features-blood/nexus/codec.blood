@@ -1,0 +1,59 @@
+namespace features
+
+@derive(std.Json)
+priv struct CommonAttributes {
+    message: str
+    stack_trace: str
+}
+
+priv fn convert_attributes(move error: temporal.FailureDetail, encode: bool, depth: u64)
+    -> temporal.FailureDetail fails { grpc.Status } {
+    if depth > 64 { fail grpc.Status.data_loss("failure chain exceeds depth limit") }
+    if error.cause()? is .Some(cause) {
+        error.set_cause(convert_attributes(move cause, encode, depth + 1)?)
+    }
+    if encode {
+        error.encoded_attributes = temporal.payload(CommonAttributes {
+            message: error.message.clone(), stack_trace: error.stack_trace.clone()
+        })
+        error.message = "Encoded failure"
+        error.stack_trace = ""
+    } else if !error.encoded_attributes.is_empty() {
+        let attrs = temporal.decode_payload<CommonAttributes>(error.encoded_attributes)?
+        error.message = attrs.message
+        error.stack_trace = attrs.stack_trace
+        error.encoded_attributes = []
+    }
+    error
+}
+
+pub fn SyncNexus.convert(scenario: SyncNexus, counts: NexusCounts, op: temporal.Conversion, data: [u8])
+    -> Vec<u8> fails { grpc.Status } {
+    match op {
+        .EncodePayload => {
+            if scenario == .SuccessCodecRetry && pb_text(data, 2)? == r#""result""# &&
+                counts.encodes.fetch_add(1, .Relaxed) == 0 {
+                fail grpc.Status.internal("one-shot result encoding failure")
+            }
+            let out = proto.Writer.new()
+            let entry = out.begin_message(1)
+            out.string(1, "encoding")
+            out.string(2, "my-encoding")
+            out.end_message(1, entry)
+            out.string(2, std.enc.base64_str(data, .Standard))
+            out.finish()
+        }
+        .DecodePayload => {
+            for entry in pb_fields(data, 1)? {
+                if pb_text(entry, 1)? == "encoding" && pb_text(entry, 2)? == "my-encoding" {
+                    return std.enc.base64_decode_vec(pb_text(data, 2)?, .Standard) ?? fail grpc.Status.data_loss("invalid base64 payload")
+                }
+            }
+            std.slice.to_vec(data)
+        }
+        .EncodeFailure | .DecodeFailure => {
+            if scenario != .FailureCodec { return std.slice.to_vec(data) }
+            convert_attributes(temporal.FailureDetail.decode(data)?, op == .EncodeFailure, 0)?.encode()
+        }
+    }
+}

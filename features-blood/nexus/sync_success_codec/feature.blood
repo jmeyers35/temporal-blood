@@ -1,0 +1,25 @@
+namespace features
+
+priv fn sync_codec(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let handle = wf.start_nexus_operation<str, str>("run", "input", options)?
+    wf.wait(handle)?
+}
+
+priv fn check_codec_payload(payload: [u8], field: str) fails { temporal.Failure, grpc.Status } {
+    for entry in pb_fields(payload, 1)? {
+        if pb_text(entry, 1)? == "encoding" && pb_text(entry, 2)? == "my-encoding" { return }
+    }
+    fail temporal.Failure { message: "missing my-encoding on Nexus $field" }
+}
+
+priv fn check_sync_encoding(events: Vec<Vec<u8>>) fails { temporal.Failure, grpc.Status } {
+    for event in events {
+        match pb_number(event, 3)? {
+            48 => check_codec_payload(pb_bytes(pb_bytes(event, 53)?, 4)?, "input")?
+            50 => check_codec_payload(pb_bytes(pb_bytes(event, 55)?, 2)?, "result")?
+            51 => check_failure_encoding(pb_bytes(pb_bytes(event, 56)?, 2)?)?
+            _ => {}
+        }
+    }
+}

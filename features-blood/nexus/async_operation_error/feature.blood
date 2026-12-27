@@ -1,0 +1,18 @@
+namespace features
+
+priv fn fail_async() -> AsyncOperation {
+    AsyncOperation {
+        name: "fail-async"
+        workflow: "NexusFailure"
+        result: "failed as expected"
+        history: [48, 49, 51]
+    }
+}
+
+@derive(temporal.workflow)
+pub fn NexusFailure(mut _wf: temporal.WorkflowContext, _name: str) -> str fails { temporal.WorkflowError } {
+    fail temporal.WorkflowError.application_with_info("deliberate workflow failure", temporal.ApplicationFailureInfo {
+        error_type: "TestFailure"
+        details: temporal.payloads("application detail")
+    })
+}

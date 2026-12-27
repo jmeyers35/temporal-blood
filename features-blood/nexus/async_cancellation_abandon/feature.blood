@@ -1,0 +1,11 @@
+namespace features
+
+priv fn abandon_async() -> AsyncOperation {
+    AsyncOperation {
+        name: "block"
+        workflow: "NexusRelease"
+        cancellation: .Abandon
+        result: "canceled"
+        history: [48, 49]
+    }
+}

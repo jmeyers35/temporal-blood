@@ -1,0 +1,23 @@
+namespace features
+
+priv fn parallel_operations(mut wf: temporal.WorkflowContext, options: temporal.NexusOperationOptions)
+    -> str fails { temporal.WorkflowError } {
+    let handles = Vec.new<temporal.CancellableFuture<str>>()
+    for name in ["one", "two", "three"] {
+        handles.push(wf.start_nexus_operation<str, str>("say-hello", name, options)?)
+    }
+    let greetings = Vec.new<str>()
+    for handle in handles { greetings.push(wf.wait(handle)?) }
+    std.text.join(greetings, " ")
+}
+
+priv fn check_parallel_history(events: Vec<Vec<u8>>) fails { temporal.Failure, grpc.Status } {
+    check_nexus_history(events, [48, 48, 48, 50, 50, 50])?
+    let task_id: u64 = 0
+    for event in events {
+        if pb_number(event, 3)? != 48 { continue }
+        let id = pb_number(pb_bytes(event, 53)?, 7)?
+        require(id > 0 && (task_id == 0 || task_id == id), "expected all operations on one workflow task")?
+        task_id = id
+    }
+}

@@ -1,0 +1,24 @@
+namespace features
+
+priv fn cancel_async() -> AsyncOperation {
+    AsyncOperation {
+        name: "block-forever"
+        workflow: "NexusBlock"
+        cancellation: .WaitCancellationCompleted
+        result: "canceled"
+        history: [48, 49, 54, 52]
+    }
+}
+
+@derive(temporal.workflow)
+pub fn NexusBlock(mut wf: temporal.WorkflowContext, _input: str) -> str fails { temporal.WorkflowError } {
+    wf.wait_until(false)?
+    fail temporal.WorkflowError.application("blocking workflow resumed before cancellation")
+}
+
+priv fn check_async_canceled(error: temporal.FailureDetail) fails { temporal.WorkflowError } {
+    let cause = error.cause() ?? fail temporal.WorkflowError.application("malformed cancellation cause")
+    if !(error.info is .Canceled(info) && info.details.is_empty() && cause.is_none()) {
+        fail temporal.WorkflowError.application("expected leaf cancellation without details")
+    }
+}

@@ -31,7 +31,7 @@ priv fn NexusHandlerErrorRetryBehavior.decode(value: u64) -> NexusHandlerErrorRe
     }
 }
 
-priv fn NexusHandlerErrorRetryBehavior.code(value: NexusHandlerErrorRetryBehavior) -> u64 {
+priv fn nexus_retry_code(value: NexusHandlerErrorRetryBehavior) -> u64 {
     match value {
         .Unspecified => 0
         .Retryable => 1
@@ -193,6 +193,15 @@ pub struct NexusHandlerFailureInfo {
     pub extra: FailureExtensions = FailureExtensions {}
 }
 
+/// Resolve an unspecified retry policy using the Nexus protocol defaults.
+pub fn NexusHandlerFailureInfo.effective_retry_behavior(info: NexusHandlerFailureInfo) -> NexusHandlerErrorRetryBehavior {
+    if info.retry_behavior != .Unspecified { return info.retry_behavior }
+    match info.error_type {
+        "BAD_REQUEST" | "UNAUTHENTICATED" | "UNAUTHORIZED" | "NOT_FOUND" | "CONFLICT" | "NOT_IMPLEMENTED" => .NonRetryable
+        _ => .Retryable
+    }
+}
+
 pub enum FailureInfo {
     Unknown
     Application(ApplicationFailureInfo)
@@ -221,6 +230,7 @@ pub struct FailureDetail {
     pub message: str
     pub source: str = ""
     pub stack_trace: str = ""
+    pub encoded_attributes: Vec<u8> = []
     pub info: FailureInfo
     priv cause_bytes: Option<Vec<u8>> = .None
     priv extra: Vec<u8> = []
@@ -255,7 +265,7 @@ pub fn FailureDetail.decode(data: [u8]) -> FailureDetail fails { grpc.Status } {
                 cause_bytes = .Some(reader.bytes(data, field)?)
             } else if tag >= 5 && tag <= 14 {
                 info = decode_failure_info(tag, reader.bytes_view(data, field)?)?
-            } else if tag > 14 {
+            } else if tag > 14 && tag != 20 {
                 extra.raw(field.raw(data))
             }
         }
@@ -265,7 +275,7 @@ pub fn FailureDetail.decode(data: [u8]) -> FailureDetail fails { grpc.Status } {
     }
     FailureDetail {
         message: text_field(data, 1)?, source: text_field(data, 2)?, stack_trace: text_field(data, 3)?
-        cause_bytes, info, extra: extra.finish()
+        encoded_attributes: bytes_field(data, 20)?, cause_bytes, info, extra: extra.finish()
     }
 }
 
@@ -362,6 +372,7 @@ pub fn FailureDetail.encode(error: FailureDetail) -> Vec<u8> {
     out.string(1, error.message)
     out.string(2, error.source)
     out.string(3, error.stack_trace)
+    if !error.encoded_attributes.is_empty() { out.message(20, error.encoded_attributes) }
     if error.cause_bytes is .Some(bytes) { out.message(4, bytes) }
     out.raw(error.extra)
     let info = proto.Writer.new()
@@ -452,7 +463,7 @@ pub fn FailureDetail.encode(error: FailureDetail) -> Vec<u8> {
         .NexusHandler(value) => {
             info.raw(value.extra.wire)
             info.string(1, value.error_type)
-            info.uint64(2, value.retry_behavior.code())
+            info.uint64(2, nexus_retry_code(value.retry_behavior))
             out.message(14, info.view_of())
         }
     }
