@@ -339,7 +339,7 @@ For [mixed arguments](../features-blood/data_converter/transfer_types/feature.bl
 
 Generated workflow starts accept model arguments, as in `TransferWorkflow.start(mut client, first, box, plain, derived, options)`. The handle's `get_result` returns the model. Generated activity calls also convert inputs and results. For asynchronous calls, use `wf.wait_transfer` with a typed result. Use `NexusTask.sync_transfer` for typed Nexus handlers.
 
-`DataConverter.payload_converter<P, T, M>()` returns a [TransferConverter](../pkg/common/src/transfer.blood) for model `M`. Use it directly or pass it to `Client.with_payload_converter` for standalone operations. Transfer conversion runs once per top-level value. Memos and failures bypass it but still use codecs and external storage. `ActivityFailure.with_detail` and `decode_failure_detail` work with the wire type.
+`DataConverter.payload_converter<P, T, M>()` returns a [TransferConverter](../pkg/common/src/transfer.blood) for model `M`. Use it directly or pass it to `Client.with_payload_converter` for standalone operations. Transfer conversion runs once per top-level value. Memos and failure envelopes bypass it but still use codecs and external storage. Use `ActivityFailure.with_transfer_detail` to serialize a model once, or `with_detail` to supply the wire value directly. `decode_failure_detail` returns the wire type in both cases.
 
 Set `DataConverter.encode_failure_attributes` on the worker and client to move each failure's message and stack trace into a `json/plain` payload before codecs run. The client restores both fields after decoding. `ActivityFailure.cause` accepts a nested `FailureDetail`.
 

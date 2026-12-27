@@ -117,8 +117,8 @@ pub fn TransferActivity(input: TransferValue) -> TransferValue fails { temporal.
 
 @derive(temporal.activity)
 pub fn FailWithTransferDetail() -> bool fails { temporal.ActivityFailure } {
-    let detail = ExecutionMessage { workflowId: "failure-detail", runId: "non-generic" }
-    fail temporal.ActivityFailure.permanent("intentional transfer detail failure").with_detail(detail)
+    let detail = TransferValue { value: "failure-detail", extra: "must-not-be-serialized" }
+    fail temporal.ActivityFailure.permanent("intentional transfer detail failure").with_transfer_detail(detail)
         ?? fail temporal.ActivityFailure.permanent("cannot serialize detail")
 }
 
@@ -131,6 +131,9 @@ pub fn transfer_nexus(task: temporal.NexusTask) -> temporal.nexus.TemporalOperat
 }
 
 priv fn check_detail(details: Vec<u8>) fails { grpc.Status } {
+    let payload = temporal.decode_payloads<temporal.Payload>(details)?
+    let fields = std.json.decode_bytes<Map<str, str>>(payload.data) ?? fail grpc.Status.data_loss("invalid detail JSON")
+    if fields.len() != 2 || fields.contains("extra") { fail grpc.Status.data_loss("unexpected failure detail fields") }
     let message: ExecutionMessage = temporal.decode_failure_detail(details)?
     if message.workflowId != "failure-detail" || message.runId != "non-generic" {
         fail grpc.Status.invalid_argument("wrong failure detail")
@@ -208,6 +211,18 @@ priv fn check_transfer_history(events: Vec<Vec<u8>>) fails { temporal.Failure, g
     require(plain.metadata.lookup("encoding") == .Some(std.bytes.of_str("json/plain")), "expected plain JSON")?
 }
 
+priv fn check_transfer_nexus(ctx: FeatureContext, mut client: temporal.Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let operation = client.start_nexus_operation(temporal.StandaloneNexusOptions {
+        id: ctx.task_queue.clone(), endpoint: ctx.nexus_endpoint.clone(), service: "TransferService"
+        operation: "transfer", schedule_to_close_ms: 10_000
+    }, TransferValue { value: "nexus-input" })?
+    let result = client.nexus_operation_result<TransferValue>(operation)?
+    if !(result is .Ok(value) && value == TransferValue { value: "nexus-result", extra: TRANSFER_MARKER }) {
+        fail grpc.Status.failed_precondition("unexpected standalone Nexus result")
+    }
+}
+
 pub fn run_transfers(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { temporal.Failure, grpc.Status } {
     let rejected = ctx.start_options()?
@@ -232,13 +247,10 @@ pub fn run_transfers(ctx: FeatureContext, mut client: temporal.Client) -> Outcom
                 fail grpc.Status.failed_precondition("unexpected standalone activity result")
             }
 
-            let operation = converted.start_nexus_operation(temporal.StandaloneNexusOptions {
-                id: ctx.task_queue.clone(), endpoint: ctx.nexus_endpoint.clone(), service: "TransferService"
-                operation: "transfer", schedule_to_close_ms: 10_000
-            }, TransferValue { value: "nexus-input" })?
-            let result = converted.nexus_operation_result<TransferValue>(operation)?
-            if !(result is .Ok(value) && value == TransferValue { value: "nexus-result", extra: TRANSFER_MARKER }) {
-                fail grpc.Status.failed_precondition("unexpected standalone Nexus result")
+            if !ctx.nexus_endpoint.is_empty() {
+                if (try check_transfer_nexus(ctx, mut converted)) is .Err(error) && !(error.code is .Unimplemented) {
+                    fail error
+                }
             }
         }
     }?

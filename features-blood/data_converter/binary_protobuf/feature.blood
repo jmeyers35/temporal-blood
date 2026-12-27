@@ -46,6 +46,8 @@ pub fn run_protobuf(ctx: FeatureContext, mut client: temporal.Client, json: bool
     require(result.data == DEAD_BEEF, "unexpected DataBlob result")?
     let p = echo_payload(mut client, run.info, if json { "json/protobuf" } else { "binary/protobuf" })?
     require(p.metadata.lookup("messageType") == .Some(std.bytes.of_str(BLOB_TYPE)), "expected DataBlob message type")?
+    let expected: Vec<u8> = if json { std.bytes.of_str("{\"data\":\"3q2+7w==\"}") } else { [0x12, 0x04, 0xde, 0xad, 0xbe, 0xef] }
+    require(p.data == expected, "unexpected protobuf wire data")?
     let saved = if json { parse_blob_json(p.data)? } else { DataBlob.from_binary(p.data)? }
     require(saved.data == result.data, "unexpected DataBlob in history")?
     .Passed

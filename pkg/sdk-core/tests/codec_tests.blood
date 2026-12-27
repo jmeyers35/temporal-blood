@@ -169,3 +169,93 @@ test "failure attributes and causes use the payload codec and preserve unknown f
         assert outer.cause()? is .Some(inner) && inner.message == "nested" && inner.stack_trace == "nested trace"
     }
 }
+
+@derive(Copy)
+priv struct StringProto {}
+
+impl PayloadConverter<str> for StringProto {
+    fn to_payload(_c: Self, value: str) -> Payload fails { grpc.Status } {
+        Payload.protobuf("google.protobuf.StringValue", named(value))
+    }
+    fn from_payload(_c: Self, p: Payload) -> str fails { grpc.Status } {
+        text_field(p.message("google.protobuf.StringValue")?, 1)?
+    }
+}
+
+priv fn wrap_payload(op: Conversion, data: [u8]) -> Result<Vec<u8>, grpc.Status> {
+    match op {
+        .EncodePayload => .Ok(payload(std.slice.to_vec(data)))
+        .DecodePayload => try decode_payload<Vec<u8>>(data)
+        .EncodeFailure | .DecodeFailure => .Ok(std.slice.to_vec(data))
+    }
+}
+
+test "typed payloads stay inside a custom codec in both scope orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 2)
+        defer { client.close() }
+        let task = client.get_async_activity_handle(.Token([1]))
+        client.with_conversion<()>(wrap_payload) { mut outer =>
+            try outer.with_payload_converter<str, StringProto, ()>(StringProto {}) { mut inner =>
+                try task.complete(mut inner, "tea")
+            }
+        }?
+        client.with_payload_converter<str, StringProto, ()>(StringProto {}) { mut outer =>
+            try outer.with_conversion<()>(wrap_payload) { mut inner =>
+                try task.complete(mut inner, "tea")
+            }
+        }?
+        for _ in 0..2 {
+            let request = sent_payload(calls, "RespondActivityTaskCompleted")?
+            let wrapped = decode_payloads<Vec<u8>>(bytes_field(request, 2)?)?
+            let proto = Payload.decode(wrapped)?.message("google.protobuf.StringValue")?
+            assert std.bytes.eq(proto, b"\x0a\x03tea")
+        }
+    }
+}
+
+test "typed protobuf conversion applies to failure details and leaves common attributes to the codec" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 0)
+        defer { client.close() }
+        let codec = DataConverter { encode_failure_attributes: true }.then(.Gzip)
+        let error = ActivityFailure { message: "error", stack_trace: "trace", details: payloads("tea") }
+        let (wire, restored) = client.with_payload_converter<str, StringProto, (Vec<u8>, Vec<u8>)>(StringProto {}) { mut c =>
+            try {
+                let wire = convert_message(codec, "failure.Failure", activity_failure(error)?, true, 0, c.custom)?
+                let restored = convert_message(codec, "failure.Failure", wire, false, 0, c.custom)?
+                (wire, restored)
+            }
+        }?
+        let attrs = bytes_field(wire, 20)?
+        assert has_metadata(attrs, "encoding", "binary/gzip")?
+        assert has_metadata(codec.decode(attrs)?, "encoding", "json/plain")?
+        let detail = bytes_field(bytes_field(bytes_field(wire, 5)?, 3)?, 1)?
+        assert has_metadata(codec.decode(detail)?, "encoding", "binary/protobuf")?
+        let failure = FailureDetail.decode(restored)?
+        assert failure.message == "error" && failure.stack_trace == "trace"
+        assert failure.info is .Application(info) && decode_payloads<str>(info.details)? == "tea"
+    }
+}
+
+test "rethrowing a failure preserves a nested cause's opaque encoded attributes" {
+    provide { std.sys.Host } {
+        let codec = DataConverter { encode_failure_attributes: true }.then(.Gzip)
+        let opaque = envelope("foreign/attributes", b"\xff\x00")
+        let cause = FailureDetail.new("foreign message", .Unknown)
+        cause.stack_trace = "foreign trace"
+        cause.encoded_attributes = codec.encode(opaque)?
+        let original = activity_failure(ActivityFailure { message: "outer", cause: .Some(cause) })?
+        let decoded = convert_fields(codec, "failure.Failure", original, false, 0)?
+        let wire = convert_fields(codec, "failure.Failure", decoded, true, 0)?
+        let inner = bytes_field(wire, 4)?
+        assert text_field(inner, 1)? == "Encoded failure" && text_field(inner, 3)?.is_empty()
+        let nested = bytes_field(inner, 20)?
+        assert has_metadata(nested, "encoding", "binary/gzip")?
+        assert codec.decode(nested)? == opaque
+    }
+}

@@ -81,8 +81,7 @@ pub trait ActivityMetadata {
     outputs: ["struct {T}.Registry", "impl temporal.Registry for {T}.Registry", "fn {T}.start_child_workflow", "fn {T}.start_child_workflow_with_options", "fn {T}.start"],
     attrs: temporal.BindingAttrs,
     uses: [WorkflowContext, CancellableFuture, Arguments, Arguments.new, Arguments.push, output,
-        Payload, temporal.internal.transfer_input, temporal.internal.transfer_output,
-        temporal.internal.transfer_command, temporal.internal.transfer_result,
+        Payload, temporal.internal.transfer_command, temporal.internal.transfer_result,
         transfer_payload, Client, WorkflowStartOptions, WorkflowHandle, temporal.internal.start_workflow,
         TransferWorkflowHandle, temporal.internal.start_transfer_workflow,
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
@@ -223,12 +222,14 @@ priv fn wire_type(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) 
 
 priv fn invoke_binding(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.FnSig, task: std.meta.Expr,
     source: str, move args: Vec<std.meta.CallArg>) -> std.meta.Expr fails { std.meta.Refused } {
+    let workflow = source == "BaseWorkflowContext"
     let offset = args.len()
     let count = sig.params.len() - offset
     for i in 0..count { args.push(std.meta.read_arg(std.meta.local(mut b, "arg$i"))) }
     let result = forward(mut b, s.target, [], move args, sig.fails.len() != 0)
     if has_transfer(s, sig.return_type) {
-        result = forward(mut b, binding(s, "internal.transfer_output")?, [], [std.meta.read_arg(result)])
+        let encode = if workflow { "internal.transfer_command" } else { "internal.transfer_output" }
+        result = forward(mut b, binding(s, encode)?, [], [std.meta.read_arg(result)])
     }
     let output = wire_type(mut b, s, sig.return_type)?
     let body = forward(mut b, binding(s, "output")?, [output], [std.meta.read_arg(result)])
@@ -244,7 +245,8 @@ priv fn invoke_binding(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.met
                 std.meta.read_arg(std.meta.u64_lit(mut b, count))])
         }
         if has_transfer(s, ty) {
-            value = forward(mut b, binding(s, "internal.transfer_input")?, [], [std.meta.read_arg(value)])
+            let decode = if workflow { "internal.transfer_result" } else { "internal.transfer_input" }
+            value = forward(mut b, binding(s, decode)?, [], [std.meta.read_arg(value)])
         }
         body = std.meta.let_expr(mut b, "arg$i", ty, value, body)
     }

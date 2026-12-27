@@ -204,7 +204,7 @@ priv fn read_local_marker(mut history: LocalHistory, mut records: Vec<Record>, e
         if error.is_empty() {
             records[index].outcome = .Returned(result)
         } else {
-            let failure = local_activity_error(meta, error)?
+            let failure = local_activity_error(meta, move error)?
             records[index].outcome = .Failed(failure.message.clone())
             records[index].error = .Some(failure)
         }

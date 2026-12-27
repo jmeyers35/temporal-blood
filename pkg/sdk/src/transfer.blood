@@ -15,12 +15,12 @@ pub fn temporal.internal.transfer_output<P: PayloadConverter<T>, T: TransferPayl
 
 pub fn temporal.internal.transfer_command<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
     value: M) -> Payload fails { WorkflowError } {
-    transfer_payload(value) catch { grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message)) }
+    transfer_payload(value) catch { status => fail status_error(status) }
 }
 
 pub fn temporal.internal.transfer_result<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
     value: Payload) -> M fails { WorkflowError } {
-    transfer_model<P, T, M>(value) catch { grpc.Status { code, message, .. } => fail status_error(grpc.Status.new(code, message)) }
+    transfer_model<P, T, M>(value) catch { status => fail status_error(status) }
 }
 
 pub fn temporal.internal.start_workflow<W, I: std.Json, O>(mut client: Client, name: str, input: I, options: WorkflowStartOptions)
@@ -55,6 +55,11 @@ pub fn ActivityFailure.with_detail<P: PayloadConverter<T>, T: TransferPayload<P>
     let converter: P = TransferPayload.converter<T>()
     failure.details = payloads(PayloadConverter.to_payload(converter, value)?)
     failure
+}
+
+pub fn ActivityFailure.with_transfer_detail<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
+    move failure: ActivityFailure, model: M) -> ActivityFailure fails { grpc.Status } {
+    failure.with_detail<P, T>(TransferType.to_transfer(model)?)?
 }
 
 pub fn decode_failure_detail<P: PayloadConverter<T>, T: TransferPayload<P>>(details: [u8]) -> T fails { grpc.Status } {

@@ -62,3 +62,53 @@ test "transfer conversion skips failures and memos but keeps their codecs" {
         assert PayloadFields.decode(decoded)?.get<OffsetValue>("model")?.value == 8
     }
 }
+
+@derive(std.Json, Copy)
+@temporal.workflow(transfer: true)
+priv struct CheckedValue { value: u64 }
+
+impl TransferType<OffsetValue> for CheckedValue {
+    fn from_transfer(value: OffsetValue) -> Self fails { grpc.Status } {
+        if value.value == 0 { fail grpc.Status.invalid_argument("invalid input") }
+        CheckedValue { value: value.value }
+    }
+
+    fn to_transfer(_value: Self) -> OffsetValue fails { grpc.Status } {
+        fail grpc.Status { code: .DataLoss, message: "cannot encode result", details_bin: .Some([8, 15]) }
+    }
+}
+
+@derive(temporal.workflow)
+fn CheckedEcho(mut _ctx: WorkflowContext, input: CheckedValue) -> CheckedValue { input }
+
+test "transfer errors fail the workflow task without closing the execution" {
+    provide { std.sys.Host } {
+        for (input, expected) in [
+            (payloads("wrong shape"), grpc.Status.invalid_argument("Invalid JSON for requested payload type")),
+            (payloads(OffsetValue { value: 0 }), grpc.Status.invalid_argument("invalid input")),
+            (payloads(OffsetValue { value: 1 }), grpc.Status {
+                code: .DataLoss, message: "cannot encode result", details_bin: .Some([8, 15])
+            })
+        ] {
+            let start = proto.Writer.new()
+            start.message(6, input)
+            let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, start.view_of()), runtime_event(2, 6, 11, b"")]
+            let task = proto.Writer.new()
+            task.message(3, named("CheckedEcho"))
+            let calls = std.sync.Channel.unbounded<RpcRequest>()
+            defer { calls.release() }
+            let client = recording_client(calls, 1)
+            defer { client.close() }
+            let jobs = std.sync.Channel.unbounded<LocalJob>()
+            defer { close_jobs(move jobs) }
+            let eager = new_eager_pool()
+            defer { close_eager_pool(move eager) }
+            let result = try respond_workflow<std.json.Value, Registered<CheckedEcho.Registry>, NoMessages>(
+                mut client, "q", register(CheckedEcho.Registry {}), NoMessages {}, task.view_of(), b"token",
+                jobs, eager, TaskHistory { events }, proto.Writer.new())
+            let reply = sent_payload(calls, "RespondWorkflowTaskFailed")?
+            assert result is .Err(status) && status == expected
+            assert bytes_field(reply, 1)? == b"token" && text_field(bytes_field(reply, 3)?, 1)? == expected.message
+        }
+    }
+}

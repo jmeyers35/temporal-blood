@@ -37,15 +37,19 @@ pub fn run_poll_shutdown(ctx: FeatureContext, mut client: temporal.Client, contr
         let run = client.start_workflow(workflow, temporal.Arguments.new(), opts)?
         runs.push(run.info)
     }
-    for run in runs {
-        let deadline = std.sys.Clock.now() + 10_000_000_000
-        while !history_event_types(client.fetch_raw_history(run)?)?.contains(10) {
-            if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("activity was not scheduled") }
-            std.time.sleep(std.time.millis(100))
-        }
-    }
-    // Release all five no-op replies at shutdown while workflow polls are outstanding.
     control.await_activities(runs.len())?
+    let scheduled: Vec<u64> = []
+    let baseline: Vec<u64> = []
+    for run in runs {
+        let events = client.fetch_raw_history(run)?
+        let id: u64 = 0
+        for event in events {
+            if pb_number(event, 3)? == 10 { id = pb_number(event, 1)? }
+        }
+        require(id != 0, "activity was not scheduled in ${run.workflow_id}")?
+        scheduled.push(id)
+        baseline.push(events.len())
+    }
     let start = std.sys.Clock.now()
     control.stop_worker()?
     require(std.sys.Clock.now() - start <= 5_000_000_000, "worker shutdown exceeded 5s")?
@@ -53,14 +57,25 @@ pub fn run_poll_shutdown(ctx: FeatureContext, mut client: temporal.Client, contr
     if graceful { std.time.sleep(std.time.seconds(6)) }
     let deadline = std.sys.Clock.now() + 15_000_000_000
     loop {
-        for run in runs {
-            let types = history_event_types(client.fetch_raw_history(run)?)?
-            if types.contains(8) || types.contains(9) {
-                require(!graceful, "workflow task failed or timed out in ${run.workflow_id}")?
-                return .Passed
+        let problem = false
+        for i in 0..runs.len() {
+            let run = runs[i]
+            let events = client.fetch_raw_history(run)?
+            let completed = false
+            for j in baseline[i]..events.len() {
+                let event = events[j]
+                match pb_number(event, 3)? {
+                    12 => if pb_number(pb_bytes(event, 17)?, 2)? == scheduled[i] { completed = true }
+                    8 | 9 => {
+                        require(!graceful, "workflow task failed or timed out in ${run.workflow_id}")?
+                        problem = true
+                    }
+                    _ => {}
+                }
             }
+            require(completed, "held activity did not complete in ${run.workflow_id}")?
         }
-        if graceful { return .Passed }
+        if graceful || problem { return .Passed }
         if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("expected a workflow task failure or timeout") }
         std.time.sleep(std.time.millis(200))
     }

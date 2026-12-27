@@ -102,7 +102,8 @@ priv fn validate_worker(w: WorkerOptions, services: Vec<str>) fails { grpc.Statu
     let _ = connection_headers(w.connection)?
 }
 
-priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance: WorkerInstance, sticky: bool) -> (Vec<u8>, u64)
+priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance: WorkerInstance, sticky: bool,
+    graceful: bool, stop: std.tasks.CancelSource) -> (Vec<u8>, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = if kind is .Nexus {
         nexus_poll_request(c, w.task_queue)
@@ -126,7 +127,15 @@ priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance:
     }
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
     let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
-    let response = transport_unary(mut c, path, request.view_of(), move options)?
+    let response = if graceful {
+        transport_unary(mut c, path, request.view_of(), move options)?
+    } else {
+        let poll = share_poll(c.poll)
+        defer { close_poll(move poll) }
+        set_poll(poll, .Some(stop.share()))
+        defer { set_poll(poll, .None) }
+        provide { InterruptPoll(poll) } { transport_unary(mut c, path, request.view_of(), move options)? }
+    }
     if kind is .Nexus { return (response.payload, std.sys.Clock.now()) }
     (convert_reply(mut c, method, move response.payload)?, std.sys.Clock.now())
 }
@@ -164,6 +173,18 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
         let shutdown = WorkerShutdown { requested: stop.share(), expired: instance.shutdown_expired.share() }
         close_shutdown(std.mem.replace(mut c.shutdown, .Some(move shutdown)))
     }
+    let graceful = instance.graceful_poll_shutdown.with { mut cached =>
+        try {
+            if cached.is_none() && !stop.is_cancelled() {
+                let poll = share_poll(c.poll)
+                defer { close_poll(move poll) }
+                set_poll(poll, .Some(stop.share()))
+                defer { set_poll(poll, .None) }
+                cached = .Some(provide { InterruptPoll(poll) } { graceful_poll_shutdown(mut c)? })
+            }
+            cached ?? false
+        }
+    }?
     let last_io = std.sys.Clock.now()
     while !stop.is_cancelled() && !parent.is_cancelled() {
         if !slot_enabled(instance, kind, index) { return }
@@ -192,15 +213,7 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
                 if stop.is_cancelled() || parent.is_cancelled() { return }
                 if !slot_enabled(instance, kind, index) { return }
                 observe(.Polling(kind))
-                if instance.graceful_poll_shutdown {
-                    poll_worker(mut c, w, kind, instance, sticky)?
-                } else {
-                    let poll = share_poll(c.poll)
-                    defer { close_poll(move poll) }
-                    set_poll(poll, .Some(stop.share()))
-                    defer { set_poll(poll, .None) }
-                    provide { InterruptPoll(poll) } { poll_worker(mut c, w, kind, instance, sticky)? }
-                }
+                poll_worker(mut c, w, kind, instance, sticky, graceful, stop)?
             }
         }
         let (task, received_at) = result?
@@ -441,16 +454,6 @@ pub fn WorkerOptions.run_with_profile<T: std.Json, H: ?Discard + temporal.intern
     }?
 }
 
-priv fn poll_shutdown_capability(options: ConnectionOptions,
-    with_client: (ConnectionOptions, (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let graceful = false
-    with_client(options) { mut c =>
-        try { graceful = graceful_poll_shutdown(mut c)? }
-    }?
-    graceful
-}
-
 priv fn run_worker<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
     M: temporal.internal.MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
     w: WorkerOptions, tuner: ResourceBasedTuner, stop: std.tasks.CancelSource,
@@ -469,7 +472,6 @@ priv fn run_worker<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<
     if stop.is_cancelled() { return }
     let instance = new_worker_instance(w, tuner, services)?
     defer { release_instance(move instance) }
-    instance.graceful_poll_shutdown = poll_shutdown_capability(w.connection, with_client)?
     let histories = std.sync.Mutex.new(HistoryCache {})
     defer { let _ = histories.into_inner() }
     if tuner.start_at_min {

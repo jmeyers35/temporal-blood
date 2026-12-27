@@ -126,7 +126,7 @@ priv fn save_history(mut cache: HistoryCache, limits: StickyOptions, id: str, ti
 
 priv struct WorkerInstance {
     key: str
-    graceful_poll_shutdown: bool = false
+    graceful_poll_shutdown: std.sync.Mutex<Option<bool>> = std.sync.Mutex.new<Option<bool>>(.None)
     nexus_services: Vec<str> = []
     sticky_name: str
     workflows: std.sync.Atomic<u64>
@@ -159,7 +159,8 @@ priv fn new_worker_instance(w: WorkerOptions, tuner: ResourceBasedTuner, service
 }
 
 priv fn release_instance(move instance: WorkerInstance) {
-    let WorkerInstance { eager, shutdown_expired, .. } = move instance
+    let WorkerInstance { eager, shutdown_expired, graceful_poll_shutdown, .. } = move instance
+    let _ = graceful_poll_shutdown.into_inner()
     shutdown_expired.close()
     close_eager_pool(move eager)
 }

@@ -56,8 +56,9 @@ combined role for drivers that stop the worker or hold a workflow task.
 - `worker_shutdown/poll_complete_on_shutdown` runs both server configurations. The driver sets `FEATURE_NAMESPACE_CAPABILITIES` for history assertions.
 
 For Nexus selections and `data_converter/transfer_types`, the driver creates an endpoint targeting the feature queue.
-When running the harness directly, pass `name:queue:endpoint`. For standalone Nexus
-on an existing server, enable `history.enableChasm` and `nexusoperation.enableStandalone`.
+When running the harness directly, pass `name:queue:endpoint`. The transfer feature
+skips only its standalone Nexus check if the endpoint is absent or the server returns
+`Unimplemented`. For standalone Nexus on an existing server, enable `history.enableChasm` and `nexusoperation.enableStandalone`.
 
 Split roles skip replay. Give both processes the same `--server`, `--namespace`,
 and `feature/path:task-queue` selection.

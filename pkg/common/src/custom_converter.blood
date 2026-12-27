@@ -13,10 +13,33 @@ priv struct ConvertRequest {
     message: Vec<u8>
 }
 
+@derive(Copy)
+priv enum ConverterStage {
+    Hook
+    Payload
+    Transfer
+}
+
 priv struct ConverterChannel {
-    transfer: bool
+    stage: ConverterStage
     requests: std.sync.Sink<ConvertRequest>
     replies: std.sync.Channel<Result<Vec<u8>, grpc.Status>>
+}
+
+priv struct ConverterStages {
+    hook: Option<ConverterChannel> = .None
+    typed: Option<ConverterChannel> = .None
+}
+
+priv fn ConverterStages.replace(mut stages: ConverterStages, stage: ConverterStage,
+    move channel: Option<ConverterChannel>) -> Option<ConverterChannel> {
+    if stage is .Hook { return std.mem.replace(mut stages.hook, move channel) }
+    std.mem.replace(mut stages.typed, move channel)
+}
+
+priv fn release_stages(move stages: ConverterStages) {
+    release_converter(move stages.hook)
+    release_converter(move stages.typed)
 }
 
 priv fn release_converter(move active: Option<ConverterChannel>) {
@@ -30,9 +53,9 @@ priv fn release_converter(move active: Option<ConverterChannel>) {
     }
 }
 
-priv fn transform(active: Option<ConverterChannel>, op: Conversion, data: [u8]) -> Vec<u8> fails { grpc.Status } {
-    let .Some(channel) = active else { return std.slice.to_vec(data) }
-    if channel.requests.send(ConvertRequest { operation: op, message: std.slice.to_vec(data) }).is_err() {
+priv fn transform(active: Option<ConverterChannel>, op: Conversion, move data: Vec<u8>) -> Vec<u8> fails { grpc.Status } {
+    let .Some(channel) = active else { return data }
+    if channel.requests.send(ConvertRequest { operation: op, message: move data }).is_err() {
         fail grpc.Status.unavailable("converter closed")
     }
     let reply = channel.replies.recv() ?? fail grpc.Status.unavailable("converter closed")
@@ -44,10 +67,10 @@ pub fn Client.with_conversion<T>(mut c: Client,
     convert: (Conversion, [u8]) -> Result<Vec<u8>, grpc.Status>,
     body: (mut Client) -> Result<T, grpc.Status> from {})
     -> T needs { std.tasks.Tasks } fails { grpc.Status } {
-    with_converter(mut c, false, convert, body)?
+    with_converter(mut c, .Hook, convert, body)?
 }
 
-priv fn with_converter<T>(mut c: Client, transfer: bool,
+priv fn with_converter<T>(mut c: Client, stage: ConverterStage,
     convert: (Conversion, [u8]) -> Result<Vec<u8>, grpc.Status>,
     body: (mut Client) -> Result<T, grpc.Status> from {})
     -> T needs { std.tasks.Tasks } fails { grpc.Status } {
@@ -56,8 +79,8 @@ priv fn with_converter<T>(mut c: Client, transfer: bool,
     let replies = std.sync.Channel.new<Result<Vec<u8>, grpc.Status>>(1)
     let sink = replies.sink()
     defer { sink.release() }
-    let previous = std.mem.replace(mut c.custom, .Some(ConverterChannel { transfer, requests: requests.sink(), replies }))
-    defer { release_converter(std.mem.replace(mut c.custom, move previous)) }
+    let previous = c.custom.replace(stage, .Some(ConverterChannel { stage, requests: requests.sink(), replies }))
+    defer { release_converter(c.custom.replace(stage, move previous)) }
     scope {
         let worker = fork {
             defer { sink.close() }
@@ -78,7 +101,8 @@ priv fn with_converter<T>(mut c: Client, transfer: bool,
 pub fn Client.with_payload_converter<T: std.Json, C: PayloadConverter<T> + std.Shareable, R>(
     mut c: Client, converter: C, body: (mut Client) -> Result<R, grpc.Status> from {})
     -> R needs { std.tasks.Tasks } fails { grpc.Status } {
-    with_converter<R>(mut c, PayloadConverter.is_transfer(converter), { op, data =>
+    let stage: ConverterStage = if PayloadConverter.is_transfer(converter) { .Transfer } else { .Payload }
+    with_converter<R>(mut c, stage, { op, data =>
         try {
             match op {
                 .EncodePayload => PayloadConverter.to_payload(converter, decode_payload<T>(data)?)?.encode()

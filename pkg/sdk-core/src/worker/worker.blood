@@ -184,16 +184,16 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
         }
         if !closed && wf.wake_handlers { reply.bool(6, true) }
     } catch {
-        grpc.Status { code, message, .. } => {
+        status => {
             let error = proto.Writer.new()
             error.bytes(1, current)
-            error.uint32(2, if code is .FailedPrecondition { 24 } else { 14 })
-            error.message(3, application_failure(message))
+            error.uint32(2, if status.code is .FailedPrecondition { 24 } else { 14 })
+            error.message(3, application_failure(status.message))
             error.string(4, c.identity)
             error.string(6, c.ns)
             write_deployment(c.deployment_options, mut error, 10)
             let _ = call(mut c, "RespondWorkflowTaskFailed", error)?
-            fail grpc.Status.new(code, message)
+            fail status
         }
     }
     let completion = try complete_workflow_task(mut c, current, move reply, behavior)

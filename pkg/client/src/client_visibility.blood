@@ -27,7 +27,7 @@ priv fn execution_status(code: u64) -> WorkflowExecutionStatus {
     }
 }
 
-@derive(Copy)
+@derive(Copy, Eq, std.Json)
 pub struct ExecutionTime {
     pub seconds: i64
     pub nanos: u32

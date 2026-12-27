@@ -116,7 +116,13 @@ priv fn Routing.await_first_task(scenario: Routing, mut client: temporal.Client,
 
 pub fn Routing.run(scenario: Routing, ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
-    let _ = client.list_worker_deployments(100)?
+    if (try client.list_worker_deployments(100)) is .Err(error) {
+        if error.code is .Unimplemented ||
+            (error.code is .PermissionDenied && error.message == "Worker Deployment Versions are disabled on this namespace.") {
+            return .Skipped(error.message)
+        }
+        fail error
+    }
     let options = ctx.start_options()?
     let pinned = scenario.change is .Override
     route(mut client, ctx.task_queue, if pinned { "2.0" } else { "1.0" }, false)?

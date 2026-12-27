@@ -6,7 +6,7 @@ pub struct Client {
     priv channel: Transport
     priv shutdown: Option<WorkerShutdown> = .None
     priv poll: PollCancellation = new_poll_cancellation()
-    priv custom: Option<ConverterChannel> = .None
+    priv custom: ConverterStages = ConverterStages {}
     priv converter: DataConverter = DataConverter {}
     priv deployment_options: WorkerDeploymentOptions = .Disabled
     priv rpc: RpcOptions = RpcOptions {}
@@ -15,7 +15,7 @@ pub struct Client {
 }
 
 // A client has one in-flight RPC. Share its cancellation source with
-// interceptor and mTLS tasks only for the duration of a legacy long poll.
+// interceptor and mTLS tasks during discovery and legacy long polls.
 priv struct PollCancellation {
     current: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>
 }
@@ -76,7 +76,7 @@ pub fn Client.connect_local(port: u16, ns: str, identity: str) -> Client
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     close_poll(move c.poll)
     close_shutdown(move c.shutdown)
-    release_converter(move c.custom)
+    release_stages(move c.custom)
     close_transport(move c.channel)
 }
 
@@ -89,7 +89,7 @@ pub fn Client.check_connection(mut c: Client)
 priv fn call(mut c: Client, method: str, request: proto.Writer, default_retry: Option<RpcRetry> = .None) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
-    if !converter_active(c.converter) && c.custom.is_none() {
+    if !conversion_active(c) {
         return rpc_call(mut c, path, request.view_of(), default_retry)?
     }
     let body = convert_message(c.converter, "${method}Request", request.view_of(), true, 0, c.custom)?

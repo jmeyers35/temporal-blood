@@ -119,3 +119,163 @@ test "eager dispatch and polls share a worker grant and only refund the current 
     assert try_activity_grant(pool, 1_020_000_000).is_none()
     assert try_activity_grant(pool, 1_510_000_000).is_some()
 }
+
+priv fn worker_reply(data: [u8]) -> Result<grpc.UnaryReply, grpc.Status> {
+    .Ok(grpc.UnaryReply { payload: std.slice.to_vec(data), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new() })
+}
+
+priv fn with_worker_replies(calls: std.sync.Sink<RpcRequest>, connections: std.sync.Atomic<u64>,
+    converter: DataConverter, task: [u8],
+    stop: std.tasks.CancelSource, supported: bool, body: (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+    if connections.fetch_add(1, .Relaxed) == 0 {
+        let _ = replies.send(.Err(grpc.Status.unavailable("temporarily down")))
+    } else {
+        if !stop.is_cancelled() {
+            let _ = replies.send(if supported { worker_reply(b"\x0a\x04\x3a\x02\x40\x01") }
+                else { .Err(grpc.Status.unimplemented("legacy server")) })
+            let _ = replies.send(worker_reply(task))
+        }
+        let _ = replies.send(worker_reply(b""))
+    }
+    replies.close()
+    let client = Client {
+        ns: "default", identity: "worker"
+        converter: converter.clone()
+        channel: .Intercepted(InterceptedRpc { calls: calls.share(), replies })
+    }
+    defer { client.close() }
+    body(mut client)
+}
+
+test "worker retries transient discovery and polls after capability discovery or Unimplemented" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        for supported in [true, false] {
+            let options = WorkerOptions.local(7233, "q")
+            options.workflows = WorkerLimits { slots: 0, pollers: 0 }
+            options.activities = WorkerLimits { slots: 1, pollers: 1 }
+            options.local_activity_slots = 0
+            let stop = std.tasks.CancelSource.new()
+            defer { stop.close() }
+            let calls = std.sync.Channel.unbounded<RpcRequest>()
+            defer { calls.release() }
+            let sender = calls.sink()
+            defer { sender.release() }
+            let connections = std.sync.Atomic.new<u64>(0)
+            let events = std.sync.Channel.unbounded<WorkerEvent>()
+            defer { events.release() }
+            run_worker<str, PoolWorkflow, NoMessages, str, bool>(options, ResourceBasedTuner {}, stop,
+                PoolWorkflow {}, NoMessages {}, { mut _c, _task => .Async }, [],
+                { _ => temporal.nexus.TemporalOperationResult.unknown() }, { _ => .Unregistered }, { event =>
+                    let _ = events.send(event.clone())
+                    if event is .Empty(_) || event is .Retrying { delay_ms, .. } && delay_ms > 100 { stop.cancel() }
+                }) { connection, body =>
+                    with_worker_replies(sender, connections, connection.converter, b"", stop, supported, body)
+                }?
+            assert events.try_recv() is .Ok(.Started)
+            assert events.try_recv() is .Ok(.Retrying { kind: .Activity, error, delay_ms: 100 }) && error.code is .Unavailable
+            assert events.try_recv() is .Ok(.Polling(.Activity))
+            assert events.try_recv() is .Ok(.Empty(.Activity))
+            let _ = sent_payload(calls, "DescribeNamespace")?
+            let _ = sent_payload(calls, "DescribeNamespace")?
+            let _ = sent_payload(calls, "PollActivityTaskQueue")?
+            let _ = sent_payload(calls, "ShutdownWorker")?
+        }
+    }
+}
+
+priv layer StopDuringWait(stop: std.tasks.CancelSource): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>)
+        -> u64 fails { std.sys.IoError } {
+        stop.cancel()
+        std.sys.Poll.wait(mut poll, mut events, timeout_ns)?
+    }
+    ..
+}
+
+test "shutdown interrupts a stalled namespace discovery RPC" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let options = WorkerOptions.local(std.sys.Net.local_port(listener)?, "q")
+        options.workflows = WorkerLimits { slots: 3, pollers: 3 }
+        options.activities = WorkerLimits { slots: 0, pollers: 0 }
+        options.connection.rpc_timeout_ms = 4000
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        let unexpected = std.sync.Atomic.new(false)
+        let started = std.sys.Clock.now()
+        provide { StopDuringWait(stop) } {
+            options.run<str, PoolWorkflow, str>(stop, PoolWorkflow {}, { mut _c, _task => .Async }) { event =>
+                if event is .Polling(_) || event is .Retrying { .. } { unexpected.store(true, .Relaxed) }
+            }?
+        }
+        assert stop.is_cancelled() && !unexpected.load(.Relaxed)
+        assert std.sys.Clock.now() - started < 3_000_000_000
+    }
+}
+
+test "legacy shutdown lets a delivered activity retrieve its external input and complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        std.sys.Net.set_nonblocking(listener, true)?
+        let options = WorkerOptions.local(7233, "q")
+        options.workflows = WorkerLimits { slots: 0, pollers: 0 }
+        options.activities = WorkerLimits { slots: 1, pollers: 1 }
+        options.local_activity_slots = 0
+        options.connection.converter.storage = .Some(ExternalStorage { port: std.sys.Net.local_port(listener)? })
+        let data = payload("tea")
+        let args = proto.Writer.new()
+        args.message(1, storage_reference(options.connection.converter, storage_key(data), data.len(), false)?)
+        let task = proto.Writer.new()
+        task.bytes(1, "task")
+        task.message(8, args.view_of())
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let sender = calls.sink()
+        defer { sender.release() }
+        let connections = std.sync.Atomic.new<u64>(1)
+        scope {
+            let worker = fork {
+                provide { StopDuringWait(stop) } {
+                    try run_worker<str, PoolWorkflow, NoMessages, str, bool>(options, ResourceBasedTuner {}, stop,
+                        PoolWorkflow {}, NoMessages {}, { mut _c, activity =>
+                            .Complete(activity.input<str>() ?? "missing")
+                        }, [], { _ => temporal.nexus.TemporalOperationResult.unknown() }, { _ => .Unregistered }, { event =>
+                            if event is .Retrying { .. } { stop.cancel() }
+                        }) { connection, body =>
+                            with_worker_replies(sender, connections, connection.converter, task.view_of(), stop, false, body)
+                        }
+                }
+            }
+            let served = try {
+                if stop.token().wait_timeout(2_000_000_000) {
+                    let peer = std.sys.Net.accept_nonblocking(listener)?
+                    defer { std.sys.Net.close_quiet(move peer) }
+                    std.sys.Net.set_nonblocking(peer, false)?
+                    let request = std.bytes.Bytes.new()
+                    let _ = std.sys.Net.recv_upto(peer, mut request, 4096)?
+                    std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Length: ${data.len()}\r\n\r\n")?
+                    std.sys.Net.send(peer, data)?
+                } else { stop.cancel() }
+            }
+            worker.join_ok()?
+            served?
+        }
+        let _ = sent_payload(calls, "DescribeNamespace")?
+        let _ = sent_payload(calls, "PollActivityTaskQueue")?
+        let completed = false
+        while calls.try_recv() is .Ok(call) {
+            if call.path.ends_with("/RespondActivityTaskCompleted") {
+                assert text_field(call.payload, 1)? == "task"
+                assert decode_payloads<str>(bytes_field(call.payload, 2)?)? == "tea"
+                completed = true
+            }
+        }
+        assert completed
+    }
+}

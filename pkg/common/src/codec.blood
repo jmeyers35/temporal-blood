@@ -68,8 +68,9 @@ pub fn DataConverter.decode(c: DataConverter, payload: [u8]) -> Vec<u8> fails { 
     current
 }
 
-priv fn converter_active(c: DataConverter) -> bool {
-    c.encode_failure_attributes || !c.codecs.is_empty() || c.storage.is_some()
+priv fn conversion_active(c: Client) -> bool {
+    c.custom.hook.is_some() || c.custom.typed.is_some() ||
+        c.converter.encode_failure_attributes || !c.converter.codecs.is_empty() || c.converter.storage.is_some()
 }
 
 pub fn Client.set_converter(mut c: Client, converter: DataConverter) fails { grpc.Status } {
@@ -84,7 +85,7 @@ pub fn Client.set_converter(mut c: Client, converter: DataConverter) fails { grp
 
 priv fn convert_reply(mut c: Client, method: str, move data: Vec<u8>) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    if !converter_active(c.converter) && c.custom.is_none() { return data }
+    if !conversion_active(c) { return data }
     convert_message(c.converter, "${method}Response", data, false, 0, c.custom)?
 }
 
@@ -103,11 +104,13 @@ priv struct CommonAttributes {
 }
 
 priv fn encode_attributes(data: [u8]) -> Vec<u8> fails { grpc.Status } {
-    let attrs = CommonAttributes { message: text_field(data, 1)?, stack_trace: text_field(data, 3)? }
     let out = proto.Writer.new()
     out.string(1, "Encoded failure")
-    out.message(20, payload(attrs))
-    out.raw(failure_extras(data, [1, 3, 20])?)
+    if fields(data, 20)?.is_empty() {
+        let attrs = CommonAttributes { message: text_field(data, 1)?, stack_trace: text_field(data, 3)? }
+        out.message(20, payload(attrs))
+    }
+    out.raw(failure_extras(data, [1, 3])?)
     out.finish()
 }
 
@@ -126,34 +129,36 @@ priv fn decode_attributes(move data: Vec<u8>) -> Vec<u8> fails { grpc.Status } {
 // fields pass through unchanged, including future server extensions.
 priv fn convert_fields(c: DataConverter, message: str, data: [u8], encode: bool, depth: u64) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let custom: Option<ConverterChannel> = .None
-    defer { release_converter(move custom) }
+    let custom = ConverterStages {}
+    defer { release_stages(move custom) }
     convert_message(c, message, data, encode, depth, custom)?
 }
 
 priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool, depth: u64,
-    custom: Option<ConverterChannel>, in_failure: bool = false) -> Vec<u8>
+    custom: ConverterStages, in_failure: bool = false, skip_typed: bool = false) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if depth > 64 { fail grpc.Status.data_loss("payload nesting limit exceeded") }
     if message == "common.Payload" {
-        if custom.is_none() { return convert_payload(c, data, encode)? }
+        let typed = !skip_typed && custom.typed.is_some()
+        if !typed && custom.hook.is_none() { return convert_payload(c, data, encode)? }
         if encode {
             c.check_size(data.len())?
-            return convert_payload(c, transform(custom, .EncodePayload, data)?, true)?
+            let body = std.slice.to_vec(data)
+            if typed { body = transform(custom.typed, .EncodePayload, move body)? }
+            body = transform(custom.hook, .EncodePayload, move body)?
+            return convert_payload(c, body, true)?
         }
-        let decoded = transform(custom, .DecodePayload, convert_payload(c, data, false)?)?
+        let decoded = transform(custom.hook, .DecodePayload, convert_payload(c, data, false)?)?
+        if typed { decoded = transform(custom.typed, .DecodePayload, move decoded)? }
         c.check_size(decoded.len())?
         return decoded
     }
     let failure = message == "failure.Failure"
-    // Failure details and memos have no declared model type. Keep storage and
-    // codecs active, but never reconstruct a model in these subtrees.
-    if (failure || message == "common.Memo") && custom is .Some(channel) && channel.transfer {
-        return convert_fields(c, message, data, encode, depth)?
-    }
-    let hook = failure && !in_failure && custom.is_some()
+    let untyped = skip_typed || ((failure || message == "common.Memo") &&
+        custom.typed is .Some(channel) && channel.stage is .Transfer)
+    let hook = failure && !in_failure && custom.hook.is_some()
     let attributes = failure && c.encode_failure_attributes
-    let input = if hook && encode { transform(custom, .EncodeFailure, data)? } else { Vec.new<u8>() }
+    let input = if hook && encode { transform(custom.hook, .EncodeFailure, std.slice.to_vec(data))? } else { Vec.new<u8>() }
     if attributes && encode {
         input = encode_attributes(if hook { input.view_of() } else { data })?
     }
@@ -175,7 +180,9 @@ priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool
                 out.raw(field.raw(source))
             } else if tag >= 1 && tag <= 536_870_911 {
                 let nested = reader.bytes_view(source, field)?
-                out.message(tag, convert_message(c, child, nested, encode, depth + 1, custom, failure || in_failure)?)
+                let encoded_attributes = failure && tag == 20
+                out.message(tag, convert_message(c, child, nested, encode, depth + 1, custom,
+                    failure || in_failure, untyped || encoded_attributes)?)
             }
         }
     } catch {
@@ -184,6 +191,6 @@ priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool
     }
     let result = out.finish()
     if attributes && !encode { result = decode_attributes(move result)? }
-    if hook && !encode { return transform(custom, .DecodeFailure, result)? }
+    if hook && !encode { return transform(custom.hook, .DecodeFailure, move result)? }
     result
 }
