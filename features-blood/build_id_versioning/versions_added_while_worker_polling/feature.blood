@@ -46,7 +46,7 @@ priv fn check_counter_after_promotion(mut client: temporal.Client, run: temporal
         if now < tick { std.time.sleep(std.time.millis((tick - now).to_i64())) }
         let before_query = std.sys.Clock.now() / 1_000_000
         if before_query >= deadline { return }
-        let timeout = std.num.min(interval, deadline - before_query)
+        let timeout = deadline - before_query
         let options = temporal.WorkflowQueryOptions { rpc_options: temporal.RpcOptions { timeout_ms: .Some(timeout) } }
         let result = try client.query_with_options<temporal.Arguments, u64>(run, "counter", temporal.Arguments.new(), options)
         if result is .Ok(count) && count == 2 {
