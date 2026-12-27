@@ -71,11 +71,12 @@ priv fn same_policy(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
     } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid retry policy") }
 }
 
-priv fn matches_command(record: Record, kind: Operation, data: [u8], run: ReplayTimeout) -> bool
+priv fn matches_command(record: Record, kind: Operation, data: [u8], run: ReplayTimeout, order: ReplayOrder) -> bool
     fails { grpc.Status } {
     let a = record.attrs
     if record.kind == .CanceledBeforeStart {
-        return (!record.canceled_local || kind == .LocalActivity) && std.bytes.eq(a, data)
+        if kind == .LocalActivity { return same_local_key(a, data)? }
+        return !record.canceled_local && same_embedded_payloads("command.Command", a, data)?
     }
     if record.kind != kind { return false }
     match kind {
@@ -85,10 +86,10 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
         }
         .Activity => {
             let b = bytes_field(data, 2)?
-            text_field(a, 1)? == text_field(b, 1)? &&
+            (order.mode != .Live && record.event_id < order.check_ids_from || text_field(a, 1)? == text_field(b, 1)?) &&
                 text_field(bytes_field(a, 2)?, 1)? == text_field(bytes_field(b, 2)?, 1)? &&
                 text_field(bytes_field(a, 4)?, 1)? == text_field(bytes_field(b, 4)?, 1)? &&
-                std.bytes.eq(bytes_field(a, 6)?, bytes_field(b, 6)?) &&
+                same_payloads(bytes_field(a, 6)?, bytes_field(b, 6)?)? &&
                 same_encoded_fields(bytes_field(a, 5)?, bytes_field(b, 5)?, false)? &&
                 same_activity_timeouts(a, b, run)? &&
                 same_policy(bytes_field(a, 12)?, bytes_field(b, 11)?)?
@@ -98,7 +99,7 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
             text_field(a, 2)? == text_field(b, 2)? &&
                 text_field(bytes_field(a, 3)?, 1)? == text_field(bytes_field(b, 3)?, 1)? &&
                 text_field(bytes_field(a, 4)?, 1)? == text_field(bytes_field(b, 4)?, 1)? &&
-                std.bytes.eq(bytes_field(a, 5)?, bytes_field(b, 5)?) &&
+                same_payloads(bytes_field(a, 5)?, bytes_field(b, 5)?)? &&
                 same_child_timeouts(a, b)? &&
                 number_field(a, 9)? == number_field(b, 9)? &&
                 same_policy(bytes_field(a, 13)?, bytes_field(b, 12)?)? &&
@@ -111,7 +112,7 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
             let b = bytes_field(data, 13)?
             std.bytes.eq(bytes_field(a, 3)?, bytes_field(b, 2)?) &&
                 text_field(a, 4)? == text_field(b, 3)? &&
-                std.bytes.eq(bytes_field(a, 5)?, bytes_field(b, 4)?)
+                same_payloads(bytes_field(a, 5)?, bytes_field(b, 4)?)?
         }
         .CancelExternal => {
             let b = bytes_field(data, 9)?
@@ -120,7 +121,7 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
                 text_field(execution, 2)? == text_field(b, 3)? && text_field(a, 6)? == text_field(b, 6)?
         }
         .Nexus => matches_nexus(a, bytes_field(data, 18)?)?
-        .LocalActivity => std.bytes.eq(a, data)
+        .LocalActivity => same_local_key(a, data)?
         .CanceledBeforeStart => false
     }
 }
@@ -167,6 +168,7 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
             let id = number_field(bytes_field(event, 22)?, 1)?
             let i = pending_index(records, ids, id, .Activity)?
             records[i].cancel_requested = true
+            records[i].cancel_event = event_id
         }
         16 => {
             let attrs = bytes_field(event, 23)?
@@ -193,6 +195,7 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
             let i = pending_index(records, ids, id, .Timer)?
             if text_field(attrs, 1)? != text_field(records[i].attrs, 1)? { fail mismatch(i) }
             records[i].cancel_requested = kind == 19
+            if kind == 19 { records[i].cancel_event = event_id }
             let outcome: Outcome = if kind == 18 { .Returned(payloads(true)) } else { .Failed("timer canceled") }
             resolve(mut records, ids, id, .Timer, event_id, outcome)?
         }
@@ -205,6 +208,7 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
                 for i in 0..records.len() {
                     if records[i].kind == .Child && records[i].completion_id == 0 && text_field(records[i].attrs, 2)? == id {
                         records[i].cancel_requested = true
+                        records[i].cancel_event = event_id
                         ids.insert(event_id, i)
                         return
                     }
@@ -277,4 +281,35 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
 priv fn same_encoded_fields(saved: [u8], wanted: [u8], search: bool) -> bool fails { grpc.Status } {
     if std.bytes.eq(saved, wanted) { return true }
     same_fields(PayloadFields.decode(saved)?, PayloadFields.decode(wanted)?, search)?
+}
+
+// Failures and canceled commands retain the whole message. Follow only known
+// payload paths, keeping all other fields byte-exact.
+priv fn same_embedded_payloads(message: str, a: [u8], b: [u8], depth: u64 = 0) -> bool fails { grpc.Status } {
+    if std.bytes.eq(a, b) { return true }
+    if depth > 64 { fail grpc.Status.data_loss("payload nesting limit exceeded") }
+    match message {
+        "common.Payload" => return same_payload(a, b)?
+        "common.Payloads" => return same_payloads(a, b)?
+        "common.Header" | "common.Memo" => return same_encoded_fields(a, b, false)?
+        _ => ()
+    }
+    try {
+        let left = proto.Reader.new(a, proto.Options.standard())?
+        let right = proto.Reader.new(b, proto.Options.standard())?
+        while left.next(a)? is .Some(x) {
+            let .Some(y) = right.next(b)? else { return false }
+            if x.number() != y.number() { return false }
+            if std.bytes.eq(x.raw(a), y.raw(b)) { continue }
+            let child = codec_child(message, x.number())
+            if message == "command.StartChildWorkflowExecutionCommandAttributes" && x.number() == 16 {
+                if !same_encoded_fields(left.bytes_view(a, x)?, right.bytes_view(b, y)?, false)? { return false }
+            } else if child.is_empty() ||
+                !same_embedded_payloads(child, left.bytes_view(a, x)?, right.bytes_view(b, y)?, depth + 1)? { return false }
+        }
+        right.next(b)?.is_none()
+    } catch {
+        proto.Error { .. } => fail grpc.Status.data_loss("malformed $message payload field")
+        _ => ?
+    }
 }

@@ -60,6 +60,14 @@ priv fn local_key(seq: u64, id: str, name: str, input: [u8]) -> Vec<u8> {
     w.finish()
 }
 
+priv fn same_local_key(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
+    if std.bytes.eq(saved, wanted) { return true }
+    number_field(saved, 1)? == number_field(wanted, 1)? &&
+        bytes_field(saved, 2)? == bytes_field(wanted, 2)? &&
+        bytes_field(saved, 3)? == bytes_field(wanted, 3)? &&
+        same_payloads(bytes_field(saved, 4)?, bytes_field(wanted, 4)?)?
+}
+
 // A marker resolves the activity with its sequence number. Keep the event
 // and completion IDs with that result, and the owner with its command slot.
 // Only the decision copy is rearranged, never the cached event-to-ID index.
@@ -77,6 +85,14 @@ priv fn match_local_slot(mut wf: BaseWorkflowContext, seq: u64) fails { grpc.Sta
     wf.local_history.activities.insert(other, j)
 }
 
+// The task that writes a local marker cannot observe the result until the next activation.
+priv fn defer_local_result(mut record: Record, started: u64) {
+    if record.completion_id > started {
+        record.outcome = .Pending
+        record.completion_id = 0
+    }
+}
+
 pub fn BaseWorkflowContext.start_local_activity<I: std.Json, O: std.Json>(
     mut wf: BaseWorkflowContext, name: str, input: I, options: LocalActivityOptions
 ) -> CancellableFuture<O> fails { grpc.Status } {
@@ -92,11 +108,7 @@ pub fn BaseWorkflowContext.start_local_activity<I: std.Json, O: std.Json>(
     let key = local_key(seq, id, name, if options.include_arguments_in_marker { args.view_of() } else { args[0..0] })
     match_local_slot(mut wf, seq)?
     let handle = start_operation<O>(mut wf, .LocalActivity, key)?
-    // The task that writes the marker cannot observe its result until the next activation.
-    if wf.staged && wf.records[handle.index].completion_id > wf.tasks[wf.tasks.len() - 1].id {
-        wf.records[handle.index].outcome = .Pending
-        wf.records[handle.index].completion_id = 0
-    }
+    if wf.staged { defer_local_result(mut wf.records[handle.index], wf.tasks[wf.tasks.len() - 1].id) }
     let record = wf.records[handle.index]
     if record.event_id == 0 || record.retry is .Ready { .. } {
         let task = LocalActivity {
@@ -165,7 +177,7 @@ priv fn read_local_marker(mut history: LocalHistory, mut records: Vec<Record>, e
     let index = records.len()
     if history.activities.lookup(meta.seq) is .Some(i) {
         let .Ready { attempt, origin } = records[i].retry else { fail mismatch(i) }
-        if meta.attempt < attempt || records[i].attrs != key || meta.original_schedule_time != .Some(origin) {
+        if meta.attempt < attempt || !same_local_key(records[i].attrs, key)? || meta.original_schedule_time != .Some(origin) {
             fail mismatch(i)
         }
         index = i

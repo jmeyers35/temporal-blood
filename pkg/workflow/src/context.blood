@@ -27,6 +27,7 @@ pub struct WorkflowTime {
 @derive(Copy)
 priv struct Activation {
     id: u64 = 0
+    last_command: u64 = 0
     time: WorkflowTime = WorkflowTime {}
     suggest: bool = false
     size: u64 = 0
@@ -157,6 +158,7 @@ priv struct Patch {
 }
 
 priv struct RecordedPatch {
+    event_id: u64 = 0
     id: str
     deprecated: bool
     used: bool = false
@@ -172,12 +174,12 @@ priv fn apply_patch_index(mut wf: BaseWorkflowContext, i: u64) {
     }
 }
 
-priv fn read_patch(mut wf: BaseWorkflowContext, attrs: [u8]) fails { grpc.Status } {
+priv fn read_patch(mut wf: BaseWorkflowContext, event_id: u64, attrs: [u8]) fails { grpc.Status } {
     for entry in fields(attrs, 2)? {
         if text_field(entry, 1)? == "patch-data" {
             let patch = decode_payloads<Patch>(bytes_field(entry, 2)?)?
             let task = if wf.tasks.is_empty() { 0 } else { wf.tasks[wf.tasks.len() - 1].id }
-            wf.patches.push(RecordedPatch { id: patch.id, deprecated: patch.deprecated, task })
+            wf.patches.push(RecordedPatch { event_id, id: patch.id, deprecated: patch.deprecated, task })
             return
         }
     }
@@ -193,7 +195,7 @@ priv fn patch_ids(wf: BaseWorkflowContext) -> Vec<str> {
 
 // Older workers recorded the marker alone. A visibility upsert, when present,
 // belongs to the patch and must not consume an application upsert on replay.
-priv fn replay_mutation(mut wf: BaseWorkflowContext, search: bool, move values: PayloadFields) fails { grpc.Status } {
+priv fn replay_mutation(mut wf: BaseWorkflowContext, event_id: u64, search: bool, move values: PayloadFields) fails { grpc.Status } {
     if search && values.values.len() == 1 && values.values.contains("TemporalChangeVersion") {
         if wf.patches.is_empty() || values.get<Vec<str>>("TemporalChangeVersion")? != patch_ids(wf) {
             fail grpc.Status.failed_precondition("patch index disagrees with history")
@@ -202,7 +204,7 @@ priv fn replay_mutation(mut wf: BaseWorkflowContext, search: bool, move values: 
         return
     }
     let task = if wf.tasks.is_empty() { 0 } else { wf.tasks[wf.tasks.len() - 1].id }
-    wf.mutations.push(Mutation { search, values, task })
+    wf.mutations.push(Mutation { event_id, search, values, task })
 }
 
 priv fn patch_version(mut wf: BaseWorkflowContext, id: str, deprecated: bool) -> bool fails { grpc.Status } {
@@ -210,6 +212,10 @@ priv fn patch_version(mut wf: BaseWorkflowContext, id: str, deprecated: bool) ->
     for i in 0..wf.patches.len() {
         if wf.patches[i].id != id { continue }
         if wf.patches[i].task > wf.history_length() { return false }
+        if !wf.patches[i].used {
+            let event_id = wf.patches[i].event_id
+            replay_command(mut wf, event_id)?
+        }
         apply_patch_index(mut wf, i)
         return true
     }
@@ -240,6 +246,7 @@ pub fn BaseWorkflowContext.deprecate_patch(mut wf: BaseWorkflowContext, id: str)
 }
 
 priv struct Mutation {
+    event_id: u64 = 0
     task: u64
     turn: u64 = 0
     visited: bool = false
@@ -250,18 +257,9 @@ priv struct Mutation {
 priv fn same_fields(a: PayloadFields, b: PayloadFields, search: bool) -> bool fails { grpc.Status } {
     if a.values.len() != b.values.len() { return false }
     for key in a.values.keys_view() {
-        let .Some(x) = a.values.lookup(key) else { return false }
-        let .Some(y) = b.values.lookup(key) else { return false }
-        if bytes_field(x, 2)? != bytes_field(y, 2)? { return false }
-        let left = PayloadFields.decode(x)?
-        let right = PayloadFields.decode(y)?
-        // Temporal stamps registered search types onto untyped payloads in history.
-        // Every requested metadata entry (including an explicit type) must still match.
-        let stamped = search && !left.values.lookup("type").is_none() && right.values.lookup("type").is_none()
-        if left.values.len() != right.values.len() + (if stamped { 1 } else { 0 }) { return false }
-        for k in right.values.keys_view() {
-            if left.values.lookup(k) != right.values.lookup(k) { return false }
-        }
+        let .Some(x) = a.values.get_view(key) else { return false }
+        let .Some(y) = b.values.get_view(key) else { return false }
+        if !same_payload(x.view_of(), y.view_of(), search)? { return false }
     }
     true
 }
@@ -305,12 +303,15 @@ priv fn upsert(mut wf: BaseWorkflowContext, values: PayloadFields, search: bool)
         if wf.mutations[i].search != search || !same_fields(wf.mutations[i].values, values, search)? {
             fail grpc.Status.failed_precondition("workflow metadata changed at upsert $i")
         }
+        let event_id = wf.mutations[i].event_id
+        replay_command(mut wf, event_id)?
         wf.mutations[i].visited = true
         wf.mutations[i].turn = wf.turn
         wf.mutation_index += 1
     } else {
+        replay_command(mut wf, 0)?
         if !wf.initial_metadata.is_none() {
-            if wf.is_replaying() { fail grpc.Status.failed_precondition("unrecorded workflow upsert") }
+            if wf.is_replaying() && wf.order.mode != .Partial { fail grpc.Status.failed_precondition("unrecorded workflow upsert") }
             wf.mutations.push(Mutation {
                 search, values: values.clone(), task: wf.history_length(), turn: wf.turn, visited: true
             })

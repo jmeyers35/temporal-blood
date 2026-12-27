@@ -105,8 +105,10 @@ priv fn Session.new() -> Session {
     Session { conn, output }
 }
 
+// Drain the full TLS read before returning a stream result. Only exchange failures retire the connection.
 priv fn Session.exchange(mut s: Session, fd: std.os.Fd, ssl: u64, deadline: u64, id: u32)
-    -> http.H2Message needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, http.H2Error } {
+    -> Result<http.H2Message, grpc.Status> needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { grpc.Status, http.H2Error } {
     let data: [u8; 16384] = [0; 16384]
     loop {
         if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("RPC deadline exceeded") }
@@ -121,17 +123,17 @@ priv fn Session.exchange(mut s: Session, fd: std.os.Fd, ssl: u64, deadline: u64,
         Native.clear_errors()
         let n = finish_io(fd, ssl, Native.read(ssl, mut data, 16384), deadline)?
         if n == 0 { continue }
-        let message: Option<http.H2Message> = .None
+        let outcome: Option<Result<http.H2Message, grpc.Status>> = .None
         at = 0
         while s.conn.receive(data[0..n], mut at, mut s.output)? is .Some(event) {
             match event {
-                .Message { stream, message: reply } if stream == id => message = .Some(reply)
-                .Reset { stream, code } if stream == id => fail grpc.Status.h2_reset(code)
+                .Message { stream, message } if stream == id => outcome = .Some(.Ok(message))
+                .Reset { stream, code } if stream == id => outcome = .Some(.Err(grpc.Status.h2_reset(code)))
                 .GoAway { last, code } if last < id || code != 0 => fail grpc.Status.unavailable("server closed HTTP/2")
                 _ => {}
             }
         }
-        if message is .Some(reply) { return reply }
+        if outcome is .Some(reply) { return reply }
     }
 }
 
@@ -175,7 +177,7 @@ priv fn Session.unary(mut s: Session, fd: std.os.Fd, ssl: u64, authority: str, t
         _ => ?
     }
     s.failed = false
-    decode_reply(reply, rpc.compression)?
+    decode_reply(reply?, rpc.compression)?
 }
 
 priv fn decode_reply(reply: http.H2Message, compression: grpc.Compression) -> grpc.UnaryReply fails { grpc.Status } {

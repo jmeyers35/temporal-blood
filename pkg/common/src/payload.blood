@@ -51,6 +51,37 @@ pub fn Arguments.decode(data: [u8]) -> Arguments fails { grpc.Status } {
     Arguments { entries: fields(data, 1)? }
 }
 
+priv fn same_payloads(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
+    if std.bytes.eq(saved, wanted) { return true }
+    let a = fields(saved, 1)?
+    let b = fields(wanted, 1)?
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_payload(a[i], b[i])? { return false }
+    }
+    true
+}
+
+priv fn same_payload(saved: [u8], wanted: [u8], search: bool = false) -> bool fails { grpc.Status } {
+    if std.bytes.eq(saved, wanted) { return true }
+    if bytes_field(saved, 2)? != bytes_field(wanted, 2)? { return false }
+    let a = fields(saved, 3)?
+    let b = fields(wanted, 3)?
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if number_field(a[i], 1)? != number_field(b[i], 1)? { return false }
+    }
+    let left = PayloadFields.decode(saved)?
+    let right = PayloadFields.decode(wanted)?
+    // Temporal can stamp the registered type on an untyped search attribute.
+    let stamped = search && left.values.contains("type") && !right.values.contains("type")
+    if left.values.len() != right.values.len() + (if stamped { 1 } else { 0 }) { return false }
+    for key in right.values.keys_view() {
+        if left.values.lookup(key) != right.values.lookup(key) { return false }
+    }
+    true
+}
+
 /// Blood has no generic downcast. Only convert values of the exact built-in types.
 pub fn payloads<T: std.Json>(value: T) -> Vec<u8> {
     if std.mem.same_type<T, Arguments>() && (try std.json.decode<Arguments>(std.json.encode(value))) is .Ok(args) {

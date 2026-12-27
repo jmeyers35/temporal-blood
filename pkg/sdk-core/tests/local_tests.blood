@@ -41,6 +41,28 @@ test "external close during a renewed local task permits only uncommitted local 
     }
 }
 
+test "an open history records the local activity before delivering its result" {
+    let marker = proto.Writer.new()
+    marker.string(1, "core_local_activity")
+    local_detail(mut marker, "data", payloads(LocalMarker {
+        seq: 1, attempt: 1, activity_id: "1", activity_type: "price"
+        complete_time: .None, original_schedule_time: .None, activation_index: .Some(1)
+    }))
+    local_detail(mut marker, "input", payloads("tea"))
+    local_detail(mut marker, "result", payloads("10"))
+    let events = first_completed_task()
+    events.push(runtime_event(5, 25, 25, marker.view_of()))
+    events.push(runtime_event(6, 5, 10, b""))
+    events.push(runtime_event(7, 6, 11, b""))
+    events.push(runtime_event(8, 7, 12, b""))
+    for end in 5..=8 {
+        let prefix = events.slice(0, end)
+        replay_history<str, LocalQuote>(prefix, LocalQuote {})?
+        let changed = try replay_history<str, LocalQuote>(prefix, LocalQuote { item: "pie" })
+        assert changed is .Err(e) && e.code is .FailedPrecondition
+    }
+}
+
 test "offline replay accepts Core marker metadata and rejects changed local activity type or recorded input" {
     let attrs = proto.Writer.new()
     attrs.string(1, "core_local_activity")
@@ -49,7 +71,7 @@ test "offline replay accepts Core marker metadata and rejects changed local acti
          "complete_time":{"seconds":11,"nanos":5},"original_schedule_time":null,"backoff":null}
         """)?
     local_detail(mut attrs, "result", payloads("10"))
-    local_detail(mut attrs, "input", payloads("tea"))
+    local_detail(mut attrs, "input", reordered_payloads("tea"))
     local_detail(mut attrs, "data", payloads(metadata))
     let close = proto.Writer.new()
     close.message(1, payloads("10"))

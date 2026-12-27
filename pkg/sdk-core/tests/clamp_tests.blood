@@ -11,13 +11,13 @@ impl temporal.internal.WorkflowHandler<str> for GreetWithTimeout {
     }
 }
 
-priv fn greet_history(limit: [u8], close: [u8], start: [u8], finish: [u8], heartbeat: [u8]) -> Vec<Vec<u8>> {
+priv fn greet_history(limit: [u8], close: [u8], start: [u8], finish: [u8], heartbeat: [u8], id: str = "activity-0") -> Vec<Vec<u8>> {
     let workflow = proto.Writer.new()
     workflow.message(5, named("pool"))
     workflow.message(7, duration(30))
     workflow.message(8, limit)
     let activity = proto.Writer.new()
-    activity.string(1, "activity-0")
+    activity.string(1, id)
     activity.message(2, named("Greet"))
     activity.message(4, named("pool"))
     activity.message(6, payloads("Ada"))
@@ -85,4 +85,60 @@ test "child replay compares effective timeouts and still rejects a shorter task"
     let changed = replay("Manifest", "jobs", events)?
     options.task_timeout_seconds = 12
     assert (try changed.start_child_workflow<str, str>("Export", "region", options)) is .Err(e) && e.code is .FailedPrecondition
+}
+
+test "offline replay checks default activity IDs in the final task with Rust numbering" {
+    let attrs = greet_history(duration(12), duration(12), duration(12), duration(12), b"")
+    let events = first_completed_task()
+    events[0] = attrs[0].clone()
+    let completed = proto.Writer.new()
+    completed.message(6, task_metadata())
+    events[3] = runtime_event(4, 7, 12, completed.view_of())
+    events.push(attrs[1].clone())
+    let handler = GreetWithTimeout { options: ActivityOptions { start_to_close_seconds: 20 } }
+    let explicit = handler.clone()
+    explicit.options.activity_id = "activity-0"
+    events.push(runtime_event(6, 5, 10, b""))
+    events.push(runtime_event(7, 6, 11, b""))
+    events.push(runtime_event(8, 7, 12, b""))
+    for end in 5..=7 {
+        let prefix = events.slice(0, end)
+        let changed = try replay_history<str, GreetWithTimeout>(prefix, handler)
+        assert changed is .Err(e) && e.code is .FailedPrecondition
+        replay_history<str, GreetWithTimeout>(prefix, explicit)?
+    }
+    replay_history<str, GreetWithTimeout>(events, handler)?
+}
+
+test "Core flag 1 checks default activity IDs in an earlier task and its lookahead" {
+    let metadata = proto.Writer.new()
+    metadata.raw(task_metadata())
+    metadata.uint32(1, 1)
+    let completed = proto.Writer.new()
+    completed.message(6, metadata.view_of())
+    let handler = GreetWithTimeout { options: ActivityOptions { start_to_close_seconds: 20 } }
+    for flag_at in [4u64, 8, 11] {
+        let events = first_completed_task()
+        let attrs = greet_history(duration(12), duration(12), duration(12), duration(12), b"")
+        events[0] = attrs[0].clone()
+        events.push(attrs[1].clone())
+        events.push(runtime_event(6, 5, 10, b""))
+        events.push(runtime_event(7, 6, 11, b""))
+        events.push(runtime_event(8, 7, 12, b""))
+        if flag_at == 11 {
+            events.push(runtime_event(9, 5, 10, b""))
+            events.push(runtime_event(10, 6, 11, b""))
+            events.push(runtime_event(11, 7, 12, b""))
+        }
+        events[flag_at - 1] = runtime_event(flag_at, 7, 12, completed.view_of())
+        let blood_id = try replay_history<str, GreetWithTimeout>(events, handler)
+        if flag_at == 11 { assert blood_id.is_ok() }
+        else { assert blood_id is .Err(e) && e.code is .FailedPrecondition }
+        let other = greet_history(duration(12), duration(12), duration(12), duration(12), b"", "other")
+        events[4] = other[1].clone()
+        assert (try replay_history<str, GreetWithTimeout>(events, handler)).is_ok() == (flag_at == 11)
+        let numeric = greet_history(duration(12), duration(12), duration(12), duration(12), b"", "1")
+        events[4] = numeric[1].clone()
+        replay_history<str, GreetWithTimeout>(events, handler)?
+    }
 }

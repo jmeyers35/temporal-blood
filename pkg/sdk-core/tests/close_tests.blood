@@ -12,17 +12,22 @@ impl temporal.internal.WorkflowHandler<str> for PendingTimer {
     }
 }
 
-priv fn timer_prefix(seconds: u64) -> Vec<Vec<u8>> {
-    let attrs = proto.Writer.new()
-    attrs.string(1, "timer-0")
-    attrs.message(2, duration(seconds))
+priv fn first_completed_task() -> Vec<Vec<u8>> {
     [
         runtime_event(1, 1, 6, b"")
         runtime_event(2, 5, 10, b"")
         runtime_event(3, 6, 11, b"")
         runtime_event(4, 7, 12, b"")
-        runtime_event(5, 17, 20, attrs.view_of())
     ]
+}
+
+priv fn timer_prefix(seconds: u64) -> Vec<Vec<u8>> {
+    let attrs = proto.Writer.new()
+    attrs.string(1, "timer-0")
+    attrs.message(2, duration(seconds))
+    let events = first_completed_task()
+    events.push(runtime_event(5, 17, 20, attrs.view_of()))
+    events
 }
 
 test "external close checks the last committed timer even with undelivered input" {
@@ -298,6 +303,47 @@ test "remote activity cancellation distinguishes request, immediate resolution a
     }
 }
 
+test "a signal does not require a timer at the task completion boundary" {
+    let worker = register(HandlerProbe { policy: .Wait })
+    let events = first_completed_task()
+    events.push(runtime_event(5, 26, 26, named("change")))
+    events.push(runtime_event(6, 5, 10, b""))
+    events.push(runtime_event(7, 6, 11, b""))
+    events.push(runtime_event(8, 7, 12, b""))
+    for end in 5..=8 { worker.replay(events.slice(0, end))? }
+}
+
+test "an unsolicited update rejection cannot precede a recorded timer" {
+    let events = timer_prefix(3)
+    let pending = first_completed_task()
+    pending.push(runtime_event(5, 42, 47, b""))
+    pending.push(runtime_event(6, 17, 20, bytes_field(events[4], 20)?))
+    let fire = proto.Writer.new()
+    fire.string(1, "timer-0")
+    fire.uint64(2, 6)
+    pending.push(runtime_event(7, 18, 21, fire.view_of()))
+    pending.push(runtime_event(8, 5, 10, b""))
+    assert (try replay_history<str, PendingTimer>(pending, PendingTimer { seconds: 3 })) is .Err(e) && e.code is .FailedPrecondition
+}
+
+test "an open export checks only the timers committed before pending work" {
+    let events = timer_prefix(3)
+    let handler = PendingTimer { seconds: 3 }
+    for end in 2..=4 { replay_history<str, PendingTimer>(events.slice(0, end), handler)? }
+    let fire = proto.Writer.new()
+    fire.string(1, "timer-0")
+    fire.uint64(2, 5)
+    events.push(runtime_event(6, 18, 21, fire.view_of()))
+    events.push(runtime_event(7, 5, 10, b""))
+    events.push(runtime_event(8, 6, 11, b""))
+    events.push(runtime_event(9, 7, 12, b""))
+    for end in 6..=9 {
+        replay_history<str, PendingTimer>(events.slice(0, end), handler)?
+        let changed = try replay_history<str, PendingTimer>(events.slice(0, end), PendingTimer { seconds: 4 })
+        assert changed is .Err(e) && e.code is .FailedPrecondition
+    }
+}
+
 test "an interrupted workflow task validates only committed decisions and still rejects drift" {
     for kind in [8u64, 9] {
         let events = timer_prefix(3)
@@ -327,4 +373,41 @@ test "immediate activity cancellation before dispatch stays typed through marker
             events.push(runtime_event(5, 25, 25, bytes_field(ctx.workflow.commands[0], 10)?))
         } else { assert ctx.workflow.commands.is_empty() }
     }
+}
+
+@derive(Copy)
+priv struct MemoTimer { memo_first: bool }
+
+impl temporal.internal.WorkflowHandler<str> for MemoTimer {
+    fn run(h: MemoTimer, mut wf: BaseWorkflowContext) -> str fails { grpc.Status, temporal.internal.Suspended, Failure } {
+        let fields = PayloadFields {}
+        fields.put("new", 42u64)
+        if h.memo_first { wf.upsert_memo(fields)? }
+        let timer = wf.timer(3)?
+        if !h.memo_first { wf.upsert_memo(fields)? }
+        let _ = wf.wait(timer)?
+        wf.sleep(3)?
+        "finished"
+    }
+}
+
+test "only an unrecorded suffix may follow the last replayed command" {
+    let events = timer_prefix(3)
+    let before = MemoTimer { memo_first: true }
+    let after = MemoTimer { memo_first: false }
+    replay_history<str, MemoTimer>(events.slice(0, 4), before)?
+    replay_history<str, MemoTimer>(events, after)?
+    assert (try replay_history<str, MemoTimer>(events, before)) is .Err(e) && e.code is .FailedPrecondition
+    let fire = proto.Writer.new()
+    fire.string(1, "timer-0")
+    fire.uint64(2, 5)
+    events.push(runtime_event(6, 18, 21, fire.view_of()))
+    events.push(runtime_event(7, 5, 10, b""))
+    events.push(runtime_event(8, 6, 11, b""))
+    events.push(runtime_event(9, 7, 12, b""))
+    let timer = proto.Writer.new()
+    timer.string(1, "timer-1")
+    timer.message(2, duration(3))
+    events.push(runtime_event(10, 17, 20, timer.view_of()))
+    assert (try replay_history<str, MemoTimer>(events, after)) is .Err(e) && e.code is .FailedPrecondition
 }

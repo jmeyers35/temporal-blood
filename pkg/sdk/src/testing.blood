@@ -236,7 +236,9 @@ priv fn TestEnvironment.step<R: Registry + std.Clone>(mut env: TestEnvironment<R
         fail grpc.Status.unimplemented("test environment requires remote activities and synchronous handlers")
     }
     for cmd in commands { env.apply_command(cmd)? }
-    replay_history<std.json.Value, Registered<R>>(env.events, worker)?
+    // The simulator has applied the entire Blood command batch, even for an open run.
+    if env.closed { replay_history<std.json.Value, Registered<R>>(env.events, worker)? }
+    else { replay_committed<std.json.Value, Registered<R>>(env.events, env.events.len(), worker)? }
 }
 
 priv fn TestEnvironment.apply_command<R>(mut env: TestEnvironment<R>, cmd: [u8]) fails { grpc.Status } {

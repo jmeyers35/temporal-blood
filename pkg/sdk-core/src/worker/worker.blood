@@ -99,14 +99,17 @@ priv const ADVANCE_FAILED_CHILD_START: u32 = 4
 priv const ORDERED_HANDLER_METADATA: u32 = 6
 
 priv fn blood_flag(metadata: [u8], flag: u32) -> bool fails { grpc.Status } {
-    if text_field(metadata, 3)? != BLOOD_SDK_NAME { return false }
+    text_field(metadata, 3)? == BLOOD_SDK_NAME && metadata_flag(metadata, 2, flag)?
+}
+
+priv fn metadata_flag(metadata: [u8], tag: u32, flag: u32) -> bool fails { grpc.Status } {
     let flags: Vec<u32> = []
     try {
         let reader = proto.Reader.new(metadata, proto.Options.standard())?
         while reader.next(metadata)? is .Some(field) {
-            if field.number() == 2 { reader.read_repeated_uint32(metadata, field, mut flags)? }
+            if field.number() == tag { reader.read_repeated_uint32(metadata, field, mut flags)? }
         }
-    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid SDK language flags") }
+    } catch { proto.Error { .. } => fail grpc.Status.data_loss("invalid SDK metadata flags") }
     flags.contains(flag)
 }
 

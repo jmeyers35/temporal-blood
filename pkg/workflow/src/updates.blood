@@ -15,6 +15,7 @@ priv fn available(wf: BaseWorkflowContext, i: u64) -> bool {
 }
 
 priv struct Completion {
+    event_id: u64 = 0
     index: u64
     after: u64
     visible_at: u64
@@ -27,9 +28,16 @@ pub fn temporal.internal.Answer.deferred() -> temporal.internal.Answer { tempora
 
 pub fn WorkflowMessage.sync_reply<T: std.Json>(m: WorkflowMessage, value: T) -> temporal.internal.Answer fails { WorkflowError } {
     let reply = temporal.internal.Answer.json(value)
-    if m.accepted == 0 { return reply }
-    if m.recorded_reply is .Some(expected) && expected == reply.data { return reply }
+    if m.accepted == 0 || m.reply_after_cut { return reply }
+    if m.recorded_reply is .Some(expected) && (same_payloads(expected, reply.data) ?? false) { return reply }
     fail status_error(grpc.Status.failed_precondition("synchronous update ${m.name} result changed at event ${m.accepted}"))
+}
+
+priv fn same_completion(previous: Result<Vec<u8>, str>, value: Result<Vec<u8>, str>) -> bool {
+    match previous {
+        .Ok(a) => value is .Ok(b) && (same_payloads(a, b) ?? false)
+        .Err(a) => value is .Err(b) && a == b
+    }
 }
 
 priv fn boxed_update_failure(message: str) -> Vec<u8> {
@@ -68,7 +76,7 @@ priv fn complete_update(mut reply: proto.Writer, m: WorkflowMessage, value: Resu
     send_update(mut reply, m.instance, "${m.instance}/complete", "Response", move response)
 }
 
-priv fn restore_completion(mut wf: BaseWorkflowContext, attrs: [u8]) fails { grpc.Status } {
+priv fn restore_completion(mut wf: BaseWorkflowContext, event_id: u64, attrs: [u8]) fails { grpc.Status } {
     let accepted = number_field(attrs, 3)?
     let id = text_field(bytes_field(attrs, 1)?, 1)?
     let outcome = bytes_field(attrs, 2)?
@@ -81,11 +89,11 @@ priv fn restore_completion(mut wf: BaseWorkflowContext, attrs: [u8]) fails { grp
         } else {
             .Err(text_field(failure, 1)?)
         }
-        if wf.inbox[i].visible_at == wf.tasks[wf.tasks.len() - 1].id && value is .Ok(data) {
+        if wf.order.in_protocol && wf.inbox[i].visible_at == wf.tasks[wf.tasks.len() - 1].id && value is .Ok(data) {
             wf.inbox[i].recorded_reply = .Some(data.clone())
         }
         wf.completions.push(Completion {
-            index: i, after: wf.inbox.len(), visible_at: wf.tasks[wf.tasks.len() - 1].id, value
+            event_id, index: i, after: wf.inbox.len(), visible_at: wf.tasks[wf.tasks.len() - 1].id, value
         })
         return
     }
@@ -197,11 +205,16 @@ pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index:
     for i in 0..ctx.workflow.completions.len() {
         let previous = ctx.workflow.completions[i]
         if previous.index != index { continue }
+        if m.kind is .Update {
+            replay_command(mut ctx.workflow, previous.event_id) catch {
+                grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+            }
+        }
         if ctx.workflow.staged && m.kind is .Update && finished == ctx.workflow.tasks[ctx.workflow.tasks.len() - 1].id {
             if i < ctx.response_cursor { fail block(mut ctx, .Status(mismatch(index))) }
             ctx.response_cursor = i + 1
         }
-        if previous.value != value || (ctx.workflow.staged && previous.visible_at != finished) {
+        if !same_completion(previous.value, value) || (ctx.workflow.staged && previous.visible_at != finished) {
             fail block(mut ctx, .Status(mismatch(index)))
         }
         return
@@ -211,7 +224,9 @@ pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index:
     if ctx.has_state_waiter && value is .Ok(_) { ctx.workflow.wake_handlers = true }
     let task = ctx.workflow.tasks[ctx.workflow.tasks.len() - 1]
     let send = !ctx.workflow.staged || !(m.kind is .Signal)
-    if task.recorded && send {
+    if task.recorded && send && ctx.workflow.order.mode == .Partial && m.kind is .Update && finished == task.id {
+        ctx.workflow.order.last = std.u64.MAX
+    } else if task.recorded && send {
         fail block(mut ctx, .Status(grpc.Status.failed_precondition("missing recorded handler completion")))
     }
     let result = Completion {
