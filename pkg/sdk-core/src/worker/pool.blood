@@ -105,27 +105,27 @@ priv fn validate_worker(w: WorkerOptions, services: Vec<str>) fails { grpc.Statu
 priv fn poll_worker(mut c: Client, w: WorkerOptions, kind: WorkerTask, instance: WorkerInstance, sticky: bool,
     graceful: bool, stop: std.tasks.CancelSource) -> (Vec<u8>, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let request = poll_request(mut c, kind, w.task_queue, if sticky { instance.sticky_name } else { "" })?
-    request.string(8, instance.key)
-    if kind is .Activity && w.max_task_queue_activities_per_second is .Some(rate) {
-        let value = proto.Writer.new()
-        value.double(1, rate)
-        let metadata = proto.Writer.new()
-        metadata.message(1, value.view_of())
-        request.message(4, metadata.view_of())
-    }
     let method = poll_method(kind)
-    let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
-    let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
-    let metrics = RpcMetrics { task_queue: .Some(w.task_queue), long_poll: true }
-    let response = if graceful {
-        transport_unary(mut c, path, request.view_of(), move options, metrics)?
-    } else {
-        let poll = share_poll(c.poll)
-        defer { close_poll(move poll) }
+    let poll = share_poll(c.poll)
+    defer { close_poll(move poll) }
+    let response = provide { InterruptPoll(poll) } {
         set_poll(poll, .Some(stop.share()))
         defer { set_poll(poll, .None) }
-        provide { InterruptPoll(poll) } { transport_unary(mut c, path, request.view_of(), move options, metrics)? }
+        let request = poll_request(mut c, kind, w.task_queue, if sticky { instance.sticky_name } else { "" })?
+        request.string(8, instance.key)
+        if kind is .Activity && w.max_task_queue_activities_per_second is .Some(rate) {
+            let value = proto.Writer.new()
+            value.double(1, rate)
+            let metadata = proto.Writer.new()
+            metadata.message(1, value.view_of())
+            request.message(4, metadata.view_of())
+        }
+        let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
+        let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone()).with_timeout_ms(w.poll_timeout_ms)
+        let metrics = RpcMetrics { task_queue: .Some(w.task_queue), long_poll: true }
+        if graceful { set_poll(poll, .None) }
+        if stop.is_cancelled() { fail grpc.Status.cancelled("worker stopped polling") }
+        transport_unary(mut c, path, request.view_of(), move options, metrics)?
     }
     // Sticky history conversion needs the pending activities from checkout.
     if kind is .Nexus || (kind is .Workflow && w.sticky.is_some() && contextual(c.custom)) {
