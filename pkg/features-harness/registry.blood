@@ -1,6 +1,19 @@
 namespace features_harness
 
 @derive(Copy)
+priv enum Serialization {
+    Activity
+    Async
+    Child
+    DefaultChild
+    Continue
+    External
+    Failure
+    Local
+    Workflow
+}
+
+@derive(Copy)
 priv enum Feature {
     Activity
     CancelTryCancel
@@ -40,12 +53,16 @@ priv enum Feature {
     DuplicateError
     Pause
     Trigger
+    Serialization(Serialization)
     SignalActivities
     Signal
     SignalChild
     External
     PreventClose
     SignalWithStart
+    SystemSignalWithStart
+    EncodedHeaders
+    CancelReason
     UpdateActivities
     AsyncAccepted
     Update
@@ -129,12 +146,24 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("schedule/duplicate_error", .DuplicateError)
     registry.insert("schedule/pause", .Pause)
     registry.insert("schedule/trigger", .Trigger)
+    registry.insert("serialization_context/activity_payloads", .Serialization(.Activity))
+    registry.insert("serialization_context/async_activity_completion", .Serialization(.Async))
+    registry.insert("serialization_context/child_workflow_payloads", .Serialization(.Child))
+    registry.insert("serialization_context/child_workflow_payloads_default_id", .Serialization(.DefaultChild))
+    registry.insert("serialization_context/continue_as_new", .Serialization(.Continue))
+    registry.insert("serialization_context/external_signal", .Serialization(.External))
+    registry.insert("serialization_context/failure", .Serialization(.Failure))
+    registry.insert("serialization_context/local_activity_payloads", .Serialization(.Local))
+    registry.insert("serialization_context/workflow_payloads", .Serialization(.Workflow))
     registry.insert("signal/activities", .SignalActivities)
     registry.insert("signal/basic", .Signal)
     registry.insert("signal/child_workflow", .SignalChild)
     registry.insert("signal/external", .External)
     registry.insert("signal/prevent_close", .PreventClose)
     registry.insert("signal/signal_with_start", .SignalWithStart)
+    registry.insert("system_nexus/signal_with_start", .SystemSignalWithStart)
+    registry.insert("tracing/encoded_headers", .EncodedHeaders)
+    registry.insert("workflow_cancellation/reason", .CancelReason)
     registry.insert("update/activities", .UpdateActivities)
     registry.insert("update/async_accepted", .AsyncAccepted)
     registry.insert("update/basic", .Update)
@@ -152,7 +181,7 @@ priv fn registrations() -> Map<str, Feature> {
 
 priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temporal.Client,
     control: features.WorkerControl, connection: temporal.ConnectionOptions) -> features.Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { grpc.Status } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { grpc.Status } {
     try {
         match feature {
             .Activity => features.run_activity(ctx, mut client)?
@@ -191,12 +220,26 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .DuplicateError => features.run_schedule_duplicate_error(ctx, mut client)?
             .Pause => features.run_schedule_pause(ctx, mut client)?
             .Trigger => features.run_schedule_trigger(ctx, mut client)?
+            .Serialization(scenario) => match scenario {
+                .Activity => features.run_signed_activity(ctx, mut client, control)?
+                .Async => features.run_signed_async(ctx, mut client, control)?
+                .Child => features.run_signed_child(ctx, mut client)?
+                .DefaultChild => features.run_signed_default_child(ctx, mut client)?
+                .Continue => features.run_signed_continue(ctx, mut client)?
+                .External => features.run_signed_external(ctx, mut client)?
+                .Failure => features.run_signed_failure(ctx, mut client)?
+                .Local => features.run_signed_local(ctx, mut client)?
+                .Workflow => features.run_signed_workflow(ctx, mut client, control)?
+            }
             .SignalActivities => features.run_signal_activities(ctx, mut client)?
             .Signal => features.run_signal(ctx, mut client)?
             .SignalChild => features.run_signal_child(ctx, mut client)?
             .External => features.run_external(ctx, mut client)?
             .PreventClose => features.run_prevent_close(ctx, mut client, control.gate)?
             .SignalWithStart => features.run_signal_with_start(ctx, mut client)?
+            .SystemSignalWithStart => features.run_system_signal_with_start(ctx, mut client)?
+            .EncodedHeaders => features.run_encoded_headers(ctx, mut client)?
+            .CancelReason => features.run_cancel_reason(ctx, mut client)?
             .UpdateActivities => features.run_update_activities(ctx, mut client)?
             .AsyncAccepted => features.run_async_accepted(ctx, mut client)?
             .Update => features.run_update(ctx, mut client)?
@@ -230,6 +273,9 @@ priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.A
         .RetryOnError => features.AlwaysFail.remote(mut client, task)
         .Shutdown => features.ShutdownActivity.remote(mut client, task)
         .Standalone => features.StandaloneEcho.remote(mut client, task)
+        .Serialization(.Activity) => features.signed_activity(mut client, task)
+        .Serialization(.Async) => features.signed_pending(mut client, task)
+        .Serialization(.Failure) => features.SignedFailingActivity.remote(mut client, task)
         .SignalActivities | .UpdateActivities => features.SignalActivity.remote(mut client, task)
         .SelfUpdate => features.self_update_activity(mut client, task)
         .PollShutdown => features.Noop.remote(mut client, task)
@@ -239,7 +285,7 @@ priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.A
 }
 
 priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContext) -> features.Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
     match feature {
         .Activity => supervise(feature, opts, ctx, features.BasicActivity.Registry {}, 1)?
@@ -277,12 +323,33 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .Backfill => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 6)?
         .Cron => supervise(feature, opts, ctx, features.CronWorkflow.Registry {}, 2)?
         .DuplicateError | .Pause => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 0)?
+        .Serialization(scenario) => match scenario {
+            .Activity => supervise(feature, opts, ctx, features.SignedActivityWorkflow.Registry {}, 1)?
+            .Async => supervise(feature, opts, ctx, features.SignedAsync.Registry {}, 1)?
+            .Child | .DefaultChild => supervise(feature, opts, ctx, features.SignedChildren {}, 2)?
+            .Continue => supervise(feature, opts, ctx, features.SignedContinue.Registry {}, 2)?
+            .External => supervise(feature, opts, ctx, features.SignedSignal {}, 2)?
+            .Failure => supervise(feature, opts, ctx, features.SignedFailure.Registry {}, 1)?
+            .Local => supervise(feature, opts, ctx, features.SignedLocalWorkflow.Registry {}, 1)?
+            .Workflow => supervise(feature, opts, ctx, features.SignedWorkflow.registry(), 1)?
+        }
         .SignalActivities => supervise(feature, opts, ctx, features.SignalActivities.registry(), 1)?
         .Signal | .External =>
             supervise(feature, opts, ctx, features.BasicSignal.registry(), 1)?
         .SignalChild => supervise(feature, opts, ctx, features.SignaledChildren {}, 2)?
         .PreventClose => supervise(feature, opts, ctx, features.PendingSignals.registry(), 2)?
         .SignalWithStart => supervise(feature, opts, ctx, features.SignalWithStart.registry(), 2)?
+        .SystemSignalWithStart => supervise(feature, opts, ctx, features.SystemSignalWithStart {}, 2)?
+        .EncodedHeaders => {
+            let spans = log.Ring.Buffer.new(32)
+            defer { spans.close() }
+            let outcome = provide { log.Ring(spans) } {
+                supervise(feature, opts, ctx, features.workflow.Registry {}, 1)?
+            }
+            if ctx.role != .Client { check_workflow_span(spans.snapshot(), ctx.role)? }
+            outcome
+        }
+        .CancelReason => supervise(feature, opts, ctx, features.CancelReason.registry(), 1)?
         .UpdateActivities => supervise(feature, opts, ctx, features.UpdateActivities.registry(), 1)?
         .AsyncAccepted => supervise(feature, opts, ctx, features.AsyncAccepted.registry(), 1)?
         .Update | .BasicAsync | .ValidationReplay =>

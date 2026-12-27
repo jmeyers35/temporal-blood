@@ -1,0 +1,76 @@
+namespace features
+
+priv fn xor_payload(data: [u8]) -> Vec<u8> {
+    let result = Vec.with_capacity<u8>(data.len())
+    for byte in data { result.push(byte ^ 0x5a) }
+    result
+}
+
+pub fn tracing_codec(op: temporal.Conversion, data: [u8]) -> Vec<u8> fails { grpc.Status } {
+    if op != .EncodePayload && op != .DecodePayload { return std.slice.to_vec(data) }
+    let p = temporal.Payload.decode(data)?
+    let encoding = std.bytes.of_str("binary/encrypted")
+    let encoded = p.metadata.lookup("encoding") == .Some(encoding.clone())
+    if op == .EncodePayload {
+        if encoded { fail grpc.Status.invalid_argument("payload encoded twice") }
+        let wrapped = temporal.Payload { data: xor_payload(data) }
+        wrapped.metadata.insert("encoding", encoding)
+        return wrapped.encode()
+    }
+    if !encoded { fail grpc.Status.data_loss("expected encoded payload") }
+    temporal.Payload.decode(xor_payload(p.data))?.encode()
+}
+
+@derive(temporal.workflow)
+pub fn workflow(mut wf: temporal.WorkflowContext, message: str) -> Map<str, str> fails { temporal.WorkflowError } {
+    let .Some(id) = wf.trace_id() else { fail temporal.WorkflowError.application("missing workflow trace") }
+    let result = Map.new<str, str>()
+    result.insert("message", message.clone())
+    result.insert("traceId", id.to_hex())
+    result
+}
+
+priv fn check_trace(events: Vec<Vec<u8>>, parent: std.log.SpanContext) fails { temporal.Failure, grpc.Status } {
+    let kinds = history_event_types(events)?
+    require(!kinds.contains(9), "WorkflowTaskFailed in traced workflow")?
+    require(!kinds.is_empty() && kinds[0] == 1, "missing workflow start")?
+    let started = pb_bytes(events[0], 6)?
+    let header = temporal.PayloadFields.decode(pb_bytes(started, 25)?)?
+    let wire = header.values.get("_tracer-data") ?? fail grpc.Status.data_loss("missing trace header")
+    let decoded = temporal.Payload.decode(tracing_codec(.DecodePayload, wire)?)?
+    let carrier = std.json.decode_bytes<Map<str, str>>(decoded.data) ?? fail grpc.Status.data_loss("invalid trace carrier")
+    require(carrier.lookup("traceparent") == parent.to_traceparent(), "history traceparent mismatch")?
+}
+
+pub fn run_encoded_headers(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } fails { temporal.Failure, grpc.Status } {
+    let span = std.Log.span("blood-caller")
+    defer { span.end() }
+    let .Some(parent) = span.context() else { fail grpc.Status.internal("missing caller span") }
+    let options = ctx.start_options()?
+    options.execution_timeout_seconds = 15
+    let request = temporal.StartWorkflowInput<workflow.Registry, str, Map<str, str>> {
+        workflow: temporal.WorkflowDefinition { name: "workflow" }, input: "hello", options
+    }
+    let hook = temporal.TracingInterceptor<workflow.Registry, str, Map<str, str>> { parent: .Some(parent) }
+    let run = client.intercept<temporal.StartWorkflowInput<workflow.Registry, str, Map<str, str>>,
+        temporal.WorkflowHandle<workflow.Registry, Map<str, str>>, temporal.TracingInterceptor<workflow.Registry, str, Map<str, str>>>([hook], move request) { mut c, q =>
+        try c.start_workflow(q.workflow, q.input, q.options)
+    }?
+    let result = try run.get_result(mut client)
+    check_trace(client.fetch_raw_history(run.info)?, parent)?
+    let value = result?
+    require(value.len() == 2 && value.lookup("message") == .Some("hello") &&
+        value.lookup("traceId") == .Some(parent.trace_id.to_hex()), "workflow message or trace ID mismatch")?
+    .Passed
+}
+
+test "wrapping codec rejects plain input on decode and wrapped input on encode" {
+    let p = temporal.Payload { data: [0, 90, 255] }
+    p.metadata.insert("encoding", std.bytes.of_str("binary/plain"))
+    let raw = p.encode()
+    let wire = tracing_codec(.EncodePayload, raw)?
+    assert (try tracing_codec(.DecodePayload, raw)) is .Err(e) && e.code is .DataLoss
+    assert (try tracing_codec(.EncodePayload, wire)) is .Err(e) && e.code is .InvalidArgument
+    assert tracing_codec(.DecodePayload, wire)? == raw
+}

@@ -89,13 +89,13 @@ test "start delay and child timeout keep fractions and reject illegal combinatio
     }
     for signal in [false, true] {
         let data = provide { std.sys.Random.Live } {
-            start_request("ns", "me", "order", payloads("x"), opts, signal)?.finish()
+            start_request("ns", "me", "order", payloads("x"), opts, if signal { .Some(StartSignal { name: "add", input: payloads("signal") }) } else { .None })?.finish()
         }
         assert number_field(bytes_field(data, 20)?, 2)? == 440_000_000
     }
     opts.cron_schedule = "@daily"
     let invalid = provide { std.sys.Random.Live } {
-        try start_request("ns", "me", "order", payloads("x"), opts, false)
+        try start_request("ns", "me", "order", payloads("x"), opts)
     }
     assert invalid is .Err(error) && error.code is .InvalidArgument
     let wf = BaseWorkflowContext { name: "Timing", queue: "q", input: [] }

@@ -91,7 +91,8 @@ priv fn answer_query<M: ?Discard + temporal.internal.MessageHandler>(handler: M,
     handle_message(handler, wf, message)
 }
 
-priv fn legacy_query<M: ?Discard + temporal.internal.MessageHandler>(mut c: Client, token: [u8], handler: M, wf: BaseWorkflowContext, query: [u8])
+priv fn legacy_query<M: ?Discard + temporal.internal.MessageHandler>(mut c: Client, token: [u8],
+    handler: M, wf: BaseWorkflowContext, query: [u8], context: SerializationContext)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let response = proto.Writer.new()
     response.bytes(1, token)
@@ -106,7 +107,7 @@ priv fn legacy_query<M: ?Discard + temporal.internal.MessageHandler>(mut c: Clie
         }
     }
     response.string(6, c.ns)
-    let _ = call(mut c, "RespondQueryTaskCompleted", response)?
+    let _ = call(mut c, "RespondQueryTaskCompleted", response, .None, context)?
 }
 
 priv fn answer_queries<M: ?Discard + temporal.internal.MessageHandler>(mut response: proto.Writer, handler: M, wf: BaseWorkflowContext, task: [u8])

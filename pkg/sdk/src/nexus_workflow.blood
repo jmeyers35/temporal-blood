@@ -62,7 +62,7 @@ priv fn nexus_start_workflow(mut c: Client, move task: NexusTask, workflow_id: s
         headers.insert("nexus-operation-token", token.clone())
         linked.completion_callbacks.push(CompletionCallback { url: start.callback.clone(), headers, links })
     }
-    let request = start_request(c.ns, c.identity, workflow_type, input, linked, false)?
+    let request = start_request(c.ns, c.identity, workflow_type, input, linked)?
     let reply = call(mut c, "StartWorkflowExecution", request)?
     let run = started_run(linked, reply)?
     if nexus_started_link(bytes_field(reply, 4)?)? is .Some(link) { task.response_links.push(link) }

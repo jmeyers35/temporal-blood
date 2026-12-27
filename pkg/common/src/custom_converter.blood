@@ -8,7 +8,17 @@ pub enum Conversion {
     DecodeFailure
 }
 
+/// The execution owning a payload or failure. Token-only operations without
+/// supplied identity and operations outside an execution carry None.
+@derive(Eq)
+pub enum SerializationContext {
+    None
+    Workflow { ns: str, workflow_id: str }
+    Activity { ns: str, workflow_id: str, activity_id: str, is_local: bool }
+}
+
 priv struct ConvertRequest {
+    context: SerializationContext
     operation: Conversion
     message: Vec<u8>
 }
@@ -16,6 +26,7 @@ priv struct ConvertRequest {
 @derive(Copy)
 priv enum ConverterStage {
     Hook
+    Context
     Payload
     Transfer
 }
@@ -33,7 +44,7 @@ priv struct ConverterStages {
 
 priv fn ConverterStages.replace(mut stages: ConverterStages, stage: ConverterStage,
     move channel: Option<ConverterChannel>) -> Option<ConverterChannel> {
-    if stage is .Hook { return std.mem.replace(mut stages.hook, move channel) }
+    if stage is .Hook || stage is .Context { return std.mem.replace(mut stages.hook, move channel) }
     std.mem.replace(mut stages.typed, move channel)
 }
 
@@ -53,9 +64,9 @@ priv fn release_converter(move active: Option<ConverterChannel>) {
     }
 }
 
-priv fn transform(active: Option<ConverterChannel>, op: Conversion, move data: Vec<u8>) -> Vec<u8> fails { grpc.Status } {
+priv fn transform(active: Option<ConverterChannel>, op: Conversion, context: SerializationContext, move data: Vec<u8>) -> Vec<u8> fails { grpc.Status } {
     let .Some(channel) = active else { return data }
-    if channel.requests.send(ConvertRequest { operation: op, message: move data }).is_err() {
+    if channel.requests.send(ConvertRequest { context: context.clone(), operation: op, message: move data }).is_err() {
         fail grpc.Status.unavailable("converter closed")
     }
     let reply = channel.replies.recv() ?? fail grpc.Status.unavailable("converter closed")
@@ -67,11 +78,26 @@ pub fn Client.with_conversion<T>(mut c: Client,
     convert: (Conversion, [u8]) -> Result<Vec<u8>, grpc.Status>,
     body: (mut Client) -> Result<T, grpc.Status> from {})
     -> T needs { std.tasks.Tasks } fails { grpc.Status } {
-    with_converter(mut c, .Hook, convert, body)?
+    with_converter<T>(mut c, .Hook, convert, { _, _, data => .Ok(std.slice.to_vec(data)) }, body)?
 }
 
+/// As with_conversion, with the execution identity for each individual conversion.
+pub fn Client.with_context_conversion<T>(mut c: Client,
+    convert: (Conversion, SerializationContext, [u8]) -> Result<Vec<u8>, grpc.Status>,
+    body: (mut Client) -> Result<T, grpc.Status> from {})
+    -> T needs { std.tasks.Tasks } fails { grpc.Status } {
+    with_converter<T>(mut c, .Context, { _, data => .Ok(std.slice.to_vec(data)) }, convert, body)?
+}
+
+priv fn contextual(stages: ConverterStages) -> bool {
+    stages.hook is .Some(channel) && channel.stage is .Context
+}
+
+// Blood disallows capturing a callback in another worker callback.
+// Dispatch both signatures directly inside the converter task.
 priv fn with_converter<T>(mut c: Client, stage: ConverterStage,
-    convert: (Conversion, [u8]) -> Result<Vec<u8>, grpc.Status>,
+    legacy: (Conversion, [u8]) -> Result<Vec<u8>, grpc.Status>,
+    convert: (Conversion, SerializationContext, [u8]) -> Result<Vec<u8>, grpc.Status>,
     body: (mut Client) -> Result<T, grpc.Status> from {})
     -> T needs { std.tasks.Tasks } fails { grpc.Status } {
     let requests = std.sync.Channel.new<ConvertRequest>(1)
@@ -85,7 +111,9 @@ priv fn with_converter<T>(mut c: Client, stage: ConverterStage,
         let worker = fork {
             defer { sink.close() }
             while (try requests.recv()) is .Ok(req) {
-                if sink.send(convert(req.operation, req.message)).is_err() { break }
+                let result = if stage is .Context { convert(req.operation, req.context, req.message) }
+                else { legacy(req.operation, req.message) }
+                if sink.send(move result).is_err() { break }
             }
         }
         let result = body(mut c)
@@ -110,5 +138,5 @@ pub fn Client.with_payload_converter<T: std.Json, C: PayloadConverter<T> + std.S
                 .EncodeFailure | .DecodeFailure => std.slice.to_vec(data)
             }
         }
-    }, body)?
+    }, { _, _, data => .Ok(std.slice.to_vec(data)) }, body)?
 }

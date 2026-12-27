@@ -1,0 +1,34 @@
+namespace features
+
+@derive(temporal.workflow)
+pub fn SignedSender(mut wf: temporal.WorkflowContext, receiver: str) -> str fails { temporal.WorkflowError } {
+    let sent = wf.signal_workflow(temporal.WorkflowExecutionInfo.current(receiver), "my_signal", "signaled")?
+    let _ = wf.wait(sent)?
+    receiver.clone()
+}
+
+@derive(temporal.registry)
+pub struct SignedSignal {
+    @temporal.registry(workflow: "SignedSender")
+    sender: SignedSender.Registry = SignedSender.Registry {}
+    @temporal.registry(workflow: "BasicSignal")
+    receiver: temporal.WorkflowRegistration<BasicSignal, temporal.Arguments, str> = BasicSignal.registry()
+}
+
+pub fn run_signed_external(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let options = ctx.start_options()?
+    options.workflow_id = "${ctx.task_queue}-receiver"
+    let receiver = client.start_workflow(BasicSignal.definition(), temporal.Arguments.new(), options)?
+    let target = receiver.info.workflow_id
+    let sender = SignedSender.start(mut client, target, ctx.start_options()?)?
+    require(sender.info.workflow_id != target, "sender and receiver must differ")?
+    require(sender.get_result(mut client)? == target, "unexpected target workflow ID")?
+    require(receiver.get_result(mut client)? == "signaled", "receiver did not get the signal")?
+    let expected = "wf|${ctx.namespace_name}|$target"
+    let sent = client.fetch_raw_history(sender.info)?
+    let received = client.fetch_raw_history(receiver.info)?
+    check_signature(pb_bytes(ctx_attrs(sent, 42)?, 5)?, expected)?
+    check_signature(pb_bytes(ctx_attrs(received, 26)?, 2)?, expected)?
+    .Passed
+}

@@ -76,6 +76,14 @@ priv fn active(ctx: WorkflowContext) fails { WorkflowError } {
 }
 
 pub fn WorkflowContext.workflow_id(ctx: WorkflowContext) -> str { ctx.workflow.info.workflow_id.clone() }
+
+/// The request's cause, if supplied and delivered to this workflow task.
+pub fn WorkflowContext.cancellation_reason(ctx: WorkflowContext) -> Option<str> {
+    let wf = ctx.workflow
+    if wf.cancellation_reason.is_empty() || wf.canceled_at > ctx.history_length() { return .None }
+    .Some(wf.cancellation_reason.clone())
+}
+
 pub fn WorkflowContext.workflow_time(ctx: WorkflowContext) -> WorkflowTime { ctx.workflow.workflow_time() }
 pub fn WorkflowContext.random_u64(mut ctx: WorkflowContext) -> u64 { ctx.workflow.random_u64() }
 
@@ -154,6 +162,17 @@ pub fn WorkflowContext.start_child_workflow<I: std.Json, O: std.Json>(mut ctx: W
     active(ctx)?
     ctx.workflow.start_child_workflow<I, O>(name, input, options) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}
+
+/// Record the returned value in history. Replay reads it without calling compute.
+/// A retried workflow task can run compute again before its marker commits.
+pub fn WorkflowContext.side_effect<T: std.Json>(mut ctx: WorkflowContext, compute: () -> T from {})
+    -> T fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.side_effect<T>(compute) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+        pause => fail block(mut ctx, .Waiting(pause))
     }
 }
 

@@ -88,7 +88,7 @@ pub fn Client.start_update_with_start_workflow<W, I: std.Json, O, U: std.Json, R
         fail grpc.Status.invalid_argument("update with start requires a conflict policy and forbids cron and delay")
     }
     let run = WorkflowExecutionInfo.current(options.workflow_id)
-    let first = start_request(c.ns, c.identity, workflow.name, payloads(input), options, false)?
+    let first = start_request(c.ns, c.identity, workflow.name, payloads(input), options)?
     let second = update_request(c.ns, c.identity, run, update.name, payloads(update_input), update_options)?
     let request = proto.Writer.new()
     request.string(1, c.ns)

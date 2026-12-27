@@ -44,6 +44,14 @@ priv fn drive(mut c: temporal.Client, id: str, reject: bool)
     let run = c.start_workflow(workflow, "tea", temporal.WorkflowStartOptions {
         workflow_id: id.clone(), task_queue: id.clone()
     })?
+    finish_echo(mut c, id, reject)?
+    let expected = if reject { "declined" } else { "ready" }
+    if run.get_result(mut c)? != expected { fail grpc.Status.data_loss("unexpected result") }
+    temporal.replay_history<str, Echo>(run.fetch_history(mut c)?, Echo {})?
+}
+
+priv fn finish_echo(mut c: temporal.Client, id: str, reject: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if !c.work_once<str, Echo>(id, Echo {})? { fail grpc.Status.not_found("missing workflow task") }
     let .Some(task) = c.poll_activity(id)? else { fail grpc.Status.not_found("missing activity task") }
     if task.input<str>()? != "tea" { fail grpc.Status.data_loss("invalid input") }
@@ -53,9 +61,38 @@ priv fn drive(mut c: temporal.Client, id: str, reject: bool)
         })?
     } else { c.complete_activity(move task, "ready")? }
     if !c.work_once<str, Echo>(id, Echo {})? { fail grpc.Status.not_found("missing completion") }
-    let expected = if reject { "declined" } else { "ready" }
-    if run.get_result(mut c)? != expected { fail grpc.Status.data_loss("unexpected result") }
-    temporal.replay_history<str, Echo>(run.fetch_history(mut c)?, Echo {})?
+}
+
+priv fn scheduled(mut c: temporal.Client, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let handle = c.create_schedule(id, temporal.CreateScheduleOptions {
+        action: temporal.ScheduleAction.start_workflow("Echo", "tea", id, id)
+        spec: temporal.ScheduleSpec.from_interval(3600)
+        paused: true
+    })?
+    errdefer { handle.delete(mut c) ?? () }
+    handle.trigger(mut c, .Skip)?
+    finish_echo(mut c, id, false)?
+    let actions = handle.describe(mut c)?.recent_actions
+    if actions.len() != 1 || c.get_result<str>(actions[0].run)? != "ready" {
+        fail grpc.Status.data_loss("unexpected scheduled result")
+    }
+    temporal.replay_history<str, Echo>(c.fetch_history(actions[0].run)?, Echo {})?
+    handle.delete(mut c)?
+}
+
+priv fn signed(op: temporal.Conversion, context: temporal.SerializationContext, data: [u8]) -> Vec<u8> fails { grpc.Status } {
+    let .Workflow { workflow_id, .. } = context else {
+        if context is .None { fail grpc.Status.data_loss("missing scheduled conversion context") }
+        return std.slice.to_vec(data)
+    }
+    let p = temporal.Payload.decode(data)?
+    if op == .EncodePayload {
+        p.metadata.insert("owner", std.bytes.of_str(workflow_id))
+    } else if p.metadata.remove("owner") != .Some(std.bytes.of_str(workflow_id)) {
+        fail grpc.Status.data_loss("wrong scheduled workflow ID $workflow_id")
+    }
+    p.encode()
 }
 
 priv fn run(port: u16, queue: str)
@@ -74,6 +111,9 @@ priv fn run(port: u16, queue: str)
         }
     }?
     drive(mut client, "$queue-plain", true)?
+    client.with_context_conversion<()>(
+        { op, context, data => try signed(op, context, data) },
+        { mut c => try scheduled(mut c, "$queue-schedule") })?
 }
 
 pub fn main() -> u8 {

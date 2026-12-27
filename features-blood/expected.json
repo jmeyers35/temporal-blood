@@ -6,17 +6,5 @@
   "build_id_versioning/unversioned_worker_no_task": "not-yet-ported: keep versioned tasks off unversioned workers",
   "build_id_versioning/versions_added_while_worker_polling": "not-yet-ported: change build versions during polling",
   "reset/reset_and_delete": "not-yet-ported: Reset and Delete",
-  "serialization_context/activity_payloads": "not-yet-ported: serialization context for activity payloads",
-  "serialization_context/async_activity_completion": "not-yet-ported: serialization context for async activity completion",
-  "serialization_context/child_workflow_payloads": "not-yet-ported: serialization context for child workflow payloads",
-  "serialization_context/child_workflow_payloads_default_id": "not-yet-ported: serialization context for child workflow payloads (generated ID)",
-  "serialization_context/continue_as_new": "not-yet-ported: serialization context for continue-as-new payloads",
-  "serialization_context/external_signal": "not-yet-ported: serialization context for external signal payloads",
-  "serialization_context/failure": "not-yet-ported: serialization context for failure conversion",
-  "serialization_context/local_activity_payloads": "not-yet-ported: serialization context for local activity payloads",
-  "serialization_context/workflow_payloads": "not-yet-ported: serialization context for workflow payloads",
-  "system_nexus/signal_with_start": "not-yet-ported: Signal with start from a workflow",
-  "telemetry/metrics": "not-yet-ported: Metrics",
-  "tracing/encoded_headers": "sdk-gap: no tracing interceptor that encodes _tracer-data and restores W3C trace context in workflow spans",
-  "workflow_cancellation/reason": "sdk-gap: workflow context does not expose the cancellation request cause"
+  "telemetry/metrics": "not-yet-ported: Metrics"
 }

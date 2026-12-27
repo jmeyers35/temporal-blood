@@ -100,7 +100,10 @@ priv fn same_payloads(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
 
 priv fn same_payload(saved: [u8], wanted: [u8], search: bool = false) -> bool fails { grpc.Status } {
     if std.bytes.eq(saved, wanted) { return true }
-    if bytes_field(saved, 2)? != bytes_field(wanted, 2)? { return false }
+    bytes_field(saved, 2)? == bytes_field(wanted, 2)? && same_payload_envelope(saved, wanted, search)?
+}
+
+priv fn same_payload_envelope(saved: [u8], wanted: [u8], search: bool) -> bool fails { grpc.Status } {
     let a = fields(saved, 3)?
     let b = fields(wanted, 3)?
     if a.len() != b.len() { return false }

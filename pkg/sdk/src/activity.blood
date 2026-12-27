@@ -39,6 +39,8 @@ pub enum ActivityIdentifier {
 pub struct AsyncActivityHandle {
     pub ns: str
     pub identifier: ActivityIdentifier
+    /// Supply the activity context for an opaque token. By-ID handles infer it from their identifiers.
+    pub token_context: SerializationContext = .None
 }
 
 pub fn Client.get_async_activity_handle(c: Client, move identifier: ActivityIdentifier) -> AsyncActivityHandle {
@@ -51,7 +53,11 @@ pub struct ActivityHandle {
 }
 
 pub fn Activity.async_handle(task: Activity) -> AsyncActivityHandle {
-    AsyncActivityHandle { ns: task.ns.clone(), identifier: .Token(task.token.clone()) }
+    let ns = if task.workflow_namespace.is_empty() { task.ns.clone() } else { task.workflow_namespace.clone() }
+    AsyncActivityHandle {
+        ns: task.ns.clone(), identifier: .Token(task.token.clone())
+        token_context: .Activity { ns, workflow_id: task.run.workflow_id.clone(), activity_id: task.id.clone(), is_local: false }
+    }
 }
 
 priv fn activity_failure(error: ActivityFailure) -> Vec<u8> fails { grpc.Status } {
@@ -133,7 +139,21 @@ priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: Activ
     } else {
         method.push("ById")
     }
-    call(mut c, method, request)?
+    let context: SerializationContext = match handle.identifier {
+        .Token(_) => {
+            if handle.token_context is .Workflow { .. } || handle.token_context is .Activity { is_local: true, .. } {
+                fail grpc.Status.invalid_argument("expected remote activity serialization context")
+            }
+            handle.token_context.clone()
+        }
+        .Workflow { run, activity_id } => .Activity {
+            ns: c.ns.clone(), workflow_id: run.workflow_id.clone(), activity_id: activity_id.clone(), is_local: false
+        }
+        .Standalone(activity) => .Activity {
+            ns: c.ns.clone(), workflow_id: "", activity_id: activity.id.clone(), is_local: false
+        }
+    }
+    call(mut c, method, request, .None, context)?
 }
 
 pub fn AsyncActivityHandle.heartbeat<T: std.Json>(handle: AsyncActivityHandle, mut c: Client, details: T) -> ActivityHeartbeat

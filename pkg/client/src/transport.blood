@@ -7,6 +7,7 @@ pub struct Client {
     priv shutdown: Option<WorkerShutdown> = .None
     priv poll: PollCancellation = new_poll_cancellation()
     priv custom: ConverterStages = ConverterStages {}
+    priv schedules: ScheduleCursor = ScheduleCursor {}
     priv converter: DataConverter = DataConverter {}
     priv deployment_options: WorkerDeploymentOptions = .Disabled
     priv rpc: RpcOptions = RpcOptions {}
@@ -86,15 +87,19 @@ pub fn Client.check_connection(mut c: Client)
     let _ = call(mut c, "GetSystemInfo", proto.Writer.new())?
 }
 
-priv fn call(mut c: Client, method: str, request: proto.Writer, default_retry: Option<RpcRetry> = .None) -> Vec<u8>
+priv fn call(mut c: Client, method: str, request: proto.Writer, default_retry: Option<RpcRetry> = .None,
+    context: SerializationContext = .None) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
     if !conversion_active(c) {
         return rpc_call(mut c, path, request.view_of(), default_retry)?
     }
-    let body = convert_message(c.converter, "${method}Request", request.view_of(), true, 0, c.custom)?
+    let scope_id = if contextual(c.custom) && context is .None {
+        request_context(c.ns, method, request.view_of())?
+    } else { context.clone() }
+    let body = convert_message(c.converter, "${method}Request", request.view_of(), true, 0, c.custom, scope_id, ConversionScope { ns: c.ns.clone() })?
     let reply = rpc_call(mut c, path, body, default_retry)?
-    convert_reply(mut c, method, move reply)?
+    convert_reply(mut c, method, move reply, scope_id, request.view_of())?
 }
 
 priv fn named(name: str) -> Vec<u8> {

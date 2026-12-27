@@ -35,12 +35,16 @@ pub fn Client.fetch_history_page(mut c: Client, run: WorkflowExecutionInfo, opti
     request.enum_i32(6, match options.filter { .All => 1, .Close => 2 })
     request.bool(7, options.skip_archival)
     let reply = call(mut c, "GetWorkflowExecutionHistory", request)?
+    HistoryPage { events: history_events(reply)?, next_page_token: bytes_field(reply, 3)?, archived: number_field(reply, 4)? != 0 }
+}
+
+priv fn history_events(reply: [u8]) -> Vec<Vec<u8>> fails { grpc.Status } {
     let events = fields(bytes_field(reply, 1)?, 1)?
     for blob in fields(reply, 2)? {
         if number_field(blob, 1)? != 1 { fail grpc.Status.unimplemented("unknown raw history encoding") }
         events.append_move(fields(bytes_field(blob, 2)?, 1)?)
     }
-    HistoryPage { events, next_page_token: bytes_field(reply, 3)?, archived: number_field(reply, 4)? != 0 }
+    events
 }
 
 pub fn Client.fetch_history(mut c: Client, run: WorkflowExecutionInfo) -> Vec<Vec<u8>>

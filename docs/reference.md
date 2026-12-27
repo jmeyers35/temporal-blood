@@ -87,6 +87,8 @@ Workflow functions and deferred handlers receive `temporal.WorkflowContext`. Cal
 
 `wf.wait_condition(seconds, predicate)` checks the predicate on each activation through the deadline. It returns false on timeout. Zero seconds checks once.
 
+Read `wf.cancellation_reason()` in a cancellation handler. It returns `.None` if no reason was supplied or the request has yet to arrive. Use [`Handlers.complete_on_cancel`](../features-blood/workflow_cancellation/reason/feature.blood) to return a successful workflow result on cancellation.
+
 ### Child and external workflows
 
 Use `Inspection.start_child_workflow_with_options(mut wf, input, options)` to pass [child timeouts](../pkg/sdk/examples/timer_examples/workflows.blood). Use `Inspection.start_child_workflow(mut wf, input, id)` to supply only the child workflow ID.
@@ -95,7 +97,11 @@ To [signal a child](../features-blood/child_workflow/signal/feature.blood), call
 
 Call `child.cancel(mut wf, reason)` to cancel a started child. `ChildWorkflowOptions.cancel_type` defaults to `.WaitCancellationCompleted`. Use `.WaitCancellationRequested` to wait for acknowledgment or `.TryCancel` to return immediately. `.Abandon` resolves the handle as canceled without sending a request. Set `parent_close_policy` separately to control what happens when the parent closes.
 
+`wf.side_effect<T>` records the callback result in a `SideEffect` marker. Replay reads that value without running the callback. A task retry can rerun it before the marker commits. State projection for update validation and partial replay both suspend at an unavailable value. Low-level workflow handlers must propagate `temporal.internal.Suspended` from `BaseWorkflowContext.side_effect`.
+
 Use `wf.signal_workflow` and `wf.cancel_external_workflow` to contact another execution. Pass the returned `CancellableFuture<bool>` to `wf.wait` or `wf.race`. Before dispatch, `wf.cancel` replaces the request with a cancellation marker. Canceling a sent request that still awaits acknowledgment fails the workflow task with `external request already sent`. Canceling a completed request has no effect.
+
+[`wf.signal_with_start_workflow`](../features-blood/system_nexus/signal_with_start/feature.blood) returns the target execution in the same namespace. Set `id_conflict_policy: .UseExisting` to signal a running workflow. Leave `request_id` empty for System Nexus. The server must enable `history.enableSignalWithStartFromWorkflow`.
 
 ### Continue-as-new
 
@@ -331,6 +337,8 @@ Register [typed interceptors](../pkg/client/src/workflow_operations.blood) once 
 
 Use `InterceptedClient.call` for other operations, including schedules, standalone activities, and Nexus. To intercept a single operation on an ordinary client, use `Client.intercept`. The [schedule example](../pkg/sdk/examples/schedules/main.blood) adds a memo before creation and reads it back from Temporal.
 
+Pass `span.context()` as the parent of a [`TracingInterceptor<W, I, O>`](../features-blood/tracing/encoded_headers/feature.blood) when starting a workflow. It writes a W3C `traceparent` to `_tracer-data`. By default, this header follows the same conversion as other headers. Set `DataConverter.encode_tracing_headers = false` on both client and worker only for peers that expect an unencoded carrier. This bypasses conversion on reads and writes, including reads of existing histories. `Registered.run_with_services_logged` emits child spans through `std.Log`. `wf.trace_id()` returns the inherited trace ID, including on replay.
+
 ### Payloads and failures
 
 Use `Client.with_payload_converter` when all payloads in the scope share a model type. Implement `PayloadConverter<T>` to map values to and from `Payload`. For protobuf, `Payload.protobuf` records the encoding and message type. `Payload.message` checks both before returning the bytes.
@@ -342,6 +350,12 @@ Generated workflow starts accept model arguments, as in `TransferWorkflow.start(
 `DataConverter.payload_converter<P, T, M>()` returns a [TransferConverter](../pkg/common/src/transfer.blood) for model `M`. Use it directly or pass it to `Client.with_payload_converter` for standalone operations. Transfer conversion runs once per top-level value. Memos and failure envelopes bypass it but still use codecs and external storage. Use `ActivityFailure.with_transfer_detail` to serialize a model once, or `with_detail` to supply the wire value directly. `decode_failure_detail` returns the wire type in both cases.
 
 Set `DataConverter.encode_failure_attributes` on the worker and client to move each failure's message and stack trace into a `json/plain` payload before codecs run. The client restores both fields after decoding. `ActivityFailure.cause` accepts a nested `FailureDetail`.
+
+`Client.with_context_conversion` passes a [serialization context](../pkg/common/src/custom_converter.blood) with each payload or failure. Workflow context includes the namespace and workflow ID. Activity context adds the activity ID and `is_local`. For async completion, by-ID handles infer the context. Set `AsyncActivityHandle.token_context` when constructing a handle from an opaque token. See the [signing codec](../features-blood/serialization_context/sercontext.blood).
+
+Scheduled inputs use the workflow ID in the schedule action. When Temporal appends a timestamp, the SDK checks `TemporalScheduledById` and `TemporalScheduledStartTime` before removing that suffix for input decoding. Results and new inputs from continue-as-new use the execution's full workflow ID.
+
+With context conversion enabled, `Client.fetch_history_page` remembers pending activities across consecutive pages. Supply the original run ID when resuming a saved page token or interleaving histories. If a page needs an earlier schedule and the client has neither the schedule nor a run ID, it returns `DataLoss`.
 
 Use [scoped conversion](../pkg/sdk-core/tests/fixtures/conversion/main.blood) for custom payloads and failures. Apply the same conversion when reading histories for replay. [Conversion.convert_failure](../pkg/sdk-core/tests/fixtures/conversion/failures.blood) passes payloads through and gives the callback a typed `FailureDetail`. Match on `info` to identify the failure type.
 

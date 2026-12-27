@@ -112,3 +112,37 @@ test "backfill sends a single scheduled instant and rejects reversed bounds" {
         assert result is .Err(e) && e.code is .InvalidArgument
     }
 }
+
+test "only the original scheduled input uses the action ID" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 0)
+        defer { client.close() }
+        let id = "report-2026-01-01T12:30:00Z"
+        let owner: SerializationContext = .Workflow { ns: "ns", workflow_id: id.clone() }
+        let values = client.with_context_conversion<Vec<str>>(context_payload) { mut c =>
+            try {
+                let values: Vec<str> = []
+                for kind in ["ordinary", "scheduled", "continued", "different time"] {
+                    let attrs = PayloadFields {}
+                    if kind != "ordinary" { attrs.put("TemporalScheduledById", "daily") }
+                    attrs.put("TemporalScheduledStartTime", if kind == "different time" {
+                        "2026-01-01T12:30:01Z"
+                    } else { "2026-01-01T12:30:00.321Z" })
+                    let input = Payload.decode(payload("tea"))?
+                    input.metadata.insert("owner", std.bytes.of_str(if kind == "scheduled" { "ns/report" } else { "ns/$id" }))
+                    let start = proto.Writer.new()
+                    start.message(6, payloads(input))
+                    if kind == "continued" { start.enum_i32(11, 1) }
+                    start.message(23, attrs.encode())
+                    let decoded = convert_message(c.converter, "history.WorkflowExecutionStartedEventAttributes",
+                        start.view_of(), false, 0, c.custom, owner)?
+                    values.push(decode_payloads<str>(bytes_field(decoded, 6)?)?)
+                }
+                values
+            }
+        }?
+        assert values == ["tea", "tea", "tea", "tea"]
+    }
+}

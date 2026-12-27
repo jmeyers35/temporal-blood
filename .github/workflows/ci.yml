@@ -105,6 +105,10 @@ jobs:
       - *install-tools
       - *install-just
       - run: blood pkg fetch
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.13.8'
+          enable-cache: false
       - run: just features
         env:
           TEMPORALIO_FEATURES_DIR: ${{ github.workspace }}/.cache/temporalio-features/${{ steps.pin.outputs.sha }}

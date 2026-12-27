@@ -1,0 +1,17 @@
+namespace features
+
+@derive(temporal.workflow)
+pub fn SignedDefaultParent(mut wf: temporal.WorkflowContext, input: str) -> str fails { temporal.WorkflowError } {
+    let child = SignedChild.start_child_workflow_with_options(mut wf, input, temporal.ChildWorkflowOptions {})?
+    wf.wait(child)?
+}
+
+pub fn run_signed_default_child(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = SignedDefaultParent.start(mut client, "hello", ctx.start_options()?)?
+    require(run.get_result(mut client)? == "hello|child", "unexpected child result")?
+    let events = client.fetch_raw_history(run.info)?
+    let execution = pb_bytes(ctx_attrs(events, 36)?, 3)?
+    check_signed_child(ctx, mut client, run.info.workflow_id, events, pb_text(execution, 1)?)?
+    .Passed
+}

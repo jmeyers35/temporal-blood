@@ -18,6 +18,8 @@ priv fn PayloadCodec.encoding(stage: PayloadCodec) -> str {
 
 pub struct DataConverter {
     pub codecs: Vec<PayloadCodec> = []
+    /// Set false to pass _tracer-data through unchanged on both writes and reads.
+    pub encode_tracing_headers: bool = true
     pub encode_failure_attributes: bool = false
     pub max_payload_bytes: u64 = 16_777_216
     pub storage: Option<ExternalStorage> = .None
@@ -83,10 +85,16 @@ pub fn Client.set_converter(mut c: Client, converter: DataConverter) fails { grp
     c.converter = converter.clone()
 }
 
-priv fn convert_reply(mut c: Client, method: str, move data: Vec<u8>) -> Vec<u8>
+priv fn convert_reply(mut c: Client, method: str, move data: Vec<u8>,
+    context: SerializationContext, request: [u8]) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if !conversion_active(c) { return data }
-    convert_message(c.converter, "${method}Response", data, false, 0, c.custom)?
+    let message = "${method}Response"
+    if !contextual(c.custom) { return convert_message(c.converter, message, data, false, 0, c.custom)? }
+    let schedules = history_schedules(mut c, method, data, request)?
+    let routing = ConversionScope { ns: c.ns.clone(), schedules }
+    let owner = context_override(routing, context, message, 0, data)?
+    convert_message(c.converter, message, data, false, 0, c.custom, if owner is .None { context } else { owner }, routing)?
 }
 
 priv fn update_kind(any: [u8]) -> str fails { grpc.Status } {
@@ -135,7 +143,8 @@ priv fn convert_fields(c: DataConverter, message: str, data: [u8], encode: bool,
 }
 
 priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool, depth: u64,
-    custom: ConverterStages, in_failure: bool = false, skip_typed: bool = false) -> Vec<u8>
+    custom: ConverterStages, context: SerializationContext = .None, routing: ConversionScope = ConversionScope {},
+    in_failure: bool = false, skip_typed: bool = false) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if depth > 64 { fail grpc.Status.data_loss("payload nesting limit exceeded") }
     if message == "common.Payload" {
@@ -144,21 +153,24 @@ priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool
         if encode {
             c.check_size(data.len())?
             let body = std.slice.to_vec(data)
-            if typed { body = transform(custom.typed, .EncodePayload, move body)? }
-            body = transform(custom.hook, .EncodePayload, move body)?
+            if typed { body = transform(custom.typed, .EncodePayload, context, move body)? }
+            body = transform(custom.hook, .EncodePayload, context, move body)?
             return convert_payload(c, body, true)?
         }
-        let decoded = transform(custom.hook, .DecodePayload, convert_payload(c, data, false)?)?
-        if typed { decoded = transform(custom.typed, .DecodePayload, move decoded)? }
+        let decoded = transform(custom.hook, .DecodePayload, context, convert_payload(c, data, false)?)?
+        if typed { decoded = transform(custom.typed, .DecodePayload, context, move decoded)? }
         c.check_size(decoded.len())?
         return decoded
     }
     let failure = message == "failure.Failure"
+    if !c.encode_tracing_headers && message == "common.Header.FieldsEntry" && text_field(data, 1)? == TRACE_HEADER {
+        return std.slice.to_vec(data)
+    }
     let untyped = skip_typed || ((failure || message == "common.Memo") &&
         custom.typed is .Some(channel) && channel.stage is .Transfer)
     let hook = failure && !in_failure && custom.hook.is_some()
     let attributes = failure && c.encode_failure_attributes
-    let input = if hook && encode { transform(custom.hook, .EncodeFailure, std.slice.to_vec(data))? } else { Vec.new<u8>() }
+    let input = if hook && encode { transform(custom.hook, .EncodeFailure, context, std.slice.to_vec(data))? } else { Vec.new<u8>() }
     if attributes && encode {
         input = encode_attributes(if hook { input.view_of() } else { data })?
     }
@@ -167,6 +179,20 @@ priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool
         fail grpc.Status.unimplemented("unknown raw history encoding")
     }
     let out = proto.Writer.new()
+    // Map order is unspecified. Decode the workflow-scoped bookkeeping
+    // first to get the local ID even if the encoded result arrives first.
+    let local: SerializationContext = .None
+    if contextual(custom) && (message == "command.RecordMarkerCommandAttributes" ||
+        message == "history.MarkerRecordedEventAttributes") && text_field(data, 1)? == "core_local_activity" {
+        for entry in fields(data, 2)? {
+            if text_field(entry, 1)? != "data" { continue }
+            let converted = convert_message(c, codec_child(message, 2), entry, encode, depth + 1, custom, context, routing)?
+            let meta = decode_payloads<LocalMarker>(bytes_field(if encode { entry } else { converted }, 2)?)?
+            local = activity_scope(context, meta.activity_id, true)
+            out.message(2, converted)
+        }
+        if local is .None { fail grpc.Status.data_loss("missing local activity metadata") }
+    }
     try {
         let reader = proto.Reader.new(source, proto.Options.standard())?
         while reader.next(source)? is .Some(field) {
@@ -181,7 +207,19 @@ priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool
             } else if tag >= 1 && tag <= 536_870_911 {
                 let nested = reader.bytes_view(source, field)?
                 let encoded_attributes = failure && tag == 20
-                out.message(tag, convert_message(c, child, nested, encode, depth + 1, custom,
+                let local_field = if local is .None { false }
+                else if tag == 2 {
+                    let key = text_field(nested, 1)?
+                    if key == "data" { continue }
+                    key == "input" || key == "result"
+                } else { child == "failure.Failure" }
+                let owner: SerializationContext = if contextual(custom) {
+                    if message == "history.WorkflowExecutionStartedEventAttributes" && tag == 6 {
+                        scheduled_input_context(context, data)?
+                    } else { context_override(routing, context, child, tag, nested)? }
+                } else { .None }
+                let effective = if local_field { local } else if owner is .None { context } else { owner }
+                out.message(tag, convert_message(c, child, nested, encode, depth + 1, custom, effective, routing,
                     failure || in_failure, untyped || encoded_attributes)?)
             }
         }
@@ -191,6 +229,6 @@ priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool
     }
     let result = out.finish()
     if attributes && !encode { result = decode_attributes(move result)? }
-    if hook && !encode { return transform(custom.hook, .DecodeFailure, move result)? }
+    if hook && !encode { return transform(custom.hook, .DecodeFailure, context, move result)? }
     result
 }

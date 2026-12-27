@@ -53,7 +53,7 @@ priv fn await_shutdown(stop: std.tasks.CancelSource, move watcher: std.sys.Signa
     fail grpc.Status.internal("worker exited unexpectedly")
 }
 
-priv fn with_client(feature: Feature, counts: features.NexusCounts, options: temporal.ConnectionOptions,
+priv fn with_client(feature: Feature, control: features.WorkerControl, options: temporal.ConnectionOptions,
     body: (mut temporal.Client) -> Result<(), grpc.Status>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
@@ -64,7 +64,15 @@ priv fn with_client(feature: Feature, counts: features.NexusCounts, options: tem
     temporal.Client.with_profile(profile) { mut client =>
         if feature is .Sync(scenario) && scenario.service() == "codec-service" {
             try client.with_conversion<()>(
-                { op, data => try scenario.convert(counts, op, data) },
+                { op, data => try scenario.convert(control.nexus, op, data) },
+                { mut converted => body(mut converted).clone() })
+        } else if feature is .EncodedHeaders {
+            try client.with_conversion<()>(
+                { op, data => try features.tracing_codec(op, data) },
+                { mut converted => body(mut converted).clone() })
+        } else if feature is .Serialization(_) {
+            try client.with_context_conversion<()>(
+                { op, context, data => try features.signing_codec(control.signatures, op, context, data) },
                 { mut converted => body(mut converted).clone() })
         } else if feature is .Codec {
             try client.with_conversion<()>(
@@ -78,10 +86,10 @@ priv fn with_client(feature: Feature, counts: features.NexusCounts, options: tem
 }
 
 priv fn drive(control: features.WorkerControl, feature: Feature, opts: Options, ctx: features.FeatureContext) -> features.Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
     let outcome: features.Outcome = .Passed
-    with_client(feature, control.nexus, opts.connection) { mut client =>
+    with_client(feature, control, opts.connection) { mut client =>
         try { outcome = execute(feature, ctx, mut client, control, opts.connection)? }
     }?
     outcome
@@ -97,13 +105,13 @@ priv fn nexus_services(feature: Feature) -> Vec<str> {
     }
 }
 
-priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Registered<R>,
+priv fn poll_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Registered<R>,
     options: temporal.WorkerOptions, stop: std.tasks.CancelSource, feature: Feature,
     control: features.WorkerControl, polling: Pollers)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { temporal.Failure } {
-    registered.run_with_services(options, stop, nexus_services(feature), { connection, body =>
-        try with_client(feature, control.nexus, connection, body)
+    registered.run_with_services_and_local(options, stop, nexus_services(feature), { connection, body =>
+        try with_client(feature, control, connection, body)
     }, { task =>
         match feature {
             .Async(scenario) => scenario.handle(task, options.task_queue)
@@ -118,6 +126,9 @@ priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Re
         }
         if feature is .PollShutdown { control.stop.token().wait() }
         activity(feature, mut client, task)
+    }, { task =>
+        if feature is .Serialization(.Local) { features.SignedLocal.local_outcome(task) }
+        else { temporal.unknown_local_activity(task) }
     }) { event =>
         match event {
             .Polling(.Workflow) => polling.workflow.store(true, .Relaxed)
@@ -132,10 +143,10 @@ priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Re
 
 priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: Options, ctx: features.FeatureContext, move registry: R,
     minimum: u64) -> features.Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
     let control = features.WorkerControl { stop: std.tasks.CancelSource.new() }
-    defer { control.stop.close() }
+    defer { control.stop.close(); let _ = control.signatures.into_inner() }
     if ctx.role == .Client {
         match feature {
             .QueryTimeout | .PollShutdown | .Shutdown | .WorkerRestart | .PreventClose | .ContinueUpdate |
@@ -152,6 +163,7 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
         workflows: temporal.WorkerLimits { slots: 1, pollers: 1 }
         activities: temporal.WorkerLimits { slots: 1, pollers: 1 }
     }
+    if !(feature is .Serialization(.Local)) { options.local_activity_slots = 0 }
     if minimum == 0 { options.workflows = temporal.WorkerLimits { slots: 0, pollers: 0 } }
     let nexus = !nexus_services(feature).is_empty()
     if feature is .EagerActivity || (nexus && !(feature is .Transfer)) {
@@ -195,13 +207,13 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
     let outcome = scope {
         let parent = std.tasks.scope_token()
         let worker = fork {
-            let result = try run_worker(registered, options, control.stop, feature, control, polling)
+            let result = try poll_worker(registered, options, control.stop, feature, control, polling)
             // Only a driver-requested stop leaves the supervisor running.
             if result.is_ok() && control.stop.is_cancelled() && !stop.is_cancelled() {
                 control.drained.release(1)
                 control.restart.acquire(1)
                 if !stop.is_cancelled() {
-                    result = try run_worker(registered, options, stop, feature, control, polling)
+                    result = try poll_worker(registered, options, stop, feature, control, polling)
                 }
             }
             // Wake a client blocked in get_result if a poller fails.
@@ -228,7 +240,7 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
         outcome
     }
     if outcome is .Passed && opts.replay && ctx.role == .Both && minimum > 0 {
-        with_client(feature, control.nexus, opts.connection) { mut client =>
+        with_client(feature, control, opts.connection) { mut client =>
             try replay(registered, mut client, ctx.task_queue, minimum)
         }?
     }
@@ -269,11 +281,11 @@ priv fn deployment_worker(opts: Options, ctx: features.FeatureContext, build: st
 }
 
 priv fn supervise_versions(scenario: features.Routing, opts: Options, ctx: features.FeatureContext) -> features.Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
     if ctx.role != .Both { fail grpc.Status.failed_precondition("routing requires both local workers") }
     let control = features.WorkerControl { stop: std.tasks.CancelSource.new() }
-    defer { control.stop.close() }
+    defer { control.stop.close(); let _ = control.signatures.into_inner() }
     let first = deployment_worker(opts, ctx, "1.0")
     first.workflow_versioning_behaviors.insert("WaitForSignal", scenario.first)
     let second = deployment_worker(opts, ctx, "2.0")
@@ -304,10 +316,54 @@ priv fn supervise_versions(scenario: features.Routing, opts: Options, ctx: featu
         result?
     }
     if outcome is .Passed && opts.replay {
-        with_client(.Routing(scenario), control.nexus, opts.connection) { mut client =>
+        with_client(.Routing(scenario), control, opts.connection) { mut client =>
             if scenario.expected == 1 { try replay(one, mut client, ctx.task_queue, 1) }
             else { try replay(two, mut client, ctx.task_queue, 1) }
         }?
     }
     outcome
+}
+
+priv fn check_workflow_span(records: Vec<log.OwnedRecord>, role: features.Role) fails { grpc.Status } {
+    let caller: Option<std.log.SpanContext> = .None
+    for record in records {
+        if record.kind == .SpanEnd && record.msg == "blood-caller" { caller = record.ctx }
+    }
+    if role == .Both && caller.is_none() { fail grpc.Status.data_loss("missing caller span") }
+    for record in records {
+        if record.kind != .SpanEnd || record.msg != "temporal.workflow" { continue }
+        let .Some(child) = record.ctx else { continue }
+        let .Some(parent_id) = record.parent_id else { continue }
+        if caller is .Some(parent) && (parent_id != parent.span_id || child.trace_id != parent.trace_id) {
+            fail grpc.Status.data_loss("workflow span does not descend from caller")
+        }
+        return
+    }
+    fail grpc.Status.data_loss("missing child workflow span")
+}
+
+test "a parented workflow span must belong to the calling trace and span" {
+    let spans = log.Ring.Buffer.new(16)
+    defer { spans.close() }
+    provide { std.sys.Clock.Test, std.Log.Null, log.Ring(spans) } {
+        let caller = std.Log.span("blood-caller")
+        let .Some(parent) = caller.context() else { assert false; return }
+        caller.end()
+        let other = std.Log.span("other")
+        let .Some(unrelated) = other.context() else { assert false; return }
+        other.end()
+        let wrong = parent
+        wrong.trace_id = unrelated.trace_id
+        let child = std.Log.span_at(.Info, "temporal", .Some(wrong), "temporal.workflow", [])
+        child.end()
+        assert (try check_workflow_span(spans.snapshot(), .Both)) is .Err(e) && e.code == .DataLoss
+        spans.clear()
+        let next = std.Log.span("blood-caller")
+        let nested = std.Log.span("nested")
+        let wrong_parent = std.Log.span("temporal.workflow")
+        wrong_parent.end()
+        nested.end()
+        next.end()
+        assert (try check_workflow_span(spans.snapshot(), .Both)) is .Err(e) && e.code == .DataLoss
+    }
 }

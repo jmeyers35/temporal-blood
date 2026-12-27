@@ -82,7 +82,7 @@ impl TransferType<OffsetValue> for CheckedValue {
 fn CheckedEcho(mut _ctx: WorkflowContext, input: CheckedValue) -> CheckedValue { input }
 
 test "transfer errors fail the workflow task without closing the execution" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.Log.Null } {
         for (input, expected) in [
             (payloads("wrong shape"), grpc.Status.invalid_argument("Invalid JSON for requested payload type")),
             (payloads(OffsetValue { value: 0 }), grpc.Status.invalid_argument("invalid input")),

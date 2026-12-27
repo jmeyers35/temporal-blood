@@ -47,7 +47,8 @@ def checkout(path):
         raise ValueError(f"{path} is at {actual}, expected {pin}")
     changes = subprocess.check_output(
         ["git", "status", "--porcelain", "--untracked-files=all", "--ignored", "--",
-         "features/", "dockerfiles/dynamicconfig/"], cwd=path, text=True)
+         "features/", "dockerfiles/dynamicconfig/", "harness/python/", "pyproject.toml", "uv.lock"],
+        cwd=path, text=True)
     if changes:
         raise ValueError(f"{path} has changes to pinned inputs:\n{changes.rstrip()}")
     return path
@@ -257,6 +258,33 @@ def summary(command, env, name, selection):
     return outcome, entry["message"]
 
 
+def tracing_pairs(upstream, address, namespace, selection):
+    environment = HARNESS.parent / "features-python"
+    subprocess.run(["uv", "sync", "--frozen", "--no-dev", "--no-install-project"], cwd=upstream,
+                   env={**os.environ, "UV_PROJECT_ENVIRONMENT": str(environment)}, check=True)
+    flags = ["--server", address, "--namespace", namespace]
+    commands = {
+        "blood": [HARNESS, *flags],
+        "python": [environment / "bin/python", "-B", "-E", "-m", "harness.python.main", *flags],
+    }
+    for client, worker in [("python", "blood"), ("blood", "python")]:
+        pair = f"{client}-{worker}"
+        target = f"{selection}-{pair}"
+        with process([*commands[worker], "--role", "worker", target], cwd=upstream,
+                     stdout=subprocess.PIPE) as child:
+            if not select.select([child.stdout], [], [], 15)[0] or child.stdout.readline() != b"FEATURE_WORKER_READY\n":
+                raise RuntimeError(f"{pair} worker failed to start")
+            subprocess.run([*commands[client], "--role", "client", target], cwd=upstream,
+                           timeout=45, check=True)
+            if child.poll() is not None:
+                raise RuntimeError(f"{pair} worker exited before shutdown")
+            child.terminate()
+            status = child.wait(timeout=15)
+            if status != (0 if worker == "blood" else -signal.SIGTERM):
+                raise RuntimeError(f"{pair} worker exited with {status}: {child.stdout.read()!r}")
+        print(f"  {client} client and {worker} worker passed", flush=True)
+
+
 def run_feature(args, address, name, config, variant):
     command = [HARNESS, "--server", address, "--namespace", args.namespace]
     if args.no_history_check:
@@ -279,7 +307,10 @@ def run_feature(args, address, name, config, variant):
         counts = [config.get(key, 0) for key in ("expectUnauthedProxyCount", "expectAuthedProxyCount")]
         if any(counts):
             command.extend(["--http-proxy-url", resources.enter_context(connect_proxy(address, counts))])
-        return summary(command, env, name, selection)
+        outcome, message = summary(command, env, name, selection)
+        if outcome == "PASS" and name == "tracing/encoded_headers":
+            tracing_pairs(args.features_dir, address, args.namespace, selection)
+        return outcome, message
 
 
 def main():
@@ -291,7 +322,8 @@ def main():
     parser.add_argument("patterns", nargs="*", help="feature names or globs, e.g. 'activity/*'")
     args = parser.parse_args()
 
-    upstream = checkout(args.features_dir)
+    upstream = checkout(args.features_dir).resolve()
+    args.features_dir = upstream
     HARNESS.parent.mkdir(exist_ok=True)
     subprocess.run(["blood", "build", "features_harness.main", "-o", HARNESS], cwd=ROOT, check=True)
     registry = json.loads(subprocess.check_output([HARNESS, "--list-features"]))

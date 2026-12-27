@@ -39,10 +39,10 @@ test "signal with start shifts retry, memo and priority fields but retains timeo
     }
     opts.memo.put("id", "key")
     let normal = provide { std.sys.Random.Live } {
-        start_request("ns", "me", "order", payloads("x"), opts, false)?.finish()
+        start_request("ns", "me", "order", payloads("x"), opts)?.finish()
     }
     let signal = provide { std.sys.Random.Live } {
-        start_request("ns", "me", "order", payloads("x"), opts, true)?.finish()
+        start_request("ns", "me", "order", payloads("x"), opts, .Some(StartSignal { name: "add", input: payloads("signal") }))?.finish()
     }
     assert number_field(bytes_field(normal, 12)?, 4)? == 3
     assert number_field(bytes_field(signal, 15)?, 4)? == 3

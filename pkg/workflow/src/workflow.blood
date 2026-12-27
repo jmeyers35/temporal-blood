@@ -39,6 +39,7 @@ priv enum Operation {
     Timer
     Activity
     LocalActivity
+    SideEffect
     Child
     Nexus
     SignalExternal
@@ -81,6 +82,7 @@ priv enum ChildErrorMode { InitialRun, TerminalRun }
 /// Low-level execution context for temporal.internal.WorkflowHandler. Use WorkflowContext in workflow functions.
 pub struct BaseWorkflowContext {
     pub info: WorkflowInfo = WorkflowInfo {}
+    priv trace_context: Option<std.log.SpanContext> = .None
     priv streams: Map<str, RandomStream> = Map.new()
     priv stream_positions: Map<str, u64> = Map.new()
     priv random_resets: Vec<RandomReset> = []
@@ -94,6 +96,7 @@ pub struct BaseWorkflowContext {
     priv main_state: Option<WorkflowSnapshot> = .None
     priv committed_state: Option<WorkflowSnapshot> = .None
     priv evaluated: bool = false
+    priv projecting: bool = false
     priv current_details: str = ""
     priv epoch: u64 = 0
     priv patches: Vec<RecordedPatch> = []
@@ -123,6 +126,7 @@ pub struct BaseWorkflowContext {
     priv locals: Vec<PendingLocal> = []
     priv canceled: bool = false
     priv canceled_at: u64 = 0
+    priv cancellation_reason: str = ""
     priv commands: Vec<Vec<u8>> = []
     priv command_groups: Map<u64, Vec<u8>> = Map.new()
     priv skip_eager: Set<str> = Set.new()
@@ -147,7 +151,7 @@ priv fn start_operation<T>(mut wf: BaseWorkflowContext, kind: Operation, move da
     }
     let event_id = wf.records[index].event_id
     if kind != .LocalActivity { replay_command(mut wf, event_id)? }
-    if wf.staged && event_id != 0 {
+    if (wf.staged || kind == .SideEffect) && event_id != 0 {
         let recorded = wf.records[index].scheduled_at
         let scheduled = wf.history_length()
         if recorded != scheduled && !(wf.records[index].renewed_local && scheduled < recorded) {
@@ -160,6 +164,27 @@ priv fn start_operation<T>(mut wf: BaseWorkflowContext, kind: Operation, move da
     wf.cursor += 1
     seek_operation(mut wf)
     CancellableFuture { index }
+}
+
+pub fn BaseWorkflowContext.side_effect<T: std.Json>(mut wf: BaseWorkflowContext, compute: () -> T from {})
+    -> T fails { grpc.Status, temporal.internal.Suspended } {
+    if wf.cursor < wf.records.len() {
+        let handle = start_operation<T>(mut wf, .SideEffect, [])?
+        return decode_payloads<T>(wf.records[handle.index].attrs)?
+    }
+    // Neither a private projection nor a cut through the final command batch
+    // can supply an unrecorded value. Only the live decision may compute it.
+    if wf.is_replaying() {
+        if wf.order.mode == .Partial && wf.epoch + 1 == wf.tasks.len() { fail suspend([]) }
+        fail mismatch(wf.cursor)
+    }
+    if wf.projecting { fail suspend([]) }
+    let value = compute()
+    let attrs = proto.Writer.new()
+    attrs.string(1, "SideEffect")
+    local_detail(mut attrs, "data", payloads(value))
+    let _ = start_operation<T>(mut wf, .SideEffect, command(9, 10, attrs))?
+    value
 }
 
 pub fn BaseWorkflowContext.timer(mut wf: BaseWorkflowContext, seconds: u64) -> CancellableFuture<bool> fails { grpc.Status } {
@@ -284,7 +309,7 @@ pub fn BaseWorkflowContext.cancel<T>(mut wf: BaseWorkflowContext, handle: Cancel
 priv fn cancel_operation<T>(mut wf: BaseWorkflowContext, handle: CancellableFuture<T>, reason: str, recorded_task: u64 = 0)
     fails { grpc.Status } {
     let i = handle.index
-    if wf.records[i].canceled_by_handler { return }
+    if wf.records[i].kind == .SideEffect || wf.records[i].canceled_by_handler { return }
     wf.records[i].canceled_by_handler = true
     let id = wf.records[i].event_id
     if id == 0 || wf.records[i].kind == .CanceledBeforeStart {
@@ -429,6 +454,7 @@ pub fn BaseWorkflowContext.signal<T: std.Json>(mut wf: BaseWorkflowContext, name
 priv struct ExecutionState {
     wf: BaseWorkflowContext
     ids: Map<u64, u64> = Map.new()
+    schedules: ScheduleCursor = ScheduleCursor {}
     last: u64 = 0
     bytes: u64 = 0
 }
@@ -446,6 +472,7 @@ priv fn replay_state(move name: str, queue: str, events: Vec<Vec<u8>>) -> Execut
     let input = bytes_field(start, 6)?
     let wf = BaseWorkflowContext { name, queue: queue.clone(), input }
     wf.info = info_from_start(start, queue)?
+    wf.trace_context = workflow_parent(wf.info.header)
     wf.start_retry_policy = bytes_field(start, 17)?
     wf.info.start_time = workflow_time(events[0])?
     wf.execution_timeout = replay_timeout(start, 7)?
@@ -521,6 +548,7 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
             20 => {
                 wf.canceled = true
                 wf.canceled_at = event_id
+                wf.cancellation_reason = text_field(bytes_field(event, 28)?, 1)?
                 wf.mutation_index = wf.mutations.len()
                 for change in wf.mutations { apply_metadata(mut wf.info, change.values, change.search) }
                 for i in 0..wf.patches.len() { apply_patch_index(mut wf, i) }
@@ -549,7 +577,9 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
             _ => apply_event(mut wf.records, mut ids, mut wf.local_history, kind, event_id, event)?
         }
         if wf.records.len() > before {
-            if !wf.tasks.is_empty() { wf.records[before].scheduled_at = wf.tasks[wf.tasks.len() - 1].id }
+            if !wf.tasks.is_empty() && wf.records[before].scheduled_at == 0 {
+                wf.records[before].scheduled_at = wf.tasks[wf.tasks.len() - 1].id
+            }
             // Handlers can revisit commands in a different order. Allocate IDs
             // in schedule order, including timers canceled before submission.
             let op = wf.records[before].kind

@@ -73,7 +73,7 @@ test "start links and callback links stay in distinct fields and signal-start re
         reference: .Some(.Request { request_id: "source-request", event_type: 1 })
     })
     let signal = provide { std.sys.Random.Live } {
-        start_request("ns", "id", "Receipt", payloads("tea"), options, true)?.finish()
+        start_request("ns", "id", "Receipt", payloads("tea"), options, .Some(StartSignal { name: "add", input: payloads("signal") }))?.finish()
     }
     let event = bytes_field(bytes_field(signal, 24)?, 1)?
     assert text_field(bytes_field(event, 101)?, 1)? == "source-request"
@@ -81,7 +81,7 @@ test "start links and callback links stay in distinct fields and signal-start re
     cb.headers.insert("nexus-operation-token", "opaque")
     options.completion_callbacks.push(move cb)
     let normal = provide { std.sys.Random.Live } {
-        start_request("ns", "id", "Receipt", payloads("tea"), options, false)?.finish()
+        start_request("ns", "id", "Receipt", payloads("tea"), options)?.finish()
     }
     assert fields(normal, 24)? == fields(signal, 24)?
     let callback = bytes_field(normal, 21)?
@@ -90,7 +90,7 @@ test "start links and callback links stay in distinct fields and signal-start re
     assert nexus_headers(nexus, 2)?.lookup("nexus-operation-token") == .Some("opaque")
     assert text_field(bytes_field(bytes_field(callback, 100)?, 2)?, 1)? == "batch"
     let invalid = provide { std.sys.Random.Live } {
-        try start_request("ns", "id", "Receipt", payloads("tea"), options, true)
+        try start_request("ns", "id", "Receipt", payloads("tea"), options, .Some(StartSignal { name: "add", input: payloads("signal") }))
     }
     assert invalid is .Err(e) && e.code is .InvalidArgument
 }

@@ -17,7 +17,7 @@ test "normal and signal starts encode exactly one routing override for any deplo
         }
         try {
             let wire = provide { std.sys.Random.Live } {
-                start_request("ns", "client", "Order", payloads(true), options, t.bool())?.finish()
+                start_request("ns", "client", "Order", payloads(true), options, if t.bool() { .Some(StartSignal { name: "add", input: payloads("signal") }) } else { .None })?.finish()
             }
             let routing = bytes_field(wire, 25)?
             let pinned = bytes_field(routing, 3)?

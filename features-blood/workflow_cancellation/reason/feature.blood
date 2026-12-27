@@ -1,0 +1,28 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct CancelReason {}
+
+priv fn CancelReason.definition() -> temporal.WorkflowDefinition<CancelReason, temporal.Arguments, str> {
+    temporal.WorkflowDefinition { name: "CancelReason" }
+}
+
+pub fn CancelReason.registry() -> temporal.WorkflowRegistration<CancelReason, temporal.Arguments, str> {
+    temporal.register_workflow(CancelReason.definition())
+}
+
+impl temporal.Workflow<temporal.Arguments, str> for CancelReason {
+    fn handlers(mut h: temporal.Handlers<CancelReason, temporal.Arguments, str>) {
+        h.init0 { => CancelReason {} }
+        h.complete_on_cancel { mut wf => .Ok(wf.cancellation_reason() ?? "") }
+    }
+}
+
+pub fn run_cancel_reason(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let reason = "cancelled by the client"
+    let run = client.start_workflow(CancelReason.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    run.cancel_with_reason(mut client, reason)?
+    require(run.get_result(mut client)? == reason, "workflow returned the wrong cancellation reason")?
+    .Passed
+}
