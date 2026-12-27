@@ -44,6 +44,7 @@ priv fn nexus_start_workflow(mut c: Client, move task: NexusTask, workflow_id: s
     workflow_type: str, queue: str, input: [u8], options: WorkflowStartOptions) -> WorkflowExecutionInfo
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let .Start(start) = task.request else { fail grpc.Status.invalid_argument("expected Nexus start") }
+    if start.request_id.is_empty() { fail grpc.Status.invalid_argument("Nexus workflow start requires a request ID") }
     let linked = options.clone()
     linked.workflow_id = workflow_id.clone()
     linked.task_queue = queue.clone()

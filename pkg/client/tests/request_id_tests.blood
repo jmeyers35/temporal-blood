@@ -157,6 +157,24 @@ test "intercepted signals and cancellations default to UUID v4 request IDs" {
     }
 }
 
+test "a Nexus workflow start requires an inbound request ID before sending any RPC" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let c = recording_client(calls, 2)
+        defer { c.close() }
+        let task = NexusTask {
+            endpoint: "shop", service: "Store", operation: "Ship", headers: Map.new()
+            request: .Start(NexusStart { request_id: "", callback: "", callback_headers: Map.new(), input: payload("tea") })
+            deadline_ns: .None, poller_group: "", token: [1], temporal_failures: false
+        }
+        let options = WorkflowStartOptions { workflow_id: "order-", task_queue: "queue", request_id: "explicit" }
+        let result = try c.start_nexus_workflow(move task, "order-", "Ship", "queue", "tea", options)
+        assert result is .Err(e) && e.code is .InvalidArgument
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
 test "a Nexus workflow cancellation keeps the request ID derived from its operation token" {
     provide { std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
