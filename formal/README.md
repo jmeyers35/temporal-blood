@@ -1,26 +1,17 @@
 # TLA+ models
 
-The three models in [`formal/tla/`](tla/) check workflow replay, sticky worker
-caching and shutdown, and update handlers across workflow tasks.
-
 Run [`just formal`](../justfile) at the repository root with `tlc` on your
-`PATH`. If `blood` is also on your `PATH`, the recipe validates native Blood
-traces against the models.
-
-All configured invariants held for all three models. TLC's separate
-`NoDeadlock` check found no deadlocks.
+`PATH`. If `blood` is also on your `PATH`, the recipe checks native Blood
+traces against the [models](tla/).
 
 ## Replay
 
-TLC explored 342 distinct states of [`Replay.tla`](tla/Replay.tla) with
-[`Replay.cfg`](tla/Replay.cfg). It checked `ExactReplay`, `ScopedTimers`, and
-`GroupedContinue`.
+[`Replay.tla`](tla/Replay.tla) checks that replay consumes the recorded timers
+and preserves scope tags on new timers and continue-as-new. The inner scope
+can reuse the outer scope's ID. Histories contain up to two timers, each
+lasting [one or two seconds](tla/Replay.cfg).
 
-- The model nests two scopes. The outer scope ID is `"review"`. The inner ID
-  is `"review"` or `"orders"`.
-- The history contains zero to two timers. Each timer lasts 1 or 2 seconds.
-- The chart omits scope IDs and group tags. It hides 84 `Done` self-loops
-  across 74 rejected and 10 accepted states.
+The chart omits scope IDs, group tags, and terminal self-loops.
 
 ```mermaid
 ---
@@ -79,18 +70,12 @@ stateDiagram-v2
 
 ## StickyWorker
 
-TLC explored 2,941 distinct states of [`StickyWorker.tla`](tla/StickyWorker.tla)
-with the full [`StickyWorker.cfg`](tla/StickyWorker.cfg) configuration.
-It checked `Rehydrated`, `BoundedCache`, `PublishedSafely`, `LatestSaved`, and
-`Drained`.
+[`StickyWorker.tla`](tla/StickyWorker.tla) checks history reconstruction,
+cache ownership, and shutdown with a [one-entry cache](tla/StickyWorker.cfg).
+The normal slot handles run A. The sticky slot can handle run A or B.
 
-- The cache holds one entry. The normal slot handles run A. The sticky slot
-  can handle run A or run B.
-- To fit the 500-state limit, the chart uses a reduced model with 478 states.
-  Both slots handle run A, so the chart omits the sticky slot's run B case.
-  It groups `closed`, `renewed`, and `reset` replies under `failed`.
-- The nodes omit cache contents and ownership tickets. The chart groups all
-  12 `Done` self-loops in a single state after background jobs close.
+The chart shows both slots on run A. It groups `closed`, `renewed`, and
+`reset` replies under `failed` and omits cache contents and ownership tickets.
 
 ```mermaid
 ---
@@ -163,22 +148,16 @@ stateDiagram-v2
 
 ## Handlers
 
-TLC explored 410 distinct states of [`Handlers.tla`](tla/Handlers.tla) with
-[`Handlers.cfg`](tla/Handlers.cfg). It checked nine invariants.
+[`Handlers.tla`](tla/Handlers.tla) checks admission, visible writes, reply
+order, committed queries, and cancellation across workflow tasks.
+Each case uses two reservations or one tally request.
 
-- `TurnVisibility`, `OrderedReplies`, and `CommittedProjection`
-- `ValidatorRejection`, `SyncAdmission`, `DeferredAdmission`, and `TallyResume`
-- `PendingTimers` and `PendingCancellation`
-
-The model covers two reservations or one of four fixed tally requests.
-
-- Each reservation amount is `2`, `15`, or `-1`. The timer schedules
-  `<<2,2>>`, `<<2,3>>`, and `<<3,2>>` give the task number when each timer fires.
+- Each reservation uses a [configured amount](tla/Handlers.cfg) of `2` or `15`, or `-1` for failure.
+  The pairs `<<2,2>>`, `<<2,3>>`, and `<<3,2>>` identify the task when each timer fires.
 - The tally requests are `add(-1)`, `add(4)`, `later(4)`, and `unrecognized(4)`.
-- The chart omits amounts, balances, replies, adapter mode, and 69 `Done`
-  self-loops.
-- One arrow per task represents both handler executions. Its label reads
-  "both reservation handlers run in inbox order".
+
+Each reservation step shows both handlers in inbox order. The chart omits
+amounts, balances, replies, adapter mode, and terminal self-loops.
 
 ```mermaid
 ---

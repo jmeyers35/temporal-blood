@@ -8,11 +8,11 @@ cargo build --locked --manifest-path pkg/wasmtime/host/Cargo.toml
 export LIBRARY_PATH="$CARGO_TARGET_DIR/debug"
 ```
 
-Link your Blood entry point with `temporal_wasmtime` and provide `wasmtime.Native` at the root. See the [package](../sdk-core/tests/fixtures/wasmdemo/package.blood) and [worker](../sdk-core/tests/fixtures/wasmdemo/main.blood). Add the library directory to `DYLD_LIBRARY_PATH` on macOS or `LD_LIBRARY_PATH` on Linux when you run your worker.
+Link [`temporal_wasmtime`](../sdk-core/tests/fixtures/wasmdemo/package.blood) and provide `wasmtime.Native` and `std.tasks.PoolTasks` at the [worker entry point](../sdk-core/tests/fixtures/wasmdemo/main.blood). At runtime, add the library directory to `DYLD_LIBRARY_PATH` on macOS or `LD_LIBRARY_PATH` on Linux.
 
-Call `temporal.with_wasm_workflows` with the namespace and component bytes. Each registration processes one task at a time. The worker creates a fresh guest for each task and replays prior activations. Use `temporal.Arguments` as the workflow output type.
+Pass the namespace and trusted component bytes to `temporal.with_wasm_workflows`. Each registration processes one task at a time and replays prior activations in a fresh guest.
 
-For queries and updates, pass the handler as both arguments to `Client.work_with_messages`.
+Use `temporal.Arguments` as the worker's output type. For queries and updates, use the same handler for workflows and messages.
 
 ```blood
 let _ = client.work_with_messages<temporal.Arguments, temporal.WasmWorkflows, temporal.WasmWorkflows>(
@@ -20,10 +20,16 @@ let _ = client.work_with_messages<temporal.Arguments, temporal.WasmWorkflows, te
 )?
 ```
 
-Use `Client.work_once` for workflows that only need signals. Use `temporal.replay_history` with the same handler for offline replay.
+Use `Client.work_once` for workflows that only need signals. For offline replay, pass the same handler to `temporal.replay_history`.
 
-The host uses the [Temporal SDK 1.4.0 workflow interface](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6/crates/sdk/wit). Trusted components can schedule timers and remote activities, receive signals, answer queries, and run updates with validators. A handler can wait for a later activation. The host accepts patch markers and current details. It uses Core's run ID seed for the guest's random streams. Initialization includes the workflow ID, start time, execution timeout, arguments, headers, memo, search attributes and task queue. Activations carry the headers of the signal, query or update.
+## Guest capabilities and limits
 
-Child workflows, local activities, guest cancellation commands, and continue-as-new remain unsupported. Start metadata such as the retry policy and root execution is unavailable. Each guest memory has a 64 MiB limit. Each instance has 100 million units of Wasmtime fuel. A complete activation reply must fit in 2 MiB.
+The host uses the [Temporal SDK 1.4.0 workflow interface](https://github.com/temporalio/sdk-rust/tree/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6/crates/sdk/wit). Guests can schedule timers and remote activities, receive signals, answer queries, and validate updates. Handlers can wait across activations. The host supports patch markers and current details. Guest random streams use Core's run ID seed.
 
-Install the Rust `wasm32-unknown-unknown` target and run `WASM_TEST=1 just parity`. The [live test](../sdk-core/tests/integ_tests/wasm.sh) checks a [Rust guest](../sdk-core/tests/fixtures/wasmdemo/guest/src/lib.rs) against recorded Temporal events. Blood and the Rust SDK replay the same history. Blood also rejects a component without the Temporal exports, a changed activity, and a changed result.
+Guests receive the workflow ID, start time, execution timeout, arguments, headers, memo, search attributes, and task queue. Activations include signal, query, and update headers. Guests lack the retry policy and root execution.
+
+The host does not support child workflows, local activities, guest cancellation commands, or continue-as-new. It limits each guest memory to 64 MiB, each instance to 100 million fuel units, and each activation reply to 2 MiB.
+
+## Test replay
+
+Install the Rust `wasm32-unknown-unknown` target and run `WASM_TEST=1 just parity`. The [live test](../sdk-core/tests/integ_tests/wasm.sh) runs a [Rust guest](../sdk-core/tests/fixtures/wasmdemo/guest/src/lib.rs) and replays its history in Blood and Rust.
