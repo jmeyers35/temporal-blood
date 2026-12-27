@@ -1,0 +1,39 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct UpdateActivities { total: u64 = 0 }
+
+priv fn UpdateActivities.definition() -> temporal.WorkflowDefinition<UpdateActivities, temporal.Arguments, u64> {
+    temporal.WorkflowDefinition { name: "UpdateActivities" }
+}
+
+pub fn UpdateActivities.registry() -> temporal.WorkflowRegistration<UpdateActivities, temporal.Arguments, u64> {
+    temporal.register_workflow(UpdateActivities.definition())
+}
+
+priv fn UpdateActivities.update() -> temporal.UpdateDefinition<UpdateActivities, temporal.Arguments, u64> {
+    temporal.UpdateDefinition { name: "updateActivity" }
+}
+
+impl temporal.Workflow<temporal.Arguments, u64> for UpdateActivities {
+    fn handlers(mut h: temporal.Handlers<UpdateActivities, temporal.Arguments, u64>) {
+        h.init0 { => UpdateActivities {} }
+        h.deferred_update_apply(UpdateActivities.update(),
+            { mut wf, _ => try collect_results(mut wf) }, { mut state, total => state.total = total })
+        h.run { mut wf =>
+            try { UpdateActivities.registry().wait_until(mut wf) { state => state.total > 0 }?.total }
+        }
+    }
+}
+
+pub fn run_update_activities(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let empty = temporal.Arguments.new()
+    let run = client.start_workflow(UpdateActivities.definition(), empty, ctx.start_options()?)?
+    let total = run.execute_update(mut client, UpdateActivities.update(), empty,
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    require(total == 30, "expected five activity results of 6, got $total")?
+    require(run.get_result(mut client)? == 30, "workflow did not see the activity total")?
+    require_update_history(run.fetch_history(mut client)?, 1)?
+    .Passed
+}

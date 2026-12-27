@@ -1,0 +1,23 @@
+namespace features
+
+priv fn backfill_range(end: i64) -> temporal.ScheduleBackfill {
+    temporal.ScheduleBackfill {
+        start_time: temporal.ExecutionTime { seconds: end - 120, nanos: 0 }
+        end_time: temporal.ExecutionTime { seconds: end, nanos: 0 }
+        overlap_policy: .AllowAll
+    }
+}
+
+pub fn run_schedule_backfill(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let handle = client.create_schedule(temporal.request_id()?, paused_schedule(ctx, 60)?)?
+    errdefer { handle.delete(mut client) ?? () }
+    let minute = std.time.wall_ns() / 60_000_000_000 * 60
+    handle.backfill(mut client, [
+        backfill_range(minute - 3 * 365 * 24 * 3600),
+        backfill_range(minute - 30 * 60)
+    ])?
+    wait_schedule_actions(mut client, handle, 6)?
+    handle.delete(mut client)?
+    .Passed
+}

@@ -12,19 +12,35 @@ priv enum Feature {
     ChildSignal
     ChildThrow
     Continue
+    ContinueUpdate
     Query
     QueryTimeout
     QueryArguments
     QueryName
     QueryReturn
     Schedule
+    Backfill
+    Cron
+    DuplicateError
+    Pause
+    Trigger
     SignalActivities
     Signal
     SignalChild
     External
     PreventClose
     SignalWithStart
+    UpdateActivities
+    AsyncAccepted
     Update
+    BasicAsync
+    ClientInterceptor
+    Deduplication
+    NonDurableReject
+    SelfUpdate
+    TaskFailure
+    ValidationReplay
+    WorkerRestart
 }
 
 priv fn registrations() -> Map<str, Feature> {
@@ -39,24 +55,41 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("child_workflow/signal", .ChildSignal)
     registry.insert("child_workflow/throws_on_execute", .ChildThrow)
     registry.insert("continue_as_new/continue_as_same", .Continue)
+    registry.insert("continue_as_new/updates_do_not_block_continue_as_new", .ContinueUpdate)
     registry.insert("query/successful_query", .Query)
     registry.insert("query/timeout_due_to_no_active_workers", .QueryTimeout)
     registry.insert("query/unexpected_arguments", .QueryArguments)
     registry.insert("query/unexpected_query_type_name", .QueryName)
     registry.insert("query/unexpected_return_type", .QueryReturn)
     registry.insert("schedule/basic", .Schedule)
+    registry.insert("schedule/backfill", .Backfill)
+    registry.insert("schedule/cron", .Cron)
+    registry.insert("schedule/duplicate_error", .DuplicateError)
+    registry.insert("schedule/pause", .Pause)
+    registry.insert("schedule/trigger", .Trigger)
     registry.insert("signal/activities", .SignalActivities)
     registry.insert("signal/basic", .Signal)
     registry.insert("signal/child_workflow", .SignalChild)
     registry.insert("signal/external", .External)
     registry.insert("signal/prevent_close", .PreventClose)
     registry.insert("signal/signal_with_start", .SignalWithStart)
+    registry.insert("update/activities", .UpdateActivities)
+    registry.insert("update/async_accepted", .AsyncAccepted)
     registry.insert("update/basic", .Update)
+    registry.insert("update/basic_async", .BasicAsync)
+    registry.insert("update/client_interceptor", .ClientInterceptor)
+    registry.insert("update/deduplication", .Deduplication)
+    registry.insert("update/non_durable_reject", .NonDurableReject)
+    registry.insert("update/self", .SelfUpdate)
+    registry.insert("update/task_failure", .TaskFailure)
+    registry.insert("update/validation_replay", .ValidationReplay)
+    registry.insert("update/worker_restart", .WorkerRestart)
     registry
 }
 
-priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temporal.Client, control: features.WorkerControl) -> features.Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temporal.Client,
+    control: features.WorkerControl, connection: temporal.ConnectionOptions) -> features.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { grpc.Status } {
     try {
         match feature {
             .Activity => features.run_activity(ctx, mut client)?
@@ -69,19 +102,35 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .ChildSignal => features.run_child_signal(ctx, mut client)?
             .ChildThrow => features.run_child_throw(ctx, mut client)?
             .Continue => features.run_continue(ctx, mut client)?
+            .ContinueUpdate => features.run_continue_update(ctx, mut client, control.gate, connection)?
             .Query => features.run_query(ctx, mut client)?
             .QueryTimeout => features.run_query_timeout(ctx, mut client, control)?
             .QueryArguments => features.run_unexpected_arguments(ctx, mut client)?
             .QueryName => features.run_unexpected_query_type_name(ctx, mut client)?
             .QueryReturn => features.run_unexpected_return_type(ctx, mut client)?
             .Schedule => features.run_schedule(ctx, mut client)?
+            .Backfill => features.run_schedule_backfill(ctx, mut client)?
+            .Cron => features.run_schedule_cron(ctx, mut client)?
+            .DuplicateError => features.run_schedule_duplicate_error(ctx, mut client)?
+            .Pause => features.run_schedule_pause(ctx, mut client)?
+            .Trigger => features.run_schedule_trigger(ctx, mut client)?
             .SignalActivities => features.run_signal_activities(ctx, mut client)?
             .Signal => features.run_signal(ctx, mut client)?
             .SignalChild => features.run_signal_child(ctx, mut client)?
             .External => features.run_external(ctx, mut client)?
             .PreventClose => features.run_prevent_close(ctx, mut client, control.gate)?
             .SignalWithStart => features.run_signal_with_start(ctx, mut client)?
+            .UpdateActivities => features.run_update_activities(ctx, mut client)?
+            .AsyncAccepted => features.run_async_accepted(ctx, mut client)?
             .Update => features.run_update(ctx, mut client)?
+            .BasicAsync => features.run_basic_async(ctx, mut client)?
+            .ClientInterceptor => features.run_client_interceptor(ctx, mut client)?
+            .Deduplication => features.run_deduplication(ctx, mut client)?
+            .NonDurableReject => features.run_non_durable_reject(ctx, mut client)?
+            .SelfUpdate => features.run_self_update(ctx, mut client)?
+            .TaskFailure => features.run_task_failure(ctx, mut client)?
+            .ValidationReplay => features.run_validation_replay(ctx, mut client)?
+            .WorkerRestart => features.run_worker_restart(ctx, mut client, control)?
         }
     } catch {
         temporal.Failure { message } => fail grpc.Status.failed_precondition(message)
@@ -97,7 +146,9 @@ priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.A
         .RetryOnError => features.AlwaysFail.remote(mut client, task)
         .Shutdown => features.ShutdownActivity.remote(mut client, task)
         .Standalone => features.StandaloneEcho.remote(mut client, task)
-        .SignalActivities => features.SignalActivity.remote(mut client, task)
+        .SignalActivities | .UpdateActivities => features.SignalActivity.remote(mut client, task)
+        .SelfUpdate => features.self_update_activity(mut client, task)
+        .WorkerRestart => features.restart_activity(mut client, task)
         _ => temporal.unknown_activity(mut client, task)
     }
 }
@@ -116,16 +167,29 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .ChildSignal => supervise(feature, opts, ctx, features.SignalChildren {}, 2)?
         .ChildThrow => supervise(feature, opts, ctx, features.ThrowingChildren {}, 2)?
         .Continue => supervise(feature, opts, ctx, features.ContinueAsSame.Registry {}, 2)?
+        .ContinueUpdate => supervise(feature, opts, ctx, features.ContinueUpdate.registry(), 2)?
         .Query => supervise(feature, opts, ctx, features.QueryCounter.registry(), 1)?
         .QueryTimeout | .QueryArguments | .QueryName | .QueryReturn =>
             supervise(feature, opts, ctx, features.QueryChecks.registry(), 1)?
-        .Schedule => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 2)?
+        .Schedule | .Trigger => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 2)?
+        .Backfill => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 6)?
+        .Cron => supervise(feature, opts, ctx, features.CronWorkflow.Registry {}, 2)?
+        .DuplicateError | .Pause => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 0)?
         .SignalActivities => supervise(feature, opts, ctx, features.SignalActivities.registry(), 1)?
         .Signal | .External =>
             supervise(feature, opts, ctx, features.BasicSignal.registry(), 1)?
         .SignalChild => supervise(feature, opts, ctx, features.SignaledChildren {}, 2)?
         .PreventClose => supervise(feature, opts, ctx, features.PendingSignals.registry(), 2)?
         .SignalWithStart => supervise(feature, opts, ctx, features.SignalWithStart.registry(), 2)?
-        .Update => supervise(feature, opts, ctx, features.BasicUpdate.registry(), 1)?
+        .UpdateActivities => supervise(feature, opts, ctx, features.UpdateActivities.registry(), 1)?
+        .AsyncAccepted => supervise(feature, opts, ctx, features.AsyncAccepted.registry(), 1)?
+        .Update | .BasicAsync | .ValidationReplay =>
+            supervise(feature, opts, ctx, features.BasicUpdate.registry(), 1)?
+        .ClientInterceptor => supervise(feature, opts, ctx, features.InterceptUpdate.registry(), 1)?
+        .Deduplication => supervise(feature, opts, ctx, features.Deduplication.registry(), 1)?
+        .NonDurableReject => supervise(feature, opts, ctx, features.NonDurableReject.registry(), 1)?
+        .SelfUpdate => supervise(feature, opts, ctx, features.SelfUpdate.registry(), 1)?
+        .TaskFailure => supervise(feature, opts, ctx, features.UpdateTaskFailure.registry(), 1)?
+        .WorkerRestart => supervise(feature, opts, ctx, features.RestartUpdate.registry(), 1)?
     }
 }

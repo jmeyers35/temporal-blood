@@ -1,0 +1,34 @@
+namespace features
+
+// Replay the live BasicUpdate history with a new validator that rejects every request.
+@derive(Eq, std.Json)
+priv struct StrictUpdate { value: str = "" }
+
+priv fn StrictUpdate.registry() -> temporal.WorkflowRegistration<StrictUpdate, temporal.Arguments, str> {
+    temporal.register_workflow(temporal.WorkflowDefinition<StrictUpdate, temporal.Arguments, str> {
+        name: BasicUpdate.definition().name
+    })
+}
+
+impl temporal.Workflow<temporal.Arguments, str> for StrictUpdate {
+    fn handlers(mut h: temporal.Handlers<StrictUpdate, temporal.Arguments, str>) {
+        h.init0 { => StrictUpdate {} }
+        let update = temporal.UpdateDefinition<StrictUpdate, str, str> { name: BasicUpdate.update().name }
+        h.validated_update(update, { _, _ => .Err(temporal.Failure { message: "validation ran during replay" }) }) { mut state, arg =>
+            state.value = arg.clone()
+            "update-result"
+        }
+        h.run { mut wf => try { StrictUpdate.registry().wait_until(mut wf) { state => !state.value.is_empty() }?.value } }
+    }
+}
+
+pub fn run_validation_replay(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = client.start_workflow(BasicUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    let result = run.execute_update(mut client, BasicUpdate.update(), "update-arg",
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    require(result == "update-result", "unexpected update result")?
+    require(run.get_result(mut client)? == "update-arg", "unexpected workflow state")?
+    temporal.register(StrictUpdate.registry()).replay(run.fetch_history(mut client)?)?
+    .Passed
+}

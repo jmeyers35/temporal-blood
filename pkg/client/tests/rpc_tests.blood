@@ -100,7 +100,7 @@ test "retrying an RPC stops at the first success, permanent error, count or elap
         std.sys.Clock.Test.set_step(std.time.millis(0))
         let policy = RpcRetryOptions { initial_interval_ms: 10, multiplier: 2.0, max_interval_ms: 25, max_retries: 3 }
         let times: Vec<u64> = []
-        let success = retry_rpc<bool>(policy) {
+        let success = retry_rpc<bool>(.Transient(policy)) {
             times.push(std.sys.Clock.Test.reading() / 1_000_000)
             if times.len() < 4 { return .Err(grpc.Status.unavailable("busy")) }
             .Ok(true)
@@ -108,20 +108,20 @@ test "retrying an RPC stops at the first success, permanent error, count or elap
         assert success
         assert times == [0u64, 10, 30, 55]
         let attempts: u64 = 0
-        let invalid = try retry_rpc<bool>(policy) {
+        let invalid = try retry_rpc<bool>(.Transient(policy)) {
             attempts += 1
             .Err(grpc.Status.invalid_argument("permanent"))
         }
         assert invalid is .Err(e) && e.code is .InvalidArgument && attempts == 1
         attempts = 0
-        let exhausted = try retry_rpc<bool>(policy) {
+        let exhausted = try retry_rpc<bool>(.Transient(policy)) {
             attempts += 1
             .Err(grpc.Status.unavailable("busy"))
         }
         assert exhausted is .Err(e) && e.code is .Unavailable && attempts == 4
         attempts = 0
         policy.max_elapsed_ms = 30
-        let elapsed = try retry_rpc<bool>(policy) {
+        let elapsed = try retry_rpc<bool>(.Transient(policy)) {
             attempts += 1
             .Err(grpc.Status.unavailable("busy"))
         }

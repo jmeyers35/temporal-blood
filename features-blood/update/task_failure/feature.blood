@@ -1,0 +1,64 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct UpdateTaskFailure { done: bool = false }
+
+priv fn UpdateTaskFailure.definition() -> temporal.WorkflowDefinition<UpdateTaskFailure, temporal.Arguments, bool> {
+    temporal.WorkflowDefinition { name: "UpdateTaskFailure" }
+}
+
+pub fn UpdateTaskFailure.registry() -> temporal.WorkflowRegistration<UpdateTaskFailure, temporal.Arguments, bool> {
+    temporal.register_workflow(UpdateTaskFailure.definition())
+}
+
+priv fn UpdateTaskFailure.finish() -> temporal.UpdateDefinition<UpdateTaskFailure, bool, bool> {
+    temporal.UpdateDefinition { name: "finish" }
+}
+
+priv fn UpdateTaskFailure.fail_once() -> temporal.UpdateDefinition<UpdateTaskFailure, u64, bool> {
+    temporal.UpdateDefinition { name: "fail_once" }
+}
+
+priv fn UpdateTaskFailure.validate(_state: UpdateTaskFailure, allowed: bool) -> Result<(), temporal.Failure> {
+    if !allowed { return .Err(temporal.Failure { message: "bad validator" }) }
+    .Ok(())
+}
+
+impl temporal.Workflow<temporal.Arguments, bool> for UpdateTaskFailure {
+    fn handlers(mut h: temporal.Handlers<UpdateTaskFailure, temporal.Arguments, bool>) {
+        h.init0 { => UpdateTaskFailure {} }
+        h.validated_update(UpdateTaskFailure.finish(), UpdateTaskFailure.validate) { mut state, _ =>
+            state.done = true
+            true
+        }
+        h.deferred_update(UpdateTaskFailure.fail_once()) { mut wf, first_task =>
+            if wf.history_length() == first_task {
+                .Err(temporal.WorkflowError.task("intentional update task failure"))
+            } else {
+                .Err(temporal.WorkflowError.application("update failed after retry"))
+            }
+        }
+        h.run { mut wf => try { UpdateTaskFailure.registry().wait_until(mut wf) { state => state.done }?.done } }
+    }
+}
+
+pub fn run_task_failure(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let options = ctx.start_options()?
+    options.task_timeout_seconds = 3
+    let run = client.start_workflow(UpdateTaskFailure.definition(), temporal.Arguments.new(), options)?
+    let invalid = run.start_update(mut client, UpdateTaskFailure.finish(), false,
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    require_update_failure(invalid, mut client, "bad validator")?
+
+    // The next task adds Scheduled and Started. A retry gets a new Started ID.
+    let first_task = run.fetch_history(mut client)?.len() + 2
+    let failed = run.start_update(mut client, UpdateTaskFailure.fail_once(), first_task,
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    require_update_failure(failed, mut client, "update failed after retry")?
+    require(run.execute_update(mut client, UpdateTaskFailure.finish(), true,
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?, "finish update failed")?
+    require(run.get_result(mut client)?, "workflow did not finish after update failure")?
+    require_update_history(run.fetch_history(mut client)?, 2, 1)?
+    .Passed
+}

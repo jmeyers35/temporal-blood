@@ -1,0 +1,15 @@
+namespace features
+
+pub fn run_schedule_trigger(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let handle = client.create_schedule(temporal.request_id()?, paused_schedule(ctx, 60)?)?
+    errdefer { handle.delete(mut client) ?? () }
+    handle.trigger(mut client, .Unspecified)?
+    // Triggers in the same second can share a workflow ID (temporalio/temporal#3614).
+    std.time.sleep(std.time.seconds(2))
+    // The first run can still be in progress when the second trigger arrives.
+    handle.trigger(mut client, .AllowAll)?
+    wait_schedule_actions(mut client, handle, 2)?
+    handle.delete(mut client)?
+    .Passed
+}

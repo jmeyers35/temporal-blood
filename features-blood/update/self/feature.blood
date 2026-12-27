@@ -1,0 +1,53 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct SelfUpdate { called: bool = false }
+
+priv fn SelfUpdate.definition() -> temporal.WorkflowDefinition<SelfUpdate, temporal.Arguments, bool> {
+    temporal.WorkflowDefinition { name: "SelfUpdate" }
+}
+
+pub fn SelfUpdate.registry() -> temporal.WorkflowRegistration<SelfUpdate, temporal.Arguments, bool> {
+    temporal.register_workflow(SelfUpdate.definition())
+}
+
+priv fn SelfUpdate.update() -> temporal.UpdateDefinition<SelfUpdate, temporal.Arguments, bool> {
+    temporal.UpdateDefinition { name: "update!" }
+}
+
+pub fn self_update_activity(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if task.name != "SelfUpdateActivity" { return temporal.unknown_activity(mut client, task) }
+    let run = client.get_workflow_handle(SelfUpdate.definition(), task.run.workflow_id, task.run.run_id)
+    let options = temporal.WorkflowUpdateOptions { update_id: task.id.clone() }
+    match try run.execute_update(mut client, SelfUpdate.update(), temporal.Arguments.new(), options) {
+        .Ok(result) => .Complete(.Bool(result))
+        .Err(error) => .Failed(temporal.ActivityFailure.permanent(error.message))
+    }
+}
+
+priv fn SelfUpdate.run(mut wf: temporal.WorkflowContext) -> bool fails { temporal.WorkflowError } {
+    let activity = wf.start_activity<temporal.Arguments, bool>("SelfUpdateActivity", temporal.Arguments.new(),
+        temporal.ActivityOptions { start_to_close_seconds: 5 })?
+    let _ = wf.wait(activity)?
+    SelfUpdate.registry().state(wf)?.called
+}
+
+impl temporal.Workflow<temporal.Arguments, bool> for SelfUpdate {
+    fn handlers(mut h: temporal.Handlers<SelfUpdate, temporal.Arguments, bool>) {
+        h.init0 { => SelfUpdate {} }
+        h.update(SelfUpdate.update()) { mut state, _ =>
+            state.called = true
+            state.called
+        }
+        h.run { mut wf => try SelfUpdate.run(mut wf) }
+    }
+}
+
+pub fn run_self_update(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = client.start_workflow(SelfUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    require(run.get_result(mut client)?, "update was not visible when the activity returned")?
+    require_update_history(run.fetch_history(mut client)?, 1)?
+    .Passed
+}

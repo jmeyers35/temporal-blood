@@ -57,7 +57,7 @@ priv fn drive(control: features.WorkerControl, feature: Feature, opts: Options, 
         std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
     let outcome: features.Outcome = .Passed
     temporal.Client.with_profile(opts.connection) { mut client =>
-        try { outcome = execute(feature, ctx, mut client, control)? }
+        try { outcome = execute(feature, ctx, mut client, control, opts.connection)? }
     }?
     outcome
 }
@@ -68,13 +68,13 @@ priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Re
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio } fails { temporal.Failure } {
     registered.run(options, stop, { mut client, task =>
-        if feature is .Shutdown { control.activities.release(1) }
+        if feature is .Shutdown || feature is .WorkerRestart { control.activities.release(1) }
         activity(feature, mut client, task)
     }) { event =>
         match event {
             .Polling(.Workflow) => polling.workflow.store(true, .Relaxed)
             .Polling(.Activity) => polling.activity.store(true, .Relaxed)
-            .Received(.Workflow) => if feature is .PreventClose { control.gate.on_task() }
+            .Received(.Workflow) => if feature is .PreventClose || feature is .ContinueUpdate { control.gate.on_task() }
             _ => {}
         }
         if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
@@ -87,10 +87,13 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
         std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
     let control = features.WorkerControl { stop: std.tasks.CancelSource.new() }
     defer { control.stop.close() }
-    if ctx.role == .Client && (feature is .QueryTimeout || feature is .Shutdown || feature is .PreventClose) {
-        fail grpc.Status.failed_precondition("this driver requires a local worker")
+    if ctx.role == .Client {
+        match feature {
+            .QueryTimeout | .Shutdown | .WorkerRestart | .PreventClose | .ContinueUpdate =>
+                fail grpc.Status.failed_precondition("this driver requires a local worker")
+            _ => return drive(control, feature, opts, ctx)?
+        }
     }
-    if ctx.role == .Client { return drive(control, feature, opts, ctx)? }
     let options = temporal.WorkerOptions {
         connection: opts.connection.clone()
         task_queue: ctx.task_queue.clone()

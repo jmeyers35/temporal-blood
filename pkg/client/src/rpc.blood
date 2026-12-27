@@ -56,27 +56,43 @@ pub fn Client.with_rpc<T>(mut c: Client, options: RpcOptions, body: (mut Client)
     body(mut c)?
 }
 
-priv fn retryable(code: grpc.Code) -> bool {
-    match code {
+@derive(Copy)
+priv enum RpcRetry {
+    Transient(RpcRetryOptions)
+    WorkflowClosing
+}
+
+priv fn retryable(retry: RpcRetry, error: grpc.Status) -> bool {
+    if retry is .WorkflowClosing {
+        // Temporal's ErrWorkflowClosing aborts updates before acceptance.
+        return error.code is .ResourceExhausted &&
+            error.message == "workflow operation can not be applied because workflow is closing"
+    }
+    match error.code {
         .DataLoss | .Internal | .Unknown | .ResourceExhausted | .Aborted | .OutOfRange | .Unavailable => true
         _ => false
     }
 }
 
-priv fn rpc_call(mut c: Client, path: str, request: [u8]) -> Vec<u8>
+priv fn rpc_call(mut c: Client, path: str, request: [u8], default_retry: Option<RpcRetry>) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let options = grpc.CallOptions.default().with_metadata(c.rpc.headers.clone())
     if c.rpc.timeout_ms is .Some(ms) { options = options.with_timeout_ms(ms) }
-    let .Some(policy) = c.rpc.retry_options else {
+    let retry: Option<RpcRetry> = if c.rpc.retry_options is .Some(policy) { .Some(.Transient(policy)) } else { default_retry }
+    let .Some(mode) = retry else {
         return transport_unary(mut c, path, request, move options)?.payload
     }
-    retry_rpc<grpc.UnaryReply>(policy) {
+    retry_rpc<grpc.UnaryReply>(mode) {
         try transport_unary(mut c, path, request, options.clone())
     }?.payload
 }
 
-priv fn retry_rpc<T>(policy: RpcRetryOptions, send: () -> Result<T, grpc.Status> from {})
+priv fn retry_rpc<T>(retry: RpcRetry, send: () -> Result<T, grpc.Status> from {})
     -> T needs { std.sys.Clock } fails { grpc.Status } {
+    let policy = match retry {
+        .Transient(options) => options
+        .WorkflowClosing => RpcRetryOptions {}
+    }
     let started = std.sys.Clock.now()
     let delay = policy.initial_interval_ms
     let retries: u32 = 0
@@ -86,7 +102,7 @@ priv fn retry_rpc<T>(policy: RpcRetryOptions, send: () -> Result<T, grpc.Status>
             .Err(status) => status
         }
         let elapsed = (std.sys.Clock.now() - started) / 1_000_000
-        if !retryable(error.code) || retries >= policy.max_retries || elapsed >= policy.max_elapsed_ms ||
+        if !retryable(retry, error) || retries >= policy.max_retries || elapsed >= policy.max_elapsed_ms ||
             delay >= policy.max_elapsed_ms - elapsed {
             fail error
         }

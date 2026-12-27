@@ -1,0 +1,15 @@
+namespace features
+
+test "scheduled results share one deadline and never receive a zero RPC timeout" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(0))
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        assert schedule_remaining_ms(deadline)? == 5000
+        std.time.sleep(std.time.millis(4999))
+        assert schedule_remaining_ms(deadline)? == 1
+        deadline -= 1
+        assert (try schedule_remaining_ms(deadline)) is .Err(e) && e.code is .DeadlineExceeded
+        std.time.sleep(std.time.millis(1))
+        assert (try schedule_remaining_ms(deadline)) is .Err(e) && e.code is .DeadlineExceeded
+    }
+}

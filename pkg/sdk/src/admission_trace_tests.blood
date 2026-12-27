@@ -57,5 +57,13 @@ priv fn trace_update<R: Registry + std.Clone>(mut wf: BaseWorkflowContext, r: R,
     handle_updates(mut reply, register(r.clone()), mut wf, task.view_of())?
     let responses = fields(reply.view_of(), 11)?
     assert responses.len() == 1 && text_field(responses[0], 2)? == id
-    wellknown.Any.decode(bytes_field(responses[0], 5)?)?
+    let response = wellknown.Any.decode(bytes_field(responses[0], 5)?)?
+    let commands = fields(reply.view_of(), 2)?
+    if response.matches("temporal.api.update.v1.Rejection") {
+        assert commands.is_empty()
+    } else {
+        assert commands.len() == 1
+        assert text_field(bytes_field(commands[0], 15)?, 1)? == text_field(responses[0], 1)?
+    }
+    response
 }

@@ -1,0 +1,29 @@
+namespace features
+
+priv fn check_pause(mut client: temporal.Client, handle: temporal.ScheduleHandle, paused: bool, note: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    let desc = handle.describe(mut client)?
+    require(desc.action_count == 0, "pause test started a workflow")?
+    require(desc.paused == paused && desc.note == .Some(note.clone()), "expected paused=$paused with note '$note'")?
+}
+
+pub fn run_schedule_pause(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let options = paused_schedule(ctx, 60)?
+    // This feature has no workflow poller, even while the schedule is unpaused.
+    options.spec.start_time = .Some(temporal.ExecutionTime { seconds: std.time.wall_ns() / 1_000_000_000 + 3600, nanos: 0 })
+    options.note = "initial note"
+    let handle = client.create_schedule(temporal.request_id()?, options)?
+    errdefer { handle.delete(mut client) ?? () }
+    check_pause(mut client, handle, true, "initial note")?
+    handle.pause(mut client, "custom note1")?
+    check_pause(mut client, handle, true, "custom note1")?
+    handle.unpause(mut client, "")?
+    check_pause(mut client, handle, false, "Unpaused via Blood SDK")?
+    handle.unpause(mut client, "custom note2")?
+    check_pause(mut client, handle, false, "custom note2")?
+    handle.pause(mut client, "")?
+    check_pause(mut client, handle, true, "Paused via Blood SDK")?
+    handle.delete(mut client)?
+    .Passed
+}
