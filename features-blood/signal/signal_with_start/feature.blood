@@ -1,0 +1,43 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct SignalWithStart { value: i64 }
+
+priv fn SignalWithStart.definition() -> temporal.WorkflowDefinition<SignalWithStart, i64, i64> {
+    temporal.WorkflowDefinition { name: "SignalWithStart" }
+}
+
+pub fn SignalWithStart.registry() -> temporal.WorkflowRegistration<SignalWithStart, i64, i64> {
+    temporal.register_workflow(SignalWithStart.definition())
+}
+
+priv fn SignalWithStart.add() -> temporal.SignalDefinition<SignalWithStart, i64> {
+    temporal.SignalDefinition { name: "add" }
+}
+
+impl temporal.Workflow<i64, i64> for SignalWithStart {
+    fn handlers(mut h: temporal.Handlers<SignalWithStart, i64, i64>) {
+        h.init { value => SignalWithStart { value } }
+        h.signal(SignalWithStart.add(), "i64") { mut state, amount => state.value += amount }
+        h.run { mut wf =>
+            try { SignalWithStart.registry().wait_until(mut wf) { state => state.value > 0 }?.value }
+        }
+    }
+}
+
+pub fn run_signal_with_start(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = SignalWithStart.definition()
+    let add = SignalWithStart.add()
+    let started = client.signal_with_start_workflow(workflow, 1, add, 42, ctx.start_options()?)?
+    require(started.get_result(mut client)? == 43, "the first task must include the signal")?
+
+    let options = ctx.start_options()?
+    options.workflow_id.push("-existing")
+    let existing = client.start_workflow(workflow, -2, options)?
+    options.request_id = temporal.request_id()?
+    let reused = client.signal_with_start_workflow(workflow, 0, add, 42, options)?
+    require(reused.info.run_id == existing.info.run_id, "signal-with-start replaced the existing run")?
+    require(reused.get_result(mut client)? == 40, "expected the existing run's initial value plus 42")?
+    .Passed
+}

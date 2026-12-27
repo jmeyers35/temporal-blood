@@ -30,6 +30,7 @@ priv fn reconstruct<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
         for n in 0..prefix.wf.records.len() {
             prefix.wf.records[n].owner = past.records[n].owner.clone()
             prefix.wf.records[n].cancellation_type = past.records[n].cancellation_type
+            prefix.wf.records[n].child_cancel_type = past.records[n].child_cancel_type
         }
         for n in 0..past.mutations.len() {
             prefix.wf.mutations[n].turn = past.mutations[n].turn
@@ -42,6 +43,7 @@ priv fn reconstruct<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
     for i in 0..prefix.wf.records.len() {
         wf.records[i].owner = prefix.wf.records[i].owner.clone()
         wf.records[i].cancellation_type = prefix.wf.records[i].cancellation_type
+        wf.records[i].child_cancel_type = prefix.wf.records[i].child_cancel_type
     }
     for i in 0..prefix.wf.mutations.len() {
         wf.mutations[i].turn = prefix.wf.mutations[i].turn

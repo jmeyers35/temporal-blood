@@ -128,3 +128,35 @@ test "retrying an RPC stops at the first success, permanent error, count or elap
         assert elapsed is .Err(e) && e.code is .Unavailable && attempts == 2
     }
 }
+
+test "query RPC overrides apply only to that query even on failure" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.new<RpcRequest>(2)
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(2)
+        assert replies.send(.Err(grpc.Status.deadline_exceeded("timeout"))).is_ok()
+        let reply = proto.Writer.new()
+        reply.message(1, payloads(true))
+        assert replies.send(.Ok(grpc.UnaryReply {
+            payload: reply.finish(), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+        })).is_ok()
+        replies.close()
+        let client = Client {
+            ns: "ns", identity: "client", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies })
+            rpc: RpcOptions { timeout_ms: .Some(5_000) }
+        }
+        defer { client.close() }
+        let run = client.get_workflow_handle(WorkflowDefinition<i64, i64, i64> { name: "Counter" }, "counter")
+        let query = QueryDefinition<i64, Arguments, bool> { name: "ready" }
+        let options = WorkflowQueryOptions { rpc_options: RpcOptions { timeout_ms: .Some(1_000) } }
+        options.rpc_options.headers.append("x-query", "short")?
+        assert (try run.query(mut client, query, Arguments.new(), options)) is .Err(e) && e.code is .DeadlineExceeded
+        assert run.query(mut client, query, Arguments.new())?
+        let .Ok(first) = calls.try_recv() else { assert false; return }
+        let .Ok(second) = calls.try_recv() else { assert false; return }
+        assert first.options.deadline == grpc.CallOptions.default().with_timeout_ms(1_000).deadline
+        assert first.options.metadata.get("x-query") == .Some("short")
+        assert second.options.deadline == grpc.CallOptions.default().with_timeout_ms(5_000).deadline
+        assert second.options.metadata.get("x-query").is_none()
+    }
+}

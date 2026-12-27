@@ -21,7 +21,7 @@ priv struct Completion {
     visible_at: u64
     value: Result<Vec<u8>, str>
     send: bool = false
-    wrap_application_error: bool = false
+    failure: Option<Vec<u8>> = .None
 }
 
 pub fn temporal.internal.Answer.deferred() -> temporal.internal.Answer { temporal.internal.Answer { data: [], deferred: true } }
@@ -33,10 +33,15 @@ pub fn WorkflowMessage.sync_reply<T: std.Json>(m: WorkflowMessage, value: T) -> 
     fail status_error(grpc.Status.failed_precondition("synchronous update ${m.name} result changed at event ${m.accepted}"))
 }
 
-priv fn same_completion(previous: Result<Vec<u8>, str>, value: Result<Vec<u8>, str>) -> bool {
-    match previous {
+priv fn same_completion(previous: Completion, value: Result<Vec<u8>, str>, failure: Option<Vec<u8>> = .None) -> bool {
+    match previous.value {
         .Ok(a) => value is .Ok(b) && (same_payloads(a, b) ?? false)
-        .Err(a) => value is .Err(b) && a == b
+        .Err(a) => {
+            let .Err(b) = value else { return false }
+            let .Some(saved) = previous.failure else { return a == b }
+            let wire = failure ?? application_failure(b)
+            same_embedded_payloads("failure.Failure", saved, wire) ?? false
+        }
     }
 }
 
@@ -52,7 +57,7 @@ priv fn boxed_update_failure(message: str) -> Vec<u8> {
 }
 
 priv fn complete_update(mut reply: proto.Writer, m: WorkflowMessage, value: Result<Vec<u8>, str>,
-    wrap_application_error: bool = false) {
+    failure: Option<Vec<u8>> = .None) {
     if m.kind is .Signal {
         let marker = proto.Writer.new()
         marker.string(1, "blood-signal")
@@ -66,11 +71,10 @@ priv fn complete_update(mut reply: proto.Writer, m: WorkflowMessage, value: Resu
     let outcome = response.begin_message(2)
     match value {
         .Ok(data) => response.message(1, data)
-        .Err(message) => response.message(2, if wrap_application_error {
-            boxed_update_failure(message)
-        } else {
-            application_failure(message)
-        })
+        .Err(message) => match failure {
+            .Some(wire) => response.message(2, wire)
+            .None => response.message(2, application_failure(message))
+        }
     }
     response.end_message(2, outcome)
     send_update(mut reply, m.instance, "${m.instance}/complete", "Response", move response)
@@ -84,16 +88,22 @@ priv fn restore_completion(mut wf: BaseWorkflowContext, event_id: u64, attrs: [u
     for i in 0..wf.inbox.len() {
         if accepted == 0 || wf.tasks.is_empty() || wf.inbox[i].accepted != accepted || wf.inbox[i].id != id { continue }
         if completion_time(wf, i) != 0 { fail grpc.Status.data_loss("duplicate update completion") }
+        let recorded: Option<Vec<u8>> = .None
         let value: Result<Vec<u8>, str> = if failure.is_empty() {
             .Ok(bytes_field(outcome, 1)?)
         } else {
-            .Err(text_field(failure, 1)?)
+            let message = text_field(failure, 1)?
+            if wf.typed_update_failures || (failure != application_failure(message) &&
+                failure != boxed_update_failure(message) && failure != named(message)) {
+                recorded = .Some(failure)
+            }
+            .Err(message)
         }
         if wf.order.in_protocol && wf.inbox[i].visible_at == wf.tasks[wf.tasks.len() - 1].id && value is .Ok(data) {
             wf.inbox[i].recorded_reply = .Some(data.clone())
         }
         wf.completions.push(Completion {
-            event_id, index: i, after: wf.inbox.len(), visible_at: wf.tasks[wf.tasks.len() - 1].id, value
+            event_id, index: i, after: wf.inbox.len(), visible_at: wf.tasks[wf.tasks.len() - 1].id, value, failure: recorded
         })
         return
     }
@@ -172,26 +182,33 @@ pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index:
         .None => result
         .Some(reason) => .Err(reason)
     }
-    let wrap_application_error = checked is .Err(.Application(_)) || checked is .Err(.Retryable(_))
+    let failure: Option<Vec<u8>> = .None
     let value: Result<Vec<u8>, str> = match checked {
         .Ok(answer) => .Ok(answer.data)
         .Err(.Status(error)) => fail block(mut ctx, .Status(error))
+        .Err(.Detailed(error)) => {
+            if m.kind is .Signal { fail block(mut ctx, .Detailed(error)) }
+            failure = .Some(error.encode())
+            .Err(error.message)
+        }
         .Err(.Activity(error)) => {
             if m.kind is .Signal { fail block(mut ctx, .Activity(error)) }
             .Err(error.message)
         }
         .Err(.Retryable(error)) => {
             if m.kind is .Signal { fail block(mut ctx, .Retryable(error)) }
+            failure = .Some(boxed_update_failure(error.message))
             .Err(error.message)
         }
         .Err(.Application(error)) => {
             if m.kind is .Signal { fail block(mut ctx, .Application(error)) }
+            failure = .Some(boxed_update_failure(error.message))
             .Err(error.message)
         }
         .Err(.Waiting(_)) => {
             for previous in ctx.workflow.completions {
                 if previous.index != index { continue }
-                if ctx.policy == .Cancel && previous.value == .Err("handler canceled") {
+                if ctx.policy == .Cancel && same_completion(previous, .Err("handler canceled")) {
                     cancel_handler(mut ctx.workflow, index) catch {
                         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
                     }
@@ -214,7 +231,7 @@ pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index:
             if i < ctx.response_cursor { fail block(mut ctx, .Status(mismatch(index))) }
             ctx.response_cursor = i + 1
         }
-        if !same_completion(previous.value, value) || (ctx.workflow.staged && previous.visible_at != finished) {
+        if !same_completion(previous, value, failure) || (ctx.workflow.staged && previous.visible_at != finished) {
             fail block(mut ctx, .Status(mismatch(index)))
         }
         return
@@ -230,7 +247,7 @@ pub fn WorkflowContext.run_handler<R: Registry>(mut ctx: WorkflowContext, index:
         fail block(mut ctx, .Status(grpc.Status.failed_precondition("missing recorded handler completion")))
     }
     let result = Completion {
-        index, after: ctx.workflow.inbox.len(), visible_at: task.id, value, send, wrap_application_error
+        index, after: ctx.workflow.inbox.len(), visible_at: task.id, value, send, failure
     }
     record_settlement(mut ctx.workflow, move result)
 }

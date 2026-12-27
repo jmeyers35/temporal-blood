@@ -51,6 +51,38 @@ impl temporal.internal.WorkflowHandler<i64> for StickySum {
     }
 }
 
+test "a rejected close can be polled again only for the server's UnhandledCommand status" {
+    let history = proto.Writer.new()
+    history.message(1, runtime_event(1, 1, 6, b""))
+    history.message(1, signal_event(2, 1))
+    history.message(1, runtime_event(3, 6, 11, b""))
+    let task = proto.Writer.new()
+    task.bytes(1, "token")
+    task.message(3, named("Sum"))
+    task.message(8, history.view_of())
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.new<RpcRequest>(6)
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(6)
+        for status in [grpc.Status.invalid_argument("UnhandledCommand"),
+            grpc.Status.invalid_argument("invalid command"), grpc.Status.internal("UnhandledCommand")] {
+            assert replies.send(.Ok(grpc.UnaryReply {
+                payload: std.slice.to_vec(task.view_of()), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+            })).is_ok()
+            assert replies.send(.Err(status.clone())).is_ok()
+        }
+        replies.close()
+        let client = Client {
+            ns: "default", identity: "worker", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies })
+        }
+        defer { client.close() }
+        assert client.work_once<i64, StickySum>("q", StickySum {})?
+        assert (try client.work_once<i64, StickySum>("q", StickySum {})) is .Err(e) &&
+            e.code is .InvalidArgument && e.message == "invalid command"
+        assert (try client.work_once<i64, StickySum>("q", StickySum {})) is .Err(e) && e.code is .Internal
+    }
+}
+
 test "sticky activation matches a cold replay after misses, stale entries and later signals" {
     verify.property(name: "slots.history", seed: 8102, trials: 256) { mut t =>
         let previous = t.uint_span(2, 16)

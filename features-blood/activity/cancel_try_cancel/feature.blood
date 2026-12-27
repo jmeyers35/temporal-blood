@@ -1,0 +1,84 @@
+namespace features
+
+@derive(Eq, std.Json)
+pub struct CancelTryCancel {
+    started: bool = false
+    result: str = ""
+}
+
+priv fn CancelTryCancel.definition() -> temporal.WorkflowDefinition<CancelTryCancel, temporal.Arguments, str> {
+    temporal.WorkflowDefinition { name: "CancelTryCancel" }
+}
+
+pub fn CancelTryCancel.registry() -> temporal.WorkflowRegistration<CancelTryCancel, temporal.Arguments, str> {
+    temporal.register_workflow(CancelTryCancel.definition())
+}
+
+priv fn activity_started() -> temporal.SignalDefinition<CancelTryCancel, temporal.Arguments> {
+    temporal.SignalDefinition { name: "activity-started" }
+}
+
+priv fn activity_result() -> temporal.SignalDefinition<CancelTryCancel, str> {
+    temporal.SignalDefinition { name: "activity-result" }
+}
+
+priv fn CancelTryCancel.run(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let activity = wf.start_activity<temporal.Arguments, str>("CancellableActivity", temporal.Arguments.new(), temporal.ActivityOptions {
+        schedule_to_close_seconds: 60
+        heartbeat_seconds: 5
+        retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 1 })
+        cancellation_type: .TryCancel
+    })?
+    // Force task turnover only after dispatch. Cancelling an unstarted activity
+    // would leave no handler to heartbeat or report its result.
+    let _ = CancelTryCancel.registry().wait_until(mut wf) { state => state.started }?
+    let activation = wf.history_length()
+    wf.cancel(activity)?
+    let .Err(error) = try wf.wait(activity) else { fail temporal.WorkflowError.application("expected activity cancellation") }
+    if !(error.activity() is .Some(detail) && detail.kind == .Canceled) { fail error }
+    if wf.history_length() != activation { fail temporal.WorkflowError.application("TryCancel waited for a later task") }
+    CancelTryCancel.registry().wait_until(mut wf) { state => !state.result.is_empty() }?.result
+}
+
+impl temporal.Workflow<temporal.Arguments, str> for CancelTryCancel {
+    fn handlers(mut h: temporal.Handlers<CancelTryCancel, temporal.Arguments, str>) {
+        h.init0 { => CancelTryCancel {} }
+        h.signal0(activity_started()) { mut state => state.started = true }
+        h.signal(activity_result(), "str") { mut state, arg => state.result = arg.clone() }
+        h.run { mut wf => try CancelTryCancel.run(mut wf) }
+    }
+}
+
+priv fn heartbeat_until_cancelled(mut client: temporal.Client, task: temporal.Activity) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let handle = client.get_workflow_handle(CancelTryCancel.definition(), task.run.workflow_id, task.run.run_id)
+    handle.signal(mut client, activity_started(), temporal.Arguments.new(), temporal.request_id()?)?
+    let result = "timeout"
+    for second in 0..60 {
+        if client.record_heartbeat(task, second)?.cancel_requested {
+            result = "cancelled"
+            break
+        }
+        std.time.sleep(std.time.seconds(1))
+    }
+    handle.signal(mut client, activity_result(), result, temporal.request_id()?)?
+    result
+}
+
+pub fn cancellable_activity(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if task.name != "CancellableActivity" { return temporal.unknown_activity(mut client, task) }
+    match try heartbeat_until_cancelled(mut client, task) {
+        .Ok(result) => .Complete(.Str(result))
+        .Err(error) => .Failed(temporal.ActivityFailure.permanent(error.message))
+    }
+}
+
+pub fn run_cancel_try_cancel(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let options = ctx.start_options()?
+    options.execution_timeout_seconds = 90
+    let run = client.start_workflow(CancelTryCancel.definition(), temporal.Arguments.new(), options)?
+    require(run.get_result(mut client)? == "cancelled", "activity did not receive the cancellation request")?
+    .Passed
+}

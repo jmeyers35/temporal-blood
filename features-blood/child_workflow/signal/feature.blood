@@ -1,0 +1,52 @@
+namespace features
+
+@derive(Eq, std.Json)
+pub struct BlockedChild { message: str = "" }
+
+priv fn BlockedChild.definition() -> temporal.WorkflowDefinition<BlockedChild, temporal.Arguments, str> {
+    temporal.WorkflowDefinition { name: "BlockedChild" }
+}
+
+priv fn BlockedChild.unblock() -> temporal.SignalDefinition<BlockedChild, str> {
+    temporal.SignalDefinition { name: "unblock" }
+}
+
+priv fn BlockedChild.run(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let registration = temporal.register_workflow(BlockedChild.definition())
+    registration.wait_until(mut wf) { state => !state.message.is_empty() }?.message
+}
+
+impl temporal.Workflow<temporal.Arguments, str> for BlockedChild {
+    fn handlers(mut h: temporal.Handlers<BlockedChild, temporal.Arguments, str>) {
+        h.init0 { => BlockedChild {} }
+        h.signal(BlockedChild.unblock(), "str") { mut state, arg => state.message = arg.clone() }
+        h.run { mut wf => try BlockedChild.run(mut wf) }
+    }
+}
+
+@derive(temporal.workflow)
+pub fn UnblockParent(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let child = BlockedChild.definition().start_child_workflow(mut wf, temporal.Arguments.new(), temporal.ChildWorkflowOptions {
+        execution_timeout_seconds: 600
+        task_timeout_seconds: 60
+    })?
+    let sent = child.signal(mut wf, BlockedChild.unblock(), "unblock")?
+    let _ = wf.wait(sent)?
+    wf.wait(child.result())?
+}
+
+@derive(temporal.registry)
+pub struct SignalChildren {
+    @temporal.registry(workflow: "UnblockParent")
+    parent: UnblockParent.Registry = UnblockParent.Registry {}
+    @temporal.registry(workflow: "BlockedChild")
+    child: temporal.WorkflowRegistration<BlockedChild, temporal.Arguments, str> = temporal.register_workflow(BlockedChild.definition())
+}
+
+pub fn run_child_signal(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<UnblockParent.Registry, temporal.Arguments, str> { name: "UnblockParent" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    require(run.get_result(mut client)? == "unblock", "child did not return the unblock message")?
+    .Passed
+}

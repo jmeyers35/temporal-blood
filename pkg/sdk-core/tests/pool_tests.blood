@@ -37,6 +37,10 @@ test "worker rejects invalid dispatch and connection options before starting" {
     w.connection.api_key = .Some("secret")
     assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
     w.connection.api_key = .None
+    w.graceful_shutdown_period = .Some(std.time.millis(-1))
+    assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
+    w.graceful_shutdown_period = .None
+    w.validate()?
     w.poll_timeout_ms = 0
     assert (try w.validate()) is .Err(e) && e.code is .InvalidArgument
 }

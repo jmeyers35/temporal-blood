@@ -21,6 +21,9 @@ pub struct WorkerOptions {
     pub local_activity_slots: u64 = 4
     pub deployment_options: WorkerDeploymentOptions = .Disabled
     pub poll_timeout_ms: u64 = 60_000
+    /// Delay before notifying running activities of cancellation. None disables
+    /// shutdown cancellation. The worker always waits for handlers to return.
+    pub graceful_shutdown_period: Option<std.time.Duration> = .Some(std.time.seconds(0))
     pub max_task_queue_activities_per_second: Option<f64> = .None
     pub max_worker_activities_per_second: Option<f64> = .None
     pub max_eager_activity_reservations_per_workflow_task: u64 = 3
@@ -53,6 +56,9 @@ priv fn WorkerLimits.validate(l: WorkerLimits) fails { grpc.Status } {
 pub fn WorkerOptions.validate(w: WorkerOptions) fails { grpc.Status } {
     if w.task_queue.is_empty() || w.poll_timeout_ms == 0 {
         fail grpc.Status.invalid_argument("expected a task queue and a positive poll timeout")
+    }
+    if w.graceful_shutdown_period is .Some(period) && period.ns < 0 {
+        fail grpc.Status.invalid_argument("negative graceful shutdown period")
     }
     validate_deployment(w.deployment_options)?
     w.workflows.validate()?
@@ -133,6 +139,10 @@ priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHand
     fails { grpc.Status } {
     let c = Client.connect(w.connection)?
     c.deployment_options = w.deployment_options.clone()
+    if kind is .Activity {
+        let shutdown = WorkerShutdown { requested: stop.share(), expired: instance.shutdown_expired.share() }
+        close_shutdown(std.mem.replace(mut c.shutdown, .Some(move shutdown)))
+    }
     defer { c.close() }
     let last_io = std.sys.Clock.now()
     while !stop.is_cancelled() && !parent.is_cancelled() {
@@ -253,6 +263,20 @@ priv fn worker_slot<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
     .None
 }
 
+priv fn drain_worker(instance: WorkerInstance, w: WorkerOptions, drained: std.tasks.CancelSource,
+    observe: (WorkerEvent) -> ())
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    scope {
+        let grace = fork {
+            if w.graceful_shutdown_period is .Some(period) && !drained.token().wait_timeout(period.ns.to_u64()) {
+                instance.shutdown_expired.cancel()
+            }
+        }
+        if (try shutdown_worker(instance, w)) is .Err(error) { observe(.ShutdownFailed(error)) }
+        grace.join_ok()
+    }
+}
+
 priv fn run_pool<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
     M: temporal.internal.MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
     w: WorkerOptions, tuner: ResourceBasedTuner, stop: std.tasks.CancelSource,
@@ -266,6 +290,8 @@ priv fn run_pool<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>
     let workflows = std.sync.Semaphore.new(if w.sticky.is_some() { w.workflows.pollers - 1 } else { w.workflows.pollers })
     let activities = std.sync.Semaphore.new(w.activities.pollers)
     let error: Option<grpc.Status> = .None
+    let drained = std.tasks.CancelSource.new()
+    defer { drained.close() }
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<Option<grpc.Status>, std.tasks.NoError>>()
         let total = w.workflows.slots + w.activities.slots
@@ -283,9 +309,7 @@ priv fn run_pool<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>
                         }
                         stop.cancel()
                         observe(.ShutdownRequested)
-                        if (try shutdown_worker(instance, w)) is .Err(error) {
-                            observe(.ShutdownFailed(error))
-                        }
+                        drain_worker(instance, w, drained, observe)
                     }
                     let done: Option<grpc.Status> = .None
                     done
@@ -303,7 +327,10 @@ priv fn run_pool<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>
         tasks.drain_with { move task =>
             let result = task.join_ok()
             joined += 1
-            if joined == total { jobs.close() }
+            if joined == total {
+                drained.cancel()
+                jobs.close()
+            }
             if result.is_some() && error.is_none() { error = result }
         }
     }

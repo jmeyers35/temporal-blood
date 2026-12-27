@@ -1,0 +1,16 @@
+namespace features
+
+priv fn query_greeting() -> temporal.QueryDefinition<QueryChecks, temporal.Arguments, str> {
+    temporal.QueryDefinition { name: "greeting" }
+}
+
+pub fn run_unexpected_return_type(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = start_query_checks(ctx, mut client)?
+    let query = query_greeting()
+    let empty = temporal.Arguments.new()
+    require(run.query(mut client, query, empty)? == "hi bob", "expected a string query result")?
+    let numeric = temporal.QueryDefinition<QueryChecks, temporal.Arguments, i64> { name: query.name.clone() }
+    expect_query_error(try run.query(mut client, numeric, empty), "Invalid JSON for requested payload type")?
+    finish_query_checks(run, mut client)?
+}

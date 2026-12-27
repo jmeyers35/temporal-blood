@@ -1,0 +1,53 @@
+namespace features
+
+@derive(Eq, std.Json)
+pub struct SignaledChild {
+    input: str
+    value: str = ""
+}
+
+priv fn SignaledChild.definition() -> temporal.WorkflowDefinition<SignaledChild, str, str> {
+    temporal.WorkflowDefinition { name: "SignaledChild" }
+}
+
+priv fn SignaledChild.my_signal() -> temporal.SignalDefinition<SignaledChild, str> {
+    temporal.SignalDefinition { name: "my_signal" }
+}
+
+priv fn SignaledChild.run(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let registration = temporal.register_workflow(SignaledChild.definition())
+    let state = registration.wait_until(mut wf) { s => !s.value.is_empty() }?
+    "${state.input} ${state.value}"
+}
+
+impl temporal.Workflow<str, str> for SignaledChild {
+    fn handlers(mut h: temporal.Handlers<SignaledChild, str, str>) {
+        h.init { input => SignaledChild { input: input.clone() } }
+        h.signal(SignaledChild.my_signal(), "str") { mut state, arg => state.value = arg.clone() }
+        h.run { mut wf => try SignaledChild.run(mut wf) }
+    }
+}
+
+@derive(temporal.workflow)
+pub fn SignalParent(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let child = SignaledChild.definition().start_child_workflow(mut wf, "child-wf-arg")?
+    let sent = child.signal(mut wf, SignaledChild.my_signal(), "signal-arg")?
+    let _ = wf.wait(sent)?
+    wf.wait(child.result())?
+}
+
+@derive(temporal.registry)
+pub struct SignaledChildren {
+    @temporal.registry(workflow: "SignalParent")
+    parent: SignalParent.Registry = SignalParent.Registry {}
+    @temporal.registry(workflow: "SignaledChild")
+    child: temporal.WorkflowRegistration<SignaledChild, str, str> = temporal.register_workflow(SignaledChild.definition())
+}
+
+pub fn run_signal_child(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<SignalParent.Registry, temporal.Arguments, str> { name: "SignalParent" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    require(run.get_result(mut client)? == "child-wf-arg signal-arg", "child input or signal was lost")?
+    .Passed
+}

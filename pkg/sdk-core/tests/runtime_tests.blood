@@ -132,23 +132,27 @@ test "retry policy and timeouts encode the server contract and reject invalid co
     assert wf.commands.len() == 1
 }
 
-priv fn review_initiated() -> Vec<u8> {
+priv fn review_initiated(id: u64 = 5) -> Vec<u8> {
     let a = proto.Writer.new()
     a.string(2, "child")
     a.message(3, named("Review"))
     a.message(4, named("batch"))
     a.message(5, payloads("item"))
     a.enum_i32(9, 1)
-    runtime_event(5, 29, 34, a.view_of())
+    runtime_event(id, 29, 34, a.view_of())
 }
 
 test "a child start failure resumes both start and result waiters" {
+    let rejected = proto.Writer.new()
+    rejected.string(1, "warehouse")
+    rejected.uint64(4, 1)
+    rejected.uint64(6, 5)
     let events: Vec<Vec<u8>> = [
         runtime_event(1, 1, 6, b"")
         runtime_event(3, 6, 11, b"")
         runtime_event(4, 7, 12, b"")
         review_initiated()
-        runtime_event(6, 30, 35, b"\x20\x01\x30\x05")
+        runtime_event(6, 30, 35, rejected.view_of())
         runtime_event(8, 6, 11, b"")
     ]
     let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
@@ -156,7 +160,7 @@ test "a child start failure resumes both start and result waiters" {
     assert ctx.history_length() == 3
     let result = try ctx.child_run(handle)
     assert result is .Err(e) && e.child() is .Some(c) && c.kind == .StartFailed(.WorkflowAlreadyExists) &&
-        c.workflow_id == "child" && c.workflow_type == "Review"
+        c.workflow_id == "child" && c.workflow_type == "Review" && c.namespace_name == "warehouse"
     assert ctx.history_length() == 8
     for flagged in [false, true] {
         let completed = proto.Writer.new()
@@ -334,7 +338,7 @@ test "child failure and timeout with identical messages retain distinct kinds an
             assert result is .Err(err) && err.child() is .Some(c) && c.kind == .TimedOut &&
                 c.retry_state == .Timeout && c.run_id == "run"
         } else {
-            assert result is .Err(err) && err.child() is .Some(c) && c.kind == .Failed &&
+            assert result is .Err(err) && err.child() is .Some(c) && c.kind == .Failed && c.run_id == "run" &&
                 c.retry_state == .NonRetryableFailure && c.cause is .Some(detail) && detail.info is .Application(_)
         }
     }
@@ -371,4 +375,328 @@ test "a child canceled before dispatch carries its identity on live execution an
             c.kind == .Canceled && c.workflow_id == "child" && c.run_id.is_empty()
         if live { events.push(runtime_event(5, 25, 25, bytes_field(ctx.workflow.commands[0], 10)?)) }
     }
+}
+
+priv fn review_started() -> Vec<Vec<u8>> {
+    let execution = proto.Writer.new()
+    execution.string(1, "child")
+    execution.string(2, "run")
+    let started = proto.Writer.new()
+    started.uint64(2, 5)
+    started.message(3, execution.view_of())
+    let events = first_completed_task()
+    events.push(review_initiated())
+    events.push(runtime_event(6, 31, 36, started.view_of()))
+    events.push(runtime_event(8, 6, 11, b""))
+    events
+}
+
+test "typed signals target the child execution chain and cannot replay as ordinary external signals" {
+    let events = review_started()
+    let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+    let review = WorkflowDefinition<str, str, str> { name: "Review" }
+    let options = ChildWorkflowOptions { workflow_id: "child" }
+    let child = review.start_child_workflow(mut ctx, "item", options)?
+    let signal = SignalDefinition<str, str> { name: "notify" }
+    assert child.run_id == "run"
+    let _ = child.signal(mut ctx, signal, "approved", SignalWorkflowOptions { summary: .Some("approval") })?
+    let metadata = bytes_field(ctx.workflow.commands[0], 301)?
+    assert decode_payload<str>(bytes_field(metadata, 1)?)? == "approval"
+    let attrs = bytes_field(ctx.workflow.commands[0], 13)?
+    assert number_field(attrs, 6)? == 1 && text_field(bytes_field(attrs, 2)?, 2)?.is_empty()
+    let saved = proto.Writer.new()
+    saved.message(3, named("child"))
+    saved.string(4, "notify")
+    saved.message(5, payloads("approved"))
+    saved.bool(7, true)
+    events.push(runtime_event(9, 7, 12, b""))
+    events.push(runtime_event(10, 37, 42, saved.view_of()))
+    let changed = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+    let _ = review.start_child_workflow(mut changed, "item", options)?
+    assert (try changed.signal_workflow(WorkflowExecutionInfo.current("child"), "notify", "approved")).is_err()
+}
+
+test "a child signal replays before completion but cannot reach a replacement child" {
+    let events = review_started()
+    let sent = proto.Writer.new()
+    sent.message(3, named("child"))
+    sent.string(4, "notify")
+    sent.message(5, payloads("first"))
+    sent.bool(7, true)
+    let done = proto.Writer.new()
+    done.message(1, payloads("done"))
+    done.uint64(5, 5)
+    let started = proto.Writer.new()
+    started.uint64(2, 15)
+    started.message(3, execution_data(WorkflowExecutionInfo { workflow_id: "child", run_id: "replacement" })?)
+    events.push(runtime_event(9, 7, 12, b""))
+    events.push(runtime_event(10, 37, 42, sent.view_of()))
+    events.push(runtime_event(11, 39, 44, b"\x08\x0a"))
+    events.push(runtime_event(12, 32, 37, done.view_of()))
+    events.push(runtime_event(13, 6, 11, b""))
+    events.push(runtime_event(14, 7, 12, b""))
+    events.push(review_initiated(15))
+    events.push(runtime_event(16, 31, 36, started.view_of()))
+    events.push(runtime_event(18, 6, 11, b""))
+    let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+    let review = WorkflowDefinition<str, str, str> { name: "Review" }
+    let options = ChildWorkflowOptions { workflow_id: "child" }
+    let signal = SignalDefinition<str, str> { name: "notify" }
+    let first = review.start_child_workflow(mut ctx, "item", options)?
+    let sent_first = first.signal(mut ctx, signal, "first")?
+    assert ctx.wait(sent_first)? && ctx.wait(first.result())? == "done"
+    let second = review.start_child_workflow(mut ctx, "item", options)?
+    assert second.run_id == "replacement"
+    let stale = try first.signal(mut ctx, signal, "stale")
+    assert stale is .Err(e) && e.external() is .Some(s) && s.kind == .Signal && s.cause == .NotFound
+    let _ = second.signal(mut ctx, signal, "second")?
+    assert ctx.workflow.commands.len() == 1
+    let attrs = bytes_field(ctx.workflow.commands[0], 13)?
+    assert decode_payloads<str>(bytes_field(attrs, 4)?)? == "second" && text_field(bytes_field(attrs, 2)?, 2)?.is_empty()
+}
+
+test "a local cancellation result does not close a running child's signal target" {
+    let review = WorkflowDefinition<str, str, str> { name: "Review" }
+    let signal = SignalDefinition<str, str> { name: "notify" }
+    for mode in [ChildWorkflowCancellationType.Abandon, .TryCancel] {
+        let ctx = WorkflowContext { workflow: replay("Batch", "batch", review_started())? }
+        let child = review.start_child_workflow(mut ctx, "item", ChildWorkflowOptions { workflow_id: "child", cancel_type: mode })?
+        child.cancel(mut ctx, "withdrawn")?
+        assert (try ctx.wait(child.result())) is .Err(e) && e.child() is .Some(c) && c.kind == .Canceled
+        let _ = child.signal(mut ctx, signal, "cleanup")?
+        let attrs = bytes_field(ctx.workflow.commands[ctx.workflow.commands.len() - 1], 13)?
+        assert text_field(attrs, 3)? == "notify" && number_field(attrs, 6)? == 1
+    }
+}
+
+test "cancel on a started child sends its reason once" {
+    let ctx = WorkflowContext { workflow: replay("Batch", "batch", review_started())? }
+    let review = WorkflowDefinition<str, str, str> { name: "Review" }
+    let child = review.start_child_workflow(mut ctx, "item", ChildWorkflowOptions { workflow_id: "child" })?
+    child.cancel(mut ctx, "withdrawn")?
+    child.cancel(mut ctx, "duplicate")?
+    assert ctx.workflow.commands.len() == 1
+    let attrs = bytes_field(ctx.workflow.commands[0], 9)?
+    assert text_field(attrs, 2)? == "child" && number_field(attrs, 5)? == 1 && text_field(attrs, 6)? == "withdrawn"
+}
+
+priv fn review_cancel_requested() -> Vec<Vec<u8>> {
+    let events = review_started()
+    let cancel = proto.Writer.new()
+    cancel.message(3, named("child"))
+    cancel.bool(5, true)
+    cancel.string(6, "withdrawn")
+    events.push(runtime_event(9, 7, 12, b""))
+    events.push(runtime_event(10, 22, 30, cancel.view_of()))
+    events
+}
+
+test "a started child's cancellation reason must match the recorded request" {
+    let review = WorkflowDefinition<str, str, str> { name: "Review" }
+    let options = ChildWorkflowOptions { workflow_id: "child" }
+    for reason in ["withdrawn", "changed", ""] {
+        let ctx = WorkflowContext { workflow: replay("Batch", "batch", review_cancel_requested())? }
+        let child = review.start_child_workflow(mut ctx, "item", options)?
+        if reason == "withdrawn" {
+            child.cancel(mut ctx, reason)?
+            child.cancel(mut ctx, "duplicate")?
+            assert ctx.workflow.commands.is_empty()
+        } else {
+            assert (try child.cancel(mut ctx, reason)) is .Err(e) && e.cause is .Status(s) && s.code is .FailedPrecondition
+        }
+    }
+}
+
+test "failed cancellation delivery does not acknowledge a child cancellation or replace the child's result" {
+    let review = WorkflowDefinition<str, str, str> { name: "Review" }
+    let options = ChildWorkflowOptions { workflow_id: "child", cancel_type: .WaitCancellationRequested }
+    let events = review_cancel_requested()
+    events.push(runtime_event(11, 23, 31, b"\x08\x01\x28\x0a"))
+    events.push(runtime_event(13, 6, 11, b""))
+    let pending = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+    let child = review.start_child_workflow(mut pending, "item", options)?
+    child.cancel(mut pending, "withdrawn")?
+    assert (try pending.wait(child.result())) is .Err(e) && e.cause is .Waiting(_)
+    let done = proto.Writer.new()
+    done.message(1, payloads("finished"))
+    done.uint64(5, 5)
+    events.push(runtime_event(14, 7, 12, b""))
+    events.push(runtime_event(15, 32, 37, done.view_of()))
+    events.push(runtime_event(17, 6, 11, b""))
+    let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+    let started = review.start_child_workflow(mut ctx, "item", options)?
+    started.cancel(mut ctx, "withdrawn")?
+    assert ctx.wait(started.result())? == "finished" && ctx.history_length() == 17
+}
+
+test "child cancellation distinguishes abandon, immediate request, acknowledgement and completion" {
+    let modes: Vec<ChildWorkflowCancellationType> = [.Abandon, .TryCancel, .WaitCancellationRequested, .WaitCancellationCompleted]
+    for mode in modes {
+        let events = review_started()
+        let options = ChildWorkflowOptions { workflow_id: "child", cancel_type: mode }
+        let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+        let handle = ctx.start_child_workflow<str, str>("Review", "item", options)?
+        let _ = ctx.child_run(handle)?
+        ctx.cancel(handle)?
+        if mode == .Abandon { assert ctx.workflow.commands.is_empty() }
+        else {
+            assert ctx.workflow.commands.len() == 1
+            let request = bytes_field(ctx.workflow.commands[0], 9)?
+            assert text_field(request, 2)? == "child" && number_field(request, 5)? == 1
+        }
+        let immediate = mode == .Abandon || mode == .TryCancel
+        let result = try ctx.wait(handle)
+        assert result is .Err(e) && e.child().is_some() == immediate
+        events.push(runtime_event(9, 7, 12, b""))
+        if mode != .Abandon {
+            let cancel = proto.Writer.new()
+            cancel.message(3, named("child"))
+            cancel.bool(5, true)
+            events.push(runtime_event(10, 22, 30, cancel.view_of()))
+            events.push(runtime_event(11, 24, 32, b"\x08\x0a"))
+            events.push(runtime_event(13, 6, 11, b""))
+            events.push(runtime_event(14, 7, 12, b""))
+        }
+        let done = proto.Writer.new()
+        done.message(1, payloads("late"))
+        done.uint64(5, 5)
+        events.push(runtime_event(15, 32, 37, done.view_of()))
+        events.push(runtime_event(17, 6, 11, b""))
+        let again = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+        let replayed = again.start_child_workflow<str, str>("Review", "item", options)?
+        let _ = again.child_run(replayed)?
+        again.cancel(replayed)?
+        assert again.workflow.commands.is_empty()
+        if mode == .WaitCancellationCompleted {
+            assert again.wait(replayed)? == "late" && again.history_length() == 17
+        } else {
+            assert (try again.wait(replayed)) is .Err(error) && error.child() is .Some(c) && c.kind == .Canceled && c.run_id == "run"
+            assert again.history_length() == if immediate { 8 } else { 13 }
+        }
+    }
+}
+
+test "abandoning a pending start hides the late child run during replay" {
+    let events = review_started()
+    let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+    let options = ChildWorkflowOptions { workflow_id: "child", cancel_type: .Abandon }
+    let handle = ctx.start_child_workflow<str, str>("Review", "item", options)?
+    ctx.cancel(handle)?
+    assert (try ctx.child_run(handle)) is .Err(error) && error.child() is .Some(c) &&
+        c.kind == .Canceled && c.run_id.is_empty() && ctx.history_length() == 3
+}
+
+@derive(temporal.workflow)
+fn FailedReview(mut ctx: WorkflowContext) -> str fails { WorkflowError } {
+    let child = ctx.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+    ctx.wait(child)?
+}
+
+test "child exits identify the terminal run while the started handle keeps the initial run" {
+    let review = WorkflowDefinition<str, str, str> { name: "Review" }
+    let execution = execution_data(WorkflowExecutionInfo { workflow_id: "child", run_id: "last-run" })?
+    let canceled = proto.Writer.new()
+    canceled.string(2, "warehouse")
+    canceled.message(3, execution)
+    canceled.uint64(5, 5)
+    let ended = proto.Writer.new()
+    ended.string(1, "warehouse")
+    ended.message(2, execution)
+    ended.uint64(4, 5)
+    for event in [
+        runtime_event(10, 34, 39, canceled.view_of())
+        runtime_event(10, 35, 40, ended.view_of())
+        runtime_event(10, 36, 41, ended.view_of())
+    ] {
+        let events = review_started()
+        events.push(runtime_event(9, 7, 12, b""))
+        events.push(event.clone())
+        events.push(runtime_event(12, 6, 11, b""))
+        let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+        let child = review.start_child_workflow(mut ctx, "item", ChildWorkflowOptions { workflow_id: "child" })?
+        assert child.run_id == "run"
+        assert (try ctx.wait(child.result())) is .Err(e) && e.child() is .Some(c) &&
+            c.namespace_name == "warehouse" && c.run_id == "last-run"
+    }
+}
+
+@derive(temporal.workflow)
+fn CaughtReview(mut ctx: WorkflowContext) -> str fails { WorkflowError } {
+    let child = ctx.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+    ctx.wait(child) catch {
+        error => {
+            let .Some(detail) = error.child() else { fail error }
+            detail.run_id
+        }
+    }
+}
+
+test "a caught child failure uses the first task's SDK run ID rules on the worker and offline" {
+    let start = proto.Writer.new()
+    start.message(1, named("CaughtReview"))
+    start.message(5, named("batch"))
+    let failure = proto.Writer.new()
+    failure.message(1, application_failure("declined"))
+    failure.message(3, execution_data(WorkflowExecutionInfo { workflow_id: "child", run_id: "failed-run" })?)
+    failure.uint64(5, 5)
+    let old = proto.Writer.new()
+    old.string(3, BLOOD_SDK_NAME)
+    let rust = proto.Writer.new()
+    rust.string(3, "temporal-rust")
+    let upgraded = proto.Writer.new()
+    upgraded.message(6, task_metadata())
+    for (metadata, expected) in [(old.finish(), "run"), (rust.finish(), "run"), (task_metadata(), "failed-run")] {
+        let first = proto.Writer.new()
+        first.message(6, metadata)
+        let closed = proto.Writer.new()
+        closed.message(1, payloads(expected))
+        let events = review_started()
+        events[0] = runtime_event(1, 1, 6, start.view_of())
+        events[3] = runtime_event(4, 7, 12, first.view_of())
+        events.push(runtime_event(9, 7, 12, upgraded.view_of()))
+        events.push(runtime_event(10, 33, 38, failure.view_of()))
+        events.push(runtime_event(12, 6, 11, b""))
+        let worker = register(CaughtReview.Registry {})
+        let state = resume_task(TaskHistory { events: events.clone() }, "CaughtReview", "batch")?
+        let commands = decide<std.json.Value, Registered<CaughtReview.Registry>>(mut state.wf, worker)?
+        assert commands.len() == 1
+        assert decode_payloads<str>(bytes_field(bytes_field(commands[0], 4)?, 1)?)? == expected
+        events.push(runtime_event(13, 7, 12, b""))
+        events.push(runtime_event(14, 2, 7, closed.view_of()))
+        worker.replay(events)?
+    }
+}
+
+test "uncaught child failures preserve the execution identity and application cause in the close command" {
+    let events = review_started()
+    let failure = FailureDetail.new("declined", .Application(ApplicationFailureInfo {
+        error_type: "OutOfStock", non_retryable: true, details: payloads("sku")
+    }))
+    let attrs = proto.Writer.new()
+    attrs.message(1, failure.encode())
+    attrs.string(2, "warehouse")
+    attrs.message(3, execution_data(WorkflowExecutionInfo { workflow_id: "child", run_id: "failed-run" })?)
+    attrs.uint64(5, 5)
+    attrs.uint64(7, 2)
+    events.push(runtime_event(9, 7, 12, b""))
+    events.push(runtime_event(10, 33, 38, attrs.view_of()))
+    events.push(runtime_event(12, 6, 11, b""))
+    let worker = register(FailedReview.Registry {})
+    let old = proto.Writer.new()
+    old.string(3, BLOOD_SDK_NAME)
+    let previous = proto.Writer.new()
+    previous.message(6, old.view_of())
+    events[3] = runtime_event(4, 7, 12, previous.view_of())
+    let legacy = replay("FailedReview", "batch", events)?
+    let flattened = decide<std.json.Value, Registered<FailedReview.Registry>>(mut legacy, worker)?
+    assert flattened[0] == failed("declined")
+    let current = proto.Writer.new()
+    current.message(6, task_metadata())
+    events[3] = runtime_event(4, 7, 12, current.view_of())
+    let wf = replay("FailedReview", "batch", events)?
+    let commands = decide<std.json.Value, Registered<FailedReview.Registry>>(mut wf, worker)?
+    let detail = FailureDetail.decode(bytes_field(bytes_field(commands[0], 5)?, 1)?)?
+    assert detail.info is .ChildWorkflow(c) && c.namespace_name == "warehouse" && c.workflow_type == "Review" &&
+        c.run_id == "failed-run" && c.workflow_id == "child" && c.initiated_event_id == 5 && c.started_event_id == 6
+    assert detail.cause()? is .Some(cause) && cause.encode() == failure.encode()
 }

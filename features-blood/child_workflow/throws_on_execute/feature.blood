@@ -1,0 +1,45 @@
+namespace features
+
+@derive(Eq, std.Json)
+priv struct FailureDetails { foo: str }
+
+@derive(temporal.workflow)
+pub fn ThrowingChild(mut _wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    fail temporal.WorkflowError.application_with_info("Test message", temporal.ApplicationFailureInfo {
+        error_type: "TestError"
+        non_retryable: true
+        details: temporal.payloads(FailureDetails { foo: "bar" })
+    })
+}
+
+@derive(temporal.workflow)
+pub fn ThrowingParent(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let child = ThrowingChild.start_child_workflow_with_options(mut wf, temporal.ChildWorkflowOptions {})?
+    wf.wait(child)?
+}
+
+@derive(temporal.registry)
+pub struct ThrowingChildren {
+    @temporal.registry(workflow: "ThrowingParent")
+    parent: ThrowingParent.Registry = ThrowingParent.Registry {}
+    @temporal.registry(workflow: "ThrowingChild")
+    child: ThrowingChild.Registry = ThrowingChild.Registry {}
+}
+
+pub fn run_child_throw(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<ThrowingParent.Registry, temporal.Arguments, str> { name: "ThrowingParent" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    let .Failed(failure) = client.close_event(run.info)?.outcome else {
+        fail temporal.Failure { message: "expected parent to fail" }
+    }
+    let child = temporal.FailureDetail.decode(failure)?
+    require(child.info is .ChildWorkflow(info) && info.workflow_type == "ThrowingChild", "expected ThrowingChild failure")?
+    let cause = child.cause()? ?? fail temporal.Failure { message: "missing child failure cause" }
+    let .Application(app) = cause.info else { fail temporal.Failure { message: "expected an application failure" } }
+    require(cause.message == "Test message" && app.error_type == "TestError" && app.non_retryable,
+        "incorrect application failure")?
+    let details = temporal.decode_payloads<FailureDetails>(app.details)?
+    require(details.foo == "bar", "missing application failure details")?
+    .Passed
+}

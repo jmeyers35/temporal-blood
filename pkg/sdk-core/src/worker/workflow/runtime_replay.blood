@@ -112,6 +112,7 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
             let b = bytes_field(data, 13)?
             std.bytes.eq(bytes_field(a, 3)?, bytes_field(b, 2)?) &&
                 text_field(a, 4)? == text_field(b, 3)? &&
+                number_field(a, 7)? == number_field(b, 6)? &&
                 same_payloads(bytes_field(a, 5)?, bytes_field(b, 4)?)?
         }
         .CancelExternal => {
@@ -143,6 +144,7 @@ priv fn pending_index(records: Vec<Record>, ids: Map<u64, u64>, id: u64, expecte
 priv fn resolve(mut records: Vec<Record>, ids: Map<u64, u64>, id: u64, expected: Operation,
     event_id: u64, move outcome: Outcome) fails { grpc.Status } {
     let i = pending_index(records, ids, id, expected)?
+    if expected == .Child { records[i].child_closed = event_id }
     records[i].completion_id = event_id
     records[i].outcome = outcome
 }
@@ -209,6 +211,7 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
                     if records[i].kind == .Child && records[i].completion_id == 0 && text_field(records[i].attrs, 2)? == id {
                         records[i].cancel_requested = true
                         records[i].cancel_event = event_id
+                        records[i].child_cancel_reason = text_field(attrs, 6)?
                         ids.insert(event_id, i)
                         return
                     }
@@ -220,7 +223,10 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
             let attrs = bytes_field(event, if kind == 23 { 31 } else { 32 })?
             let id = number_field(attrs, if kind == 23 { 5 } else { 1 })?
             if ids.lookup(id) is .Some(i) {
-                if records[i].kind == .Child { return }
+                if records[i].kind == .Child {
+                    if kind == 24 { records[i].child_cancel_ack = event_id }
+                    return
+                }
             }
             if kind == 23 {
                 let i = pending_index(records, ids, id, .CancelExternal)?

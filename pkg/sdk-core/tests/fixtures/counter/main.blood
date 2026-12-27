@@ -22,7 +22,7 @@ impl temporal.internal.WorkflowHandler<i64> for Counter {
 
 impl temporal.internal.MessageHandler for Counter {
     fn handle(_c: Counter, wf: temporal.BaseWorkflowContext, m: temporal.WorkflowMessage) -> temporal.internal.Answer
-        fails { temporal.Failure, grpc.Status } {
+        fails { temporal.Failure, grpc.Status, temporal.FailureDetail } {
         if m.kind is .Query && m.name == "count" { return temporal.internal.Answer.json(count(wf)?) }
         if m.kind is .Update && m.name == "set" {
             let n = m.input<i64>()?

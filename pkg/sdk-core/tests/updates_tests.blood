@@ -1,5 +1,164 @@
 namespace temporal
 
+@derive(Copy, Eq, std.Json)
+priv struct CreditLimit { limit: i64 }
+
+impl Workflow<i64, i64> for CreditLimit {
+    fn handlers(mut h: Handlers<CreditLimit, i64, i64>) {
+        h.init { n: i64 => CreditLimit { limit: n } }
+        h.deferred_update(UpdateDefinition<CreditLimit, i64, i64> { name: "charge" }, { mut _ctx, amount =>
+            .Err(WorkflowError.application_with_info("declined", ApplicationFailureInfo {
+                error_type: "LimitExceeded", details: payloads(amount)
+            }))
+        })
+    }
+}
+
+test "an accepted deferred update preserves its application failure on the wire" {
+    let registry = register_workflow(WorkflowDefinition<CreditLimit, i64, i64> { name: "CreditLimit" })
+    let wf = BaseWorkflowContext { name: "CreditLimit", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    assert trace_update(mut wf, registry, "a", "charge", 9)?.matches("temporal.api.update.v1.Acceptance")
+    let ctx = WorkflowContext { workflow: wf }
+    ctx.run_handler(0, registry, .Wait)?
+    let reply = proto.Writer.new()
+    let result = ctx.base().completions[0]
+    assert result.send
+    complete_update(mut reply, ctx.base().inbox[0], result.value, result.failure)
+    let response = wellknown.Any.decode(bytes_field(bytes_field(reply.view_of(), 11)?, 5)?)?
+    assert response.matches("temporal.api.update.v1.Response")
+    let .Err(failure) = decode_update<i64>(bytes_field(response.value, 2)?)? else { assert false; return }
+    assert failure.message == "declined"
+    assert failure.error_type == "LimitExceeded"
+    assert !failure.non_retryable
+    assert decode_payloads<i64>(failure.details)? == 9
+}
+
+@derive(Copy)
+priv struct RejectCharge {}
+
+impl WorkflowInterceptor for RejectCharge {
+    fn inbound(_i: Self, _name: str, call: WorkflowCall, mut args: Arguments) fails { WorkflowError } {
+        if call is .Update(_) {
+            let amount = args.get<i64>(0) ?? 0
+            fail WorkflowError.application_with_info("declined", ApplicationFailureInfo {
+                error_type: "LimitExceeded", details: payloads(amount)
+            })
+        }
+    }
+}
+
+test "a rejected update preserves the interceptor's application failure on the wire" {
+    let registry = register_workflow(WorkflowDefinition<CreditLimit, i64, i64> { name: "CreditLimit" })
+    let worker = register(registry).intercept(RejectCharge {})
+    let wf = BaseWorkflowContext { name: "CreditLimit", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    let response = trace_update(mut wf, worker.registry, "a", "charge", 9)?
+    assert response.matches("temporal.api.update.v1.Rejection")
+    assert wf.inbox.is_empty()
+    let failure = FailureDetail.decode(bytes_field(response.value, 4)?)?
+    assert failure.message == "declined"
+    let .Application(info) = failure.info else { assert false; return }
+    assert info.error_type == "LimitExceeded"
+    assert !info.non_retryable
+    assert decode_payloads<i64>(info.details)? == 9
+}
+
+priv struct FailedUpdate { error: WorkflowError }
+
+impl Registry for FailedUpdate {
+    fn concurrent(_r: Self, _name: str) -> bool { true }
+    fn deferred(_r: Self, _name: str, _m: WorkflowMessage) -> bool { true }
+    fn dispatch(_r: Self, _wf: BaseWorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
+        temporal.internal.Answer.deferred()
+    }
+    fn resume_handler(r: Self, mut _ctx: WorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
+        fail r.error.clone()
+    }
+    fn execute(r: Self, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
+        ctx.run_handler(0, r, .Cancel)?
+        ctx.next_task()?
+        output(true)?
+    }
+}
+
+priv fn failed_update_history(failure: [u8], legacy: bool = false) -> Vec<Vec<u8>> {
+    let events = reply_task("charge")
+    if legacy {
+        let metadata = proto.Writer.new()
+        metadata.string(3, BLOOD_SDK_NAME)
+        metadata.string(4, BLOOD_SDK_VERSION)
+        let task = proto.Writer.new()
+        task.message(6, metadata.view_of())
+        events[3] = runtime_event(4, 7, 12, task.view_of())
+    }
+    let completed = proto.Writer.new()
+    completed.message(1, named("5"))
+    let outcome = completed.begin_message(2)
+    completed.message(2, failure)
+    completed.end_message(2, outcome)
+    completed.uint64(3, 5)
+    events.push(runtime_event(6, 43, 48, completed.view_of()))
+    events
+}
+
+test "deferred update replay checks detailed failures and accepts legacy message-only failures" {
+    let info = ApplicationFailureInfo { error_type: "LimitExceeded", details: payloads(9i64) }
+    let recorded = FailureDetail.new("declined", .Application(info.clone()))
+    let events = failed_update_history(recorded.encode())
+    let worker = register(FailedUpdate { error: WorkflowError.application_with_info("declined", info) })
+    worker.replay(events)?
+    for legacy in [application_failure("declined"), boxed_update_failure("declined"), named("declined")] {
+        worker.replay(failed_update_history(legacy, true))?
+    }
+    assert (try worker.replay(failed_update_history(application_failure("changed"), true))).is_err()
+    for changed in [
+        ApplicationFailureInfo { error_type: "Other", details: payloads(9i64) }
+        ApplicationFailureInfo { error_type: "LimitExceeded", details: payloads(9i64), non_retryable: true }
+        ApplicationFailureInfo { error_type: "LimitExceeded", details: payloads(10i64) }
+    ] {
+        let drift = register(FailedUpdate { error: WorkflowError.application_with_info("declined", changed) })
+        assert (try drift.replay(events)).is_err()
+        assert (try drift.replay(failed_update_history(recorded.encode(), true))).is_err()
+    }
+    let plain = register(FailedUpdate { error: WorkflowError.application("declined") })
+    assert (try plain.replay(events)).is_err()
+}
+
+test "upgraded workers distinguish a detailed BloodError from the legacy message-only encoding" {
+    let events = failed_update_history(application_failure("declined"))
+    let original = register(FailedUpdate { error: WorkflowError.application_with_info("declined",
+        ApplicationFailureInfo { error_type: "BloodError", non_retryable: true }) })
+    let changed = register(FailedUpdate { error: WorkflowError.application_with_info("declined",
+        ApplicationFailureInfo { error_type: "BloodError", non_retryable: false }) })
+    original.replay(events)?
+    assert (try changed.replay(events)).is_err()
+
+    let history = failed_update_history(application_failure("declined"), true)
+    history.push(runtime_event(8, 6, 11, b""))
+    let upgrade = proto.Writer.new()
+    upgrade.message(6, task_metadata(true))
+    history.push(runtime_event(9, 7, 12, upgrade.view_of()))
+    let close = proto.Writer.new()
+    close.message(1, payloads(true))
+    history.push(runtime_event(10, 2, 7, close.view_of()))
+    changed.replay(history)?
+}
+
+test "a pending handler cannot replay a detailed failure as workflow cancellation" {
+    let worker = register(FailedUpdate { error: WorkflowError { cause: .Waiting(suspend([])) } })
+    worker.replay(failed_update_history(application_failure("handler canceled")))?
+    let recorded = FailureDetail.new("handler canceled", .Application(ApplicationFailureInfo { error_type: "Other" }))
+    assert (try worker.replay(failed_update_history(recorded.encode()))).is_err()
+}
+
+test "deferred update replay checks nested child failure causes" {
+    let child = FailureDetail.new("declined", .ChildWorkflow(ChildWorkflowExecutionFailureInfo { workflow_id: "payment" }))
+    child.set_cause(FailureDetail.new("cause", .Application(ApplicationFailureInfo { error_type: "LimitExceeded" })))
+    let worker = register(FailedUpdate { error: WorkflowError { cause: .Detailed(child.clone()) } })
+    worker.replay(failed_update_history(child.encode()))?
+    child.set_cause(FailureDetail.new("cause", .Application(ApplicationFailureInfo { error_type: "Other" })))
+    assert (try worker.replay(failed_update_history(child.encode()))).is_err()
+}
+
 test "update replay selects only the owner's records in original order" {
     verify.property(name: "update.ownership", seed: 726, trials: 256) { mut t =>
         let mask = t.draw<u64>()

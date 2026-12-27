@@ -536,3 +536,126 @@ test "legacy handlers can revisit an earlier timer after another handler complet
     events.push(reply_event(14, 5))
     register(ReplyOrder {}).replay(events)?
 }
+
+priv struct ChildCleanup {
+    reason: str
+}
+
+impl Registry for ChildCleanup {
+    fn concurrent(_r: ChildCleanup, _name: str) -> bool { true }
+    fn deferred(_r: ChildCleanup, _name: str, _m: WorkflowMessage) -> bool { true }
+    fn dispatch(_r: ChildCleanup, _wf: BaseWorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
+        temporal.internal.Answer.deferred()
+    }
+
+    fn resume_handler(r: ChildCleanup, mut ctx: WorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
+        let review = WorkflowDefinition<str, str, str> { name: "Review" }
+        let child = review.start_child_workflow(mut ctx, "item", ChildWorkflowOptions { workflow_id: "child" })?
+        child.cancel(mut ctx, r.reason)?
+        temporal.internal.Answer.json(ctx.wait(child.result())?)
+    }
+
+    fn execute(r: ChildCleanup, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
+        ctx.run_handler(0, r, .Wait)?
+        ctx.wait_for_handlers()?
+        output(true)?
+    }
+}
+
+test "parent cleanup preserves a suspended handler's child cancellation reason" {
+    let events = review_cancel_requested()
+    let start = proto.Writer.new()
+    start.message(5, named("batch"))
+    let done = proto.Writer.new()
+    done.message(6, task_metadata(true))
+    events[0] = runtime_event(1, 1, 6, start.view_of())
+    events[1] = runtime_event(2, 26, 26, named("change"))
+    events[3] = runtime_event(4, 7, 12, done.view_of())
+    events.push(runtime_event(11, 20, 28, b""))
+    events.push(runtime_event(13, 6, 11, b""))
+    let worker = register(ChildCleanup { reason: "withdrawn" })
+    let wf = offline_workflow(events)?
+    let commands = decide<std.json.Value, Registered<ChildCleanup>>(mut wf, worker)?
+    assert commands.len() == 1 && number_field(commands[0], 1)? == 7
+    events.push(runtime_event(14, 7, 12, b""))
+    events.push(runtime_event(15, 21, 29, b""))
+    worker.replay(events)?
+    let changed = register(ChildCleanup { reason: "changed" })
+    assert (try changed.replay(events)) is .Err(e) && e.message == "child cancellation reason changed"
+}
+
+test "scope cleanup skips a rejected child start even on the legacy activation" {
+    for flagged in [false, true] {
+        let events = first_completed_task()
+        events.push(review_initiated())
+        events.push(runtime_event(6, 30, 35, b"\x20\x01\x30\x05"))
+        events.push(runtime_event(8, 6, 11, b""))
+        let done = proto.Writer.new()
+        if flagged { done.message(6, task_metadata(false, false, true)) }
+        events.push(runtime_event(9, 7, 12, done.view_of()))
+        let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+        let result = try ctx.scoped<WorkflowExecutionInfo> { mut group =>
+            let handle = group.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+            group.child_run(handle)?
+        }
+        assert result is .Err(e) && e.child() is .Some(c) && c.kind == .StartFailed(.WorkflowAlreadyExists)
+        assert ctx.history_length() == if flagged { 8 } else { 3 }
+        assert ctx.workflow.commands.is_empty()
+    }
+}
+
+@derive(Copy)
+priv struct CancelUpdate {}
+
+impl Registry for CancelUpdate {
+    fn concurrent(_r: Self, _name: str) -> bool { true }
+    fn deferred(_r: Self, _name: str, _m: WorkflowMessage) -> bool { true }
+    fn dispatch(_r: Self, _wf: BaseWorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
+        temporal.internal.Answer.deferred()
+    }
+    fn resume_handler(_r: Self, mut ctx: WorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
+        let child = ctx.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+        let result = ctx.wait(child)?
+        ctx.next_task()?
+        temporal.internal.Answer.json(result)
+    }
+    fn execute(r: Self, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
+        ctx.run_handler(0, r, .Cancel)?
+        ctx.next_task()?
+        output(true)?
+    }
+}
+
+test "replaying update cancellation on close skips the child completed in the closing task" {
+    let events = reply_task("change")
+    let start = proto.Writer.new()
+    start.message(5, named("batch"))
+    events[0] = runtime_event(1, 1, 6, start.view_of())
+    events.push(review_initiated(6))
+    let started = proto.Writer.new()
+    started.uint64(2, 6)
+    started.message(3, execution_data(WorkflowExecutionInfo { workflow_id: "child", run_id: "run" })?)
+    events.push(runtime_event(7, 31, 36, started.view_of()))
+    let done = proto.Writer.new()
+    done.message(1, payloads("done"))
+    done.uint64(5, 6)
+    events.push(runtime_event(8, 32, 37, done.view_of()))
+    events.push(runtime_event(9, 5, 10, b""))
+    events.push(runtime_event(10, 6, 11, b""))
+    let worker = register(CancelUpdate {})
+    let wf = offline_workflow(events)?
+    let commands = decide<std.json.Value, Registered<CancelUpdate>>(mut wf, worker)?
+    assert commands.len() == 1 && number_field(commands[0], 1)? == 4
+    assert wf.completions.len() == 1 && wf.completions[0].send && wf.completions[0].value is .Err("handler canceled")
+
+    events.push(runtime_event(11, 7, 12, b""))
+    let completed = proto.Writer.new()
+    completed.message(1, named("5"))
+    let outcome = completed.begin_message(2)
+    completed.message(2, application_failure("handler canceled"))
+    completed.end_message(2, outcome)
+    completed.uint64(3, 5)
+    events.push(runtime_event(12, 43, 48, completed.view_of()))
+    events.push(runtime_event(13, 2, 7, bytes_field(commands[0], 4)?))
+    worker.replay(events)?
+}

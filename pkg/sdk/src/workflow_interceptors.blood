@@ -131,6 +131,10 @@ priv fn intercept_command<R: Registry>(r: R, name: str, mut item: Vec<u8>) fails
     }
     let metadata = CommandMetadata {}
     Registry.before_send(r, name, kind, mut metadata)
+    write_command_metadata(mut item, metadata)
+}
+
+priv fn write_command_metadata(mut item: Vec<u8>, metadata: CommandMetadata) {
     if metadata.summary.is_empty() && metadata.details.is_empty() { return }
     let out = proto.Writer.new()
     out.raw(item)
