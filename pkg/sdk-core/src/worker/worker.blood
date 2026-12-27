@@ -157,7 +157,6 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             legacy_query(mut c, token, messages, current.wf, query, context)?
             return original
         }
-        check_workflow_build(mut c, queue)?
         let budget = history.budget
         let state = resume_task(move history, move name, queue)?
         let wf = if budget == 0 {

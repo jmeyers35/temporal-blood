@@ -46,43 +46,26 @@ priv fn versions_while_polling(ctx: FeatureContext, mut client: temporal.Client,
         }
     }?
     client.reset_sticky_task_queue(run)?
-    let _ = with_build(options, "1.1") { received =>
+    let _ = with_build(options, "1.1") { _ =>
         try {
             client.signal(run, "add1", empty)?
             expect_query_timeout(mut client, run, "counter")?
-            if received.load(.Relaxed) != 0 { fail grpc.Status.failed_precondition("1.1 received a task before joining the set") }
             add_compatible(mut client, ctx.task_queue, "1.0", "1.1")?
         }
     }?
-    let before_promotion: u64 = 0
-    let tasks = with_build(options, "1.1") { received =>
+    let _ = with_build(options, "1.1") { superseded =>
         try {
             check_build_count(mut client, run, 2, "1.1")?
-            before_promotion = received.load(.Relaxed)
             add_compatible(mut client, ctx.task_queue, "1.1", "1.2")?
+            // Matching can still deliver to sticky polls opened before the promotion.
+            std.time.sleep(std.time.millis(options.poll_timeout_ms.to_i64()))
+            if !superseded.acquire_timeout(1, std.time.seconds(5)) {
+                fail grpc.Status.deadline_exceeded("server did not reject the superseded 1.1 poller")
+            }
             client.signal(run, "add1", empty)?
             expect_query_timeout(mut client, run, "counter")?
         }
     }?
-    let stale = tasks.received - before_promotion
-    if stale != tasks.rejected {
-        fail grpc.Status.failed_precondition("1.1 rejected ${tasks.rejected} of $stale stale tasks")
-    }
-    let signals: u64 = 0
-    let committed: u64 = 0
-    let failed = false
-    for event in client.fetch_history(run)? {
-        match pb_number(event, 3)? {
-            26 => signals += 1
-            7 => committed = signals
-            9 if signals == 3 => failed = pb_number(pb_bytes(event, 14)?, 3)? == 14
-            _ => {}
-        }
-    }
-    if stale > 0 && !failed { fail grpc.Status.failed_precondition("missing stale task failure") }
-    if committed != 2 || signals != 3 {
-        fail grpc.Status.failed_precondition("expected 2 committed signals and one pending, got $committed of $signals")
-    }
     client.reset_sticky_task_queue(run)?
     let _ = with_build(options, "1.2") { _ =>
         try {

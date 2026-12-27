@@ -331,10 +331,6 @@ For the deprecated version set API, set `WorkerOptions.versioning_strategy` to `
 
 Use [`update_worker_build_id_compatibility`](../pkg/client/src/build_id.blood) to add, promote, or merge versions. In the result of `get_worker_build_id_compatibility(queue)?`, the last set is the queue default. The last ID in each set is its default. Call `reset_sticky_task_queue(run.info)?` to clear a run's sticky assignment after stopping a worker.
 
-The client checks `GetSystemInfo` before advertising a build ID. On servers without build ID support, workflow polls and responses carry the build ID in `binary_checksum`.
-
-Matching can deliver a task to a poll opened before a promotion. Legacy versioned workers call `GetWorkerBuildIdCompatibility` before running each workflow decision, so they need read access to the version sets. A superseded worker reports the delivery, fails the task with `RespondWorkflowTaskFailed`, and leaves the decision for the new build.
-
 Activities, child workflows, and continue-as-new inherit the compatible set on the same task queue by default. On another queue they use that queue's default. Set `versioning_intent` to `.Some(.Compatible)` or `.Some(.Default)` to choose explicitly.
 
 ### Metrics
