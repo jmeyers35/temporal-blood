@@ -31,15 +31,19 @@ test "search attributes carry the indexed type in Payload metadata" {
 
 test "signal with start shifts retry, memo and priority fields but retains timeout and policy tags" {
     let opts = WorkflowStartOptions {
-        workflow_id: "id", task_queue: "q", request_id: "r"
+        workflow_id: "id", task_queue: "q"
         execution_timeout_seconds: 30
         retry_policy: .Some(RetryPolicy { maximum_attempts: 3 })
         id_conflict_policy: .UseExisting
         priority: .Some(Priority { key: 4 })
     }
     opts.memo.put("id", "key")
-    let normal = start_request("ns", "me", "order", payloads("x"), opts, false)?.finish()
-    let signal = start_request("ns", "me", "order", payloads("x"), opts, true)?.finish()
+    let normal = provide { std.sys.Random.Live } {
+        start_request("ns", "me", "order", payloads("x"), opts, false)?.finish()
+    }
+    let signal = provide { std.sys.Random.Live } {
+        start_request("ns", "me", "order", payloads("x"), opts, true)?.finish()
+    }
     assert number_field(bytes_field(normal, 12)?, 4)? == 3
     assert number_field(bytes_field(signal, 15)?, 4)? == 3
     assert number_field(bytes_field(signal, 6)?, 1)? == 30
@@ -129,7 +133,7 @@ test "workflow, update and activity handles reject another namespace before send
         let workflow = WorkflowDefinition<i64, i64, i64> { name: "Counter" }
         let update = UpdateDefinition<i64, i64, i64> { name: "set" }
         let started = origin.start_workflow(workflow, 0, WorkflowStartOptions {
-            workflow_id: "counter", task_queue: "queue", request_id: "start"
+            workflow_id: "counter", task_queue: "queue"
         })?
         let accepted = started.start_update(mut origin, update, 1, WorkflowUpdateOptions { update_id: "set" })?
         assert calls.try_recv() is .Ok(start) && start.path.ends_with("/StartWorkflowExecution")
@@ -139,7 +143,7 @@ test "workflow, update and activity handles reject another namespace before send
         let existing = current.get_update_handle(update, "set")
         let activity = origin.get_async_activity_handle(.Workflow { run: current.info.clone(), activity_id: "work" })
         assert (try started.terminate(mut other, "stop")) is .Err(e) && e.code is .InvalidArgument
-        assert (try current.cancel(mut other, "stop")) is .Err(e) && e.code is .InvalidArgument
+        assert (try current.cancel(mut other)) is .Err(e) && e.code is .InvalidArgument
         assert (try accepted.get_result(mut other)) is .Err(e) && e.code is .InvalidArgument
         assert (try existing.get_outcome(mut other)) is .Err(e) && e.code is .InvalidArgument
         assert (try activity.complete(mut other, true)) is .Err(e) && e.code is .InvalidArgument

@@ -7,7 +7,7 @@ test "normal and signal starts encode exactly one routing override for any deplo
         let version = WorkerDeploymentVersion { deployment_name: name.clone(), build_id: build.clone() }
         let mode = t.pick(4)
         let options = WorkflowStartOptions {
-            workflow_id: "order", task_queue: "orders", request_id: "r"
+            workflow_id: "order", task_queue: "orders"
             versioning_override: match mode {
                 0 => .None
                 1 => .Some(.AutoUpgrade)
@@ -16,7 +16,9 @@ test "normal and signal starts encode exactly one routing override for any deplo
             }
         }
         try {
-            let wire = start_request("ns", "client", "Order", payloads(true), options, t.bool())?.finish()
+            let wire = provide { std.sys.Random.Live } {
+                start_request("ns", "client", "Order", payloads(true), options, t.bool())?.finish()
+            }
             let routing = bytes_field(wire, 25)?
             let pinned = bytes_field(routing, 3)?
             let once = bytes_field(routing, 5)?

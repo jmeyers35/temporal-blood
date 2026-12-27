@@ -9,7 +9,6 @@ priv fn activity_demo(port: u16, queue: str)
     let run = c.start_workflow(workflow, "tea", temporal.WorkflowStartOptions {
         workflow_id: queue.clone()
         task_queue: queue.clone()
-        request_id: "start-$queue"
     })?
     let _ = c.work_once<str, example.Worker>(queue, example.Worker {})?
     let .Some(task) = c.poll_activity(queue)? else { fail grpc.Status.not_found("no first attempt") }
@@ -88,12 +87,11 @@ impl temporal.ActivityInboundInterceptor<str> for Catalog {
 }
 
 priv fn start(mut c: temporal.Client, id: str, queue: str) -> temporal.ActivityHandle
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     c.start_activity(temporal.StandaloneActivityOptions {
         id: id.clone()
         name: "Fetch-$queue"
         task_queue: queue.clone()
-        request_id: "start-$id"
         start_to_close_ms: 15000
         heartbeat_timeout_ms: 5000
         retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 3 })
@@ -131,7 +129,7 @@ priv fn standalone_demo(port: u16, queue: str)
 
     let cancel = start(mut c, "cancel-$queue", queue)?
     let .Some(running) = c.poll_activity(queue)? else { fail grpc.Status.not_found("no task to cancel") }
-    c.cancel_activity(cancel, "changed order", "request-cancel-$queue")?
+    c.cancel_activity(cancel, "changed order")?
     let heartbeat = c.record_heartbeat(running, "ready")?
     if !heartbeat.cancel_requested { fail grpc.Status.data_loss("missing cancellation request") }
     c.report_activity_cancellation(move running, "returned stock")?
@@ -155,7 +153,7 @@ priv fn standalone_demo(port: u16, queue: str)
     }
 
     let terminated = start(mut c, "terminated-$queue", queue)?
-    c.terminate_activity(terminated, "discontinued", "request-end-$queue")?
+    c.terminate_activity(terminated, "discontinued")?
     if !(c.activity_result<str>(terminated)? is .Terminated) { fail grpc.Status.data_loss("not terminated") }
     let query = "ActivityType='Fetch-$queue'"
     for _ in 0..50 {

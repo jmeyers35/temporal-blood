@@ -80,7 +80,7 @@ pub fn Client.start_update<I: std.Json, R>(
 pub fn Client.start_update_with_start_workflow<W, I: std.Json, O, U: std.Json, R>(
     mut c: Client, workflow: WorkflowDefinition<W, I, O>, input: I, update: UpdateDefinition<W, U, R>,
     update_input: U, options: WorkflowStartOptions, update_options: WorkflowUpdateOptions
-) -> WorkflowUpdateHandle<R> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> WorkflowUpdateHandle<R> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     if options.id_conflict_policy is .Default || !options.cron_schedule.is_empty() || options.delay_seconds != 0 {
         fail grpc.Status.invalid_argument("update with start requires a conflict policy and forbids cron and delay")
     }
@@ -164,7 +164,7 @@ pub fn Client.execute_update<I: std.Json, O: std.Json>(mut c: Client, run: Workf
 pub fn Client.execute_update_with_start_workflow<W, I: std.Json, O, U: std.Json, R: std.Json>(
     mut c: Client, workflow: WorkflowDefinition<W, I, O>, input: I, update: UpdateDefinition<W, U, R>,
     update_input: U, options: WorkflowStartOptions, update_options: WorkflowUpdateOptions
-) -> R needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> R needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let handle = c.start_update_with_start_workflow(workflow, input, update, update_input, options, update_options)?
     handle.get_result(mut c)?
 }

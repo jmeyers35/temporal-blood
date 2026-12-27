@@ -32,7 +32,6 @@ pub fn main() -> u8 {
                     let handle = client.start_workflow(workflow, args[3], temporal.WorkflowStartOptions {
                         workflow_id: temporal.request_id()?
                         task_queue: args[2].clone()
-                        request_id: temporal.request_id()?
                     })?
                     let result = handle.get_result(mut client)?
                     std.sys.Stdio.write_out("$result\n")?

@@ -54,7 +54,7 @@ priv fn run(port: u16, storage_port: u16, id: str, codec: temporal.PayloadCodec)
     args.binary(b"\x00\xff")
     let workflow = temporal.WorkflowDefinition<Echo, temporal.Arguments, Vec<u8>> { name: "Echo" }
     let start = temporal.WorkflowStartOptions {
-        workflow_id: id.clone(), request_id: id.clone(), task_queue: id.clone()
+        workflow_id: id.clone(), task_queue: id.clone()
     }
     let execution = client.start_workflow(workflow, args, start)?
     let worker = temporal.Client.connect_local(port, "default", "worker")?

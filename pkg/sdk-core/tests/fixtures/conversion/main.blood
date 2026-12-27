@@ -39,10 +39,10 @@ priv fn convert(op: temporal.Conversion, bytes: [u8]) -> Vec<u8> fails { grpc.St
 }
 
 priv fn drive(mut c: temporal.Client, id: str, reject: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let workflow = temporal.WorkflowDefinition<Echo, str, str> { name: "Echo" }
     let run = c.start_workflow(workflow, "tea", temporal.WorkflowStartOptions {
-        workflow_id: id.clone(), task_queue: id.clone(), request_id: id.clone()
+        workflow_id: id.clone(), task_queue: id.clone()
     })?
     if !c.work_once<str, Echo>(id, Echo {})? { fail grpc.Status.not_found("missing workflow task") }
     let .Some(task) = c.poll_activity(id)? else { fail grpc.Status.not_found("missing activity task") }

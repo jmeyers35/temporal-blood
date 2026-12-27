@@ -19,7 +19,7 @@ Preconditions include a committed SDK revision and a writable Blood package cach
 - Inspect `$RUN/package.blood` for direct capabilities, transitive grants, and the two FFI approvals. Check the `temporal` entry in `$RUN/package.lock` against `git rev-parse HEAD`.
 - Read `$RUN/denied.log`. With the schedule grant removed, Blood must reject the `temporal -> http -> schedule` path and request `.Clock`.
 - Check `$RUN/consumer.log` for the restored `ok: check` and two executed, passing tests. Inspect `$RUN/review.blood` for `impl temporal.Workflow<str, bool> for Review` and `review: temporal.WorkflowRegistration<Review, str, bool> = temporal.register_workflow(Review.definition())`.
-- Check that `Approve` returns `true` for `ada`. In `Review`, the `approved` query must return `false` for `bob` and `true` after the `rename` signal sets the reviewer to `ada`. The `approve` update returns `true`. Blood also type-checks the client calls in `drive` with only Net, Poll, and Clock.
+- Check that `Approve` returns `true` for `ada`. In `Review`, the `approved` query must return `false` for `bob` and `true` after the `rename` signal sets the reviewer to `ada`. The `approve` update returns `true`. Blood also type-checks the client calls in `drive` with Net, Poll, Clock, and Random.
 
 ## Gotchas
 

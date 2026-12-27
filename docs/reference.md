@@ -202,7 +202,6 @@ Pass a workflow definition, input, and start options to `start_workflow`. The [a
 let review = client.start_workflow(Approval.definition(), "release", temporal.WorkflowStartOptions {
 	workflow_id: "release-42"
 	task_queue: "approvals"
-	request_id: temporal.request_id()?
 })?
 let status = review.query(mut client, Approval.status(), temporal.Arguments.new())?
 let reviewer = review.execute_update(mut client, Approval.approve(), "ada",
@@ -214,7 +213,11 @@ The returned `WorkflowHandle<Approval, Approval>` targets the started run. Use `
 
 The caller owns the connection and passes it to each operation as `mut client`. Workflow, update, schedule, and async activity handles reject clients in another namespace before sending an RPC.
 
-Starts require a workflow ID, task queue, and request ID. The helper `temporal.request_id()` needs `std.sys.Random`. Choose a request ID once per logical start or signal. Reuse it for retries.
+Starts require a workflow ID and a task queue. The client generates a UUID v4 when you omit `request_id` or pass `""`. It reuses that ID for gRPC retries. This applies to workflow starts, signals, and cancellations, and to standalone activity and Nexus starts, cancellations, and terminations. These calls need `std.sys.Random`.
+
+To retry the same operation across separate client calls, pass the same nonempty ID each time. You can generate it once with `temporal.request_id()`.
+
+Use `handle.signal_with_header(mut client, signal, input, header)` or `handle.cancel_with_reason(mut client, reason)` to supply a header or reason without a request ID. The corresponding `Client` methods keep their original argument order. Pass `""` before the header or reason to generate the ID.
 
 Use an update ID to retrieve a result later with `review.get_update_handle(Approval.approve(), "review-42").get_result(mut client)?`. To inspect an application failure separately from an RPC failure, call `get_outcome` on the update handle.
 

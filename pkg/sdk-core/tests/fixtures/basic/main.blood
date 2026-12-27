@@ -40,11 +40,11 @@ priv fn execute(args: Vec<str>) -> str
             "polled"
         }
         "signal" if args.len() == 5 => {
-            c.signal(run, "review", args[4], "review-${run.run_id}")?
+            c.signal(run, "review", args[4])?
             "signaled"
         }
         "cancel" => {
-            c.cancel(run, "cancel-${run.run_id}")?
+            c.cancel(run)?
             "requested"
         }
         "result" => c.get_result<str>(run)?

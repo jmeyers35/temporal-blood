@@ -25,39 +25,35 @@ priv fn run_request(ns: str, run: WorkflowExecutionInfo) -> proto.Writer fails {
     request
 }
 
-pub fn Client.signal<T: std.Json>(mut c: Client, run: WorkflowExecutionInfo, name: str, input: T, request_id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    c.signal_with_header(run, name, input, request_id, PayloadFields {})?
+pub fn Client.signal<T: std.Json>(mut c: Client, run: WorkflowExecutionInfo, name: str, input: T, request_id: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    c.signal_with_header(run, name, input, request_id)?
 }
 
 pub fn Client.signal_with_header<T: std.Json>(
-    mut c: Client, run: WorkflowExecutionInfo, name: str, input: T, request_id: str, header: PayloadFields
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    if name.is_empty() || request_id.is_empty() {
-        fail grpc.Status.invalid_argument("signal requires a name and request ID")
-    }
+    mut c: Client, run: WorkflowExecutionInfo, name: str, input: T,
+    request_id: str = "", header: PayloadFields = PayloadFields {}
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    if name.is_empty() { fail grpc.Status.invalid_argument("signal requires a name") }
     let request = run_request(c.ns, run)?
     request.string(3, name)
     request.message(4, payloads(input))
     request.string(5, c.identity)
-    request.string(6, request_id)
+    request.string(6, client_request_id(request_id)?)
     if !header.is_empty() { request.message(8, header.encode()) }
     let _ = call(mut c, "SignalWorkflowExecution", request)?
 }
 
-pub fn Client.cancel(mut c: Client, run: WorkflowExecutionInfo, request_id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    c.cancel_with_reason(run, request_id, "")?
+pub fn Client.cancel(mut c: Client, run: WorkflowExecutionInfo, request_id: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    c.cancel_with_reason(run, request_id)?
 }
 
-pub fn Client.cancel_with_reason(mut c: Client, run: WorkflowExecutionInfo, request_id: str, reason: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    if request_id.is_empty() {
-        fail grpc.Status.invalid_argument("cancel requires a request ID")
-    }
+pub fn Client.cancel_with_reason(mut c: Client, run: WorkflowExecutionInfo, request_id: str = "", reason: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
     let request = run_request(c.ns, run)?
     request.string(3, c.identity)
-    request.string(4, request_id)
+    request.string(4, client_request_id(request_id)?)
     request.string(6, reason)
     let _ = call(mut c, "RequestCancelWorkflowExecution", request)?
 }
@@ -124,7 +120,11 @@ pub fn Client.query_with_options<I: std.Json, O: std.Json>(
     decode_payloads<O>(bytes_field(reply, 1)?)?
 }
 
-/// Allocate once per logical call. Use an explicit ID for application retries.
+priv fn client_request_id(provided: str) -> str needs { std.sys.Random } fails { grpc.Status } {
+    if provided.is_empty() { request_id()? } else { provided.clone() }
+}
+
+/// Generate a UUID v4. Reuse it across application retries of one logical operation.
 pub fn request_id() -> str needs { std.sys.Random } fails { grpc.Status } {
     let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail grpc.Status.internal("cannot generate request ID") }
     id.text()
