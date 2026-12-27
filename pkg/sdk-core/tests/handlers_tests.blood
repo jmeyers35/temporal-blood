@@ -364,3 +364,175 @@ test "a renewed handler task permits a pending local activity but no unrecorded 
     events[6] = handler_local_marker(1)
     assert (try worker.replay(events)) is .Err(_)
 }
+
+test "offline replay matches the recorded portion of a handler command batch" {
+    let events = handler_events()?
+    let worker = register(HandlerProbe { policy: .Wait })
+    worker.replay(events.slice(0, 5))?
+    worker.replay(events.slice(0, 7))?
+    let changed = events.slice(0, 7)
+    changed[6] = events[8].clone()
+    assert (try worker.replay(changed)) is .Err(_)
+    let pending = events.slice(0, 7)
+    pending.push(runtime_event(8, 5, 10, b""))
+    assert (try worker.replay(pending)) is .Err(_)
+}
+
+@derive(Copy)
+priv struct ReplyOrder {}
+
+impl Registry for ReplyOrder {
+    fn concurrent(_r: Self, _name: str) -> bool { true }
+    fn deferred(_r: Self, _name: str, m: WorkflowMessage) -> bool { m.name == "deposit" }
+    fn dispatch(_r: Self, _wf: BaseWorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError, Failure } {
+        if m.name == "deposit" { return temporal.internal.Answer.deferred() }
+        m.sync_reply(true)?
+    }
+    fn resume_handler(_r: Self, mut ctx: WorkflowContext, _m: WorkflowMessage) -> temporal.internal.Answer fails { WorkflowError } {
+        ctx.sleep(2)?
+        temporal.internal.Answer.json(true)
+    }
+    fn execute(r: Self, mut ctx: WorkflowContext) -> std.json.Value fails { WorkflowError, Failure } {
+        for i in 0..ctx.base().inbox.len() {
+            let m = ctx.base().inbox[i].clone()
+            if m.name == "deposit" { ctx.run_handler(i, r, .Wait)? }
+            else { let _ = r.dispatch(ctx.base(), m)? }
+        }
+        ctx.wait_for_handlers()?
+        output(true)?
+    }
+}
+
+priv fn reply_task(first: str) -> Vec<Vec<u8>> {
+    let events = first_completed_task()
+    let completed = proto.Writer.new()
+    completed.message(6, task_metadata(true))
+    events[3] = runtime_event(4, 7, 12, completed.view_of())
+    events.push(accept_event(5, first))
+    events
+}
+
+priv fn reply_batch(first: str, second: str = "deposit") -> Vec<Vec<u8>> {
+    let events = reply_task(first)
+    events.push(accept_event(6, second))
+    events
+}
+
+priv fn accept_event(id: u64, name: str) -> Vec<u8> {
+    let input = proto.Writer.new()
+    input.string(2, name)
+    let request = proto.Writer.new()
+    request.message(1, named("$id"))
+    request.message(2, input.view_of())
+    let accepted = proto.Writer.new()
+    accepted.string(1, "$id")
+    accepted.message(4, request.view_of())
+    runtime_event(id, 41, 46, accepted.view_of())
+}
+
+priv fn reply_event(id: u64, accepted: u64) -> Vec<u8> {
+    let result = proto.Writer.new()
+    result.message(1, payloads(true))
+    let completed = proto.Writer.new()
+    completed.message(1, named("$accepted"))
+    completed.message(2, result.view_of())
+    completed.uint64(3, accepted)
+    runtime_event(id, 43, 48, completed.view_of())
+}
+
+priv fn deposit_timer(id: u64, ordinal: u64) -> Vec<u8> {
+    let attrs = proto.Writer.new()
+    attrs.string(1, "$ordinal")
+    attrs.message(2, duration(2))
+    runtime_event(id, 17, 20, attrs.view_of())
+}
+
+test "two synchronous updates can each complete immediately in one workflow task" {
+    let events = reply_task("set")
+    events.push(reply_event(6, 5))
+    events.push(accept_event(7, "set"))
+    events.push(reply_event(8, 7))
+    register(ReplyOrder {}).replay(events)?
+}
+
+test "an update cannot be accepted after a handler timer" {
+    let events = reply_task("deposit")
+    events.push(deposit_timer(6, 1))
+    events.push(accept_event(7, "deposit"))
+    events.push(deposit_timer(8, 2))
+    assert (try register(ReplyOrder {}).replay(events)).is_err()
+}
+
+test "a synchronous update reply must precede the next handler timer" {
+    let worker = register(ReplyOrder {})
+    let events = reply_batch("set")
+    worker.replay(events)?
+    let gap = events.clone()
+    gap.push(deposit_timer(7, 1))
+    let immediate = reply_task("set")
+    immediate.push(reply_event(6, 5))
+    immediate.push(accept_event(7, "deposit"))
+    immediate.push(deposit_timer(8, 1))
+    worker.replay(immediate)?
+    events.push(reply_event(7, 5))
+    events.push(deposit_timer(8, 1))
+    worker.replay(events)?
+    assert (try worker.replay(gap)).is_err()
+    gap.push(reply_event(8, 5))
+    assert (try worker.replay(gap)).is_err()
+}
+
+test "a cut between two synchronous replies preserves the first result" {
+    let worker = register(ReplyOrder {})
+    let events = reply_batch("set", "set")
+    events.push(reply_event(7, 5))
+    worker.replay(events)?
+    events.push(reply_event(8, 6))
+    worker.replay(events)?
+}
+
+test "a cut between two deferred replies allows only the second reply to be pending" {
+    let worker = register(ReplyOrder {})
+    let events = reply_batch("deposit")
+    for i in 1..=2 { events.push(deposit_timer(6 + i, i)) }
+    for i in 1..=2 {
+        let fire = proto.Writer.new()
+        fire.string(1, "$i")
+        fire.uint64(2, 6 + i)
+        events.push(runtime_event(8 + i, 18, 21, fire.view_of()))
+    }
+    events.push(runtime_event(11, 5, 10, b""))
+    events.push(runtime_event(12, 6, 11, b""))
+    events.push(runtime_event(13, 7, 12, b""))
+    events.push(reply_event(14, 5))
+    events.push(reply_event(15, 6))
+    worker.replay(events)?
+    worker.replay(events.slice(0, 14))?
+    let gap = events.slice(0, 13)
+    gap.push(reply_event(14, 6))
+    assert (try worker.replay(gap)).is_err()
+    let pending = events.slice(0, 14)
+    pending.push(runtime_event(15, 5, 10, b""))
+    assert (try worker.replay(pending)).is_err()
+}
+
+test "legacy handlers can revisit an earlier timer after another handler completes" {
+    let events = reply_batch("deposit")
+    events[3] = runtime_event(4, 7, 12, b"")
+    for i in 0..2 {
+        let marker = ownership_marker("u${5 + i}")?
+        events.push(runtime_event(7 + 2 * i, 25, 25, bytes_field(marker, 10)?))
+        let timer = proto.Writer.new()
+        timer.string(1, "timer-$i")
+        timer.message(2, duration(2))
+        events.push(runtime_event(8 + 2 * i, 17, 20, timer.view_of()))
+    }
+    let fire = proto.Writer.new()
+    fire.string(1, "timer-0")
+    fire.uint64(2, 8)
+    events.push(runtime_event(11, 18, 21, fire.view_of()))
+    events.push(runtime_event(12, 6, 11, b""))
+    events.push(runtime_event(13, 7, 12, b""))
+    events.push(reply_event(14, 5))
+    register(ReplyOrder {}).replay(events)?
+}

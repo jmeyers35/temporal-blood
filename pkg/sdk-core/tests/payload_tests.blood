@@ -38,3 +38,100 @@ test "reject duplicate encodings and unsupported codecs" {
         false
     } catch { grpc.Status { code, .. } => code is .Unimplemented }
 }
+
+priv fn reordered_payloads<T: std.Json>(value: T) -> Vec<u8> {
+    let data = proto.Writer.new()
+    data.bytes(2, std.json.encode(value))
+    metadata(mut data, "encoding", "json/plain")
+    let out = proto.Writer.new()
+    out.message(1, data.view_of())
+    out.finish()
+}
+
+test "activity replay compares metadata maps and data in argument order" {
+    let first = proto.Writer.new()
+    metadata(mut first, "encoding", "json/plain")
+    metadata(mut first, "x", b"\xff")
+    first.bytes(2, "7")
+    let arguments = Arguments { entries: [first.finish(), payload(8u64)] }
+    let reordered = proto.Writer.new()
+    reordered.bytes(2, "7")
+    metadata(mut reordered, "x", b"\xff")
+    metadata(mut reordered, "encoding", "json/plain")
+    let input = proto.Writer.new()
+    input.message(1, reordered.view_of())
+    input.message(1, payload(8u64))
+    let scheduled = proto.Writer.new()
+    scheduled.string(1, "activity-0")
+    scheduled.message(2, named("Add"))
+    scheduled.message(4, named("batch"))
+    scheduled.message(6, input.view_of())
+    scheduled.message(9, duration(8))
+    let wf = replay("Sum", "batch", [
+        runtime_event(1, 1, 6, b""), runtime_event(5, 10, 15, scheduled.view_of())
+    ])?
+    let options = ActivityOptions { start_to_close_seconds: 8 }
+    let changed = arguments.clone()
+    changed.entries[1] = payload(9u64)
+    assert (try wf.start_activity<Arguments, str>("Add", changed, options)) is .Err(e) && e.code is .FailedPrecondition
+    changed = arguments.clone()
+    changed.entries[0] = payload(7u64)
+    assert (try wf.start_activity<Arguments, str>("Add", changed, options)) is .Err(e) && e.code is .FailedPrecondition
+    changed = arguments.clone()
+    changed.entries.swap(0, 1)
+    assert (try wf.start_activity<Arguments, str>("Add", changed, options)) is .Err(e) && e.code is .FailedPrecondition
+    let _ = wf.start_activity<Arguments, str>("Add", arguments, options)?
+}
+
+test "offline replay accepts data before metadata but rejects a changed result" {
+    let start = proto.Writer.new()
+    start.message(6, payloads("tea"))
+    let close = proto.Writer.new()
+    close.message(1, reordered_payloads("tea"))
+    let events: Vec<Vec<u8>> = [runtime_event(1, 1, 6, start.view_of()), runtime_event(5, 2, 7, close.view_of())]
+    replay_history<str, PoolWorkflow>(events, PoolWorkflow {})?
+    let changed = proto.Writer.new()
+    changed.message(1, payloads("pie"))
+    events[1] = runtime_event(5, 2, 7, changed.view_of())
+    assert (try replay_history<str, PoolWorkflow>(events, PoolWorkflow {})) is .Err(e) && e.code is .FailedPrecondition
+}
+
+test "synchronous update replay matches a reordered recorded result" {
+    let update = WorkflowMessage {
+        kind: .Update, name: "Sum", args: [], accepted: 3
+        recorded_reply: .Some(reordered_payloads(7u64))
+    }
+    let _ = update.sync_reply(7u64)?
+    assert (try update.sync_reply(8u64)).is_err()
+}
+
+priv fn nested_failure(details: [u8]) -> Vec<u8> {
+    let failure = FailureDetail.new("failed", .Activity(ActivityFailureInfo {}))
+    failure.set_cause(FailureDetail.new("invalid", .Application(ApplicationFailureInfo {
+        details: std.slice.to_vec(details)
+    })))
+    let attrs = proto.Writer.new()
+    attrs.message(1, failure.encode())
+    attrs.finish()
+}
+
+@derive(Copy)
+priv struct FailedWithDetails {}
+
+impl temporal.internal.WorkflowHandler<str> for FailedWithDetails {
+    fn run(_h: Self, mut _wf: BaseWorkflowContext) -> str fails { grpc.Status, temporal.internal.Suspended, Failure } {
+        let attrs = proto.Writer.new()
+        attrs.raw(nested_failure(payloads(7u64)))
+        fail suspend(command(5, 5, attrs))
+    }
+}
+
+test "workflow failure replay compares nested application details by payload" {
+    let details = reordered_payloads(7u64)
+    let events: Vec<Vec<u8>> = [
+        runtime_event(1, 1, 6, b""), runtime_event(5, 3, 8, nested_failure(details))
+    ]
+    replay_history<str, FailedWithDetails>(events, FailedWithDetails {})?
+    events[1] = runtime_event(5, 3, 8, nested_failure(payloads(8u64)))
+    assert (try replay_history<str, FailedWithDetails>(events, FailedWithDetails {})) is .Err(e) && e.code is .FailedPrecondition
+}

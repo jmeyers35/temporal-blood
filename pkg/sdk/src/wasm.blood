@@ -296,7 +296,7 @@ priv fn wasm_update(mut wf: BaseWorkflowContext, result: [u8]) fails { grpc.Stat
     let value: Result<Vec<u8>, str> = if failure.is_empty() { .Ok(data.finish()) } else { .Err(text_field(failure, 1)?) }
     for c in wf.completions {
         if c.index != index { continue }
-        if c.visible_at != wf.history_length() || c.value != value {
+        if c.visible_at != wf.history_length() || !same_completion(c.value, value) {
             fail grpc.Status.failed_precondition("WASM update result changed")
         }
         return

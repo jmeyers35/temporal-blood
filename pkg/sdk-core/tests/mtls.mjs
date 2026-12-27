@@ -1,6 +1,6 @@
 import { gzipSync, gunzipSync } from 'node:zlib'
 import assert from 'node:assert/strict'
-import { createSecureServer, connect } from 'node:http2'
+import { createSecureServer, connect, constants } from 'node:http2'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createConnection } from 'node:net'
@@ -15,7 +15,7 @@ const server = createSecureServer({
   rejectUnauthorized: true,
 })
 const upstream = connect(`http://127.0.0.1:${port}`)
-let attempts = 0
+const attempts = new WeakMap()
 server.on('stream', (stream, headers) => {
   const socket = stream.session.socket
   if (!socket.authorized || socket.getPeerCertificate().subject.CN !== 'blood-client' ||
@@ -30,14 +30,20 @@ server.on('stream', (stream, headers) => {
   }
   assert.equal(headers['proxy-authorization'], undefined)
   if (headers['x-test-compression']) return checkCompression(stream, headers)
-  const scope = headers['x-blood-client']
-  if (scope !== (attempts < 2 ? 'scoped' : 'example')) throw Error('wrong RPC metadata')
-  if (++attempts === 1) {
+  const attempt = (attempts.get(stream.session) ?? 0) + 1
+  attempts.set(stream.session, attempt)
+  assert.equal(headers['x-blood-client'], attempt <= 2 ? 'scoped' : 'example')
+  if (headers['x-test-profile']) assert.equal(headers[':authority'], 'temporal.test')
+  if (attempt === 1) {
+    if (headers['x-test-reset']) {
+      stream.on('error', err => assert.equal(err.code, 'ERR_HTTP2_STREAM_ERROR'))
+      stream.close(constants.NGHTTP2_REFUSED_STREAM)
+      return
+    }
     stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '14' }, { endStream: true })
     return
   }
-  if (headers['x-test-profile']) assert.equal(headers[':authority'], 'temporal.test')
-  if (attempts === 3) attempts = 0
+  if (attempt === 3 && headers['x-test-reset']) writeFileSync(`${directory}/retried`, '')
   forward(stream, headers)
 })
 

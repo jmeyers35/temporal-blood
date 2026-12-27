@@ -247,6 +247,10 @@ test "a workflow without run detects a changed synchronous reply on replay" {
     let env = test_workflow(balance(), "Balance", 2i64)?
     let reply: i64 = env.update("amount", 3i64)?
     assert reply == 5
+    let accepted = env.events.slice(0, 6)
+    register(balance()).replay(accepted)?
+    accepted.push(runtime_event(7, 5, 10, b""))
+    assert (try register(balance()).replay(accepted)) is .Err(_)
     register(balance()).replay(env.events)?
     let expected = "synchronous update amount result changed at event 6"
     let changed = WorkflowDefinition<ChangedBalance, i64, i64> { name: "Balance" }

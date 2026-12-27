@@ -155,6 +155,9 @@ discover() {
 reject 14 discover TEMPORAL_TLS_SERVER_NAME=wrong.test
 grep -Fq CertError.NameMismatch "$dir/result"
 [[ $(discover TEMPORAL_PROFILE=secure) == "$count" ]]
+[[ $(discover TEMPORAL_PROFILE=secure TEMPORAL_GRPC_META_X_TEST_RESET=yes) == "$count" ]]
+[[ -f "$dir/retried" ]]
+echo 'PASS  mTLS retry and follow-up share the connection after REFUSED_STREAM'
 reject 3 discover TEMPORAL_PROFILE=secure TEMPORAL_TLS_CLIENT_KEY_PATH="$dir/server.key"
 reject 14 discover TEMPORAL_PROFILE=secure TEMPORAL_TLS_SERVER_NAME=wrong.test
 reject 14 discover TEMPORAL_PROFILE=secure TEMPORAL_TLS_SERVER_CA_CERT_PATH="$dir/other.pem"

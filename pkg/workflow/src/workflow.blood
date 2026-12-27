@@ -60,6 +60,7 @@ priv struct Record {
     renewed_local: bool = false
     canceled_local: bool = false
     cancel_requested: bool = false
+    cancel_event: u64 = 0
     cancellation_type: ActivityCancellationType = .WaitCancellationCompleted
     canceled_by_handler: bool = false
     legacy_child_start: bool = false
@@ -104,6 +105,7 @@ pub struct BaseWorkflowContext {
     priv input: Vec<u8>
     priv records: Vec<Record> = []
     priv cursor: u64 = 0
+    priv order: ReplayOrder = ReplayOrder {}
     priv owner: str = ""
     priv completions: Vec<Completion> = []
     priv wake_handlers: bool = false
@@ -146,10 +148,12 @@ priv fn start_operation<T>(mut wf: BaseWorkflowContext, kind: Operation, move da
         let command_index = wf.commands.len()
         wf.commands.push(data)
         wf.records.push(Record { event_id: 0, kind, attrs: [], command_index, owner: wf.owner.clone() })
-    } else if !matches_command(wf.records[index], kind, data, wf.run_timeout)? {
+    } else if !matches_command(wf.records[index], kind, data, wf.run_timeout, wf.order)? {
         fail mismatch(index)
     }
-    if wf.staged && wf.records[index].event_id != 0 {
+    let event_id = wf.records[index].event_id
+    if kind != .LocalActivity { replay_command(mut wf, event_id)? }
+    if wf.staged && event_id != 0 {
         let recorded = wf.records[index].scheduled_at
         let scheduled = wf.history_length()
         if recorded != scheduled && !(wf.records[index].renewed_local && scheduled < recorded) {
@@ -171,7 +175,8 @@ pub fn BaseWorkflowContext.timer(mut wf: BaseWorkflowContext, seconds: u64) -> C
 pub fn BaseWorkflowContext.start_activity<I: std.Json, O: std.Json>(mut wf: BaseWorkflowContext, name: str, input: I, options: ActivityOptions)
     -> CancellableFuture<O> fails { grpc.Status } {
     let configured = options.clone()
-    if wf.rust_replay && configured.activity_id.is_empty() {
+    if configured.activity_id.is_empty() && (wf.rust_replay || (wf.order.mode != .Live && !wf.tasks.is_empty() &&
+        wf.cursor < wf.records.len() && wf.records[wf.cursor].kind == .Activity)) {
         configured.activity_id = "${wf.activity_sequence + 1}"
     }
     let data = schedule(wf.cursor, name, wf.queue, payloads(input), configured)?
@@ -293,6 +298,8 @@ pub fn BaseWorkflowContext.cancel<T>(mut wf: BaseWorkflowContext, handle: Cancel
         wf.records[i].completion_id = if id == 0 { std.u64.MAX } else { id }
         return
     }
+    let canceled = wf.records[i].cancel_event
+    if canceled != 0 { replay_command(mut wf, canceled)? }
     if wf.records[i].kind == .Nexus {
         cancel_nexus(mut wf.records[i], mut wf.commands)
         return
@@ -425,6 +432,7 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
         if event_id <= previous { fail grpc.Status.data_loss("history event IDs must increase") }
         previous = event_id
         let kind = number_field(event, 3)?
+        if kind != 41 && kind != 43 { wf.order.in_protocol = kind == 7 }
         let before = wf.records.len()
         match kind {
             6 => task = activation(event, event_id)?
@@ -487,7 +495,7 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
                         owner = "s$id"
                     }
                 } else if marker == "blood-signal" { restore_signal(mut wf, attrs)? }
-                else if marker == "core_patch" { read_patch(mut wf, attrs)? }
+                else if marker == "core_patch" { read_patch(mut wf, event_id, attrs)? }
                 else { apply_event(mut wf.records, mut ids, mut wf.local_history, kind, event_id, event, wf.legacy_activity_errors)? }
             }
             30 => {
@@ -503,7 +511,7 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
             }
             40 | 46 => {
                 let attrs = bytes_field(event, if kind == 40 { 45 } else { 51 })?
-                replay_mutation(mut wf, kind == 40, PayloadFields.decode(bytes_field(attrs, 2)?)?)?
+                replay_mutation(mut wf, event_id, kind == 40, PayloadFields.decode(bytes_field(attrs, 2)?)?)?
             }
             20 => {
                 wf.canceled = true
@@ -527,8 +535,9 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
                 if !wf.tasks.is_empty() { accepted.visible_at = wf.tasks[wf.tasks.len() - 1].id }
                 wf.inbox.push(accepted)
             }
-            43 => restore_completion(mut wf, bytes_field(event, 48)?)?
-            1 | 2 | 3 | 4 | 5 | 11 | 21 | 27 | 28 | 42 | 44 | 45 | 47 | 55 => ()
+            42 => fail grpc.Status.failed_precondition("unexpected workflow update rejection")
+            43 => restore_completion(mut wf, event_id, bytes_field(event, 48)?)?
+            1 | 2 | 3 | 4 | 5 | 11 | 21 | 27 | 28 | 44 | 45 | 47 | 55 => ()
             48 | 49 | 50 | 51 | 52 | 53 | 54 | 56 | 57 => {
                 apply_nexus(mut wf.records, mut ids, kind, event_id, bytes_field(event, kind.to_u32() + 5)?)?
             }

@@ -126,7 +126,7 @@ priv fn matches_nexus(saved: [u8], wanted: [u8]) -> bool fails { grpc.Status } {
     text_field(saved, 1)? == text_field(wanted, 1)? &&
         text_field(saved, 2)? == text_field(wanted, 2)? &&
         text_field(saved, 3)? == text_field(wanted, 3)? &&
-        std.bytes.eq(bytes_field(saved, 4)?, bytes_field(wanted, 4)?) &&
+        same_payload(bytes_field(saved, 4)?, bytes_field(wanted, 4)?)? &&
         same_duration(saved, wanted, 5)? &&
         bytes_field(saved, 10)? == bytes_field(wanted, 7)? &&
         bytes_field(saved, 11)? == bytes_field(wanted, 8)?
@@ -199,6 +199,7 @@ priv fn apply_nexus(mut records: Vec<Record>, mut ids: Map<u64, u64>, kind: u64,
         54 => {
             if records[i].cancel_requested { fail grpc.Status.data_loss("duplicate Nexus cancellation") }
             records[i].cancel_requested = true
+            records[i].cancel_event = event_id
             records[i].nexus.request_id = event_id
             ids.insert(event_id, i)
         }
