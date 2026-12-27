@@ -3,6 +3,12 @@ namespace features_harness
 priv fn replay<R: temporal.Registry>(registered: temporal.Registered<R>, mut client: temporal.Client,
     queue: str, minimum: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { grpc.Status } {
+    replay_histories(mut client, queue, minimum) { events => try registered.replay(events) }?
+}
+
+priv fn replay_histories(mut client: temporal.Client, queue: str, minimum: u64,
+    check: (Vec<Vec<u8>>) -> Result<(), temporal.Failure>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { grpc.Status } {
     let escaped = queue.replace("\\", "\\\\").replace("'", "''")
     let deadline = std.sys.Clock.now() + 5_000_000_000
     loop {
@@ -19,8 +25,8 @@ priv fn replay<R: temporal.Registry>(registered: temporal.Registered<R>, mut cli
                 }
                 let events = client.fetch_history(run)?
                 std.sys.Stdio.eprintln("Replaying ${run.workflow_id} (${run.run_id})")
-                registered.replay(events) catch {
-                    temporal.Failure { message } => fail grpc.Status.failed_precondition("replay ${run.run_id}: $message")
+                if check(events) is .Err(error) {
+                    fail grpc.Status.failed_precondition("replay ${run.run_id}: ${error.message}")
                 }
             }
             return
@@ -370,4 +376,23 @@ test "a parented workflow span must belong to the calling trace and span" {
         next.end()
         assert (try check_workflow_span(spans.snapshot(), .Both)) is .Err(e) && e.code == .DataLoss
     }
+}
+
+priv fn supervise_builds(scenario: features.BuildScenario, opts: Options, ctx: features.FeatureContext) -> features.Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    if ctx.role != .Both { fail grpc.Status.failed_precondition("build routing requires local workers") }
+    let minimum: u64 = match scenario { .Continue | .Children => 3, _ => 1 }
+    temporal.Client.with_profile(opts.connection) { mut client =>
+        try {
+            scenario.run(ctx, mut client, opts.connection.clone())?
+            if opts.replay {
+                replay_histories(mut client, ctx.task_queue, minimum) { events =>
+                    let build = features.completed_build(events) ?? return .Err(temporal.Failure { message: "invalid build stamp" })
+                    try temporal.register(features.BuildWorkflows.new(build)).replay(events)
+                }?
+            }
+        }
+    }?
+    .Passed
 }

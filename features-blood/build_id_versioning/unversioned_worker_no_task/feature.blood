@@ -1,0 +1,20 @@
+namespace features
+
+@derive(temporal.workflow)
+pub fn BuildImmediate(mut _wf: temporal.WorkflowContext) -> bool { true }
+
+priv fn no_unversioned_task(ctx: FeatureContext, mut client: temporal.Client, options: temporal.WorkerOptions)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+        std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<BuildImmediate.Registry, temporal.Arguments, bool> { name: "BuildImmediate" }
+    let run = temporal.WorkflowExecutionInfo { workflow_id: ctx.task_queue.clone(), run_id: "" }
+    let received = with_build(options, "") { _ =>
+        try {
+            add_versions(mut client, ctx.task_queue)?
+            run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?.info
+            expect_query_timeout(mut client, run, "__stack_trace")?
+        }
+    }?
+    if received { fail grpc.Status.failed_precondition("unversioned worker received a versioned task") }
+    let _ = with_build(options, "2.1") { _ => try finish_build(mut client, run) }?
+}

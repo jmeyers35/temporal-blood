@@ -1,0 +1,68 @@
+namespace features
+
+@derive(Copy)
+pub struct RanBy { version: u64 }
+
+impl temporal.WorkflowImplementation<temporal.Arguments, u64> for RanBy {
+    fn name(_r: Self) -> str { "RanByWf" }
+    fn run(r: Self, mut _ctx: temporal.WorkflowContext, _input: temporal.Arguments) -> u64
+        fails { temporal.WorkflowError } { r.version }
+}
+
+pub fn RanBy.activity(r: RanBy) -> temporal.ActivityOutcome<std.json.Value> {
+    match try temporal.output(r.version) {
+        .Ok(value) => .Complete(value)
+        .Err(error) => .Failed(temporal.ActivityFailure.permanent(error.message))
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct BuildParent { ready: bool = false }
+
+priv fn BuildParent.definition() -> temporal.WorkflowDefinition<BuildParent, temporal.Arguments, bool> {
+    temporal.WorkflowDefinition { name: "BuildParent" }
+}
+
+pub fn BuildParent.registry() -> temporal.WorkflowRegistration<BuildParent, temporal.Arguments, bool> {
+    temporal.register_workflow(BuildParent.definition())
+}
+
+priv fn run_build_pair(mut wf: temporal.WorkflowContext, intent: Option<temporal.VersioningIntent>, expected: u64)
+    fails { temporal.WorkflowError } {
+    let empty = temporal.Arguments.new()
+    let activity = wf.start_activity<temporal.Arguments, u64>("RanBy", empty, temporal.ActivityOptions {
+        schedule_to_close_seconds: 5
+        versioning_intent: intent
+    })?
+    let result = wf.wait(activity)?
+    if result != expected { fail temporal.WorkflowError.application("activity on $result, expected $expected") }
+    let child = wf.start_child_workflow<temporal.Arguments, u64>("RanByWf", empty, temporal.ChildWorkflowOptions {
+        execution_timeout_seconds: 5
+        versioning_intent: intent
+    })?
+    let child_result = wf.wait(child)?
+    if child_result != expected { fail temporal.WorkflowError.application("child on $child_result, expected $expected") }
+}
+
+impl temporal.Workflow<temporal.Arguments, bool> for BuildParent {
+    fn handlers(mut h: temporal.Handlers<BuildParent, temporal.Arguments, bool>) {
+        h.init0 { => BuildParent {} }
+        h.signal0(temporal.SignalDefinition { name: "unblocker" }) { mut state => state.ready = true }
+        h.run { mut wf =>
+            try {
+                let _ = BuildParent.registry().wait_until(mut wf) { state => state.ready }?
+                run_build_pair(mut wf, .None, 1)?
+                run_build_pair(mut wf, .Some(.Default), 2)?
+                true
+            }
+        }
+    }
+}
+
+priv fn route_children(ctx: FeatureContext, mut client: temporal.Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let run = client.start_workflow(BuildParent.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    promote_second_build(mut client, run.info, ctx.task_queue)?
+    client.signal(run.info, "unblocker", temporal.Arguments.new())?
+    finish_build(mut client, run.info)?
+}

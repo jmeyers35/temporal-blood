@@ -337,11 +337,13 @@ def main():
         raise ValueError("runVariants require the dev server, omit --server")
 
     failed = set()
+    skipped = set()
     for overrides, runs in groups.items():
         if args.server:
             server = nullcontext(args.server)
         else:
             config = dynamic_config(upstream / "dockerfiles/dynamicconfig/docker.yaml")
+            config["frontend.workerVersioningDataAPIs"] = True
             server = dev_server(config | json.loads(overrides), args.namespace)
         with server as address:
             for name, config, variant in runs:
@@ -351,10 +353,13 @@ def main():
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
                     outcome, message = "FAIL", str(err)
                 print(f"{outcome}  {label}" + (f": {message}" if message else ""), flush=True)
-                if outcome != "PASS":
+                if outcome == "SKIP":
+                    skipped.add(name)
+                elif outcome != "PASS":
                     failed.add(name)
-    print(f"{len(selected) - len(failed)}/{total} passing")
-    return int(bool(failed))
+    passed = len(selected) - len(failed | skipped)
+    print(f"{passed}/{total} passing, {len(failed)} failures, {len(skipped)} skips")
+    return int(bool(failed or skipped))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,70 @@
+namespace features
+
+@derive(Copy, Eq, std.Json)
+pub struct BuildDecision { decision: Option<u64> = .None }
+
+priv fn BuildDecision.definition() -> temporal.WorkflowDefinition<BuildDecision, temporal.Arguments, bool> {
+    temporal.WorkflowDefinition { name: "BuildContinue" }
+}
+
+priv fn BuildDecision.registry() -> temporal.WorkflowRegistration<BuildDecision, temporal.Arguments, bool> {
+    temporal.register_workflow(BuildDecision.definition())
+}
+
+impl temporal.Workflow<temporal.Arguments, bool> for BuildDecision {
+    fn handlers(mut h: temporal.Handlers<BuildDecision, temporal.Arguments, bool>) {
+        h.init0 { => BuildDecision {} }
+        let signal = temporal.SignalDefinition<BuildDecision, u64> { name: "unblocker" }
+        h.signal(signal, "u64") { mut state, decision => state.decision = .Some(decision) }
+        h.run { mut wf =>
+            try {
+                let state = BuildDecision.registry().wait_until(mut wf) { s => s.decision.is_some() }?
+                if state.decision != .Some(2) {
+                    let options = temporal.ContinueAsNewOptions {
+                        versioning_intent: if state.decision == .Some(0) { .Some(.Compatible) } else { .Some(.Default) }
+                    }
+                    wf.continue_as_new(temporal.Arguments.new(), options)?
+                }
+                true
+            }
+        }
+    }
+}
+
+pub struct BuildContinue { build: str }
+
+impl temporal.Registry for BuildContinue {
+    fn concurrent(_r: Self, _name: str) -> bool { false }
+    fn deferred(_r: Self, _name: str, _m: temporal.WorkflowMessage) -> bool { false }
+
+    fn execute(_r: Self, mut ctx: temporal.WorkflowContext) -> std.json.Value fails { temporal.WorkflowError, temporal.Failure } {
+        temporal.Registry.execute(BuildDecision.registry(), mut ctx)?
+    }
+
+    fn dispatch(r: Self, wf: temporal.BaseWorkflowContext, m: temporal.WorkflowMessage) -> temporal.internal.Answer
+        fails { temporal.WorkflowError, temporal.Failure } {
+        if m.kind is .Query && m.name == "runningOn" { return temporal.internal.Answer.json(r.build) }
+        temporal.Registry.dispatch(BuildDecision.registry(), wf, m)?
+    }
+}
+
+priv fn route_continue(ctx: FeatureContext, mut client: temporal.Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    let empty = temporal.Arguments.new()
+    let run = client.start_workflow(BuildDecision.definition(), empty, ctx.start_options()?)?
+    promote_second_build(mut client, run.info, ctx.task_queue)?
+    let current = run.info.clone()
+    for decision in 0..3 {
+        let build = client.query<temporal.Arguments, str>(current, "runningOn", empty)?
+        let expected = if decision == 2 { "2.0" } else { "1.0" }
+        if build != expected { fail grpc.Status.failed_precondition("run $decision on $build, expected $expected") }
+        client.signal(current, "unblocker", decision)?
+        if decision == 2 { break }
+        let close = client.close_event(current)?
+        if !(close.outcome is .ContinuedAsNew) || current.run_id == close.next_run_id {
+            fail grpc.Status.failed_precondition("expected a new run after decision $decision")
+        }
+        current.run_id = close.next_run_id
+    }
+    finish_build(mut client, run.info)?
+}

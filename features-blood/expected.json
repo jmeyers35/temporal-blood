@@ -1,8 +1,1 @@
-{
-  "build_id_versioning/activity_and_child_on_correct_version": "not-yet-ported: route activities and child workflows to the correct build",
-  "build_id_versioning/continues_as_new_on_correct_version": "not-yet-ported: preserve build routing across continue-as-new",
-  "build_id_versioning/only_appropriate_worker_gets_task": "not-yet-ported: route tasks only to eligible builds",
-  "build_id_versioning/unversioned_worker_gets_unversioned_task": "not-yet-ported: route unversioned tasks to unversioned workers",
-  "build_id_versioning/unversioned_worker_no_task": "not-yet-ported: keep versioned tasks off unversioned workers",
-  "build_id_versioning/versions_added_while_worker_polling": "not-yet-ported: change build versions during polling"
-}
+{}
