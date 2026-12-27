@@ -1,10 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+port=${1-${TEMPORAL_TEST_PORT:-18233}}
+address=127.0.0.1:${port:?expected Temporal dev server port}
 suite=pkg/sdk-core/tests/integ_tests
 mkdir -p bin
-port=${1:?expected Temporal dev server port}
-address=127.0.0.1:$port
+if (( $# == 0 )); then
+    log=${TEMPORAL_SERVER_LOG:-$(mktemp)}
+    temporal server start-dev --headless --ip 127.0.0.1 --port "$port" \
+        --dynamic-config-value history.enableChasm=true \
+        --dynamic-config-value activity.enableStandalone=true >"$log" 2>&1 &
+    server=$!
+    cleanup() {
+        kill "$server" 2>/dev/null || true
+        wait "$server" 2>/dev/null || true
+        if [[ -z ${TEMPORAL_SERVER_LOG:-} ]]; then rm -f "$log"; fi
+    }
+    trap cleanup EXIT
+    for i in {1..60}; do
+        if ! kill -0 "$server" 2>/dev/null; then cat "$log" >&2; exit 1; fi
+        if grep -q "Temporal Server:" "$log" && temporal operator cluster health --address "$address" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.25
+    done
+    grep -q "Temporal Server:" "$log" || { cat "$log" >&2; exit 1; }
+    temporal operator cluster health --address "$address"
+fi
+
 blood build example.main -o bin/demo
 pkg/sdk-core/tests/workflows_trybuild/check "$PWD/bin/changed-worker"
 

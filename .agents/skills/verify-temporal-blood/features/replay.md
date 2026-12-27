@@ -9,14 +9,14 @@ Check whether a changed worker still makes the same decisions on recorded input.
 
 ## How to get to it (user POV)
 
-Run the history comparison tests and replay fixtures locally. For exported Blood and Rust histories use the [parity journey](parity.md).
+Run `just replay` locally. For exported Blood and Rust histories use the [parity journey](parity.md).
 
 ## Driving it with Python and Blood
 
-Preconditions include a green offline Doctor. Run `"$v" replay`. Verify both sections of `$RUN/replay.log`.
+Preconditions include a green offline Doctor. Run `just skill replay`. Verify both sections of `$RUN/replay.log`.
 
-- `python3 pkg/sdk-core/tests/test_history.py` must report `OK`, including changes to retry details and failure payloads.
-- `blood test pkg/sdk-core/tests/{close,event_groups,handlers,updates,model}_tests.blood --engine native` must execute tests with no failures. The close fixture accepts the original timer and rejects changed seconds. The grouped continuation checks field 302 for the correct inner label.
+- `just history` must report `OK`, including changes to retry details and failure payloads.
+- The native close, event group, handler, update and model tests must run without failures. The close fixture accepts the original timer and rejects changed seconds. The grouped continuation checks field 302 for the correct inner label.
 
 ## Gotchas
 

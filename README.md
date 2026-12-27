@@ -105,7 +105,7 @@ test "GreetingWorkflow greets the supplied name" {
 ```
 
 ```sh
-blood test pkg/sdk/examples/hello/
+just test pkg/sdk/examples/hello/
 ```
 
 For integration tests, [`LocalWorkflowEnvironment.with_client`](pkg/sdk-core/tests/fixtures/localenv/main.blood) starts a fresh CLI server and stops it when the callback returns.
@@ -129,6 +129,9 @@ Browse [all examples](pkg/sdk/examples/) or see the [SDK reference](docs/referen
 
 ## Development
 
-- [`./etc/verify`](etc/verify) runs type checks, lint, tests, and [history comparisons with Rust](pkg/sdk-core/tests/parity.py) on a local server.
-- [`./etc/verify-formal`](etc/verify-formal) checks the TLA+ models with TLC and validates Blood traces.
-- [`./etc/verify-parity`](etc/verify-parity) runs the [Testcontainers suite](docs/parity.md#run-the-tests). Set `WASM_TEST=1` to include the WebAssembly guest.
+Install [just](https://github.com/casey/just) and run `blood pkg fetch`. Run `just` to list the [checks](justfile).
+
+- `just checks` runs lint, workspace tests, property tests, and history comparisons.
+- `just offline` runs `just checks` plus compile-fail tests, native replay, and [TLC checks](.agents/skills/formal-verify-temporal-blood/SKILL.md).
+- `just verify` runs the main CI suite with a fresh Temporal server and includes TLC when installed.
+- `just verify-all` adds [Docker parity](docs/parity.md#run-the-tests). Run it separately with `just parity`.

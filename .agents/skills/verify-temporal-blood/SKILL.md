@@ -7,39 +7,38 @@ description: "Verify the temporal-blood SDK after changes to Blood packages, wor
 
 ## Launch
 
-Use Bash at the repository root with Blood 0.0.22, native Clang, Python 3, and Git. On a cold machine run `blood pkg fetch` first. The SDK is a library. It needs no credentials, database, or server for the offline drives.
+Use Bash at the repository root with just, Blood 0.0.22, native Clang, Python 3, and Git. On a cold machine run `blood pkg fetch` first. The SDK is a library. It needs no credentials, database, or server for the offline drives.
 
 ```bash
 set -eo pipefail
 export RUN=$(mktemp -d /tmp/temporal-blood-verify.XXXXXXXX)
 echo "$RUN"
-v=.agents/skills/verify-temporal-blood/scripts/verify.sh
-trap '"$v" cleanup' EXIT
-"$v" launch
+trap 'just skill cleanup' EXIT
+just skill launch
 ```
 
-Require `ok: check` and `exit=0`. Launch copies the workspace, tests, docs, and scripts into `$RUN/work/sdk`. Use a fresh run after edits. Each run owns its build outputs. Clear any `BLOOD_DB` override before launch to avoid sharing a store.
+Require `ok: check` and `exit=0`. Launch copies the workspace, tests, docs, formal models, justfile, and scripts into `$RUN/work/sdk`. Use a fresh run after edits. Each run owns its build outputs. Clear any `BLOOD_DB` override before launch to avoid sharing a store.
 
 ## Doctor
 
-Run `"$v" doctor` after launch and whenever a drive looks wrong. It reads the launch marker, compares the revision with HEAD, checks that the property and compile-fail scripts are executable, and prints tool versions. A missing Temporal CLI blocks live and parity. The offline and consumer checks can proceed.
+Run `just skill doctor` after launch and whenever a drive looks wrong. It reads the launch marker, compares the revision with HEAD, checks just and verifies that the property and compile-fail scripts are executable. It prints tool versions. A missing Temporal CLI blocks live and parity. The offline and consumer checks can proceed.
 
 ## Drive
 
 Read the [feature index](features/README.md). Run all entry points affected by the change. The following sequence covers the three serverless paths.
 
 ```bash
-"$v" offline
-"$v" consumer
-"$v" replay
+just skill offline
+just skill consumer
+just skill replay
 ```
 
 The consumer tests both `@derive(temporal.workflow)` and `impl temporal.Workflow<str, bool> for Review`. It resolves committed HEAD through local Git. Its lock step can fetch Blood packages and write the package cache. Run it only on a trusted checkout. The offline and replay drives include working tree changes present at launch.
 
-For live or parity runs use a fresh run per feature so the fixed `bin/` paths and test IDs cannot collide. After Doctor, run these commands from the root. The integration action keeps Git history for upgrade tests and replaces `pkg`, `etc`, `docs`, `workspace.blood`, and `package.lock` with the working tree snapshot taken at launch.
+For live or parity runs use a fresh run per feature so the fixed `bin/` paths and test IDs cannot collide. After Doctor, run these commands from the root. The integration action keeps Git history for upgrade tests and replaces `pkg`, `etc`, `docs`, `formal`, `justfile`, `workspace.blood`, and `package.lock` with the working tree snapshot taken at launch.
 
 ```bash
-"$v" integration
+just skill integration
 record_integration() (
     cd "$RUN/work/integration"
     log=$RUN/$1.log
@@ -62,7 +61,7 @@ Inspect `git status --short` before and after. Verify file changes and network o
 Cleanup preserves the integration clone’s parity and upgrade exports under `$RUN`. It also saves logs, JSON, histories, errors, and traces from `bin/` in `$RUN/live/`, including on failure. The repo scripts stop their own child processes and containers. Stop any manually launched server by its recorded PID and wait for it. Never kill by name.
 
 ```bash
-"$v" cleanup
+just skill cleanup
 trap - EXIT
 test ! -e "$RUN/work"
 grep -H '^exit=' "$RUN"/*.log
@@ -73,4 +72,4 @@ Run cleanup after failed attempts too. It removes only `work`. Logs, the consume
 
 ## Helpers
 
-The executable [verify.sh](scripts/verify.sh) takes one action per invocation. Use `"$v" launch`, `"$v" doctor`, `"$v" offline`, `"$v" consumer`, `"$v" replay`, `"$v" integration`, and `"$v" cleanup` as above. Each appends to its own action log. Use one drive at a time per run. Use `/maintain-verification-skill` when the entry points change.
+`just skill` passes one action to [verify.sh](scripts/verify.sh). Each action appends to its own log. Use one drive at a time per run. Use `/maintain-verification-skill` when the entry points change.

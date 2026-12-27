@@ -111,15 +111,15 @@ Scope is the tested workflows and command sequences. Go was checked using its vi
 
 ## Reproduce
 
-Use Blood 0.0.22, native Clang, the Temporal CLI (tested 1.6.0 with server 1.30.0), Rust, jq and Python. Start in the SDK checkout with the changes applied. The commands below use Bash. The dev servers are disposable and local.
+Use just, Blood 0.0.22, native Clang, the Temporal CLI (tested 1.6.0 with server 1.30.0), Rust, jq and Python. Start in the SDK checkout with the changes applied. The commands below use Bash. The dev servers are disposable and local.
 
 ```bash
 blood pkg fetch
-etc/verify
+just verify
 D=$(ls -td bin/parity/* | head -1)
-python3 pkg/sdk-core/tests/parity.py --replay-pairs "$D"
+just pairs --replay-pairs "$D"
 # Standalone focused rerun on a fresh server
-python3 pkg/sdk-core/tests/parity.py --strict-markers --cross-replay deposit overlap async-signal reserve decline patch
+just pairs --strict-markers --cross-replay deposit overlap async-signal reserve decline patch
 ```
 
 To reproduce the original six replay failures, build the archived worker from `18b11d3` with Blood 0.0.19. The original harness reports success on the live comparisons and fails the offline command. Keep the original binary for the upgrade test.

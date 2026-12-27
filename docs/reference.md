@@ -176,7 +176,7 @@ The builder checks synchronous update replies during replay. If you implement `t
 
 The worker ignores unknown signals. If a registered signal handler cannot decode an argument, the workflow task fails. Use the signal name, history event ID, zero-based argument index, and expected type in the error to find the incompatible sender. Deploy a handler that accepts both payload shapes, replay the history, and route the workflow to the compatible worker. Sending another signal leaves the original event in history.
 
-Run [generated parity checks](parity.md#generated-parity-checks) to explore signal and update ID collisions against real Blood and Rust workers.
+Run `just replay` to check history comparisons and native replay fixtures without a server. Use [generated parity checks](parity.md#generated-parity-checks) to explore signal and update ID collisions against real Blood and Rust workers.
 
 ### Random streams
 
