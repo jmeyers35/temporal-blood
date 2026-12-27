@@ -1,0 +1,33 @@
+namespace features
+
+priv fn ctx_attrs(events: Vec<Vec<u8>>, tag: u32) -> Vec<u8> fails { grpc.Status } {
+    for event in events {
+        let attrs = pb_fields(event, tag)?
+        if (try attrs.pop()) is .Ok(value) { return value }
+    }
+    fail grpc.Status.data_loss("missing history event attributes $tag")
+}
+
+priv fn check_payload_signature(payload: [u8], expected: str) fails { grpc.Status } {
+    let p = temporal.Payload.decode(payload)?
+    let raw = p.metadata.get("ctx-signature") ?? fail grpc.Status.data_loss("missing signature, expected $expected")
+    let actual = std.text.from_utf8(raw) ?? fail grpc.Status.data_loss("invalid signature")
+    if actual != expected { fail grpc.Status.data_loss("expected signature $expected, got $actual") }
+}
+
+priv fn check_signature(payloads: [u8], expected: str) fails { grpc.Status } {
+    let values = pb_fields(payloads, 1)?
+    if values.is_empty() { fail grpc.Status.data_loss("missing payload, expected $expected") }
+    for value in values { check_payload_signature(value, expected)? }
+}
+
+priv fn check_marker(events: Vec<Vec<u8>>, name: str, key: str, expected: str) fails { grpc.Status } {
+    for event in events {
+        let marker = pb_bytes(event, 25)?
+        if pb_text(marker, 1)? != name { continue }
+        for detail in pb_fields(marker, 2)? {
+            if pb_text(detail, 1)? == key { return check_signature(pb_bytes(detail, 2)?, expected)? }
+        }
+    }
+    fail grpc.Status.data_loss("missing $name marker detail $key")
+}

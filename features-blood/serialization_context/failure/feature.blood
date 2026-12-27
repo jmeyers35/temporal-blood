@@ -1,0 +1,47 @@
+namespace features
+
+@derive(temporal.activity)
+pub fn SignedFailingActivity() -> str fails { temporal.ActivityFailure } {
+    fail temporal.ActivityFailure {
+        message: "activity failed", error_type: "ActivityError", non_retryable: true
+        details: temporal.payloads("activity-detail")
+    }
+}
+
+@derive(temporal.workflow)
+pub fn SignedFailure(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    let task = SignedFailingActivity.start(mut wf, temporal.ActivityOptions {
+        activity_id: "ser-ctx-activity"
+        start_to_close_seconds: 10
+        retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 1 })
+    })?
+    let result = try wf.wait(task)
+    if result is .Err(error) && error.activity() is .Some(detail) && detail.message == "activity failed" {
+        fail temporal.WorkflowError.application_with_info("workflow failed", temporal.ApplicationFailureInfo {
+            error_type: "WorkflowError", details: temporal.payloads("workflow-detail")
+        })
+    }
+    let _ = result?
+    fail temporal.WorkflowError.application("expected the activity to fail")
+}
+
+pub fn run_signed_failure(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = SignedFailure.start(mut client, ctx.start_options()?)?
+    let result = try run.get_result(mut client)
+    require(result is .Err(error) && error.code is .FailedPrecondition && error.message.ends_with(": workflow failed"),
+        "expected workflow failure")?
+    let events = client.fetch_raw_history(run.info)?
+    check_signed_failure(ctx_attrs(events, 18)?, "ActivityError",
+        "act|${ctx.namespace_name}|${run.info.workflow_id}|ser-ctx-activity|false")?
+    check_signed_failure(ctx_attrs(events, 8)?, "WorkflowError", "wf|${ctx.namespace_name}|${run.info.workflow_id}")?
+    .Passed
+}
+
+priv fn check_signed_failure(attrs: [u8], error_type: str, expected: str) fails { temporal.Failure, grpc.Status } {
+    let failure = temporal.FailureDetail.decode(pb_bytes(attrs, 1)?)?
+    let .Application(info) = failure.info else { fail temporal.Failure { message: "expected $error_type" } }
+    require(info.error_type == error_type, "expected $error_type, got ${info.error_type}")?
+    require(failure.source == expected, "expected $expected, got ${failure.source}")?
+    check_signature(info.details, expected)?
+}

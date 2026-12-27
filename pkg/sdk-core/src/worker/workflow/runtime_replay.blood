@@ -123,6 +123,7 @@ priv fn matches_command(record: Record, kind: Operation, data: [u8], run: Replay
         }
         .Nexus => matches_nexus(a, bytes_field(data, 18)?)?
         .LocalActivity => same_local_key(a, data)?
+        .SideEffect => true
         .CanceledBeforeStart => false
     }
 }
@@ -240,6 +241,14 @@ priv fn apply_event(mut records: Vec<Record>, mut ids: Map<u64, u64>, mut local:
             let marker = text_field(attrs, 1)?
             if marker == "core_local_activity" {
                 read_local_marker(mut local, mut records, event_id, attrs)?
+            } else if marker == "SideEffect" {
+                for entry in fields(attrs, 2)? {
+                    if text_field(entry, 1)? == "data" {
+                        records.push(Record { event_id, kind: .SideEffect, attrs: bytes_field(entry, 2)? })
+                        return
+                    }
+                }
+                fail grpc.Status.data_loss("missing SideEffect data")
             } else if marker == "blood-canceled-before-start" {
                 let details = bytes_field(attrs, 2)?
                 let data = decode_payloads<Vec<u8>>(bytes_field(details, 2)?)?

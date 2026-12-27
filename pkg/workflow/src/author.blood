@@ -165,6 +165,16 @@ pub fn WorkflowContext.start_child_workflow<I: std.Json, O: std.Json>(mut ctx: W
     }
 }
 
+/// Record the returned value in history. Replay reads it without calling compute.
+/// A retried workflow task can run compute again before its marker commits.
+pub fn WorkflowContext.side_effect<T: std.Json>(mut ctx: WorkflowContext, compute: () -> T from {})
+    -> T fails { WorkflowError } {
+    active(ctx)?
+    ctx.workflow.side_effect<T>(compute) catch {
+        grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+    }
+}
+
 pub fn WorkflowContext.patched(mut ctx: WorkflowContext, id: str) -> bool fails { WorkflowError } {
     active(ctx)?
     ctx.workflow.patched(id) catch {

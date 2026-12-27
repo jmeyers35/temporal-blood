@@ -1,0 +1,125 @@
+namespace temporal
+
+// The request supplies the identity for replies that don't echo the execution.
+priv fn request_context(ns: str, method: str, request: [u8]) -> SerializationContext fails { grpc.Status } {
+    if method == "StartActivityExecution" || method == "PollActivityExecution" || method == "DescribeActivityExecution" {
+        let id = text_field(request, if method == "StartActivityExecution" { 4 } else { 2 })?
+        return .Activity { ns: ns.clone(), workflow_id: "", activity_id: id, is_local: false }
+    }
+    let id = match method {
+        "StartWorkflowExecution" | "SignalWithStartWorkflowExecution" => text_field(request, 2)?
+        "ExecuteMultiOperation" => text_field(request, 3)?
+        "PollWorkflowExecutionUpdate" => text_field(bytes_field(bytes_field(request, 2)?, 1)?, 1)?
+        "SignalWorkflowExecution" | "QueryWorkflow" | "TerminateWorkflowExecution" |
+        "UpdateWorkflowExecution" | "GetWorkflowExecutionHistory" | "DescribeWorkflowExecution" =>
+            text_field(bytes_field(request, 2)?, 1)?
+        _ => return .None
+    }
+    .Workflow { ns: ns.clone(), workflow_id: id }
+}
+
+priv fn target_namespace(data: [u8], tag: u32, fallback: str) -> str fails { grpc.Status } {
+    let ns = text_field(data, tag)?
+    if ns.is_empty() { fallback.clone() } else { ns }
+}
+
+priv fn activity_scope(parent: SerializationContext, move id: str, local: bool) -> SerializationContext {
+    let .Workflow { ns, workflow_id } = parent else { return .None }
+    .Activity { ns: ns.clone(), workflow_id: workflow_id.clone(), activity_id: id, is_local: local }
+}
+
+priv fn scheduled_id(attrs: [u8], tag: u32) -> u64 fails { grpc.Status } {
+    match tag {
+        16 => number_field(attrs, 1)?
+        23 => number_field(attrs, 3)?
+        _ => number_field(attrs, 2)?
+    }
+}
+
+// Outcomes only refer to their schedule event. Index one execution per reply.
+priv fn index_schedules(mut ids: Map<u64, str>, events: Vec<Vec<u8>>) -> bool fails { grpc.Status } {
+    let missing = false
+    for event in events {
+        let tag: u32 = match number_field(event, 3)? {
+            10 => 15
+            11 => 16
+            12 => 17
+            13 => 18
+            14 => 19
+            16 => 23
+            _ => continue
+        }
+        let attrs = bytes_field(event, tag)?
+        if tag == 15 {
+            ids.insert(number_field(event, 1)?, text_field(attrs, 1)?)
+        } else if ids.lookup(scheduled_id(attrs, tag)?).is_none() {
+            missing = true
+        }
+    }
+    missing
+}
+
+priv fn history_schedules(mut c: Client, method: str, data: [u8], context: SerializationContext, run_id: str)
+    -> Map<u64, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let ids = Map.new<u64, str>()
+    let run = if method == "GetWorkflowExecutionHistory" {
+        let .Workflow { workflow_id, .. } = context else { return ids }
+        let missing = index_schedules(mut ids, fields(bytes_field(data, 1)?, 1)?)?
+        for blob in fields(data, 2)? {
+            if index_schedules(mut ids, fields(bytes_field(blob, 2)?, 1)?)? { missing = true }
+        }
+        if !missing { return ids }
+        WorkflowExecutionInfo { workflow_id: workflow_id.clone(), run_id: run_id.clone() }
+    } else {
+        let task = match method {
+            "PollWorkflowTaskQueue" => std.slice.to_vec(data)
+            "RespondWorkflowTaskCompleted" => bytes_field(data, 1)?
+            "StartWorkflowExecution" => bytes_field(data, 2)?
+            _ => return ids
+        }
+        if !index_schedules(mut ids, fields(bytes_field(task, 8)?, 1)?)? { return ids }
+        let execution = bytes_field(task, 2)?
+        WorkflowExecutionInfo { workflow_id: text_field(execution, 1)?, run_id: text_field(execution, 2)? }
+    }
+    // A sticky delta or later page may omit the referenced schedule.
+    let _ = index_schedules(mut ids, c.fetch_raw_history(run)?)?
+    ids
+}
+
+priv struct ConversionScope {
+    ns: str = ""
+    schedules: Map<u64, str> = Map.new()
+}
+
+// Only boundaries that change ownership override the inherited context.
+priv fn context_override(s: ConversionScope, parent: SerializationContext, child: str, tag: u32, data: [u8])
+    -> SerializationContext fails { grpc.Status } {
+    match child {
+        "PollWorkflowTaskQueueResponse" => .Workflow { ns: s.ns.clone(), workflow_id: text_field(bytes_field(data, 2)?, 1)? }
+        "PollActivityTaskQueueResponse" => .Activity { ns: target_namespace(data, 2, s.ns)?,
+            workflow_id: text_field(bytes_field(data, 4)?, 1)?, activity_id: text_field(data, 6)?, is_local: false }
+        "workflow.WorkflowExecutionInfo" => .Workflow { ns: s.ns.clone(), workflow_id: text_field(bytes_field(data, 1)?, 1)? }
+        "workflow.NewWorkflowExecutionInfo" => .Workflow { ns: s.ns.clone(), workflow_id: text_field(data, 1)? }
+        "command.ScheduleActivityTaskCommandAttributes" | "history.ActivityTaskScheduledEventAttributes" |
+        "workflow.PendingActivityInfo" => activity_scope(parent, text_field(data, 1)?, false)
+        "history.ActivityTaskStartedEventAttributes" | "history.ActivityTaskCompletedEventAttributes" |
+        "history.ActivityTaskFailedEventAttributes" | "history.ActivityTaskCanceledEventAttributes" |
+        "history.ActivityTaskTimedOutEventAttributes" => {
+            let scheduled = scheduled_id(data, tag)?
+            let .Some(id) = s.schedules.lookup(scheduled) else {
+                fail grpc.Status.data_loss("missing activity schedule $scheduled")
+            }
+            activity_scope(parent, id, false)
+        }
+        "command.StartChildWorkflowExecutionCommandAttributes" | "history.StartChildWorkflowExecutionInitiatedEventAttributes" =>
+            .Workflow { ns: target_namespace(data, 1, s.ns)?, workflow_id: text_field(data, 2)? }
+        "history.ChildWorkflowExecutionStartedEventAttributes" =>
+            .Workflow { ns: target_namespace(data, 1, s.ns)?, workflow_id: text_field(bytes_field(data, 3)?, 1)? }
+        "history.ChildWorkflowExecutionCompletedEventAttributes" | "history.ChildWorkflowExecutionFailedEventAttributes" |
+        "history.ChildWorkflowExecutionCanceledEventAttributes" | "history.SignalExternalWorkflowExecutionInitiatedEventAttributes" =>
+            .Workflow { ns: target_namespace(data, 2, s.ns)?, workflow_id: text_field(bytes_field(data, 3)?, 1)? }
+        "command.SignalExternalWorkflowExecutionCommandAttributes" =>
+            .Workflow { ns: target_namespace(data, 1, s.ns)?, workflow_id: text_field(bytes_field(data, 2)?, 1)? }
+        _ => .None
+    }
+}

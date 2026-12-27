@@ -1,0 +1,123 @@
+namespace temporal
+
+priv fn context_payload(op: Conversion, context: SerializationContext, data: [u8]) -> Result<Vec<u8>, grpc.Status> {
+    let identity = match context {
+        .Workflow { ns, workflow_id } => "$ns/$workflow_id"
+        .Activity { ns, workflow_id, activity_id, is_local } => "$ns/$workflow_id/$activity_id/$is_local"
+        .None => "missing"
+    }
+    try {
+        let p = Payload.decode(data)?
+        if op == .EncodePayload {
+            p.metadata.insert("owner", std.bytes.of_str(identity))
+        } else if p.metadata.remove("owner") != .Some(std.bytes.of_str(identity)) {
+            fail grpc.Status.data_loss("wrong owner $identity")
+        }
+        p.encode()
+    }
+}
+
+test "workflow start and signal use their own identities on a shared connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 2)
+        defer { client.close() }
+        let workflow = WorkflowDefinition<i64, i64, i64> { name: "Counter" }
+        let options = WorkflowStartOptions { workflow_id: "first", task_queue: "queue" }
+        client.with_context_conversion<()>(context_payload) { mut c =>
+            try {
+                let _ = c.start_workflow(workflow, 1, options)?
+                c.signal(WorkflowExecutionInfo.current("second"), "add", 2i64)?
+            }
+        }?
+        let start = sent_payload(calls, "StartWorkflowExecution")?
+        let signal = sent_payload(calls, "SignalWorkflowExecution")?
+        assert has_metadata(bytes_field(bytes_field(start, 5)?, 1)?, "owner", "ns/first")?
+        assert has_metadata(bytes_field(bytes_field(signal, 4)?, 1)?, "owner", "ns/second")?
+    }
+}
+
+test "local result preceding compressed marker metadata decodes only under the originating workflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 0)
+        defer { client.close() }
+        let marker = proto.Writer.new()
+        marker.string(1, "core_local_activity")
+        local_detail(mut marker, "result", payloads("price"))
+        local_detail(mut marker, "data", payloads(LocalMarker {
+            seq: 1, attempt: 1, activity_id: "quote", activity_type: "lookup"
+            complete_time: .None, original_schedule_time: .None
+        }))
+        let codec = DataConverter {}.then(.Gzip)
+        let owner: SerializationContext = .Workflow { ns: "ns", workflow_id: "order" }
+        let other: SerializationContext = .Workflow { ns: "ns", workflow_id: "other" }
+        let (correct, value, rejected) = client.with_context_conversion<(bool, str, bool)>(context_payload) { mut c =>
+            try {
+                let correct = false
+                let wire = convert_message(codec, "command.RecordMarkerCommandAttributes", marker.view_of(), true, 0, c.custom, owner)?
+                let entries = fields(wire, 2)?
+                let reordered = proto.Writer.new()
+                reordered.string(1, "core_local_activity")
+                for entry in entries {
+                    if text_field(entry, 1)? == "result" {
+                        let p = codec.decode(bytes_field(bytes_field(entry, 2)?, 1)?)?
+                        correct = has_metadata(p, "owner", "ns/order/quote/true")?
+                        reordered.message(2, entry)
+                    }
+                }
+                for entry in entries {
+                    if text_field(entry, 1)? == "data" { reordered.message(2, entry) }
+                }
+                let message = "history.MarkerRecordedEventAttributes"
+                let decoded = convert_message(codec, message, reordered.view_of(), false, 0, c.custom, owner)?
+                let value = decode_payloads<str>(bytes_field(bytes_field(decoded, 2)?, 2)?)?
+                let rejected = (try convert_message(codec, message, reordered.view_of(), false, 0, c.custom, other)) is .Err(e) && e.code is .DataLoss
+                (correct, value, rejected)
+            }
+        }?
+        assert correct && value == "price" && rejected
+    }
+}
+
+test "a later history page resolves activity identity from the same run's schedule" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let scheduled = proto.Writer.new()
+        scheduled.string(1, "ship")
+        let complete = proto.Writer.new()
+        let p = Payload.decode(payload("sent"))?
+        p.metadata.insert("owner", std.bytes.of_str("ns/order/ship/false"))
+        complete.message(1, payloads(p))
+        complete.uint64(2, 7)
+        let page = proto.Writer.new()
+        page.message(1, runtime_event(12, 12, 17, complete.view_of()))
+        let history = proto.Writer.new()
+        history.message(1, runtime_event(7, 10, 15, scheduled.view_of()))
+        history.raw(page.view_of())
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(2)
+        for events in [page.finish(), history.finish()] {
+            let reply = proto.Writer.new()
+            reply.message(1, events)
+            assert replies.send(.Ok(grpc.UnaryReply {
+                payload: reply.finish(), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+            })).is_ok()
+        }
+        replies.close()
+        let client = Client { ns: "ns", identity: "reader", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { client.close() }
+        let run = WorkflowExecutionInfo { workflow_id: "order", run_id: "original" }
+        let result = client.with_context_conversion<HistoryPage>(context_payload) { mut c =>
+            try c.fetch_history_page(run, HistoryOptions {}, b"next")
+        }?
+        assert result.events.len() == 1
+        assert decode_payloads<str>(bytes_field(bytes_field(result.events[0], 17)?, 1)?)? == "sent"
+        for _ in 0..2 {
+            let request = sent_payload(calls, "GetWorkflowExecutionHistory")?
+            assert bytes_field(request, 2)? == execution_data(run)?
+        }
+    }
+}

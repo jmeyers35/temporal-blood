@@ -39,6 +39,7 @@ pub fn require(condition: bool, message: str) fails { temporal.Failure } {
 // The combined runner owns both worker lifetimes. A driver can drain the
 // initial worker once and resume polling with a fresh instance.
 pub struct WorkerControl {
+    pub signatures: std.sync.Mutex<Set<str>> = std.sync.Mutex.new(Set.new<str>())
     pub stop: std.tasks.CancelSource
     pub nexus: NexusCounts = NexusCounts {}
     pub gate: TaskGate = TaskGate {}

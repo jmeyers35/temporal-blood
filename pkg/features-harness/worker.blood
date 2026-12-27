@@ -53,7 +53,7 @@ priv fn await_shutdown(stop: std.tasks.CancelSource, move watcher: std.sys.Signa
     fail grpc.Status.internal("worker exited unexpectedly")
 }
 
-priv fn with_client(feature: Feature, counts: features.NexusCounts, options: temporal.ConnectionOptions,
+priv fn with_client(feature: Feature, control: features.WorkerControl, options: temporal.ConnectionOptions,
     body: (mut temporal.Client) -> Result<(), grpc.Status>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
@@ -65,11 +65,15 @@ priv fn with_client(feature: Feature, counts: features.NexusCounts, options: tem
     temporal.Client.with_profile(profile) { mut client =>
         if feature is .Sync(scenario) && scenario.service() == "codec-service" {
             try client.with_conversion<()>(
-                { op, data => try scenario.convert(counts, op, data) },
+                { op, data => try scenario.convert(control.nexus, op, data) },
                 { mut converted => body(mut converted).clone() })
         } else if feature is .EncodedHeaders {
             try client.with_conversion<()>(
                 { op, data => try features.tracing_codec(op, data) },
+                { mut converted => body(mut converted).clone() })
+        } else if feature is .Serialization(_) {
+            try client.with_context_conversion<()>(
+                { op, context, data => try features.signing_codec(control.signatures, op, context, data) },
                 { mut converted => body(mut converted).clone() })
         } else if feature is .Codec {
             try client.with_conversion<()>(
@@ -86,7 +90,7 @@ priv fn drive(control: features.WorkerControl, feature: Feature, opts: Options, 
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
     let outcome: features.Outcome = .Passed
-    with_client(feature, control.nexus, opts.connection) { mut client =>
+    with_client(feature, control, opts.connection) { mut client =>
         try { outcome = execute(feature, ctx, mut client, control, opts.connection)? }
     }?
     outcome
@@ -128,8 +132,8 @@ priv fn poll_worker<R: temporal.Registry + std.Shareable>(registered: temporal.R
     control: features.WorkerControl, polling: Pollers)
     needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { temporal.Failure } {
-    registered.run_with_services_logged(options, stop, nexus_services(feature), { connection, body =>
-        try with_client(feature, control.nexus, connection, body)
+    registered.run_with_services_and_local(options, stop, nexus_services(feature), { connection, body =>
+        try with_client(feature, control, connection, body)
     }, { task =>
         match feature {
             .Async(scenario) => scenario.handle(task, options.task_queue)
@@ -144,6 +148,9 @@ priv fn poll_worker<R: temporal.Registry + std.Shareable>(registered: temporal.R
         }
         if feature is .PollShutdown { control.stop.token().wait() }
         activity(feature, mut client, task)
+    }, { task =>
+        if feature is .Serialization(.Local) { features.SignedLocal.local_outcome(task) }
+        else { temporal.unknown_local_activity(task) }
     }) { event =>
         match event {
             .Polling(.Workflow) => polling.workflow.store(true, .Relaxed)
@@ -161,7 +168,7 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
         std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
     let control = features.WorkerControl { stop: std.tasks.CancelSource.new() }
-    defer { control.stop.close() }
+    defer { control.stop.close(); let _ = control.signatures.into_inner() }
     if ctx.role == .Client {
         match feature {
             .QueryTimeout | .PollShutdown | .Shutdown | .WorkerRestart | .PreventClose | .ContinueUpdate |
@@ -178,6 +185,7 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
         workflows: temporal.WorkerLimits { slots: 1, pollers: 1 }
         activities: temporal.WorkerLimits { slots: 1, pollers: 1 }
     }
+    if !(feature is .Serialization(.Local)) { options.local_activity_slots = 0 }
     if minimum == 0 { options.workflows = temporal.WorkerLimits { slots: 0, pollers: 0 } }
     let nexus = !nexus_services(feature).is_empty()
     if feature is .EagerActivity || (nexus && !(feature is .Transfer)) {
@@ -254,7 +262,7 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
         outcome
     }
     if outcome is .Passed && opts.replay && ctx.role == .Both && minimum > 0 {
-        with_client(feature, control.nexus, opts.connection) { mut client =>
+        with_client(feature, control, opts.connection) { mut client =>
             try replay(registered, mut client, ctx.task_queue, minimum)
         }?
     }
@@ -299,7 +307,7 @@ priv fn supervise_versions(scenario: features.Routing, opts: Options, ctx: featu
         std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
     if ctx.role != .Both { fail grpc.Status.failed_precondition("routing requires both local workers") }
     let control = features.WorkerControl { stop: std.tasks.CancelSource.new() }
-    defer { control.stop.close() }
+    defer { control.stop.close(); let _ = control.signatures.into_inner() }
     let first = deployment_worker(opts, ctx, "1.0")
     first.workflow_versioning_behaviors.insert("WaitForSignal", scenario.first)
     let second = deployment_worker(opts, ctx, "2.0")
@@ -330,7 +338,7 @@ priv fn supervise_versions(scenario: features.Routing, opts: Options, ctx: featu
         result?
     }
     if outcome is .Passed && opts.replay {
-        with_client(.Routing(scenario), control.nexus, opts.connection) { mut client =>
+        with_client(.Routing(scenario), control, opts.connection) { mut client =>
             if scenario.expected == 1 { try replay(one, mut client, ctx.task_queue, 1) }
             else { try replay(two, mut client, ctx.task_queue, 1) }
         }?

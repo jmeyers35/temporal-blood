@@ -308,7 +308,7 @@ test "task completion allows the server to discard speculative tasks with events
         defer { calls.release() }
         let client = recording_client(calls, 1)
         defer { client.close() }
-        let _ = complete_workflow_task(mut client, b"token", proto.Writer.new())?
+        let _ = complete_workflow_task(mut client, b"token", proto.Writer.new(), .Workflow { ns: "ns", workflow_id: "id" })?
         let request = sent_payload(calls, "RespondWorkflowTaskCompleted")?
         assert number_field(bytes_field(request, 14)?, 1)? == 1
     }

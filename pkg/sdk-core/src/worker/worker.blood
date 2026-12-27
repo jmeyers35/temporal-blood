@@ -126,6 +126,9 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
     }
     let saved: Option<ExecutionState> = .None
     let name = text_field(bytes_field(task, 3)?, 1)?
+    let context: SerializationContext = if contextual(c.custom) {
+        .Workflow { ns: c.ns.clone(), workflow_id: text_field(bytes_field(task, 2)?, 1)? }
+    } else { .None }
     let behavior = behaviors.lookup(name)
     history.concurrent = temporal.internal.WorkflowHandler.concurrent(handler, name)
     let closed = false
@@ -136,7 +139,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
         if !query.is_empty() {
             let original = history.prefix.clone()
             let current = resume_task(move history, move name, queue)?
-            legacy_query(mut c, token, messages, current.wf, query)?
+            legacy_query(mut c, token, messages, current.wf, query, context)?
             return original
         }
         let budget = history.budget
@@ -177,7 +180,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             }
             let initial = number_field(task, 5)?
             let wake = run_local_batch(wf, mut next, jobs, started) {
-                try renew_workflow_task(mut c, mut current, mut reply, wf, messages, initial, behavior)
+                try renew_workflow_task(mut c, mut current, mut reply, wf, messages, initial, behavior, context)
             }?
             if wake { reply.bool(6, true) }
         }
@@ -204,11 +207,11 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             error.string(4, c.identity)
             error.string(6, c.ns)
             write_deployment(c.deployment_options, mut error, 10)
-            let _ = call(mut c, "RespondWorkflowTaskFailed", error)?
+            let _ = call(mut c, "RespondWorkflowTaskFailed", error, .None, context)?
             fail status
         }
     }
-    let completion = try complete_workflow_task(mut c, current, move reply, behavior)
+    let completion = try complete_workflow_task(mut c, current, move reply, context, behavior)
     if closed && completion is .Err(status) && status.code is .InvalidArgument && status.message == "UnhandledCommand" {
         return .None
     }
@@ -223,7 +226,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
 }
 
 priv fn renew_workflow_task<M: ?Discard + temporal.internal.MessageHandler>(mut c: Client, mut token: Vec<u8>, mut reply: proto.Writer,
-    wf: BaseWorkflowContext, messages: M, previous: u64, behavior: Option<VersioningBehavior>) -> bool
+    wf: BaseWorkflowContext, messages: M, previous: u64, behavior: Option<VersioningBehavior>, context: SerializationContext) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let heartbeat = std.mem.replace(mut reply, proto.Writer.new())
     let sticky = bytes_field(heartbeat.view_of(), 4)?
@@ -232,7 +235,7 @@ priv fn renew_workflow_task<M: ?Discard + temporal.internal.MessageHandler>(mut 
     if !instance.is_empty() { reply.string(19, instance) }
     heartbeat.bool(5, true)
     heartbeat.bool(6, true)
-    let response = complete_workflow_task(mut c, token, move heartbeat, behavior)?
+    let response = complete_workflow_task(mut c, token, move heartbeat, context, behavior)?
     let task = bytes_field(response, 1)?
     token = bytes_field(task, 1)?
     if token.is_empty() { fail grpc.Status.aborted("server did not return a new workflow task") }
@@ -244,7 +247,7 @@ priv fn renew_workflow_task<M: ?Discard + temporal.internal.MessageHandler>(mut 
 }
 
 priv fn complete_workflow_task(mut c: Client, token: [u8], move reply: proto.Writer,
-    workflow_behavior: Option<VersioningBehavior> = .None) -> Vec<u8>
+    context: SerializationContext, workflow_behavior: Option<VersioningBehavior> = .None) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     reply.bytes(1, token)
     reply.string(3, c.identity)
@@ -261,7 +264,7 @@ priv fn complete_workflow_task(mut c: Client, token: [u8], move reply: proto.Wri
         })
     }
     write_deployment(c.deployment_options, mut reply, 17)
-    call(mut c, "RespondWorkflowTaskCompleted", reply)?
+    call(mut c, "RespondWorkflowTaskCompleted", reply, .None, context)?
 }
 
 pub struct Activity {

@@ -1,0 +1,23 @@
+namespace features
+
+@derive(temporal.activity)
+pub fn SignedLocal(input: str) -> str { "$input|local" }
+
+@derive(temporal.workflow)
+pub fn SignedLocalWorkflow(mut wf: temporal.WorkflowContext, input: str) -> str fails { temporal.WorkflowError } {
+    SignedLocal.local(mut wf, input, temporal.LocalActivityOptions {
+        activity_id: "ser-ctx-activity", start_to_close_ms: 10_000, include_arguments_in_marker: true
+    })?
+}
+
+pub fn run_signed_local(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let run = SignedLocalWorkflow.start(mut client, "hello", ctx.start_options()?)?
+    require(run.get_result(mut client)? == "hello|local", "unexpected local activity result")?
+    let events = client.fetch_raw_history(run.info)?
+    let expected = "act|${ctx.namespace_name}|${run.info.workflow_id}|ser-ctx-activity|true"
+    check_marker(events, "core_local_activity", "data", "wf|${ctx.namespace_name}|${run.info.workflow_id}")?
+    check_marker(events, "core_local_activity", "input", expected)?
+    check_marker(events, "core_local_activity", "result", expected)?
+    .Passed
+}

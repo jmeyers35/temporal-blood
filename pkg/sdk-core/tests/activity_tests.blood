@@ -191,3 +191,45 @@ test "activity timeout preserves its server timeout type for workflow code" {
         assert result is .Err(error) && error.activity() is .Some(a) && a.kind == .TimedOut && a.timeout_type == .Some(kind)
     }
 }
+
+test "activity heartbeats and completions bind token and by-ID conversions to their scheduling workflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(3)
+        for _ in 0..3 {
+            assert replies.send(.Ok(grpc.UnaryReply {
+                payload: [], headers: grpc.Metadata.new(), trailers: grpc.Metadata.new()
+            })).is_ok()
+        }
+        replies.close()
+        let client = Client { ns: "ns", identity: "worker", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+        defer { client.close() }
+        let wire = proto.Writer.new()
+        wire.bytes(1, "token")
+        wire.string(2, "origin")
+        wire.message(4, named("job"))
+        wire.string(6, "work")
+        let .Some(task) = activity_task(wire.view_of(), "ns", "queue")? else { assert false; return }
+        client.with_context_conversion<()>({ op, context, data =>
+            if op == .EncodePayload && context is .Activity { ns, workflow_id, activity_id, is_local } {
+                .Ok(payload("$ns/$workflow_id/$activity_id/$is_local"))
+            } else { .Ok(std.slice.to_vec(data)) }
+        }) { mut c =>
+            try {
+                let by_id = c.get_async_activity_handle(.Workflow { run: task.run.clone(), activity_id: "work" })
+                let _ = by_id.heartbeat(mut c, "beat")?
+                task.async_handle().complete(mut c, "done")?
+                let token = c.get_async_activity_handle(.Token([1]))
+                token.token_context = .Activity { ns: "ns", workflow_id: "another", activity_id: "work", is_local: false }
+                token.report_cancelation(mut c, "stop")?
+            }
+        }?
+        let heartbeat = sent_payload(calls, "RecordActivityTaskHeartbeatById")?
+        assert decode_payloads<str>(bytes_field(heartbeat, 5)?)? == "ns/job/work/false"
+        let completed = sent_payload(calls, "RespondActivityTaskCompleted")?
+        assert decode_payloads<str>(bytes_field(completed, 2)?)? == "origin/job/work/false"
+        let canceled = sent_payload(calls, "RespondActivityTaskCanceled")?
+        assert decode_payloads<str>(bytes_field(canceled, 2)?)? == "ns/another/work/false"
+    }
+}

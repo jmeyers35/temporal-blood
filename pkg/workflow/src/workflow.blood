@@ -39,6 +39,7 @@ priv enum Operation {
     Timer
     Activity
     LocalActivity
+    SideEffect
     Child
     Nexus
     SignalExternal
@@ -164,6 +165,21 @@ priv fn start_operation<T>(mut wf: BaseWorkflowContext, kind: Operation, move da
     CancellableFuture { index }
 }
 
+pub fn BaseWorkflowContext.side_effect<T: std.Json>(mut wf: BaseWorkflowContext, compute: () -> T from {})
+    -> T fails { grpc.Status } {
+    if wf.cursor < wf.records.len() {
+        let handle = start_operation<T>(mut wf, .SideEffect, [])?
+        return decode_payloads<T>(wf.records[handle.index].attrs)?
+    }
+    if wf.is_replaying() { fail mismatch(wf.cursor) }
+    let value = compute()
+    let attrs = proto.Writer.new()
+    attrs.string(1, "SideEffect")
+    local_detail(mut attrs, "data", payloads(value))
+    let _ = start_operation<T>(mut wf, .SideEffect, command(9, 10, attrs))?
+    value
+}
+
 pub fn BaseWorkflowContext.timer(mut wf: BaseWorkflowContext, seconds: u64) -> CancellableFuture<bool> fails { grpc.Status } {
     schedule_timer(mut wf, timeout_value(seconds, .None)?)?
 }
@@ -286,7 +302,7 @@ pub fn BaseWorkflowContext.cancel<T>(mut wf: BaseWorkflowContext, handle: Cancel
 priv fn cancel_operation<T>(mut wf: BaseWorkflowContext, handle: CancellableFuture<T>, reason: str, recorded_task: u64 = 0)
     fails { grpc.Status } {
     let i = handle.index
-    if wf.records[i].canceled_by_handler { return }
+    if wf.records[i].kind == .SideEffect || wf.records[i].canceled_by_handler { return }
     wf.records[i].canceled_by_handler = true
     let id = wf.records[i].event_id
     if id == 0 || wf.records[i].kind == .CanceledBeforeStart {

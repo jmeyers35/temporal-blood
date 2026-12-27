@@ -1,0 +1,41 @@
+namespace features
+
+priv fn signature(context: temporal.SerializationContext) -> str {
+    match context {
+        .Workflow { ns, workflow_id } => "wf|$ns|$workflow_id"
+        .Activity { ns, workflow_id, activity_id, is_local } => "act|$ns|$workflow_id|$activity_id|$is_local"
+        .None => "none"
+    }
+}
+
+pub fn signing_codec(seen: std.sync.Mutex<Set<str>>, op: temporal.Conversion,
+    context: temporal.SerializationContext, data: [u8]) -> Vec<u8> fails { grpc.Status } {
+    let sig = signature(context)
+    if op == .EncodeFailure || op == .DecodeFailure {
+        let failure = temporal.FailureDetail.decode(data)?
+        if op == .EncodeFailure && (failure.source == "Blood" || failure.source.is_empty()) {
+            failure.source = sig
+        } else if op == .DecodeFailure && failure.source == sig {
+            // Restore the SDK source for comparison with the replayed command.
+            failure.source = if context is .Activity { .. } { "Blood" } else { "" }
+        } else { return std.slice.to_vec(data) }
+        return failure.encode()
+    }
+    let p = temporal.Payload.decode(data)?
+    let direction = if op == .EncodePayload { "encode" } else { "decode" }
+    let value = std.text.from_utf8_slice(p.data) ?? ""
+    seen.with { mut signatures => let _ = signatures.insert("$direction|$sig|$value") }
+    if op == .EncodePayload {
+        p.metadata.insert("ctx-signature", std.bytes.of_str(sig))
+    } else {
+        check_payload_signature(data, sig)?
+        let _ = p.metadata.remove("ctx-signature")
+    }
+    p.encode()
+}
+
+priv fn check_observed(seen: std.sync.Mutex<Set<str>>, direction: str, sig: str, value: str) fails { grpc.Status } {
+    let key = "$direction|$sig|${std.json.encode(value)}"
+    let found = seen.with { mut signatures => signatures.contains(key) }
+    if !found { fail grpc.Status.failed_precondition("missing codec observation $key") }
+}

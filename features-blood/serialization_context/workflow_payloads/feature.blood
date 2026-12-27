@@ -1,0 +1,86 @@
+namespace features
+
+@derive(Eq, std.Json)
+pub struct SignedWorkflow {
+    input: str
+    signaled: str = ""
+}
+
+priv fn SignedWorkflow.definition() -> temporal.WorkflowDefinition<SignedWorkflow, str, str> {
+    temporal.WorkflowDefinition { name: "SignedWorkflow" }
+}
+
+pub fn SignedWorkflow.registry() -> temporal.WorkflowRegistration<SignedWorkflow, str, str> {
+    temporal.register_workflow(SignedWorkflow.definition())
+}
+
+priv fn SignedWorkflow.query() -> temporal.QueryDefinition<SignedWorkflow, str, str> {
+    temporal.QueryDefinition { name: "prefixed" }
+}
+
+priv fn SignedWorkflow.update() -> temporal.UpdateDefinition<SignedWorkflow, str, str> {
+    temporal.UpdateDefinition { name: "suffixed" }
+}
+
+priv fn SignedWorkflow.signal() -> temporal.SignalDefinition<SignedWorkflow, str> {
+    temporal.SignalDefinition { name: "append" }
+}
+
+priv fn SignedWorkflow.run(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
+    if wf.memo<str>("ser-ctx-memo")? != "memo" || wf.header<str>("ser-ctx-header")? != "header" {
+        fail temporal.WorkflowError.application("unexpected memo or header")
+    }
+    let side = wf.side_effect<str> { => "side" }?
+    let state = SignedWorkflow.registry().wait_until(mut wf) { s => !s.signaled.is_empty() }?
+    "${state.input}|$side|${state.signaled}"
+}
+
+impl temporal.Workflow<str, str> for SignedWorkflow {
+    fn handlers(mut h: temporal.Handlers<SignedWorkflow, str, str>) {
+        h.init { input => SignedWorkflow { input: input.clone() } }
+        h.signal(SignedWorkflow.signal(), "str") { mut state, value => state.signaled = value.clone() }
+        h.query_with(SignedWorkflow.query()) { state, prefix => "$prefix${state.input}" }
+        h.update(SignedWorkflow.update()) { mut state, suffix => "${state.input}$suffix" }
+        h.run { mut wf => try SignedWorkflow.run(mut wf) }
+    }
+}
+
+priv fn check_signed_field(data: [u8], key: str, expected: str) fails { grpc.Status } {
+    let fields = temporal.PayloadFields.decode(data)?
+    let wire = fields.values.get(key) ?? fail grpc.Status.data_loss("missing $key")
+    check_payload_signature(wire, expected)?
+}
+
+pub fn run_signed_workflow(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let options = ctx.start_options()?
+    options.memo.put("ser-ctx-memo", "memo")
+    options.header.put("ser-ctx-header", "header")
+    let run = client.start_workflow(SignedWorkflow.definition(), "input", options)?
+    require(run.query(mut client, SignedWorkflow.query(), "query-")? == "query-input", "unexpected query result")?
+    let updated = run.execute_update(mut client, SignedWorkflow.update(), "-update",
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    require(updated == "input-update", "unexpected update result")?
+    run.signal(mut client, SignedWorkflow.signal(), "signal", temporal.request_id()?)?
+    require(run.get_result(mut client)? == "input|side|signal", "unexpected workflow result")?
+    let expected = "wf|${ctx.namespace_name}|${run.info.workflow_id}"
+    check_observed(control.signatures, "encode", expected, "query-")?
+    check_observed(control.signatures, "decode", expected, "query-input")?
+    if ctx.role == .Both {
+        check_observed(control.signatures, "decode", expected, "query-")?
+        check_observed(control.signatures, "encode", expected, "query-input")?
+    }
+    let events = client.fetch_raw_history(run.info)?
+    let started = ctx_attrs(events, 6)?
+    check_signature(pb_bytes(started, 6)?, expected)?
+    check_signed_field(pb_bytes(started, 22)?, "ser-ctx-memo", expected)?
+    check_signed_field(pb_bytes(started, 25)?, "ser-ctx-header", expected)?
+    check_signature(pb_bytes(ctx_attrs(events, 7)?, 1)?, expected)?
+    check_signature(pb_bytes(ctx_attrs(events, 26)?, 2)?, expected)?
+    check_marker(events, "SideEffect", "data", expected)?
+    let request = pb_bytes(ctx_attrs(events, 46)?, 4)?
+    check_signature(pb_bytes(pb_bytes(request, 2)?, 3)?, expected)?
+    let outcome = pb_bytes(ctx_attrs(events, 48)?, 2)?
+    check_signature(pb_bytes(outcome, 1)?, expected)?
+    .Passed
+}

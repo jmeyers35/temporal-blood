@@ -1,0 +1,35 @@
+namespace temporal
+
+test "side effects replay recorded values in order without rerunning the callbacks" {
+    let events = first_completed_task()
+    let ctx = WorkflowContext { workflow: replay("Sample", "queue", events.slice(0, 3))? }
+    let calls: u64 = 0
+    for i in 1..=2 {
+        let value = ctx.side_effect<str> { => calls += 1; "value-$i" }?
+        assert value == "value-$i"
+        let marker = bytes_field(ctx.workflow.commands[i - 1], 10)?
+        assert text_field(marker, 1)? == "SideEffect"
+        let detail = bytes_field(marker, 2)?
+        assert text_field(detail, 1)? == "data"
+        assert decode_payloads<str>(bytes_field(detail, 2)?)? == value
+        events.push(runtime_event(4 + i, 25, 25, marker))
+    }
+    let next = WorkflowContext { workflow: replay("Sample", "queue", events)? }
+    for i in 1..=2 {
+        let value = next.side_effect<str> { => calls += 1; "changed" }?
+        assert value == "value-$i"
+    }
+    assert next.workflow.commands.is_empty()
+    assert (try next.side_effect<str> { => calls += 1; "extra" }).is_err()
+    assert calls == 2
+}
+
+test "a side effect cannot consume a timer or a marker with no data" {
+    let events = timer_prefix(1)
+    let wf = replay("Sample", "queue", events)?
+    assert (try wf.side_effect<str> { => "unexpected" }) is .Err(e) && e.code is .FailedPrecondition
+    let marker = proto.Writer.new()
+    marker.string(1, "SideEffect")
+    events[4] = runtime_event(5, 25, 25, marker.view_of())
+    assert (try replay("Sample", "queue", events)) is .Err(e) && e.code is .DataLoss
+}
