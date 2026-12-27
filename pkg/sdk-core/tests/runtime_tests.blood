@@ -132,14 +132,14 @@ test "retry policy and timeouts encode the server contract and reject invalid co
     assert wf.commands.len() == 1
 }
 
-priv fn review_initiated() -> Vec<u8> {
+priv fn review_initiated(id: u64 = 5) -> Vec<u8> {
     let a = proto.Writer.new()
     a.string(2, "child")
     a.message(3, named("Review"))
     a.message(4, named("batch"))
     a.message(5, payloads("item"))
     a.enum_i32(9, 1)
-    runtime_event(5, 29, 34, a.view_of())
+    runtime_event(id, 29, 34, a.view_of())
 }
 
 test "a child start failure resumes both start and result waiters" {
@@ -416,6 +416,59 @@ test "typed signals target the child execution chain and cannot replay as ordina
     assert (try changed.signal_workflow(WorkflowExecutionInfo.current("child"), "notify", "approved")).is_err()
 }
 
+test "a child signal replays before completion but cannot reach a replacement child" {
+    let events = review_started()
+    let sent = proto.Writer.new()
+    sent.message(3, named("child"))
+    sent.string(4, "notify")
+    sent.message(5, payloads("first"))
+    sent.bool(7, true)
+    let done = proto.Writer.new()
+    done.message(1, payloads("done"))
+    done.uint64(5, 5)
+    let started = proto.Writer.new()
+    started.uint64(2, 15)
+    started.message(3, execution_data(WorkflowExecutionInfo { workflow_id: "child", run_id: "replacement" })?)
+    events.push(runtime_event(9, 7, 12, b""))
+    events.push(runtime_event(10, 37, 42, sent.view_of()))
+    events.push(runtime_event(11, 39, 44, b"\x08\x0a"))
+    events.push(runtime_event(12, 32, 37, done.view_of()))
+    events.push(runtime_event(13, 6, 11, b""))
+    events.push(runtime_event(14, 7, 12, b""))
+    events.push(review_initiated(15))
+    events.push(runtime_event(16, 31, 36, started.view_of()))
+    events.push(runtime_event(18, 6, 11, b""))
+    let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+    let review = WorkflowDefinition<str, str, str> { name: "Review" }
+    let options = ChildWorkflowOptions { workflow_id: "child" }
+    let signal = SignalDefinition<str, str> { name: "notify" }
+    let first = review.start_child_workflow(mut ctx, "item", options)?
+    let sent_first = first.signal(mut ctx, signal, "first")?
+    assert ctx.wait(sent_first)? && ctx.wait(first.result())? == "done"
+    let second = review.start_child_workflow(mut ctx, "item", options)?
+    assert second.run_id == "replacement"
+    let stale = try first.signal(mut ctx, signal, "stale")
+    assert stale is .Err(e) && e.external() is .Some(s) && s.kind == .Signal && s.cause == .NotFound
+    let _ = second.signal(mut ctx, signal, "second")?
+    assert ctx.workflow.commands.len() == 1
+    let attrs = bytes_field(ctx.workflow.commands[0], 13)?
+    assert decode_payloads<str>(bytes_field(attrs, 4)?)? == "second" && text_field(bytes_field(attrs, 2)?, 2)?.is_empty()
+}
+
+test "a local cancellation result does not close a running child's signal target" {
+    let review = WorkflowDefinition<str, str, str> { name: "Review" }
+    let signal = SignalDefinition<str, str> { name: "notify" }
+    for mode in [ChildWorkflowCancellationType.Abandon, .TryCancel] {
+        let ctx = WorkflowContext { workflow: replay("Batch", "batch", review_started())? }
+        let child = review.start_child_workflow(mut ctx, "item", ChildWorkflowOptions { workflow_id: "child", cancel_type: mode })?
+        child.cancel(mut ctx, "withdrawn")?
+        assert (try ctx.wait(child.result())) is .Err(e) && e.child() is .Some(c) && c.kind == .Canceled
+        let _ = child.signal(mut ctx, signal, "cleanup")?
+        let attrs = bytes_field(ctx.workflow.commands[ctx.workflow.commands.len() - 1], 13)?
+        assert text_field(attrs, 3)? == "notify" && number_field(attrs, 6)? == 1
+    }
+}
+
 test "cancel on a started child sends its reason once" {
     let ctx = WorkflowContext { workflow: replay("Batch", "batch", review_started())? }
     let review = WorkflowDefinition<str, str, str> { name: "Review" }
@@ -564,6 +617,53 @@ test "child exits identify the terminal run while the started handle keeps the i
         assert child.run_id == "run"
         assert (try ctx.wait(child.result())) is .Err(e) && e.child() is .Some(c) &&
             c.namespace_name == "warehouse" && c.run_id == "last-run"
+    }
+}
+
+@derive(temporal.workflow)
+fn CaughtReview(mut ctx: WorkflowContext) -> str fails { WorkflowError } {
+    let child = ctx.start_child_workflow<str, str>("Review", "item", ChildWorkflowOptions { workflow_id: "child" })?
+    ctx.wait(child) catch {
+        error => {
+            let .Some(detail) = error.child() else { fail error }
+            detail.run_id
+        }
+    }
+}
+
+test "a caught child failure uses the first task's SDK run ID rules on the worker and offline" {
+    let start = proto.Writer.new()
+    start.message(1, named("CaughtReview"))
+    start.message(5, named("batch"))
+    let failure = proto.Writer.new()
+    failure.message(1, application_failure("declined"))
+    failure.message(3, execution_data(WorkflowExecutionInfo { workflow_id: "child", run_id: "failed-run" })?)
+    failure.uint64(5, 5)
+    let old = proto.Writer.new()
+    old.string(3, BLOOD_SDK_NAME)
+    let rust = proto.Writer.new()
+    rust.string(3, "temporal-rust")
+    let upgraded = proto.Writer.new()
+    upgraded.message(6, task_metadata())
+    for (metadata, expected) in [(old.finish(), "run"), (rust.finish(), "run"), (task_metadata(), "failed-run")] {
+        let first = proto.Writer.new()
+        first.message(6, metadata)
+        let closed = proto.Writer.new()
+        closed.message(1, payloads(expected))
+        let events = review_started()
+        events[0] = runtime_event(1, 1, 6, start.view_of())
+        events[3] = runtime_event(4, 7, 12, first.view_of())
+        events.push(runtime_event(9, 7, 12, upgraded.view_of()))
+        events.push(runtime_event(10, 33, 38, failure.view_of()))
+        events.push(runtime_event(12, 6, 11, b""))
+        let worker = register(CaughtReview.Registry {})
+        let state = resume_task(TaskHistory { events: events.clone() }, "CaughtReview", "batch")?
+        let commands = decide<std.json.Value, Registered<CaughtReview.Registry>>(mut state.wf, worker)?
+        assert commands.len() == 1
+        assert decode_payloads<str>(bytes_field(bytes_field(commands[0], 4)?, 1)?)? == expected
+        events.push(runtime_event(13, 7, 12, b""))
+        events.push(runtime_event(14, 2, 7, closed.view_of()))
+        worker.replay(events)?
     }
 }
 

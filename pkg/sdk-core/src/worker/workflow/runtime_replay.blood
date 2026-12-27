@@ -144,6 +144,7 @@ priv fn pending_index(records: Vec<Record>, ids: Map<u64, u64>, id: u64, expecte
 priv fn resolve(mut records: Vec<Record>, ids: Map<u64, u64>, id: u64, expected: Operation,
     event_id: u64, move outcome: Outcome) fails { grpc.Status } {
     let i = pending_index(records, ids, id, expected)?
+    if expected == .Child { records[i].child_closed = event_id }
     records[i].completion_id = event_id
     records[i].outcome = outcome
 }

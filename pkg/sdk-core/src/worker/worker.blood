@@ -98,6 +98,7 @@ priv const ADVANCE_FAILED_CHILD_START: u32 = 4
 // Previously each replay traversed all metadata in message arrival order.
 priv const ORDERED_HANDLER_METADATA: u32 = 6
 priv const TYPED_CHILD_ERRORS: u32 = 7
+priv const TYPED_UPDATE_FAILURES: u32 = 8
 
 priv fn blood_flag(metadata: [u8], flag: u32) -> bool fails { grpc.Status } {
     text_field(metadata, 3)? == BLOOD_SDK_NAME && metadata_flag(metadata, 2, flag)?
@@ -120,6 +121,7 @@ priv fn task_metadata(concurrent: bool = false, cleanup: bool = false, failed_st
     metadata.uint32(1, MOVE_TERMINAL_COMMANDS)
     metadata.uint32(2, TYPED_ACTIVITY_ERRORS)
     metadata.uint32(2, TYPED_CHILD_ERRORS)
+    metadata.uint32(2, TYPED_UPDATE_FAILURES)
     metadata.uint32(2, SHARED_WORKFLOW_RANDOM)
     if cleanup { metadata.uint32(2, ISOLATED_CLEANUP_RANDOM) }
     if failed_start { metadata.uint32(2, ADVANCE_FAILED_CHILD_START) }
@@ -132,7 +134,7 @@ priv fn task_metadata(concurrent: bool = false, cleanup: bool = false, failed_st
 }
 
 priv fn needs_task_metadata(wf: BaseWorkflowContext, concurrent: bool, cleanup: bool) -> bool {
-    first_workflow_task(wf) || wf.shared_random_from == std.u64.MAX || cleanup ||
+    first_workflow_task(wf) || wf.shared_random_from == std.u64.MAX || !wf.typed_update_failures || cleanup ||
         (concurrent && wf.legacy_metadata) || !wf.failed_child_starts.is_empty()
 }
 

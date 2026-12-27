@@ -13,14 +13,12 @@ priv fn command(kind: u32, tag: proto.FieldNumber, attributes: proto.Writer) -> 
     w.finish()
 }
 
+priv fn application_detail(message: str, retryable: bool = false) -> FailureDetail {
+    FailureDetail.new(message, .Application(ApplicationFailureInfo { error_type: "BloodError", non_retryable: !retryable }))
+}
+
 priv fn application_failure(message: str, retryable: bool = false) -> Vec<u8> {
-    let info = proto.Writer.new()
-    info.string(1, "BloodError")
-    info.bool(2, !retryable)
-    let failure = proto.Writer.new()
-    failure.string(1, message)
-    failure.message(5, info.view_of())
-    failure.finish()
+    application_detail(message, retryable).encode()
 }
 
 priv fn complete<T: std.Json>(value: T, binary: bool) -> Vec<u8> fails { grpc.Status } {

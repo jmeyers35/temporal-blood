@@ -83,14 +83,16 @@ pub fn WorkflowContext.wait_for_handlers(mut ctx: WorkflowContext) fails { Workf
 
 priv fn cancel_handler(mut wf: BaseWorkflowContext, index: u64) fails { grpc.Status } {
     let owner = owner_key(wf.inbox[index])
+    let recorded = completion_time(wf, index)
     for i in 0..wf.records.len() {
         if wf.records[i].owner != owner { continue }
         // External signals and cancellation requests cannot be recalled after delivery.
         let kind = wf.records[i].kind
         if wf.records[i].event_id != 0 && (kind == .SignalExternal || kind == .CancelExternal) { continue }
-        wf.cancel(CancellableFuture<bool> { index: i })?
+        if kind == .Child && wf.records[i].cancel_requested && wf.records[i].cancel_event < wf.canceled_at { continue }
+        cancel_operation(mut wf, CancellableFuture<bool> { index: i }, "", recorded)?
     }
-    if wf.inbox[index].kind is .Update && completion_time(wf, index) == 0 {
+    if wf.inbox[index].kind is .Update && recorded == 0 {
         wf.completions.push(Completion {
             index, after: wf.inbox.len(), visible_at: current_task(wf).id, value: .Err("handler canceled"), send: true
         })

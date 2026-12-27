@@ -68,6 +68,7 @@ priv struct Record {
     child_cancel_reason: str = ""
     child_cancel_ack: u64 = 0
     child_started: u64 = 0
+    child_closed: u64 = 0
     child_run_id: str = ""
     retry: LocalRetry = .None
     nexus: NexusState = NexusState {}
@@ -77,6 +78,9 @@ priv struct Record {
 
 @derive(Copy)
 priv enum CleanupMode { Unrecorded, Legacy, Isolated }
+
+@derive(Copy, Eq)
+priv enum ChildErrorMode { Legacy, TypedInitialRun, TypedTerminalRun }
 
 /// Low-level execution context for temporal.internal.WorkflowHandler. Use WorkflowContext in workflow functions.
 pub struct BaseWorkflowContext {
@@ -116,7 +120,8 @@ pub struct BaseWorkflowContext {
     priv legacy_handlers: bool = false
     priv legacy_metadata: bool = false
     priv legacy_activity_errors: bool = false
-    priv legacy_child_errors: bool = false
+    priv child_errors: ChildErrorMode = .TypedTerminalRun
+    priv typed_update_failures: bool = false
     priv staged: bool = false
     priv history_events: Vec<Vec<u8>> = []
     priv turn: u64 = std.u64.MAX
@@ -292,7 +297,8 @@ pub fn BaseWorkflowContext.cancel<T>(mut wf: BaseWorkflowContext, handle: Cancel
     cancel_operation(mut wf, handle, "")?
 }
 
-priv fn cancel_operation<T>(mut wf: BaseWorkflowContext, handle: CancellableFuture<T>, reason: str) fails { grpc.Status } {
+priv fn cancel_operation<T>(mut wf: BaseWorkflowContext, handle: CancellableFuture<T>, reason: str, recorded_task: u64 = 0)
+    fails { grpc.Status } {
     let i = handle.index
     if wf.records[i].canceled_by_handler { return }
     wf.records[i].canceled_by_handler = true
@@ -329,8 +335,8 @@ priv fn cancel_operation<T>(mut wf: BaseWorkflowContext, handle: CancellableFutu
         cancel_nexus(mut wf.records[i], mut wf.commands)
         return
     }
+    let task = if recorded_task == 0 { wf.history_length() } else { recorded_task }
     if wf.records[i].kind == .Activity {
-        let task = wf.history_length()
         let completed = wf.records[i].completion_id
         let mode = wf.records[i].cancellation_type
         // Replay may already contain a late outcome. Only an outcome visible
@@ -350,7 +356,7 @@ priv fn cancel_operation<T>(mut wf: BaseWorkflowContext, handle: CancellableFutu
         return
     }
     if wf.records[i].kind == .Child {
-        let task = wf.history_length()
+        if wf.records[i].legacy_child_start && !wf.rust_replay { return }
         cancel_child(mut wf.records[i], mut wf.commands, task, reason)?
         return
     }
@@ -500,7 +506,14 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
                     wf.legacy_timer_ids = sdk != BLOOD_SDK_NAME && !core
                     if !core { wf.shared_random_from = std.u64.MAX }
                     wf.legacy_activity_errors = sdk == BLOOD_SDK_NAME && !blood_flag(metadata, TYPED_ACTIVITY_ERRORS)?
-                    wf.legacy_child_errors = sdk == BLOOD_SDK_NAME && !blood_flag(metadata, TYPED_CHILD_ERRORS)?
+                    if sdk == "temporal-rust" {
+                        wf.child_errors = .TypedInitialRun
+                    } else if sdk == BLOOD_SDK_NAME && !blood_flag(metadata, TYPED_CHILD_ERRORS)? {
+                        wf.child_errors = .Legacy
+                    }
+                }
+                if !wf.typed_update_failures {
+                    wf.typed_update_failures = blood_flag(metadata, TYPED_UPDATE_FAILURES)?
                 }
                 if wf.shared_random_from == std.u64.MAX {
                     if blood_flag(metadata, SHARED_WORKFLOW_RANDOM)? { wf.shared_random_from = task.id }

@@ -62,7 +62,13 @@ pub fn WorkflowError.external(error: WorkflowError) -> Option<ExternalError> {
 priv fn operation_error(wf: BaseWorkflowContext, index: u64, move message: str) -> WorkflowError {
     let record = wf.records[index]
     let error = WorkflowError.application(message)
-    if !wf.legacy_child_errors && record.operation_failure is .Some(.Child(child)) && child.cause is .Some(cause) {
+    let .Some(.Child(saved)) = record.operation_failure else {
+        error.operation_failure = record.operation_failure.clone()
+        return error
+    }
+    let child = saved.clone()
+    if wf.child_errors != .TypedTerminalRun { child.run_id = record.child_run_id.clone() }
+    if wf.child_errors != .Legacy && child.cause is .Some(cause) {
         let detail = FailureDetail.new(child.message, .ChildWorkflow(ChildWorkflowExecutionFailureInfo {
             namespace_name: child.namespace_name.clone()
             workflow_id: child.workflow_id.clone()
@@ -75,7 +81,7 @@ priv fn operation_error(wf: BaseWorkflowContext, index: u64, move message: str) 
         detail.set_cause(cause)
         error.cause = .Detailed(detail)
     }
-    error.operation_failure = record.operation_failure.clone()
+    error.operation_failure = .Some(.Child(child))
     error
 }
 

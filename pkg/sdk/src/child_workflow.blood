@@ -23,6 +23,12 @@ pub fn StartedChildWorkflow.signal<W, O, I: std.Json>(child: StartedChildWorkflo
     signal: SignalDefinition<W, I>, input: I, options: SignalWorkflowOptions = SignalWorkflowOptions {})
     -> CancellableFuture<bool> fails { WorkflowError } {
     active(ctx)?
+    let closed = ctx.workflow.records[child.handle.index].child_closed
+    if closed != 0 && closed < ctx.history_length() {
+        let error = WorkflowError.application("external signal failed")
+        error.operation_failure = .Some(.External(ExternalError { kind: .Signal, cause: .NotFound }))
+        fail error
+    }
     let target = WorkflowExecutionInfo.current(child.workflow_id)
     send_signal(mut ctx.workflow, target, signal.name, input, true, options) catch {
         grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))

@@ -125,7 +125,7 @@ impl<R: Registry> temporal.internal.WorkflowHandler<std.json.Value> for Register
 }
 
 impl<R: Registry> temporal.internal.MessageHandler for Registered<R> {
-    fn handle(h: Registered<R>, wf: BaseWorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { Failure, grpc.Status } {
+    fn handle(h: Registered<R>, wf: BaseWorkflowContext, m: WorkflowMessage) -> temporal.internal.Answer fails { Failure, grpc.Status, FailureDetail } {
         try {
             if m.kind is .Query && m.name == WORKFLOW_METADATA_QUERY {
                 let details = if wf.evaluated { wf.current_details.clone() } else { project_registered(wf, h)?.current_details }
@@ -145,7 +145,7 @@ impl<R: Registry> temporal.internal.MessageHandler for Registered<R> {
             h.registry.dispatch(wf, m)?
         } catch {
             WorkflowError { cause, .. } => match cause {
-                .Detailed(error) => fail Failure { message: error.message }
+                .Detailed(error) => fail error
                 .Activity(error) => fail Failure { message: error.message }
                 .Application(error) | .Retryable(error) => fail error
                 .Waiting(_) => fail grpc.Status.invalid_argument("message handler cannot block")
