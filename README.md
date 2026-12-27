@@ -44,6 +44,8 @@ let registered = temporal.register(GreetingWorkflow.Registry {})
 registered.worker(options, greet.remote, temporal.unknown_local_activity)?
 ```
 
+For [mutual TLS](docs/reference.md#tls-and-client-certificates), configure a TLS connection with `client_tls` and use `registered.run_with_profile(options, stop, greet.remote, observe)`. This entry point requires `grpcmtls.Native` and OpenSSL. Ordinary workers keep their existing dependencies.
+
 ### Start a workflow
 
 The client starts `GreetingWorkflow` on the same queue. `Client.start_workflow` returns a `WorkflowHandle<GreetingWorkflow.Registry, str>`. Call `get_result` to wait for the greeting.

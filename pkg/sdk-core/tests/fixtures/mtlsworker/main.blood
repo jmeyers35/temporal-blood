@@ -1,0 +1,52 @@
+namespace mtlsworker
+
+@derive(temporal.heartbeat_activity)
+pub fn greet(ctx: temporal.ActivityContext, name: str) -> str needs { std.tasks.Tasks } {
+    ctx.record_heartbeat(name)
+    let _ = ctx.wait_cancelled(1500)
+    "Hello, $name!"
+}
+
+@derive(temporal.workflow)
+pub fn Greeting(mut wf: temporal.WorkflowContext, name: str) -> str fails { temporal.WorkflowError } {
+    let greeting = greet.start(mut wf, name, temporal.ActivityOptions {
+        start_to_close_seconds: 10
+        heartbeat_seconds: 2
+        do_not_eagerly_execute: true
+    })?
+    wf.wait(greeting)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let connection = temporal.ConnectionOptions.from_profile(args[0], "secure") ?? return 2
+        connection.allow_private_ips = true
+        let options = temporal.WorkerOptions {
+            connection
+            task_queue: args[1].clone()
+            activities: temporal.WorkerLimits { slots: 1, pollers: 1 }
+            sticky: .Some(temporal.StickyOptions { max_cached_workflows: 1 })
+            poll_timeout_ms: 3000
+        }
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        let failed = std.sync.Atomic.new(false)
+        let registered = temporal.register(Greeting.Registry {})
+        registered.run_with_profile(options, stop, greet.remote) { event =>
+            match event {
+                .HistoryHit => stop.cancel()
+                .Retrying { error, .. } | .TaskError { error, .. } | .ShutdownFailed(error) => {
+                    std.sys.Stdio.eprintln("gRPC ${error.wire_code()}: ${error.message}")
+                    failed.store(true, .Relaxed)
+                    stop.cancel()
+                }
+                _ => {}
+            }
+        } catch {
+            temporal.Failure { message } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        if failed.load(.Relaxed) { 1 } else { 0 }
+    }
+}

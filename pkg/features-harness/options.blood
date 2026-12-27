@@ -59,7 +59,7 @@ priv fn read_tls(path: str) -> Vec<u8> needs { std.sys.Fs } fails { grpc.Status 
     std.sys.Fs.read(path) ?? fail grpc.Status.invalid_argument("cannot read TLS file $path")
 }
 
-priv fn connection_options(flags: Map<str, str>, ns: str, role: features.Role) -> temporal.ConnectionOptions
+priv fn connection_options(flags: Map<str, str>, ns: str) -> temporal.ConnectionOptions
     needs { std.sys.Fs } fails { grpc.Status } {
     let server = flags.get("--server") ?? fail grpc.Status.invalid_argument("missing --server")
     if flags.contains("--client-cert-path") != flags.contains("--client-key-path") {
@@ -79,9 +79,6 @@ priv fn connection_options(flags: Map<str, str>, ns: str, role: features.Role) -
         tls_server_name: flags.lookup("--tls-server-name")
     }
     if flags.lookup("--client-cert-path") is .Some(cert) {
-        if role != .Client {
-            fail grpc.Status.invalid_argument("Blood workers do not support mTLS client certificates. Use --role client")
-        }
         connection.client_tls = .Some(grpcmtls.Identity {
             certificate: read_tls(cert)?
             private_key: read_tls(flags.get("--client-key-path") ?? "")?
@@ -141,7 +138,7 @@ priv fn parse_options(args: Vec<str>) -> Options needs { std.sys.Fs } fails { gr
     }
     let contexts: Vec<features.FeatureContext> = []
     for item in selections { contexts.push(selection(item, ns, role)?) }
-    let connection = connection_options(flags, ns, role)?
+    let connection = connection_options(flags, ns)?
     Options { connection, selections: contexts, summary, replay: !flags.contains("--no-history-check") }
 }
 
@@ -198,7 +195,7 @@ test "options reject incomplete selections, conflicting TLS and invalid transpor
     }
 }
 
-test "mutual TLS configures the scoped client and fails explicitly for workers" {
+test "mutual TLS loads the certificate and key for every role" {
     provide { std.sys.MemFs } {
         std.sys.write_text("roots", "root bytes")?
         std.sys.write_text("cert", "certificate bytes")?
@@ -207,12 +204,13 @@ test "mutual TLS configures the scoped client and fails explicitly for workers" 
             "--server", "localhost:7233", "--namespace", "default", "--ca-cert-path", "roots",
             "--client-cert-path", "cert", "--client-key-path", "key", "a:q"
         ]
-        assert (try parse_options(args)) is .Err(e) && e.message.contains("workers")
-        args.push("--role")
-        args.push("client")
-        let options = parse_options(args)?
-        assert options.connection.security is .Pem(roots) && std.bytes.eq(roots, b"root bytes")
-        assert options.connection.client_tls is .Some(identity) &&
-            std.bytes.eq(identity.certificate, b"certificate bytes") && std.bytes.eq(identity.private_key, b"placeholder bytes")
+        for role in ["", "worker", "client"] {
+            let selected = args.clone()
+            if !role.is_empty() { selected.push("--role=$role") }
+            let options = parse_options(selected)?
+            assert options.connection.security is .Pem(roots) && std.bytes.eq(roots, b"root bytes")
+            assert options.connection.client_tls is .Some(identity) &&
+                std.bytes.eq(identity.certificate, b"certificate bytes") && std.bytes.eq(identity.private_key, b"placeholder bytes")
+        }
     }
 }

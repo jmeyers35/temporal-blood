@@ -50,7 +50,7 @@ request() {
 reject() {
     local code=$1
     shift
-    if "$@" > "$dir/result" 2>&1 || ! grep -q "^gRPC $code:" "$dir/result"; then
+    if "$@" > "$dir/result" 2>&1 || [[ $? != 1 ]] || ! grep -q "^gRPC $code:" "$dir/result"; then
         cat "$dir/result" >&2
         echo "expected gRPC $code for $*" >&2
         exit 1
@@ -170,3 +170,26 @@ sed '/^tls.client_.*_path =/d' "$profile" >"$dir/inline.toml"
     TEMPORAL_TLS_CLIENT_KEY_DATA="$(cat "$dir/client.key")") == "$count" ]]
 [[ $(discover TEMPORAL_GRPC_META_X_TEST_COMPRESSION=identity) == "$count" ]]
 echo 'PASS  default profile discovery, SNI, verified client certificates, codec, extensions and explicit isolation'
+
+blood build --dev mtlsworker.main -o bin/mtlsworker
+queue=blood-mtls-$(uuidgen)
+worker() {
+    python3 -c 'import os, signal, sys; signal.alarm(20); os.execv(sys.argv[1], sys.argv[1:])' \
+        bin/mtlsworker "$1" "$queue"
+}
+sed 's|/client\.pem|/untrusted.pem|;s|/client\.key|/untrusted.key|' "$profile" >"$dir/untrusted.toml"
+reject 14 worker "$dir/untrusted.toml"
+sed '/^tls.client_.*_path =/d' "$profile" >"$dir/missing.toml"
+reject 14 worker "$dir/missing.toml"
+[[ ! -e "$dir/worker-rpcs" ]]
+address=127.0.0.1:$1
+temporal workflow start --address "$address" --workflow-id "$queue" --task-queue "$queue" \
+    --type Greeting --input '"Ada"' --execution-timeout 20s >/dev/null
+worker "$profile"
+temporal workflow result --address "$address" --workflow-id "$queue" --command-timeout 5s -o json |
+    jq -e '.status == "COMPLETED" and .result == "Hello, Ada!"' >/dev/null
+for rpc in PollWorkflowTaskQueue PollActivityTaskQueue RespondWorkflowTaskCompleted \
+    RecordActivityTaskHeartbeat RespondActivityTaskCompleted ShutdownWorker; do
+    grep -qx "$rpc" "$dir/worker-rpcs" || { echo "missing mTLS RPC $rpc" >&2; exit 1; }
+done
+echo 'PASS  mTLS worker rejects missing and untrusted certificates, runs a sticky workflow and heartbeating activity, and shuts down'

@@ -272,6 +272,25 @@ Use `tls.server_ca_cert_path` for a private CA. For mTLS, set both `tls.client_c
 
 For profiles with client certificates, use [`Client.with_profile`](../pkg/sdk-core/tests/fixtures/profiles/main.blood) with `grpcmtls.Native` and OpenSSL. `Client.connect` rejects a configured client identity.
 
+For a [worker with a client certificate](../pkg/sdk-core/tests/fixtures/mtlsworker/main.blood), load a profile with the certificate and key into `WorkerOptions.connection`. You can also set `connection.client_tls` to `.Some(grpcmtls.Identity { certificate, private_key })` with PEM bytes on a TLS connection.
+
+```blood
+let options = temporal.WorkerOptions {
+	connection: temporal.ConnectionOptions.from_profile("temporal.toml", "staging")?
+	task_queue: "greetings"
+}
+let stop = std.tasks.CancelSource.new()
+defer { stop.close() }
+let registered = temporal.register(GreetingWorkflow.Registry {})
+registered.run_with_profile(options, stop, greet.remote, { _ => {} })?
+```
+
+`Registered.run_with_profile` takes the same arguments as `Registered.run`. For local activities or a resource tuner, `WorkerOptions.run_with_profile` takes the same arguments as `WorkerOptions.run_tuned`. Provide `grpcmtls.Native` and a concurrent task provider such as `std.tasks.PoolTasks` for both entry points. See the [worker manifest](../pkg/sdk-core/tests/fixtures/mtlsworker/package.blood) for the OpenSSL link settings. Without a client certificate, the profile selects the usual transport. The existing worker entry points require no OpenSSL and reject client certificates.
+
+Each poller session reuses one scoped client for polls, history, heartbeats and task responses. Shutdown opens a separate client with the same identity so a long poll cannot block `ShutdownWorker`. TLS transport failures reported as `Unavailable` follow the worker's retry policy. Observe `WorkerEvent.Retrying` and cancel `stop` to end retries.
+
+For Nexus, call `client.work_nexus_once` inside `Client.with_profile` or `Client.with_mtls`. Nexus polls and responses use that client. Async activity handles also take a client. If you complete an activity after the handler returns, open a new scope and pass its client to the handle.
+
 ### Codecs and extensions
 
 Read `options.codec` for the optional `codec.endpoint` and `codec.auth` settings. `TEMPORAL_CODEC_ENDPOINT` and `TEMPORAL_CODEC_AUTH` override them. The application supplies the codec. Blood never sends codec credentials as Temporal RPC headers. `options.ext` preserves the TOML tables under `[profile.staging.ext.NAME]` for extensions to interpret.

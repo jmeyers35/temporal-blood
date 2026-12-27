@@ -66,8 +66,8 @@ priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Re
     options: temporal.WorkerOptions, stop: std.tasks.CancelSource, feature: Feature,
     control: features.WorkerControl, polling: Pollers)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, std.sys.Stdio } fails { temporal.Failure } {
-    registered.run(options, stop, { mut client, task =>
+        std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { temporal.Failure } {
+    registered.run_with_profile(options, stop, { mut client, task =>
         if feature is .Shutdown { control.activities.release(1) }
         activity(feature, mut client, task)
     }) { event =>

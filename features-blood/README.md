@@ -47,5 +47,8 @@ and restart it. The third pauses a polled workflow task until the server accepts
 For split roles, start `--role worker` with exactly one selection.
 Wait for `FEATURE_WORKER_READY`, which the worker prints once all enabled pollers have connected.
 Run `--role client` with the same queue, then send SIGTERM to the worker.
-Split roles omit replay. Only the scoped client supports mutual TLS. Workers reject
-client certificates and support server TLS and HTTP CONNECT proxies.
+Split roles omit replay.
+
+All roles support server TLS, mutual TLS, and HTTP CONNECT proxies. For mutual TLS,
+pass both `--client-cert-path` and `--client-key-path` to each process. Use
+`--ca-cert-path` for a private CA and `--tls-server-name` to override the server name.

@@ -1,7 +1,7 @@
 import { gzipSync, gunzipSync } from 'node:zlib'
 import assert from 'node:assert/strict'
 import { createSecureServer, connect, constants } from 'node:http2'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createConnection } from 'node:net'
 
@@ -20,8 +20,7 @@ server.on('stream', (stream, headers) => {
   const socket = stream.session.socket
   if (!socket.authorized || socket.getPeerCertificate().subject.CN !== 'blood-client' ||
       socket.servername !== 'temporal.test' || headers[':scheme'] !== 'https' ||
-      headers['temporal-namespace'] !== 'default' || !headers['grpc-timeout'] ||
-      headers[':path'] !== '/temporal.api.workflowservice.v1.WorkflowService/CountWorkflowExecutions') {
+      headers['temporal-namespace'] !== 'default' || !headers['grpc-timeout']) {
     throw Error('unexpected mTLS request')
   }
   if (headers.authorization !== 'Bearer test-token') {
@@ -29,6 +28,14 @@ server.on('stream', (stream, headers) => {
     return
   }
   assert.equal(headers['proxy-authorization'], undefined)
+  const service = '/temporal.api.workflowservice.v1.WorkflowService/'
+  assert.ok(headers[':path'].startsWith(service))
+  const method = headers[':path'].slice(service.length)
+  if (method !== 'CountWorkflowExecutions') {
+    assert.equal(headers['x-blood-client'], 'example')
+    appendFileSync(`${directory}/worker-rpcs`, `${method}\n`)
+    return forward(stream, headers)
+  }
   if (headers['x-test-compression']) return checkCompression(stream, headers)
   const attempt = (attempts.get(stream.session) ?? 0) + 1
   attempts.set(stream.session, attempt)
@@ -52,8 +59,10 @@ function forward(stream, headers) {
     ':path': headers[':path'],
     ':method': 'POST',
     'content-type': 'application/grpc',
+    'grpc-timeout': headers['grpc-timeout'],
     te: "trailers", "grpc-encoding": headers["grpc-encoding"] ?? "identity",
   })
+  stream.on('close', () => call.close())
   call.on('response', head => stream.respond(head, { waitForTrailers: true }))
   call.on('trailers', trailers => stream.once('wantTrailers', () => stream.sendTrailers(trailers)))
   call.pipe(stream)
