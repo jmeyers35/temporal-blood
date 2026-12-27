@@ -153,6 +153,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             working
         }
         if first_workflow_task(wf) { reply.message(12, task_metadata()) }
+        wf.record_metrics = c.metrics_meter.counters.is_some()
         handle_updates(mut reply, messages, mut wf, task)?
         let next = if wf.trace_context.is_some() {
             let span = std.Log.span_at(.Info, "temporal", wf.trace_context, "temporal.workflow", [
@@ -163,6 +164,13 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             span.end_with(if result.is_ok() { .Ok } else { .Error }, [])
             result?
         } else { decide<T, H>(mut wf, handler)? }
+        if wf.record_metrics {
+            for counter in move wf.metrics {
+                counter.tags.insert("namespace", c.ns.clone())
+                record_counter(c.metrics_meter, counter.name, counter.tags, counter.value)
+            }
+            wf.metrics = []
+        }
         answer_queries(mut reply, messages, wf, task)?
         for index in wf.command_groups.keys_view() {
             if index < next.len() && wf.command_groups.lookup(index) is .Some(markers) {

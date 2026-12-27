@@ -20,9 +20,20 @@ priv fn close_transport(move transport: Transport)
     }
 }
 
-priv fn transport_unary(mut c: Client, path: str, request: [u8], move options: grpc.CallOptions)
+priv fn transport_unary(mut c: Client, path: str, request: [u8], move options: grpc.CallOptions, workflow_type: str = "")
     -> grpc.UnaryReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     options = options.with_compression(c.grpc_compression)
+    if c.metrics_meter.counters.is_some() {
+        let pieces = path.split("/")
+        let operation = pieces.pop() ?? path.clone()
+        let long = operation == "PollWorkflowTaskQueue" || operation == "PollActivityTaskQueue" || operation == "PollNexusTaskQueue"
+        let handler = c.metrics_handler()
+        let h = handler.with_tags([("operation", operation)])
+        if !workflow_type.is_empty() {
+            h.tags.insert("workflow_type", workflow_type.clone())
+        }
+        h.counter(if long { "temporal_long_request" } else { "temporal_request" }).add(1)
+    }
     send_rpc(mut c.channel, path, request, move options)?
 }
 
@@ -97,6 +108,7 @@ pub fn Client.with_mtls(options: ConnectionOptions, identity: grpcmtls.Identity,
     provide { InterruptPoll(poll) } {
         grpcmtls.with_channel(config, identity) { move channel =>
             let client = Client {
+                metrics_meter: share_meter(options.metrics_meter)
                 ns: options.namespace_name.clone()
                 identity: options.identity.clone()
                 rpc: RpcOptions { headers: headers.clone() }

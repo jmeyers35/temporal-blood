@@ -39,6 +39,7 @@ pub enum ActivityIdentifier {
 pub struct AsyncActivityHandle {
     pub ns: str
     pub identifier: ActivityIdentifier
+    pub workflow_type: str = ""
     /// Supply the activity context for an opaque token. By-ID handles infer it from their identifiers.
     pub token_context: SerializationContext = .None
 }
@@ -55,6 +56,7 @@ pub struct ActivityHandle {
 pub fn Activity.async_handle(task: Activity) -> AsyncActivityHandle {
     let ns = if task.workflow_namespace.is_empty() { task.ns.clone() } else { task.workflow_namespace.clone() }
     AsyncActivityHandle {
+        workflow_type: task.workflow_type.clone()
         ns: task.ns.clone(), identifier: .Token(task.token.clone())
         token_context: .Activity { ns, workflow_id: task.run.workflow_id.clone(), activity_id: task.id.clone(), is_local: false }
     }
@@ -153,7 +155,7 @@ priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: Activ
             ns: c.ns.clone(), workflow_id: "", activity_id: activity.id.clone(), is_local: false
         }
     }
-    call(mut c, method, request, .None, context)?
+    call(mut c, method, request, .None, context, handle.workflow_type)?
 }
 
 pub fn AsyncActivityHandle.heartbeat<T: std.Json>(handle: AsyncActivityHandle, mut c: Client, details: T) -> ActivityHeartbeat

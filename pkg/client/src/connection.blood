@@ -8,6 +8,8 @@ pub enum Security {
 
 pub struct ConnectionOptions {
     pub host: str
+    /// Shared by the client and every worker session opened with these options.
+    pub metrics_meter: Option<view MetricsMeter> = .None
     pub converter: DataConverter = DataConverter {}
     pub port: u16 = 7233
     pub http_connect_proxy: Option<HttpConnectProxyOptions> = .None
@@ -99,7 +101,7 @@ priv fn connect_client(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel
     } else {
         provide { http.DnsLookup } { open_transport(options, move roots, allow_private_dial)? }
     }
-    let client = Client { ns: options.namespace_name.clone(), identity: options.identity.clone(),
+    let client = Client { metrics_meter: share_meter(options.metrics_meter), ns: options.namespace_name.clone(), identity: options.identity.clone(),
         grpc_compression: options.grpc_compression, rpc: RpcOptions { headers }, secure: !(options.security is .Cleartext), channel }
     errdefer { client.close() }
     client.set_converter(options.converter)?

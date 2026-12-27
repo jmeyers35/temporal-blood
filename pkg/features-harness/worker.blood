@@ -149,7 +149,7 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
     defer { control.stop.close(); let _ = control.signatures.into_inner() }
     if ctx.role == .Client {
         match feature {
-            .QueryTimeout | .PollShutdown | .Shutdown | .WorkerRestart | .PreventClose | .ContinueUpdate |
+            .Metrics | .QueryTimeout | .PollShutdown | .Shutdown | .WorkerRestart | .PreventClose | .ContinueUpdate |
             .Sync(.HandlerError) | .Sync(.UnexpectedError) | .Sync(.SuccessCodecRetry) =>
                 fail grpc.Status.failed_precondition("this driver requires a local worker")
             _ => return drive(control, feature, opts, ctx)?

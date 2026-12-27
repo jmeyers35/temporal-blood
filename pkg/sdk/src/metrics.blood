@@ -47,12 +47,139 @@ priv fn write_tasks(mut text: str, name: str, c: TaskCounters) {
 }
 
 /// Prometheus text exposition for an application-owned endpoint.
-pub fn WorkerMetrics.prometheus(m: WorkerMetrics) -> str {
+/// Pass the connection meter to include RPC and custom counters with Prometheus-compatible names.
+pub fn WorkerMetrics.prometheus(m: WorkerMetrics, meter: Option<view MetricsMeter> = .None) -> str {
     let text = ""
     write_tasks(mut text, "workflow_task", m.workflow)
     write_tasks(mut text, "activity_task", m.activity)
     write_counter(mut text, "history_hits_total", m.hits.load(.Relaxed))
     write_counter(mut text, "history_misses_total", m.misses.load(.Relaxed))
     write_counter(mut text, "history_evictions_total", m.evicted.load(.Relaxed))
+    if meter is .Some(source) {
+        let seen = Set.new<str>()
+        for counter in source.snapshot() {
+            if !prometheus_name(counter.name) { continue }
+            let labels = Vec.new<str>()
+            let valid = for key in counter.tags.keys_view() {
+                if !prometheus_name(key) || key.starts_with("__") { break false }
+                let raw = counter.tags.lookup(key) ?? ""
+                let escaped = raw.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                labels.push("${key}=\"$escaped\"")
+            } else { true }
+            if !valid { continue }
+            if seen.insert(counter.name.clone()) { text.push("# TYPE ${counter.name} counter\n") }
+            text.push(counter.name)
+            if !labels.is_empty() { text.push("{${std.text.join(labels, ",")}}") }
+            text.push(" ${counter.value}\n")
+        }
+    }
     text
+}
+
+priv fn prometheus_name(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        if name.byte(i) != '_' && !std.text.is_ascii_alnum(name.byte(i)) { return false }
+    }
+    true
+}
+
+pub struct CounterValue {
+    pub name: str
+    pub tags: Map<str, str>
+    pub value: u64
+}
+
+/// One meter can serve multiple clients and workers. Each client retains its own share.
+pub struct MetricsMeter {
+    priv counters: Option<std.sync.Shared<std.sync.Mutex<Vec<CounterValue>>>> = .None
+}
+
+pub fn MetricsMeter.new() -> MetricsMeter {
+    MetricsMeter { counters: .Some(std.sync.Shared.new_mutex<Vec<CounterValue>>([])) }
+}
+
+pub fn MetricsMeter.close(move meter: MetricsMeter) {
+    if move meter.counters is .Some(counters) { counters.release_mutex() }
+}
+
+pub fn MetricsMeter.snapshot(meter: MetricsMeter) -> Vec<CounterValue> {
+    let .Some(store) = meter.counters else { return [] }
+    store.with_mutex { mut counters => counters.clone() }
+}
+
+priv fn clone_meter(meter: MetricsMeter) -> MetricsMeter {
+    let .Some(store) = meter.counters else { return MetricsMeter {} }
+    MetricsMeter { counters: .Some(store.share()) }
+}
+
+priv fn share_meter(meter: Option<view MetricsMeter>) -> MetricsMeter {
+    let .Some(m) = meter else { return MetricsMeter {} }
+    clone_meter(m)
+}
+
+pub struct MetricsHandler {
+    priv meter: Option<view MetricsMeter> = .None
+    priv tags: Map<str, str> = Map.new()
+}
+
+pub struct MetricCounter {
+    priv handler: MetricsHandler
+    priv name: str
+}
+
+pub fn MetricsMeter.handler(meter: MetricsMeter, tags: [(str, str)] = []) -> MetricsHandler from { meter } {
+    let h = MetricsHandler { meter: .Some(meter) }
+    for tag in tags { h.tags.insert(tag.0.clone(), tag.1.clone()) }
+    h
+}
+
+pub fn MetricsHandler.with_tags(h: MetricsHandler, tags: [(str, str)]) -> MetricsHandler from { h } {
+    let next = MetricsHandler { meter: h.meter, tags: h.tags.clone() }
+    for tag in tags { next.tags.insert(tag.0.clone(), tag.1.clone()) }
+    next
+}
+
+pub fn MetricsHandler.counter(h: MetricsHandler, name: str) -> MetricCounter from { h } {
+    MetricCounter { handler: MetricsHandler { meter: h.meter, tags: h.tags.clone() }, name: name.clone() }
+}
+
+priv fn record_counter(meter: MetricsMeter, name: str, tags: Map<str, str>, value: u64) {
+    let .Some(store) = meter.counters else { return }
+    store.with_mutex { mut counters =>
+        for counter in mut counters {
+            if counter.name == name && counter.tags == tags {
+                counter.value += value
+                return
+            }
+        }
+        counters.push(CounterValue { name: name.clone(), tags: tags.clone(), value })
+    }
+}
+
+pub fn MetricCounter.add(counter: MetricCounter, value: u64) {
+    if counter.handler.meter is .Some(meter) {
+        record_counter(meter, counter.name, counter.handler.tags, value)
+    }
+}
+
+pub fn Client.metrics_handler(c: Client) -> MetricsHandler {
+    c.metrics_meter.handler([("namespace", c.ns.clone())])
+}
+
+pub fn ActivityContext.metrics_handler(ctx: ActivityContext) -> MetricsHandler {
+    ctx.metrics_meter.handler([("namespace", ctx.task.ns.clone()), ("task_queue", ctx.task.task_queue.clone()),
+        ("workflow_type", ctx.task.workflow_type.clone()), ("activity_type", ctx.task.name.clone())])
+}
+
+/// The handler is inert during replay. Decision-local counters are published by the worker.
+pub fn WorkflowContext.with_metrics_handler(mut ctx: WorkflowContext, body: (MetricsHandler) -> () from {}) {
+    if ctx.is_replaying() || ctx.workflow.projecting || !ctx.workflow.record_metrics {
+        body(MetricsHandler {})
+        return
+    }
+    let meter = MetricsMeter.new()
+    defer { meter.close() }
+    body(meter.handler([("workflow_type", ctx.workflow.name.clone()), ("task_queue", ctx.workflow.queue.clone())]))
+    ctx.workflow.metrics.append_move(meter.snapshot())
 }

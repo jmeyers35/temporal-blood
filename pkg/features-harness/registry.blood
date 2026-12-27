@@ -62,6 +62,7 @@ priv enum Feature {
     PreventClose
     SignalWithStart
     SystemSignalWithStart
+    Metrics
     EncodedHeaders
     CancelReason
     UpdateActivities
@@ -164,6 +165,7 @@ priv fn registrations() -> Map<str, Feature> {
     registry.insert("signal/prevent_close", .PreventClose)
     registry.insert("signal/signal_with_start", .SignalWithStart)
     registry.insert("system_nexus/signal_with_start", .SystemSignalWithStart)
+    registry.insert("telemetry/metrics", .Metrics)
     registry.insert("tracing/encoded_headers", .EncodedHeaders)
     registry.insert("workflow_cancellation/reason", .CancelReason)
     registry.insert("update/activities", .UpdateActivities)
@@ -241,6 +243,7 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
             .PreventClose => features.run_prevent_close(ctx, mut client, control.gate)?
             .SignalWithStart => features.run_signal_with_start(ctx, mut client)?
             .SystemSignalWithStart => features.run_system_signal_with_start(ctx, mut client)?
+            .Metrics => features.run_metrics(ctx, mut client, connection)?
             .EncodedHeaders => features.run_encoded_headers(ctx, mut client)?
             .CancelReason => features.run_cancel_reason(ctx, mut client)?
             .UpdateActivities => features.run_update_activities(ctx, mut client)?
@@ -269,6 +272,7 @@ priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.A
         .Cleanup => features.cleanup_activity(mut client, task)
         .Empty => features.CheckNull.remote(mut client, task)
         .EagerActivity => features.Dummy.remote(mut client, task)
+        .Metrics => features.CommaJoin.remote(mut client, task)
         .Activity => features.Echo.remote(mut client, task)
         .Transfer => if task.name == "TransferActivity" { features.TransferActivity.remote(mut client, task) }
             else { features.FailWithTransferDetail.remote(mut client, task) }
@@ -344,6 +348,13 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .PreventClose => supervise(feature, opts, ctx, features.PendingSignals.registry(), 2)?
         .SignalWithStart => supervise(feature, opts, ctx, features.SignalWithStart.registry(), 2)?
         .SystemSignalWithStart => supervise(feature, opts, ctx, features.SystemSignalWithStart {}, 2)?
+        .Metrics => {
+            let meter = temporal.MetricsMeter.new()
+            defer { meter.close() }
+            let configured = opts.clone()
+            configured.connection.metrics_meter = .Some(meter)
+            supervise(feature, configured, ctx, features.Workflow.Registry {}, 1)?
+        }
         .EncodedHeaders => {
             let spans = log.Ring.Buffer.new(32)
             defer { spans.close() }

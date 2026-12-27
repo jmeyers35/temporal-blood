@@ -1,0 +1,45 @@
+namespace temporal
+
+test "tagged counters merge identical series and preserve snapshot values" {
+    let meter = MetricsMeter.new()
+    defer { meter.close() }
+    let root = meter.handler([("region", "east")])
+    let other = root.with_tags([("region", "west")])
+    let counter = root.counter("processed")
+    counter.add(1)
+    let old = meter.snapshot()
+    other.counter("processed").add(2)
+    root.counter("processed").add(3)
+    let current = meter.snapshot()
+    assert old.len() == 1 && old[0].value == 1
+    assert current.len() == 2
+    assert current[0].value == 4 && current[0].tags.lookup("region") == .Some("east")
+    assert current[1].value == 2 && current[1].tags.lookup("region") == .Some("west")
+    let escaped = meter.handler([("region", "a\n\"b\\c")])
+    escaped.counter("processed").add(1)
+    let worker = WorkerMetrics.new()
+    let text = worker.prometheus(.Some(meter))
+    assert text.contains("processed{region=\"a\\n\\\"b\\\\c\"} 1\n")
+    assert text.contains("processed{region=\"east\"} 4\n")
+    assert text.contains("temporal_workflow_task_received_total 0\n")
+}
+
+test "request counters count attempts, including retried RPCs" {
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let c = recording_client(calls, 1, true)
+        defer { c.close() }
+        let meter = MetricsMeter.new()
+        defer { meter.close() }
+        std.mem.replace(mut c.metrics_meter, clone_meter(meter)).close()
+        let retry = RpcRetryOptions { initial_interval_ms: 1, max_retries: 1 }
+        c.with_rpc(RpcOptions { retry_options: .Some(retry) }) { mut client =>
+            client.check_connection()?
+        }?
+        let snapshot = meter.snapshot()
+        assert snapshot.len() == 1 && snapshot[0].name == "temporal_request" && snapshot[0].value == 2
+        assert snapshot[0].tags.lookup("operation") == .Some("GetSystemInfo")
+        assert snapshot[0].tags.lookup("namespace") == .Some("ns")
+    }
+}
