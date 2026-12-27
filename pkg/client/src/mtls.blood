@@ -62,6 +62,12 @@ pub fn Client.with_profile(options: ConnectionOptions, body: (mut Client) -> Res
         Client.with_mtls(options, identity, body)?
         return
     }
+    with_connected_client(options, body)?
+}
+
+priv fn with_connected_client(options: ConnectionOptions, body: (mut Client) -> Result<(), grpc.Status>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
+    fails { grpc.Status } {
     let client = Client.connect(options)?
     defer { client.close() }
     body(mut client)?

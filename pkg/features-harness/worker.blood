@@ -66,8 +66,8 @@ priv fn run_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Re
     options: temporal.WorkerOptions, stop: std.tasks.CancelSource, feature: Feature,
     control: features.WorkerControl, polling: Pollers)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, std.sys.Stdio } fails { temporal.Failure } {
-    registered.run(options, stop, { mut client, task =>
+        std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { temporal.Failure } {
+    registered.run_with_profile(options, stop, { mut client, task =>
         if feature is .Shutdown || feature is .WorkerRestart { control.activities.release(1) }
         activity(feature, mut client, task)
     }) { event =>
@@ -112,7 +112,21 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
     defer { stop.close() }
     // Linux pollers must inherit the blocked signal mask when the pool starts.
     let watcher: Option<std.sys.SignalWatcher> = if ctx.role == .Worker {
-        .Some(std.sys.Signals.open([.Int, .Term]) ?? fail grpc.Status.internal("cannot watch worker signals"))
+        let signals = std.sys.Signals.open([.Int, .Term]) ?? fail grpc.Status.internal("cannot watch worker signals")
+        if !(options.connection.security is .Cleartext) {
+            let probe = options.connection.clone()
+            probe.rpc_timeout_ms = options.poll_timeout_ms
+            let result = try temporal.Client.with_profile(probe) { mut client =>
+                try client.check_connection()
+            }
+            if result is .Err(error) {
+                signals.close() ?? ()
+                let reason = "worker TLS startup failed (gRPC ${error.wire_code()})"
+                if !error.message.is_empty() { reason.push(": ${error.message}") }
+                fail grpc.Status.new(error.code, reason)
+            }
+        }
+        .Some(move signals)
     } else { .None }
     let polling = Pollers { workflow: std.sync.Atomic.new(options.workflows.pollers == 0) }
     let outcome = scope {

@@ -35,6 +35,12 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.C
     close_transport(move c.channel)
 }
 
+/// Confirm a round trip to WorkflowService with GetSystemInfo.
+pub fn Client.check_connection(mut c: Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let _ = call(mut c, "GetSystemInfo", proto.Writer.new())?
+}
+
 priv fn call(mut c: Client, method: str, request: proto.Writer, default_retry: Option<RpcRetry> = .None) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"

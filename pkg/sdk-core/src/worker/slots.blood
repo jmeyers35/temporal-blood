@@ -175,14 +175,8 @@ priv fn tune_slots(i: WorkerInstance, w: WorkerOptions, tuner: ResourceBasedTune
     }
 }
 
-priv fn shutdown_worker(i: WorkerInstance, w: WorkerOptions)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
-    fails { grpc.Status } {
-    let options = w.connection.clone()
-    options.connect_timeout_ms = std.num.min(options.connect_timeout_ms, 1000)
-    options.rpc_timeout_ms = std.num.min(options.rpc_timeout_ms, 1000)
-    let c = Client.connect(options)?
-    defer { c.close() }
+priv fn shutdown_worker(mut c: Client, i: WorkerInstance, w: WorkerOptions)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, c.ns)
     request.string(2, i.sticky_name)

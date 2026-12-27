@@ -182,6 +182,22 @@ pub fn Registered.run<R: Registry + std.Shareable>(h: Registered<R>, options: Wo
     }
 }
 
+/// Run with the transport selected by options.connection, including a client certificate when configured.
+pub fn Registered.run_with_profile<R: Registry + std.Shareable>(h: Registered<R>, options: WorkerOptions,
+    stop: std.tasks.CancelSource, activity: (mut Client, Activity) -> ActivityOutcome<std.json.Value>,
+    observe: (WorkerEvent) -> ())
+    needs { grpcmtls.Native, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { Failure } {
+    let worker = options.clone()
+    worker.local_activity_slots = 0
+    provide { std.Log.Null } {
+        worker.run_with_profile<std.json.Value, Registered<R>, Registered<R>, std.json.Value, bool>(
+            ResourceBasedTuner {}, stop, h, h, activity, { _ => .Unregistered }, observe) catch {
+            grpc.Status { message, .. } => fail Failure { message }
+        }
+    }
+}
+
 pub fn WorkerOptions.local(port: u16, queue: str) -> WorkerOptions {
     WorkerOptions {
         connection: ConnectionOptions {

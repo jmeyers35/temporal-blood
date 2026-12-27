@@ -128,22 +128,20 @@ priv fn worker_backoff(stop: std.tasks.CancelSource, mut delay_ms: u64) needs { 
 
 priv fn worker_session<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
     M: temporal.internal.MessageHandler + std.Shareable, U: std.Json>(
-    w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
+    mut c: Client, w: WorkerOptions, kind: WorkerTask, permits: std.sync.Semaphore,
     instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, index: u64,
     stop: std.tasks.CancelSource, parent: std.tasks.CancelToken, mut delay_ms: u64,
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     jobs: std.sync.Channel<LocalJob>,
     observe: (WorkerEvent) -> ())
-    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { grpc.Status } {
-    let c = Client.connect(w.connection)?
     c.deployment_options = w.deployment_options.clone()
     if kind is .Activity {
         let shutdown = WorkerShutdown { requested: stop.share(), expired: instance.shutdown_expired.share() }
         close_shutdown(std.mem.replace(mut c.shutdown, .Some(move shutdown)))
     }
-    defer { c.close() }
     let last_io = std.sys.Clock.now()
     while !stop.is_cancelled() && !parent.is_cancelled() {
         if !slot_enabled(instance, kind, index) { return }
@@ -229,8 +227,9 @@ priv fn worker_slot<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
     handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     jobs: std.sync.Channel<LocalJob>,
+    with_client: (ConnectionOptions, (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>,
     observe: (WorkerEvent) -> ()) -> Option<grpc.Status>
-    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     scope {
         let parent = std.tasks.scope_token()
         let delay_ms: u64 = 100
@@ -240,8 +239,10 @@ priv fn worker_slot<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
                 continue
             }
             try {
-                worker_session<T, H, M, U>(w, kind, permits, instance, histories, index,
-                    stop, parent, mut delay_ms, handler, messages, activity, jobs, observe)?
+                with_client(w.connection) { mut c =>
+                    try worker_session<T, H, M, U>(mut c, w, kind, permits, instance, histories, index,
+                        stop, parent, mut delay_ms, handler, messages, activity, jobs, observe)
+                }?
             } catch {
                 grpc.Status { code, message, .. } => {
                     let error = grpc.Status.new(code, message)
@@ -264,15 +265,20 @@ priv fn worker_slot<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler
 }
 
 priv fn drain_worker(instance: WorkerInstance, w: WorkerOptions, drained: std.tasks.CancelSource,
+    with_client: (ConnectionOptions, (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>,
     observe: (WorkerEvent) -> ())
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     scope {
         let grace = fork {
             if w.graceful_shutdown_period is .Some(period) && !drained.token().wait_timeout(period.ns.to_u64()) {
                 instance.shutdown_expired.cancel()
             }
         }
-        if (try shutdown_worker(instance, w)) is .Err(error) { observe(.ShutdownFailed(error)) }
+        let options = w.connection.clone()
+        options.connect_timeout_ms = std.num.min(options.connect_timeout_ms, 1000)
+        options.rpc_timeout_ms = std.num.min(options.rpc_timeout_ms, 1000)
+        let result = with_client(options) { mut c => try shutdown_worker(mut c, instance, w) }
+        if result is .Err(error) { observe(.ShutdownFailed(error)) }
         grace.join_ok()
     }
 }
@@ -284,8 +290,9 @@ priv fn run_pool<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>
     jobs: std.sync.Channel<LocalJob>, handler: H, messages: M,
     activity: (mut Client, Activity) -> ActivityOutcome<U>,
     local: (LocalActivity) -> LocalActivityOutcome<V>,
+    with_client: (ConnectionOptions, (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>,
     observe: (WorkerEvent) -> ())
-    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { grpc.Status } {
     let workflows = std.sync.Semaphore.new(if w.sticky.is_some() { w.workflows.pollers - 1 } else { w.workflows.pollers })
     let activities = std.sync.Semaphore.new(w.activities.pollers)
@@ -309,16 +316,16 @@ priv fn run_pool<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>
                         }
                         stop.cancel()
                         observe(.ShutdownRequested)
-                        drain_worker(instance, w, drained, observe)
+                        drain_worker(instance, w, drained, with_client, observe)
                     }
                     let done: Option<grpc.Status> = .None
                     done
                 } else if i < w.workflows.slots {
                     worker_slot<T, H, M, U>(w, .Workflow, workflows, instance, histories,
-                        i, stop, handler, messages, activity, jobs, observe)
+                        i, stop, handler, messages, activity, jobs, with_client, observe)
                 } else {
                     worker_slot<T, H, M, U>(w, .Activity, activities, instance, histories,
-                        i - w.workflows.slots, stop, handler, messages, activity, jobs, observe)
+                        i - w.workflows.slots, stop, handler, messages, activity, jobs, with_client, observe)
                 }
             }
             tasks.push_linear(move slot)
@@ -360,6 +367,36 @@ pub fn WorkerOptions.run_tuned<T: std.Json, H: ?Discard + temporal.internal.Work
     observe: (WorkerEvent) -> ())
     needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
+    run_worker<T, H, M, U, V>(w, tuner, stop, handler, messages, activity, local, observe) { options, body =>
+        try with_connected_client(options, body)
+    }?
+}
+
+/// Like run_tuned, with Client.with_profile for each poller session and shutdown.
+pub fn WorkerOptions.run_with_profile<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
+    M: temporal.internal.MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    w: WorkerOptions, tuner: ResourceBasedTuner, stop: std.tasks.CancelSource,
+    handler: H, messages: M,
+    activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    local: (LocalActivity) -> LocalActivityOutcome<V>,
+    observe: (WorkerEvent) -> ())
+    needs { grpcmtls.Native, std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    run_worker<T, H, M, U, V>(w, tuner, stop, handler, messages, activity, local, observe) { options, body =>
+        try Client.with_profile(options, body)
+    }?
+}
+
+priv fn run_worker<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable,
+    M: temporal.internal.MessageHandler + std.Shareable, U: std.Json, V: std.Json>(
+    w: WorkerOptions, tuner: ResourceBasedTuner, stop: std.tasks.CancelSource,
+    handler: H, messages: M,
+    activity: (mut Client, Activity) -> ActivityOutcome<U>,
+    local: (LocalActivity) -> LocalActivityOutcome<V>,
+    observe: (WorkerEvent) -> (),
+    with_client: (ConnectionOptions, (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>)
+    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { grpc.Status } {
     tuner.validate()?
     w.validate()?
     observe(.Started)
@@ -376,7 +413,7 @@ pub fn WorkerOptions.run_tuned<T: std.Json, H: ?Discard + temporal.internal.Work
     let jobs = std.sync.Channel.unbounded<LocalJob>()
     defer { close_jobs(move jobs) }
     if w.local_activity_slots == 0 { jobs.close() }
-    run_pool<T, H, M, U, V>(w, tuner, stop, instance, histories, jobs, handler, messages, activity, local, observe)?
+    run_pool<T, H, M, U, V>(w, tuner, stop, instance, histories, jobs, handler, messages, activity, local, with_client, observe)?
 }
 
 pub fn WorkerOptions.run<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T> + std.Shareable, U: std.Json>(
