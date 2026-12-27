@@ -1,0 +1,11 @@
+namespace hello
+
+test "GreetingWorkflow greets the supplied name" {
+    let env = temporal.test_workflow(GreetingWorkflow.Registry {}, "GreetingWorkflow", "Ada")?
+    assert env.activity_count("greet") == 1
+    let name: str = env.activity_input(0)?
+    assert name == "Ada"
+    env.complete_activity(0, greet(name))?
+    let result: str = env.result()?
+    assert result == "Hello, Ada!"
+}
