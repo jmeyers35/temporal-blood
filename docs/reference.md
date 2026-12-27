@@ -4,7 +4,7 @@
 
 The [hello worker](../pkg/sdk/examples/hello/main.blood) registers one workflow with `temporal.register(GreetingWorkflow.Registry {})`. The [shop registry](../pkg/sdk/examples/shop/main.blood) combines several workflows and message handlers.
 
-To define a custom registry, give each workflow a registry field and each activity a metadata field. Derived workflows and activities use their function names as wire names. Temporal records these names in history. Keep the function names and the matching registry strings stable across deployments.
+Temporal records derived workflow and activity function names in history. Keep those names and the matching registry strings stable across deployments.
 
 ```blood
 @derive(temporal.registry)
@@ -16,19 +16,19 @@ pub struct Workflows {
 }
 ```
 
-Pass `Workflows {}` to `temporal.register`. `@derive(temporal.registry)` rejects empty names and duplicates within each category. Metadata selects the result encoding. Pass the remote and local activity callbacks to `worker`.
+Activity metadata selects the [result encoding](#results-and-messages). Pass the remote and local activity callbacks to `worker`.
 
 ```blood
 temporal.register(Workflows {}).worker(options, greet.remote, greet.local_outcome)?
 ```
 
-Use `worker_with_observer` to receive worker events. Call `event.task_error()` for retry and task error messages. The [shop worker](../pkg/sdk/examples/shop/main.blood) writes them to stderr. This keeps the `.Stdio` capability in the application.
+Use `worker_with_observer` to receive worker events. The [shop worker](../pkg/sdk/examples/shop/main.blood) writes retry and task errors from `event.task_error()` to stderr.
 
 The [workflow interceptor example](../pkg/sdk-core/tests/fixtures/parity/main.blood) rewrites signal arguments and attaches a timer summary. Call `Registered.intercept` in the order you want to process incoming calls. Commands visit the interceptors in reverse order. Use the same chain for live work and replay.
 
 ## Workflow handlers
 
-Implement `temporal.Workflow<Input, Output>` on your workflow state. Register each handler in `handlers`. The [shop's Reminder](../pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
+Implement `temporal.Workflow<Input, Output>` on your workflow state. Register the same callbacks on every call to `handlers`. Put workflow logic in the callbacks. The [Reminder workflow](../pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
 
 ```blood
 @derive(Copy, Eq, std.Json)
@@ -62,18 +62,24 @@ pub fn Reminder.registry() -> temporal.WorkflowRegistration<Reminder, temporal.A
 }
 ```
 
-`temporal.register_workflow` creates a `WorkflowRegistration` for one workflow. `temporal.register` wraps the registry for execution. Add the registration to your `@derive(temporal.registry)` struct.
+Add the registration to your `@derive(temporal.registry)` struct.
 
 ```blood
 	@temporal.registry(workflow: "Reminder")
 	reminder: temporal.WorkflowRegistration<Reminder, temporal.Arguments, u64> = Reminder.registry()
 ```
 
-Blood infers the state, input, and output types from the definition. Use `init` with the declared input type or `init0` with `temporal.Arguments`.
+Use `init` for a workflow with input or `init0` for one without input. Omit `run` to process messages indefinitely.
 
-`temporal.WorkflowRegistration<S, I, O>` restores state from snapshots and visible messages. State must implement `std.Json`, `Eq`, and `std.Clone`. The output must implement `std.Json`. The internal message replay adapter accepts the same typed workflow definition and can rebuild non-JSON state without snapshots.
+Signals have no reply. Record business rejections in workflow state and return normally. To reject a request before acceptance and notify the caller, use an update validator.
 
-Call `h.main_writes()` when the main workflow uses `modify`, as in [Approval](../pkg/sdk-core/tests/fixtures/approval/workflows.blood). A deferred signal or update automatically enables concurrent execution. See [handler registration and replay](../HANDLERS.md#registering-handlers) for validation and completion rules.
+Call `h.main_writes()` when the main workflow uses `modify`, as in [Approval](../pkg/sdk-core/tests/fixtures/approval/workflows.blood). Deferred signals and updates enable concurrent execution automatically.
+
+Overlapping handlers can finish out of order. For exclusive access, enforce a reservation or a queue in workflow code. Call `modify` before a wait to make a change visible to other handlers. Re-read state after each wait.
+
+If an accepted update fails, its earlier writes persist. Use the completion reducer for changes that require success. An increment in both `modify` and the reducer counts twice.
+
+The default policy, `.Abandon`, leaves handlers unfinished on return or continue-as-new. Set `h.policy(.Wait)` to wait before closing. If the result depends on handler writes, call `wf.wait_for_handlers()?` in `run` before reading state, as in [Counter](../pkg/sdk/examples/shop/workflows.blood).
 
 ## Workflow context
 
@@ -101,7 +107,7 @@ Continue-as-new inherits the current memo, search attributes, and workflow retry
 
 `WorkflowError.application(message)` fails the workflow without retry. Use `WorkflowError.retryable(message)` to let the workflow retry policy decide. If an accepted update returns either error, only that request fails. `WorkflowError.task(message)` fails the current workflow task even inside an accepted update. Temporal can retry the task with the same input.
 
-An application error after update acceptance produces the same outer failure and cause as in Rust. The outer `UpdateFailure` has an empty `error_type` and `non_retryable == false`. Replay compares the recorded failure and its cause. For Python histories, it skips the Python traceback on the outer failure.
+After acceptance, `WorkflowError.application` or `WorkflowError.retryable` produces an `UpdateFailure` with an empty `error_type` and `non_retryable == false`. Replay checks the failure and its cause but ignores the outer Python traceback.
 
 ### Child failures and external requests
 
@@ -119,7 +125,7 @@ A derived activity converts a message-only `Failure` to a permanent `ActivityFai
 
 For a remote activity that records heartbeats, use `@derive(temporal.heartbeat_activity)` and take a `temporal.ActivityContext` first. Call `ctx.info()` for the same [`ActivityInfo`](../pkg/sdk/src/activity.blood) that ordinary activities receive. See the [upload worker](../pkg/sdk/examples/activity_heartbeating/main.blood).
 
-Every attempt reports `activity_id`, `activity_type`, `workflow_id`, `task_queue`, `attempt`, and `is_local`. Remote attempts also report the workflow type, run IDs, headers, retry policy, priority, scheduling and start times, deadline, and timeouts. Read the workflow namespace as `info.r#namespace` and the worker's polling namespace as `info.ns`. Timestamps use Unix milliseconds. Timeouts, including `heartbeat_timeout`, use milliseconds. `ActivityInfo` excludes the task token.
+Read the workflow namespace as `info.r#namespace` and the worker's polling namespace as `info.ns`. Timestamps use Unix milliseconds. Timeouts, including `heartbeat_timeout`, use milliseconds. `ActivityInfo` excludes the task token.
 
 Local activities use the workflow's task queue. Fields unavailable on `LocalActivity` default to empty strings or headers, zero, `.None`, or the default priority. Pass `temporal.unknown_local_activity` when the worker has no local activities.
 
@@ -168,7 +174,7 @@ If the server declines eager dispatch, the worker releases the slot. It refunds 
 
 ## History compatibility
 
-Before deployment, replay representative histories with your application's registry. The following commands build the [shop worker](../pkg/sdk/examples/shop/replay.blood) and replay a history for a workflow it registers. Run them from the repository root.
+Before deployment, replay representative histories with your application's registry. To replay a [shop workflow](../pkg/sdk/examples/shop/replay.blood), run these commands at the repository root.
 
 ```sh
 mkdir -p bin
@@ -202,7 +208,7 @@ Local activity races follow marker completion order. The worker may renew the wo
 
 ## Client handles
 
-Pass a workflow definition, input, and start options to `start_workflow`. The [approval client](../pkg/sdk-core/tests/fixtures/approval/main.blood) uses the [same definitions as the worker](../pkg/sdk-core/tests/fixtures/approval/workflows.blood).
+The [approval client](../pkg/sdk-core/tests/fixtures/approval/main.blood) uses the [same definitions as the worker](../pkg/sdk-core/tests/fixtures/approval/workflows.blood).
 
 ```blood
 let review = client.start_workflow(Approval.definition(), "release", temporal.WorkflowStartOptions {
@@ -225,7 +231,7 @@ Starts require a workflow ID and a task queue. The client generates a UUID v4 wh
 
 To retry the same operation across separate client calls, pass the same nonempty ID each time. You can generate it once with `temporal.request_id()`.
 
-Use `handle.signal_with_header(mut client, signal, input, header)` or `handle.cancel_with_reason(mut client, reason)` to supply a header or reason without a request ID. The corresponding `Client` methods keep their original argument order. Pass `""` before the header or reason to generate the ID.
+Use `handle.signal_with_header(mut client, signal, input, header)` or `handle.cancel_with_reason(mut client, reason)` to supply a header or reason without a request ID. On `Client`, pass `""` before the header or reason to generate the ID.
 
 With an explicit run ID, `start_update` and `execute_update` retry transient submission errors on that run with the same update ID. Without a run ID, they retry by default only when Temporal reports that the workflow is closing before accepting the update. This lets the update follow a continue-as-new. Other errors, including a lost response, leave acceptance uncertain. Temporal deduplicates update IDs within a run, so an explicit retry policy set through `Client.with_rpc` can cause an update to execute again on a successor run.
 
@@ -287,7 +293,7 @@ let registered = temporal.register(GreetingWorkflow.Registry {})
 registered.run_with_profile(options, stop, greet.remote, { _ => {} })?
 ```
 
-`Registered.run_with_profile` takes the same arguments as `Registered.run`. For local activities or a resource tuner, `WorkerOptions.run_with_profile` takes the same arguments as `WorkerOptions.run_tuned`. Provide `grpcmtls.Native` and a concurrent task provider such as `std.tasks.PoolTasks` for both entry points. See the [worker manifest](../pkg/sdk-core/tests/fixtures/mtlsworker/package.blood) for the OpenSSL link settings. Without a client certificate, the profile selects the usual transport. The existing worker entry points require no OpenSSL and reject client certificates.
+For local activities or a resource tuner, use `WorkerOptions.run_with_profile`. Both worker profile methods require `grpcmtls.Native` and a concurrent task provider such as `std.tasks.PoolTasks`. See the [worker manifest](../pkg/sdk-core/tests/fixtures/mtlsworker/package.blood) for OpenSSL link settings. Worker methods without profile support reject client certificates and need no OpenSSL.
 
 Each poller session reuses one scoped client for polls, history, heartbeats and task responses. Shutdown opens a separate client with the same identity so a long poll cannot block `ShutdownWorker`. TLS transport failures reported as `Unavailable` follow the worker's retry policy. Observe `WorkerEvent.Retrying` and cancel `stop` to end retries.
 
@@ -358,5 +364,7 @@ The watchdog reserves the final 100 ms for a response. If work or cleanup is sti
 If the worker is still draining when cleanup is due, cleanup runs alongside it. The worker logs hook failures and runs the remaining hooks while time permits. The [Runtime API test](../pkg/sdk-core/tests/integ_tests/lambda_worker.py) runs locally.
 
 ## Local workflow tests
+
+`temporal.test_workflow` supports synchronous updates only. Use a local server to test deferred updates.
 
 [`LocalWorkflowEnvironment.with_client`](../pkg/sdk-core/tests/fixtures/localenv/main.blood) starts the installed Temporal CLI on loopback. The callback receives a client and the server port. Each call uses an empty database and wall time. The server stops on success or error.
