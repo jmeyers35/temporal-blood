@@ -35,7 +35,7 @@ just skill replay
 
 The consumer tests both `@derive(temporal.workflow)` and `impl temporal.Workflow<str, bool> for Review`. It resolves committed HEAD through local Git. Its lock step can fetch Blood packages and write the package cache. Run it only on a trusted checkout. The offline and replay drives include working tree changes present at launch.
 
-For live or parity runs use a fresh run per feature so the fixed `bin/` paths and test IDs cannot collide. After Doctor, run these commands from the root. The integration action keeps Git history for upgrade tests and replaces `pkg`, `etc`, `docs`, `formal`, `justfile`, `workspace.blood`, and `package.lock` with the working tree snapshot taken at launch.
+Use a fresh run for each live or parity feature so the fixed `bin/` paths and test IDs cannot collide. After Doctor, run these commands from the root. The integration action clones the repository and copies the launch snapshot into the clone.
 
 ```bash
 just skill integration
@@ -58,7 +58,7 @@ Inspect `git status --short` before and after. Verify file changes and network o
 
 ## Cleanup
 
-Cleanup preserves the integration clone’s parity and upgrade exports under `$RUN`. It also saves logs, JSON, histories, errors, and traces from `bin/` in `$RUN/live/`, including on failure. The repo scripts stop their own child processes and containers. Stop any manually launched server by its recorded PID and wait for it. Never kill by name.
+Cleanup copies the integration clone's `bin/parity` to `$RUN/parity` when present. It also saves logs, JSON, histories, errors, and traces from `bin/` in `$RUN/live/`, including on failure. The repo scripts stop their own child processes and containers. Stop any manually launched server by its recorded PID and wait for it. Never kill by name.
 
 ```bash
 just skill cleanup

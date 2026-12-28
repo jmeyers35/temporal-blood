@@ -81,6 +81,7 @@ jobs:
           tar -xzf just.tar.gz -C tools just
 
       - run: blood pkg fetch
+      - run: python3 .github/scripts/check_skills.py
       - run: just verify
 
   features:
