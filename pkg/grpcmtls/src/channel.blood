@@ -19,13 +19,17 @@ pub struct Channel {
     priv ssl: u64
     priv authority: str
     priv timeout: u64
-    priv conn: http.H2Conn
-    priv output: std.bytes.Bytes
-    priv failed: bool = false
+    priv protocol: Protocol
+}
+
+priv struct Protocol {
+    conn: http.H2Conn
+    output: std.bytes.Bytes
+    failed: bool = false
 }
 
 pub fn Channel.close(move ch: Channel) needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if !ch.failed {
+    if !ch.protocol.failed {
         let _ = Native.shutdown(ch.ssl)
         flush_output(ch.fd, ch.ssl, std.sys.Clock.now()) ?? ()
     }
@@ -37,10 +41,7 @@ priv fn unbracket(name: str) -> str {
     if name.starts_with("[") { name[1..name.len() - 1].clone() } else { name.clone() }
 }
 
-pub fn Channel.open(config: Config, identity: Identity) -> Channel
-    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
-    fails { grpc.Status } {
-    let domain = config.server_name ?? (identity.domain ?? config.host.clone())
+priv fn validate_config(config: Config, domain: str) fails { grpc.Status } {
     if config.connect_timeout_ms == 0 || config.rpc_timeout_ms == 0 {
         fail grpc.Status.invalid_argument("positive timeouts required")
     }
@@ -48,47 +49,80 @@ pub fn Channel.open(config: Config, identity: Identity) -> Channel
         (try tls.ServerName.parse(domain)).is_err() {
         fail grpc.Status.invalid_argument("invalid TLS host or port")
     }
+}
+
+pub fn Channel.open(config: Config, identity: Identity) -> Channel
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { grpc.Status } {
+    let domain = config.server_name ?? (identity.domain ?? config.host.clone())
+    validate_config(config, domain)?
     let deadline = http.read_deadline(std.sys.Clock.now(), config.connect_timeout_ms)
     let host = unbracket(config.host)
     let ssl = create_session(unbracket(domain), identity, config.roots)?
     errdefer Native.free_session(ssl)
-    let fd = if config.tunnel is .Some(tunnel) {
-        dial(tunnel.host, tunnel.port, config.allow_private_ips, deadline, config.tunnel)?
-    } else {
-        dial(host, config.port, config.allow_private_ips, deadline, .None)?
-    }
+    let fd = dial_server(config, host, deadline)?
     errdefer std.sys.Net.close_quiet(move fd)
     handshake(fd, ssl, deadline)?
     let authority = if config.server_name is .Some(name) { name.clone() }
         else if host.contains(":") { "[$host]:${config.port}" } else { "$host:${config.port}" }
-    let output = std.bytes.Bytes.new()
-    let conn = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, max_body: MAX_BODY }, mut output)
-    Channel { fd, ssl, authority, timeout: config.rpc_timeout_ms, conn, output }
+    Channel { fd, ssl, authority, timeout: config.rpc_timeout_ms, protocol: open_protocol() }
 }
 
-priv fn Channel.send(mut s: Channel, deadline: u64)
-    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let at: u64 = 0
-    while at < s.output.len() {
-        let end = std.num.min(at + TLS_CHUNK, s.output.len())
-        Native.clear_errors()
-        let n = Native.write(s.ssl, s.output.view_range(at, end), (end - at).to_i32())
-        at += (finish_io(s.fd, s.ssl, n, deadline)?)?
+priv fn dial_server(config: Config, host: str, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { grpc.Status } {
+    if config.tunnel is .Some(tunnel) {
+        dial(tunnel.host, tunnel.port, config.allow_private_ips, deadline, config.tunnel)?
+    } else {
+        dial(host, config.port, config.allow_private_ips, deadline, .None)?
     }
-    s.output.clear()
+}
+
+priv fn open_protocol() -> Protocol {
+    let output = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, max_body: MAX_BODY }, mut output)
+    Protocol { conn, output }
+}
+
+priv service Plaintext {
+    fn interrupted(deadline: u64) -> Option<grpc.Status> from {}
+    fn send(bytes: [u8], deadline: Option<u64>) fails { grpc.Status }
+    fn read(mut data: [u8], deadline: u64) -> Result<u64, grpc.Status> from {} fails { grpc.Status }
+}
+
+priv layer OpenSsl(fd: std.os.Fd, ssl: u64): Plaintext needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn interrupted(deadline: u64) -> Option<grpc.Status> {
+        if std.tasks.scope_cancelled() { return .Some(grpc.Status.cancelled("RPC cancelled")) }
+        if std.sys.Clock.now() >= deadline { return .Some(grpc.Status.deadline_exceeded("RPC deadline exceeded")) }
+        .None
+    }
+
+    fn send(bytes: [u8], deadline: Option<u64>) fails { grpc.Status } {
+        let until = deadline ?? std.sys.Clock.now()
+        let at: u64 = 0
+        while at < bytes.len {
+            let end = std.num.min(at + TLS_CHUNK, bytes.len)
+            Native.clear_errors()
+            let n = Native.write(ssl, bytes[at..end], (end - at).to_i32())
+            at += (finish_io(fd, ssl, n, until)?)?
+        }
+    }
+
+    fn read(mut data: [u8], deadline: u64) -> Result<u64, grpc.Status> fails { grpc.Status } {
+        Native.clear_errors()
+        let len = data.len.to_i32()
+        finish_io(fd, ssl, Native.read(ssl, mut data, len), deadline)?
+    }
 }
 
 // Drain the full TLS read before returning a stream result. Only exchange failures retire the connection.
-priv fn Channel.exchange(mut s: Channel, deadline: u64, id: u32, body: [u8])
-    -> Result<http.H2Message, grpc.Status> needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn Protocol.exchange(mut s: Protocol, deadline: u64, id: u32, body: [u8])
+    -> Result<http.H2Message, grpc.Status> needs { Plaintext }
     fails { grpc.Status, http.H2Error } {
-    let ssl = s.ssl
     let data: [u8; 16384] = [0; 16384]
     let sent: u64 = 0
     let reply = http.H2Message {}
     let interrupted = loop {
-        if std.tasks.scope_cancelled() { break grpc.Status.cancelled("RPC cancelled") }
-        if std.sys.Clock.now() >= deadline { break grpc.Status.deadline_exceeded("RPC deadline exceeded") }
+        if Plaintext.interrupted(deadline) is .Some(reason) { break reason }
         // H2Conn flushes queued DATA on WINDOW_UPDATE. Frame only what fits in this TLS write.
         let credit = s.conn.send_credit(id)
         let overhead = s.output.len() + 9
@@ -98,11 +132,11 @@ priv fn Channel.exchange(mut s: Channel, deadline: u64, id: u32, body: [u8])
             sent = end
         }
         if !s.output.is_empty() {
-            s.send(deadline)?
+            Plaintext.send(s.output, .Some(deadline))?
+            s.output.clear()
             continue
         }
-        Native.clear_errors()
-        let n = match finish_io(s.fd, ssl, Native.read(ssl, mut data, 16384), deadline)? {
+        let n = match Plaintext.read(mut data, deadline)? {
             .Ok(n) => n
             .Err(status) if status.code is .Cancelled | .DeadlineExceeded => break status
             .Err(status) => fail status
@@ -139,7 +173,8 @@ priv fn Channel.exchange(mut s: Channel, deadline: u64, id: u32, body: [u8])
         if reset is .Some(status) { return .Err(status) }
     }
     s.conn.cancel(id, mut s.output)
-    s.send(std.sys.Clock.now()) catch { _ => fail interrupted }
+    Plaintext.send(s.output, .None) catch { _ => fail interrupted }
+    s.output.clear()
     .Err(interrupted)
 }
 
@@ -173,10 +208,16 @@ priv fn prepare_unary(path: str, scheme: str, authority: str, payload: [u8], mov
 
 pub fn Channel.unary(mut s: Channel, path: str, payload: [u8], move options: grpc.CallOptions)
     -> grpc.UnaryReply needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    provide { OpenSsl(s.fd, s.ssl) } {
+        protocol_unary(mut s.protocol, path, s.authority, payload, move options, s.timeout)?
+    }
+}
+
+priv fn protocol_unary(mut s: Protocol, path: str, authority: str, payload: [u8], move options: grpc.CallOptions, timeout: u64)
+    -> grpc.UnaryReply needs { Plaintext, std.sys.Clock } fails { grpc.Status } {
     if s.failed { fail grpc.Status.unavailable("mTLS connection closed") }
-    let rpc = prepare_unary(path, "https", s.authority, payload, move options, s.timeout)?
-    if std.tasks.scope_cancelled() { fail grpc.Status.cancelled("RPC cancelled") }
-    if std.sys.Clock.now() >= rpc.deadline { fail grpc.Status.deadline_exceeded("RPC deadline exceeded") }
+    let rpc = prepare_unary(path, "https", authority, payload, move options, timeout)?
+    if Plaintext.interrupted(rpc.deadline) is .Some(reason) { fail reason }
     if rpc.message.body.len() > MAX_BODY { fail grpc.Status.resource_exhausted("request too large") }
     s.failed = true
     let reply = try {

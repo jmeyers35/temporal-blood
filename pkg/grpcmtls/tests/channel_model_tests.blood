@@ -1,0 +1,368 @@
+namespace grpcmtls
+
+@derive(Copy, Eq, Show)
+priv enum ChannelAction {
+    Connect, Invalid, ConnectTimeout, ConnectCancel, NoH2
+    ProxyFallback, ProxyExhausted, ProxyTimeout, ProxyCancel
+    Expired, Cancelled, UploadTimeout, ReadCancel, FlushFailure
+    Reset7, Reset8, Reset11, Reset12, Early, EarlyReset
+    Success, Denied, Disconnect, GoAway, Drain, FollowUp, Observe
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Connection { New, Ready, Reusable, Retired, Done }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Upload { None, Partial, Window, Complete }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ChannelState {
+    connection: Connection = .New
+    attempts: u64 = 0
+    stream: u32 = 0
+    status: grpc.Code = .Ok
+    upload: Upload = .None
+    resets: u64 = 0
+    open_upload: bool = false
+}
+
+@derive(Copy)
+priv struct ChannelModel {}
+
+impl verify.Named<ChannelAction> for ChannelModel {
+    fn action_name(_m: Self, a: ChannelAction) -> str { "$a" }
+}
+
+impl verify.Model<ChannelState, ChannelAction> for ChannelModel {
+    fn init(_m: Self, mut out: Vec<ChannelState>) { out.push(ChannelState {}) }
+
+    fn actions(_m: Self, s: ChannelState, mut out: Vec<ChannelAction>) {
+        match s.connection {
+            .New => out = [.Connect, .Invalid, .ConnectTimeout, .ConnectCancel, .NoH2,
+                .ProxyFallback, .ProxyExhausted, .ProxyTimeout, .ProxyCancel]
+            .Ready => out = [.Expired, .Cancelled, .UploadTimeout, .ReadCancel, .FlushFailure,
+                .Reset7, .Reset8, .Reset11, .Reset12, .Early, .EarlyReset,
+                .Success, .Denied, .Disconnect, .GoAway, .Drain]
+            .Reusable | .Retired => out.push(.FollowUp)
+            .Done => out.push(.Observe)
+        }
+    }
+
+    fn step(_m: Self, s: ChannelState, a: ChannelAction) -> Option<ChannelState> {
+        if a == .Observe { return .Some(s) }
+        let next = s
+        next.status = match a {
+            .Invalid => .InvalidArgument
+            .ConnectTimeout | .ProxyTimeout | .Expired | .UploadTimeout => .DeadlineExceeded
+            .ConnectCancel | .ProxyCancel | .Cancelled | .ReadCancel | .FlushFailure | .Reset8 => .Cancelled
+            .NoH2 | .ProxyExhausted | .Reset7 | .Disconnect | .GoAway => .Unavailable
+            .Reset11 => .ResourceExhausted
+            .Reset12 | .Early | .EarlyReset | .Denied => .PermissionDenied
+            .FollowUp if s.connection == .Retired => .Unavailable
+            _ => .Ok
+        }
+        if s.connection == .New {
+            next.attempts = match a {
+                .Invalid | .ConnectTimeout | .ConnectCancel => 0
+                .ProxyFallback | .ProxyExhausted => 2
+                _ => 1
+            }
+            next.connection = if next.status == .Ok { .Ready } else { .Done }
+        } else {
+            next.connection = match a {
+                .FollowUp => .Done
+                .Disconnect | .GoAway | .Drain | .FlushFailure => .Retired
+                _ => .Reusable
+            }
+            next.upload = match a {
+                .Expired | .Cancelled => .None
+                .FollowUp if s.connection == .Retired => .None
+                .UploadTimeout => .Partial
+                .Early | .EarlyReset => .Window
+                _ => .Complete
+            }
+            if next.upload != .None { next.stream = if s.stream == 0 { 1 } else { 3 } }
+            if a is .UploadTimeout | .ReadCancel { next.resets += 1 }
+            if s.open_upload { next.resets += 1 }
+            next.open_upload = a == .Early
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: ChannelState, mut broken: Vec<verify.FailureId>) {
+        if s.attempts > 2 || s.stream > 3 || s.resets > 1 || (s.stream != 0 && s.attempts == 0) {
+            broken.push(verify.FailureId.invariant("channel", .Custom("unexpected connection or stream")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ChannelFault {
+    None, ResetWins, SkipReset, KeepAfterFlushFailure, PoisonOnDenied, RetryTimeout, StopOnRejection
+}
+
+priv layer Addresses(a: ChannelAction, attempts: std.sync.Atomic<u64>, peer: std.sync.Mutex<Option<std.os.Fd>>,
+    sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag): std.sys.Net needs { std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let index = attempts.fetch_add(1, .SeqCst)
+        let (fd, server) = std.sim.SimNet.pair()?
+        errdefer std.sys.Net.close_quiet(move fd)
+        errdefer std.sys.Net.close_quiet(move server)
+        if addr.port() == 8080 {
+            if a == .ProxyExhausted || (a == .ProxyFallback && index == 0) {
+                std.sys.Net.send(server, b"HTTP/1.1 502 Bad Gateway\r\n\r\n")?
+            } else if a != .ProxyTimeout {
+                std.sys.Net.send(server, b"HTTP/1.1 200 OK\r\n\r\n")?
+            }
+        }
+        let old = peer.with { mut slot => std.mem.replace(mut slot, .Some(move server)) }
+        if move old is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+        .Connected { fd }
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if a == .ProxyCancel {
+            sent.notify_all()
+            assert cancelled.wait_timeout(2_000_000_000)
+        }
+        n
+    }
+    ..
+}
+
+priv fn open_test_connection(a: ChannelAction, fault: ChannelFault)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.DnsTable } fails { grpc.Status } {
+    let config = Config {
+        host: "127.0.0.1"
+        port: if a == .Invalid { 0 } else { 443 }
+        roots: .None
+        allow_private_ips: true
+        connect_timeout_ms: 100
+        rpc_timeout_ms: 100
+    }
+    validate_config(config, config.host)?
+    if a is .ProxyFallback | .ProxyExhausted | .ProxyTimeout | .ProxyCancel {
+        let addresses: Vec<str> = ["127.0.0.2", "127.0.0.3"]
+        if fault == .StopOnRejection && a == .ProxyFallback { addresses.truncate(1) }
+        std.sys.DnsTable.set("proxy.test", addresses)
+        config.tunnel = .Some(Tunnel.new(config.host, config.port, true, "proxy.test", 8080, .None)?)
+    }
+    let deadline = if a == .ConnectTimeout { 0 } else { http.read_deadline(std.sys.Clock.now(), config.connect_timeout_ms) }
+    let fd = dial_server(config, config.host, deadline)?
+    defer std.sys.Net.close_quiet(move fd)
+    require_h2(a != .NoH2)?
+}
+
+priv fn run_dial(a: ChannelAction, fault: ChannelFault, action: ChannelAction, attempts: std.sync.Atomic<u64>,
+    peer: std.sync.Mutex<Option<std.os.Fd>>,
+    sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag) -> grpc.Code
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.DnsTable } {
+    provide { Addresses(action, attempts, peer, sent, cancelled) } {
+        match (try open_test_connection(a, fault)) {
+            .Ok(_) => grpc.Code.Ok
+            .Err(err) => err.code
+        }
+    }
+}
+
+priv fn dial_observation(a: ChannelAction, fault: ChannelFault) -> ChannelState needs { std.tasks.Tasks } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let attempts = std.sync.Atomic.new<u64>(0)
+        let peer = std.sync.Mutex.new<Option<std.os.Fd>>(.None)
+        let status = scope {
+            let token = std.tasks.scope_token()
+            if a == .ConnectCancel { token.cancel() }
+            let sent = std.sync.WaitFlag.new()
+            let cancelled = std.sync.WaitFlag.new()
+            defer sent.close()
+            defer cancelled.close()
+            if a == .ProxyCancel {
+                let task = fork {
+                    assert sent.wait_timeout(2_000_000_000)
+                    token.cancel()
+                    cancelled.notify_all()
+                }
+                let code = run_dial(a, fault, a, attempts, peer, sent, cancelled)
+                task.join_ok()
+                code
+            } else {
+                let code = run_dial(a, fault, a, attempts, peer, sent, cancelled)
+                if code == .DeadlineExceeded && fault == .RetryTimeout && a == .ProxyTimeout {
+                    code = run_dial(a, fault, .Connect, attempts, peer, sent, cancelled)
+                }
+                code
+            }
+        }
+        let final_peer = peer.into_inner()
+        if move final_peer is .Some(server) { std.sys.Net.close_quiet(move server) }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        ChannelState {
+            connection: if status == .Ok { .Ready } else { .Done }
+            attempts: attempts.load(.SeqCst)
+            status
+        }
+    }
+}
+
+priv struct Server {
+    conn: http.H2Conn
+    output: std.bytes.Bytes
+    stream: u32 = 0
+    resets: u64 = 0
+    bytes: u64 = 0
+    complete: bool = false
+}
+
+priv fn server() -> Server {
+    let output = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open(.Server, http.H2Config { mode: .Streaming }, mut output)
+    Server { conn, output }
+}
+
+priv fn receive_request(mut peer: Server, request: [u8]) fails { http.H2Error } {
+    let at: u64 = 0
+    while peer.conn.receive_stream(request, mut at, mut peer.output)? is .Some(event) {
+        match event {
+            .Headers { stream, .. } => peer.stream = stream
+            .Data { stream, bytes, end_stream } => {
+                peer.bytes += bytes.len()
+                peer.complete = end_stream
+                peer.conn.release_stream_capacity_lazy(stream, bytes.len(), mut peer.output)?
+            }
+            .Reset { code: 8, .. } => peer.resets += 1
+            _ => assert false
+        }
+    }
+}
+
+priv fn respond(mut peer: Server, a: ChannelAction) fails { http.H2Error, grpc.Status } {
+    let id = peer.stream
+    match a {
+        .Reset7 => peer.conn.reset(id, .RefusedStream, mut peer.output)
+        .Reset8 => peer.conn.reset(id, .Cancel, mut peer.output)
+        .Reset11 => peer.conn.reset(id, .EnhanceYourCalm, mut peer.output)
+        .Reset12 => peer.conn.reset(id, .InadequateSecurity, mut peer.output)
+        .Denied | .Early | .EarlyReset => {
+            let headers = grpc.trailers_only_headers(grpc.Status.permission_denied("denied"), grpc.Metadata.new())
+            peer.conn.send_headers(id, move headers, true, mut peer.output)?
+            if a == .EarlyReset { peer.conn.reset(id, .NoError, mut peer.output) }
+        }
+        .GoAway => {}
+        .Success | .FollowUp | .Drain => {
+            let frame = grpc.frame_message(b"ok", .Identity, grpc.EnvelopeLimits.default())?
+            peer.conn.send_headers(id, grpc.response_headers(.Identity, grpc.Metadata.new()), false, mut peer.output)?
+            peer.conn.send_data(id, frame, false, mut peer.output)?
+            peer.conn.send_trailers(id, grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()), mut peer.output)?
+        }
+        _ => assert false
+    }
+    if a is .GoAway | .Drain {
+        peer.output.push_bytes(b"\x00\x00\x08\x07\x00\x00\x00\x00\x00")
+        peer.output.push_u32_be(if a == .Drain { id } else { 0 })
+        peer.output.push_u32_be(0)
+    }
+}
+
+priv layer Script(peer: std.sync.Mutex<Server>, a: ChannelAction, fault: ChannelFault): Plaintext {
+    fn interrupted(_deadline: u64) -> Option<grpc.Status> {
+        if a == .Cancelled { return .Some(grpc.Status.cancelled("before stream")) }
+        if a == .UploadTimeout && (peer.with { mut p => p.bytes > 0 }) {
+            return .Some(grpc.Status.deadline_exceeded("upload"))
+        }
+        .None
+    }
+
+    fn send(bytes: [u8], deadline: Option<u64>) fails { grpc.Status } {
+        if deadline.is_none() {
+            if a == .FlushFailure { fail grpc.Status.unavailable("flush") }
+            if fault == .SkipReset { return }
+        }
+        peer.with { mut p => receive_request(mut p, bytes) ?? assert false }
+    }
+
+    fn read(mut data: [u8], _deadline: u64) -> Result<u64, grpc.Status> fails { grpc.Status } {
+        if a is .ReadCancel | .FlushFailure { return .Err(grpc.Status.cancelled("read")) }
+        if a == .Disconnect { fail grpc.Status.unavailable("disconnected") }
+        let response = peer.with { mut p =>
+            if a == .EarlyReset && fault == .ResetWins {
+                p.conn.reset(p.stream, .NoError, mut p.output)
+            } else {
+                respond(mut p, a) ?? assert false
+            }
+            std.mem.replace(mut p.output, std.bytes.Bytes.new())
+        }
+        for i in 0..response.len() { data[i] = response.view_of()[i] }
+        .Ok(response.len())
+    }
+}
+
+priv struct ChannelSdk {
+    proxy_cancel: ChannelState
+    protocol: Protocol = open_protocol()
+    peer: Server = server()
+    observed: ChannelState = ChannelState {}
+    fault: ChannelFault = .None
+}
+
+priv fn unary_test(mut protocol: Protocol, peer: std.sync.Mutex<Server>, a: ChannelAction, fault: ChannelFault)
+    -> grpc.Code {
+    let body = if a is .UploadTimeout | .Early | .EarlyReset { std.text.repeat("x", 100_000) } else { "abc" }
+    let options = grpc.CallOptions {}
+    if a == .Expired { options = options.with_timeout_ms(0) }
+    provide { std.sys.Clock.Test, Script(peer, a, fault) } {
+        match (try protocol_unary(mut protocol, "/test/Call", "test", body, move options, 100)) {
+            .Ok(reply) => if reply.payload == std.bytes.of_str("ok") { grpc.Code.Ok } else { grpc.Code.DataLoss }
+            .Err(status) => status.code
+        }
+    }
+}
+
+impl verify.Sut<ChannelState, ChannelAction> for ChannelSdk {
+    fn reset(mut sut: Self) {
+        sut = ChannelSdk { fault: sut.fault, proxy_cancel: sut.proxy_cancel }
+    }
+
+    fn apply(mut sut: Self, a: ChannelAction) fails { verify.Refused } {
+        if a == .Observe { return }
+        if sut.observed.connection == .New {
+            sut.observed = if a == .ProxyCancel { sut.proxy_cancel } else {
+                provide { std.tasks.Tasks.Deterministic } { dial_observation(a, sut.fault) }
+            }
+            return
+        }
+        sut.peer.bytes = 0
+        sut.peer.complete = false
+        let peer = std.sync.Mutex.new(move sut.peer)
+        let status = unary_test(mut sut.protocol, peer, a, sut.fault)
+        sut.peer = peer.into_inner()
+        if a == .FlushFailure && sut.fault == .KeepAfterFlushFailure { sut.protocol.failed = false }
+        if a == .Denied && sut.fault == .PoisonOnDenied { sut.protocol.failed = true }
+        sut.observed.status = status
+        sut.observed.connection = if a == .FollowUp { .Done } else if sut.protocol.failed { .Retired } else { .Reusable }
+        sut.observed.stream = sut.peer.stream
+        sut.observed.resets = sut.peer.resets
+        sut.observed.upload = if sut.peer.complete { .Complete } else if sut.peer.bytes == 65535 { .Window }
+            else if sut.peer.bytes == 0 { .None } else { .Partial }
+        sut.observed.open_upload = sut.observed.upload == .Window && sut.peer.conn.active() != 0
+    }
+
+    fn observe(sut: Self) -> ChannelState { sut.observed }
+}
+
+test "owned mTLS exchange and address fallback conform to the connection model" {
+    let spec = verify.spec<ChannelModel, ChannelState, ChannelAction>(ChannelModel {})
+    let space = spec.explore(.{ deadlock: true })
+    assert space.states_len() == 46 && space.generated_edges() == 84
+    let proxy_cancel = provide { std.tasks.PoolTasks } { dial_observation(.ProxyCancel, .None) }
+    let sut = ChannelSdk { proxy_cancel }
+    let proof = spec.try_conform(space, mut sut, .{})
+    proof.assert_proved()
+    for fault in [ChannelFault.ResetWins, .SkipReset, .KeepAfterFlushFailure, .PoisonOnDenied, .RetryTimeout, .StopOnRejection] {
+        let mutant = ChannelSdk { fault, proxy_cancel }
+        let bad = spec.try_conform(space, mut mutant, .{})
+        verify.breaks("$fault", bad, kind: .Some(.ConformDrift)).assert_caught()
+        let length: u64 = if fault is .RetryTimeout | .StopOnRejection { 1 } else { 2 }
+        assert bad is .Violated { witness: .Edge { steps, .. }, .. } && steps.len() == length
+    }
+}
