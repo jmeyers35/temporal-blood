@@ -329,6 +329,7 @@ priv fn pool_trace(run: PoolCase, fault: PoolFault = .None) -> PoolTrace
         let worker = fork {
             try run_worker<str, PoolWorkflow, NoMessages, str, bool>(w, ResourceBasedTuner {}, stop,
                 PoolWorkflow {}, NoMessages {}, { mut c, task =>
+                    if fault == .DropMatched { return .Async }
                     let result = c.with_heartbeat<str>(task) { ctx =>
                         let _ = entered.send(if ctx.is_worker_shutdown() { .Matched } else { .Running })
                         if run == .Success || run == .Failure || run == .ServerCancel {
@@ -422,7 +423,7 @@ priv fn pool_trace(run: PoolCase, fault: PoolFault = .None) -> PoolTrace
             if late {
                 if run == .FailedShutdown {
                     assert events.recv_timeout(5_000_000_000) is .Ok(.ShutdownFailed(error)) && error.code is .PermissionDenied
-                    trace.record(.FailShutdown, .ShutdownFailed)
+                    trace.record(.FailShutdown, if fault == .FatalShutdown { .Fatal } else { .ShutdownFailed })
                 } else {
                     trace.record(.RequestShutdown, .DrainingPoll)
                     if run == .Repeat {
@@ -430,14 +431,12 @@ priv fn pool_trace(run: PoolCase, fault: PoolFault = .None) -> PoolTrace
                         trace.record(.RequestShutdown, if events.len() == 0 && calls.len() == 0 { .DrainingPoll } else { .Invalid })
                     }
                 }
+                let _ = server.send(worker_reply(b"\x0a\x04task"))
+                assert events.recv_timeout(5_000_000_000) is .Ok(.Received(.Activity))
                 if fault == .DropMatched {
-                    let _ = server.send(worker_reply(b""))
-                    assert events.recv_timeout(5_000_000_000) is .Ok(.Empty(.Activity))
-                } else if fault == .FatalShutdown {
-                    let _ = server.send(.Err(grpc.Status.permission_denied("shutdown")))
+                    assert events.recv_timeout(5_000_000_000) is .Ok(.Finished(.Activity))
+                    assert entered.len() == 0 && calls.len() == 0
                 } else {
-                    let _ = server.send(worker_reply(b"\x0a\x04task"))
-                    assert events.recv_timeout(5_000_000_000) is .Ok(.Received(.Activity))
                     trace.record(.Deliver, entered.recv_timeout(5_000_000_000).ok() ?? .Invalid)
                 }
             }
@@ -452,7 +451,7 @@ priv fn pool_trace(run: PoolCase, fault: PoolFault = .None) -> PoolTrace
                     trace.record(.ExpireGrace, state)
                 }
             }
-            if early || late && fault != .DropMatched && fault != .FatalShutdown {
+            if early || late && fault != .DropMatched {
                 assert events.len() == 0 && calls.len() == 0
                 release.cancel()
                 let reply: PoolState = match calls.recv_timeout(5_000_000_000) {
@@ -473,7 +472,7 @@ priv fn pool_trace(run: PoolCase, fault: PoolFault = .None) -> PoolTrace
         }
         if fault == .ExtraPoll { return trace }
         trace.record(match run {
-            _ if fault == .DropMatched || fault == .FatalShutdown => .Deliver
+            _ if fault == .DropMatched => .Deliver
             .PreStopped => .StartStopped
             .Fatal => .FatalFailure
             .Discovery => .StopDiscovery
@@ -519,10 +518,13 @@ test "worker drains a matched activity and waits for the handler after grace exp
             }
             let bad = spec.try_conform(space, mut mutant, .{})
             verify.breaks("$fault", bad, kind: .Some(.ConformDrift)).assert_caught()
-            if fault == .ForceCancel {
-                let expected: Vec<PoolStep> = [.Start, .Graceful, .Deliver, .RequestShutdown, .ExpireGrace, .ReturnSuccess]
-                assert bad is .Violated { witness: .Edge { steps, .. }, .. } && steps == expected
+            let expected: Vec<PoolStep> = match fault {
+                .ForceCancel => [.Start, .Graceful, .Deliver, .RequestShutdown, .ExpireGrace, .ReturnSuccess]
+                .DropMatched => [.Start, .Graceful, .RequestShutdown, .Deliver]
+                .FatalShutdown => [.Start, .Graceful, .FailShutdown]
+                _ => continue
             }
+            assert bad is .Violated { witness: .Edge { steps, .. }, .. } && steps == expected
         }
         spec.try_liveness(space, .{}).assert_proved()
         let props: Vec<verify.Property<PoolProgress>> = [.LeadsTo { trigger: .Shutdown, response: .Stopped }]
