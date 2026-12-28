@@ -29,6 +29,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang jq libprotobuf-dev libssl-dev netcat-openbsd openssl protobuf-compiler python3 uuid-runtime
 
+      - name: Check live Python assertions
+        run: pkg/sdk-core/tests/test_live_assertions.sh
+
       - name: Install stable Rust
         id: rust
         run: |

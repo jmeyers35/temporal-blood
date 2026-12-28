@@ -4,6 +4,8 @@ import subprocess
 import sys
 import uuid
 
+if not __debug__:
+    raise SystemExit("mTLS verification requires Python assertions")
 
 directory, port = sys.argv[1:]
 args = ["bin/features-harness", "--server", f"127.0.0.1:{port}", "--namespace", "default",

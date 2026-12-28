@@ -8,6 +8,9 @@ import gzip
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import sys
 
+if not __debug__:
+    raise SystemExit("OTLP verification requires Python assertions")
+
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
