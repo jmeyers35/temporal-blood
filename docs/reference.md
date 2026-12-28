@@ -251,7 +251,41 @@ Call `handle.poll_stage(mut client)?` to read the current `WorkflowUpdateStage` 
 
 Use `client.create_schedule` or `client.get_schedule_handle` to obtain a [schedule handle](../pkg/sdk/examples/schedules/main.blood). Use `client.get_async_activity_handle` with an `ActivityIdentifier` to [complete an activity from another process](../pkg/sdk-core/tests/fixtures/activities/main.blood).
 
+## Client connections
+
+[`Client.connect(options)`](../pkg/client/src/connection.blood) returns a client you own. Reuse it across RPCs and close it once. Set `ConnectionOptions.security` and `client_tls` to choose the transport.
+
+| Transport | `security` | `client_tls` |
+| --- | --- | --- |
+| Cleartext | `.Cleartext` | `.None` |
+| Server TLS | `.SystemRoots` (default) or `.Pem(roots)` | `.None` |
+| Mutual TLS | `.SystemRoots` or `.Pem(roots)` | `.Some(grpcmtls.Identity { certificate, private_key })` |
+
+Supply the roots, certificate, and private key as PEM bytes. The [mTLS example](../pkg/sdk/examples/mtls/main.blood) reads them from files.
+
+```blood
+let options = temporal.ConnectionOptions {
+	host: "example.org"
+	namespace_name: "orders"
+	client_tls: .Some(grpcmtls.Identity {
+		certificate: std.sys.Fs.read("client.pem")?
+		private_key: std.sys.Fs.read("client.key")?
+	})
+}
+let client = temporal.Client.connect(options)?
+defer { client.close() }
+client.check_connection()?
+```
+
+For cleartext on loopback, use `Client.connect_local(port, ns, identity)`. With `Client.connect`, set `allow_private_ips: true` to dial a local or private address.
+
+All clients require [OpenSSL 3 and a direct `grpcmtls` dependency](../README.md#use-the-sdk-in-another-project) for RPCs and cleanup. Provide `grpcmtls.Native` at the application or test root. Workflow and activity definitions need no transport services.
+
+In helpers, `needs { temporal.ClientIo }` covers `grpcmtls.Native`, `std.sys.Net`, `std.sys.Poll`, and `std.sys.Clock`. `Client.connect` also needs `std.sys.Random`, `std.sys.Dns`, and `std.sys.TlsRoots`.
+
 ## Client profiles
+
+`ConnectionOptions.from_profile`, `from_profile_toml`, and `from_env` return options without opening a connection. Pass the result to [`Client.connect`](../pkg/sdk-core/tests/fixtures/profiles/main.blood) or set `WorkerOptions.connection`.
 
 Load a named table from a Temporal TOML file. Omit the name to select `[profile.default]`.
 
@@ -259,7 +293,8 @@ Load a named table from a Temporal TOML file. Omit the name to select `[profile.
 [profile.staging]
 address = "example.org:7233"
 namespace = "orders"
-tls.disabled = false
+tls.client_cert_path = "client.pem"
+tls.client_key_path = "client.key"
 grpc_meta.X_Tenant = "green"
 ```
 
@@ -282,15 +317,15 @@ For gRPC headers, the loader strips `TEMPORAL_GRPC_META_`, converts the name to 
 
 ### TLS and client certificates
 
-A TLS table, HTTPS address, or API key enables TLS by default. `TEMPORAL_TLS` accepts `true`, `false`, `1`, or `0`. The SDK rejects API keys, `authorization` headers, and client certificates over cleartext. It also rejects attempts to disable host verification.
+In a profile, a TLS table, an HTTPS address, or an API key enables TLS by default. `TEMPORAL_TLS` accepts `true`, `false`, `1`, or `0`. The SDK rejects API keys, `authorization` headers, and client certificates over cleartext. It also rejects attempts to disable host verification.
 
 Set `tls.server_name` or `TEMPORAL_TLS_SERVER_NAME` to verify a different server name while dialing the configured address.
 
 Use `tls.server_ca_cert_path` for a private CA. For mTLS, set both `tls.client_cert_path` and `tls.client_key_path`. Each of these three fields also accepts inline PEM with `_data` in place of `_path`. Environment overrides such as `TEMPORAL_TLS_CLIENT_KEY_PATH` must keep the same source type.
 
-For profiles with client certificates, use [`Client.with_profile`](../pkg/sdk-core/tests/fixtures/profiles/main.blood) with `grpcmtls.Native` and OpenSSL. `Client.connect` rejects a configured client identity.
+## Worker connections
 
-For a [worker with a client certificate](../pkg/sdk-core/tests/fixtures/mtlsworker/main.blood), load a profile with the certificate and key into `WorkerOptions.connection`. You can also set `connection.client_tls` to `.Some(grpcmtls.Identity { certificate, private_key })` with PEM bytes on a TLS connection.
+All worker run methods use `WorkerOptions.connection`. To [run a worker with mTLS](../pkg/sdk-core/tests/fixtures/mtlsworker/main.blood), set `client_tls` directly or load a profile with both certificate and key.
 
 ```blood
 let options = temporal.WorkerOptions {
@@ -300,20 +335,24 @@ let options = temporal.WorkerOptions {
 let stop = std.tasks.CancelSource.new()
 defer { stop.close() }
 let registered = temporal.register(GreetingWorkflow.Registry {})
-registered.run_with_profile(options, stop, greet.remote, { _ => {} })?
+registered.run(options, stop, greet.remote, { _ => {} })?
 ```
 
-For local activities or a resource tuner, use `WorkerOptions.run_with_profile`. Both worker profile methods require `grpcmtls.Native` and a concurrent task provider such as `std.tasks.PoolTasks`. See the [worker manifest](../pkg/sdk-core/tests/fixtures/mtlsworker/package.blood) for OpenSSL link settings. Worker methods without profile support reject client certificates and need no OpenSSL.
+Use `registered.run_with_local` for local activities or `registered.run_tuned` for a resource tuner. Provide a concurrent task layer such as `std.tasks.PoolTasks` alongside `std.sys.Host` and `grpcmtls.Native`.
 
-Each poller session reuses one scoped client for polls, history, heartbeats and task responses. Shutdown opens a separate client with the same identity so a long poll cannot block `ShutdownWorker`. TLS transport failures reported as `Unavailable` follow the worker's retry policy. Observe `WorkerEvent.Retrying` and cancel `stop` to end retries.
+The Rust SDK can clone a connected client. Blood's `Client` cannot be cloned and supports one RPC at a time, so workers take connection options. Each active poller slot opens its own client and reuses it for polls, history, heartbeats, and task responses. A separate client sends `ShutdownWorker` with the same credentials while polls are outstanding.
 
-Workers read `workerPollCompleteOnShutdown` from `DescribeNamespace` at startup. When enabled, the server ends outstanding polls and the worker finishes tasks already matched. Otherwise the worker interrupts outstanding poll waits on shutdown, including those in mTLS and RPC interceptor tasks. It leaves task completion RPCs running.
+TLS transport failures reported as `Unavailable` follow the worker's retry policy. Observe `WorkerEvent.Retrying` and cancel `stop` to end retries.
 
-Use [`Registered.run_with_services`](../pkg/sdk/src/registry.blood) to run Nexus handlers on the worker's task queue. Pass distinct service names, a scoped client factory, and a handler that dispatches on `task.service` and `task.operation`. The worker starts one Nexus poller when the list is nonempty. To poll just once, call `client.work_nexus_once` inside the client scope.
+Workers read `workerPollCompleteOnShutdown` from `DescribeNamespace` at startup. When enabled, the server ends outstanding polls and the worker finishes tasks already matched. Otherwise the worker interrupts outstanding poll waits on shutdown, including mTLS polls and polls through RPC interceptors. It leaves task completion RPCs running.
+
+Use [`Registered.run_with_services`](../pkg/sdk/src/registry.blood) to run Nexus handlers on the worker's task queue. Pass distinct service names and a handler that dispatches on `task.service` and `task.operation`. The worker starts one Nexus poller when the list is nonempty. To poll just once, call `client.work_nexus_once`.
+
+`Registered.run_with_services_and_local` accepts an `around_session` callback after the service names. It receives a connected client and a session body. Call the body once with the client, optionally inside a [scoped converter](../pkg/features-harness/worker.blood). The worker closes the client.
 
 A workflow can await `wf.nexus_execution(handle)` for the optional operation token and `wf.nexus_outcome(handle)` for the result. Both return typed failures. Use `FailureDetail.cause()` to inspect each level and `NexusHandlerFailureInfo.effective_retry_behavior()` to resolve the protocol default. For codec diagnostics, `client.fetch_raw_history(run)` returns the history before payload and failure conversion.
 
-Async activity handles also take a client. If you complete an activity after the handler returns, open a new scope and pass its client to the handle.
+Async activity handles also take a client. If you complete an activity after the handler returns, pass a client for the same namespace to the handle.
 
 ### Worker deployments
 
@@ -396,7 +435,7 @@ Use [scoped conversion](../pkg/sdk-core/tests/fixtures/conversion/main.blood) fo
 
 The client sends and accepts gzip by default. Set `ConnectionOptions.grpc_compression` to `.Identity` for uncompressed requests and responses. In this mode, the client omits `grpc-accept-encoding` and rejects gzip replies with `Unimplemented`.
 
-To tunnel through a TCP proxy, set `http_connect_proxy`. Use `Client.connect_unix_proxy` with an absolute socket path on Unix. Basic credentials travel in the CONNECT request before TLS to Temporal starts. Use a trusted proxy connection.
+To tunnel through a TCP proxy, set `http_connect_proxy`. On Unix, `Client.connect_unix_proxy(options, path, basic_auth)` takes an absolute socket path and returns an owned client. Both proxy types support cleartext, TLS, and mTLS. Basic credentials travel in the CONNECT request before TLS to Temporal starts. Use a trusted proxy connection.
 
 ## Lambda shutdown
 

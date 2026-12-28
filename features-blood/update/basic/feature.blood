@@ -36,7 +36,7 @@ impl temporal.Workflow<temporal.Arguments, str> for BasicUpdate {
 }
 
 pub fn run_update(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = client.start_workflow(BasicUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     let invalid = run.start_update(mut client, BasicUpdate.update(), "invalid-arg",
         temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?

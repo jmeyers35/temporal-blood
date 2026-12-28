@@ -11,7 +11,7 @@ pub fn SignedLocalWorkflow(mut wf: temporal.WorkflowContext, input: str) -> str 
 }
 
 pub fn run_signed_local(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = SignedLocalWorkflow.start(mut client, "hello", ctx.start_options()?)?
     require(run.get_result(mut client)? == "hello|local", "unexpected local activity result")?
     let events = client.fetch_raw_history(run.info)?

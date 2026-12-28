@@ -65,7 +65,7 @@ priv fn batch(mut wf: temporal.BaseWorkflowContext, queue: str) -> str
 }
 
 priv fn serve_batch(port: u16, operation: str, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "blood-batch")?
     defer { c.close() }
     if operation == "work" {
@@ -79,15 +79,17 @@ priv fn serve_batch(port: u16, operation: str, queue: str)
 
 pub fn main() -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.len() != 3 { return 2 }
-    let port = std.num.parse_u64(args[0]) ?? 0
-    if port == 0 || port > 65535 { return 2 }
-    serve_batch(port.to_u16(), args[1], args[2]) catch {
-        grpc.Status { message, .. } => {
-            std.sys.Stdio.eprintln(message)
-            return 1
+    provide { grpcmtls.Native } {
+        let args = std.os.args()
+        if args.len() != 3 { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        serve_batch(port.to_u16(), args[1], args[2]) catch {
+            grpc.Status { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
         }
+        0
     }
-    0
 }

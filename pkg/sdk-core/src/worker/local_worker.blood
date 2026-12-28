@@ -2,7 +2,7 @@ namespace temporal
 
 pub fn Client.work_with_local_activities<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: temporal.internal.MessageHandler, U: std.Json>(
     mut c: Client, queue: str, handler: H, messages: M, local: (LocalActivity) -> LocalActivityOutcome<U>
-) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> bool needs { std.tasks.Tasks, ClientIo } fails { grpc.Status } {
     let task = poll(mut c, .Workflow, queue)?
     let token = bytes_field(task, 1)?
     if token.is_empty() { return false }
@@ -12,7 +12,7 @@ pub fn Client.work_with_local_activities<T: std.Json, H: ?Discard + temporal.int
 
 pub fn Client.work_with_local<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, U: std.Json>(
     mut c: Client, queue: str, handler: H, local: (LocalActivity) -> LocalActivityOutcome<U>
-) -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> bool needs { std.tasks.Tasks, ClientIo } fails { grpc.Status } {
     c.work_with_local_activities<T, H, NoMessages, U>(queue, handler, NoMessages {}, local)?
 }
 

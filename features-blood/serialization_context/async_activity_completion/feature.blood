@@ -16,7 +16,7 @@ priv struct PendingActivity {
 }
 
 pub fn signed_pending(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { temporal.ClientIo, std.sys.Random } {
     if task.name != "Pending" { return temporal.unknown_activity(mut client, task) }
     let .Token(token) = task.async_handle().identifier else {
         return .Failed(temporal.ActivityFailure.permanent("missing activity token"))
@@ -29,7 +29,7 @@ pub fn signed_pending(mut client: temporal.Client, task: temporal.Activity) -> t
 }
 
 priv fn await_pending(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo) -> PendingActivity
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { temporal.ClientIo } fails { grpc.Status } {
     let deadline = std.sys.Clock.now() + 30_000_000_000
     while std.sys.Clock.now() < deadline {
         for event in client.fetch_history(run)? {
@@ -42,7 +42,7 @@ priv fn await_pending(mut client: temporal.Client, run: temporal.WorkflowExecuti
 }
 
 priv fn check_pending_heartbeat(mut client: temporal.Client, task: PendingActivity)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo } fails { temporal.Failure, grpc.Status } {
     let deadline = std.sys.Clock.now() + 30_000_000_000
     while std.sys.Clock.now() < deadline {
         for pending in pb_fields(client.describe(task.run)?.raw, 3)? {
@@ -57,7 +57,7 @@ priv fn check_pending_heartbeat(mut client: temporal.Client, task: PendingActivi
 }
 
 pub fn run_signed_async(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     for by_token in [true, false] {
         let options = ctx.start_options()?
         if !by_token { options.workflow_id.push("-by-id") }

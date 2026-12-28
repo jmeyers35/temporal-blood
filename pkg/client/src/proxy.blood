@@ -27,7 +27,7 @@ priv layer UnixDial(socket: std.sync.Mutex<Option<std.os.Fd>>): std.sys.Net need
 
 /// Connect through a local Unix socket. The target still obeys allow_private_ips.
 pub fn Client.connect_unix_proxy(options: ConnectionOptions, path: str, basic_auth: Option<(str, str)> = .None)
-    -> Client needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    -> Client needs { ClientIo, std.sys.Unix, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     if !path.starts_with("/") || options.http_connect_proxy.is_some() {
         fail grpc.Status.invalid_argument("expected one absolute Unix proxy path")
@@ -46,7 +46,7 @@ pub fn Client.connect_unix_proxy(options: ConnectionOptions, path: str, basic_au
 }
 
 priv fn connect_tunnel(options: ConnectionOptions, tunnel: grpcmtls.Tunnel, socket: std.sync.Mutex<Option<std.os.Fd>>)
-    -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    -> Client needs { ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     provide { UnixDial(socket) } {
         connect_client(options, .Some(tunnel.clone()), true)?

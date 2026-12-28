@@ -21,7 +21,7 @@ pub fn require_update_history(events: Vec<Vec<u8>>, expected: u64, failed_tasks:
 
 pub fn require_update_failure<T: std.Json>(handle: temporal.WorkflowUpdateHandle<T>, mut client: temporal.Client,
     expected: str, error_type: str = "BloodError", non_retryable: bool = true)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo } fails { temporal.Failure, grpc.Status } {
     let .Err(error) = handle.get_outcome(mut client)? else {
         fail temporal.Failure { message: "update ${handle.update_id} succeeded, expected '$expected'" }
     }

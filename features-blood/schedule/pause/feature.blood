@@ -1,14 +1,14 @@
 namespace features
 
 priv fn check_pause(mut client: temporal.Client, handle: temporal.ScheduleHandle, paused: bool, note: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo } fails { temporal.Failure, grpc.Status } {
     let desc = handle.describe(mut client)?
     require(desc.action_count == 0, "pause test started a workflow")?
     require(desc.paused == paused && desc.note == .Some(note.clone()), "expected paused=$paused with note '$note'")?
 }
 
 pub fn run_schedule_pause(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let options = paused_schedule(ctx, 60)?
     // This feature has no workflow poller, even while the schedule is unpaused.
     options.spec.start_time = .Some(temporal.ExecutionTime { seconds: std.time.wall_ns() / 1_000_000_000 + 3600, nanos: 0 })

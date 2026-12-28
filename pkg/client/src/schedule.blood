@@ -46,7 +46,7 @@ priv fn trigger_patch(policy: ScheduleOverlapPolicy) -> proto.Writer {
 }
 
 pub fn Client.create_schedule(mut c: Client, schedule_id: str, options: CreateScheduleOptions) -> ScheduleHandle
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let handle = c.get_schedule_handle(schedule_id)
     let request = schedule_request(c, handle)?
     let schedule = request.begin_message(3)
@@ -72,7 +72,7 @@ pub fn Client.create_schedule(mut c: Client, schedule_id: str, options: CreateSc
 }
 
 priv fn patch_schedule(mut c: Client, handle: ScheduleHandle, patch: proto.Writer)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let request = schedule_request(c, handle)?
     request.message(3, patch.view_of())
     request.string(4, c.identity)
@@ -81,27 +81,27 @@ priv fn patch_schedule(mut c: Client, handle: ScheduleHandle, patch: proto.Write
 }
 
 pub fn ScheduleHandle.pause(handle: ScheduleHandle, mut c: Client, note: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let patch = proto.Writer.new()
     patch.string(3, if note.is_empty() { "Paused via Blood SDK" } else { note })
     patch_schedule(mut c, handle, patch)?
 }
 
 pub fn ScheduleHandle.unpause(handle: ScheduleHandle, mut c: Client, note: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let patch = proto.Writer.new()
     patch.string(4, if note.is_empty() { "Unpaused via Blood SDK" } else { note })
     patch_schedule(mut c, handle, patch)?
 }
 
 pub fn ScheduleHandle.trigger(handle: ScheduleHandle, mut c: Client, policy: ScheduleOverlapPolicy)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     patch_schedule(mut c, handle, trigger_patch(policy))?
 }
 
 /// Request the matching actions in each range. Equal bounds target a single scheduled instant.
 pub fn ScheduleHandle.backfill(handle: ScheduleHandle, mut c: Client, ranges: [ScheduleBackfill])
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     if ranges.len() == 0 { fail grpc.Status.invalid_argument("expected at least one backfill range") }
     let patch = proto.Writer.new()
     for range in ranges {
@@ -120,7 +120,7 @@ pub fn ScheduleHandle.backfill(handle: ScheduleHandle, mut c: Client, ranges: [S
 }
 
 pub fn ScheduleHandle.delete(handle: ScheduleHandle, mut c: Client)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = schedule_request(c, handle)?
     request.string(3, c.identity)
     let _ = call(mut c, "DeleteSchedule", request)?

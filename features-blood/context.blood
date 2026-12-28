@@ -12,7 +12,6 @@ pub enum Role {
     Client
 }
 
-// The SDK lends the client to the driver separately for the lifetime of with_profile.
 pub struct FeatureContext {
     pub name: str
     pub namespace_name: str

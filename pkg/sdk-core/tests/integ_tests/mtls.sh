@@ -111,6 +111,7 @@ echo 'PASS  ordered client interceptors, retry, plugin initialization and isolat
 socket="$dir/proxy.sock"
 [[ $(bin/roots temporal.test 7233 "$dir/root.der" unix "$socket") == "$count" ]]
 reject 14 bin/roots temporal.test 7233 "$dir/root.der" unix "$socket.missing"
+[[ $(bin/roots 127.0.0.1 7234 "$dir" mtls unix-mtls) == "$count" ]]
 echo 'PASS  authenticated HTTP CONNECT over a Unix socket'
 
 reject 12 bin/roots localhost "$tls_port" "$dir/root.der" unsolicited

@@ -68,18 +68,40 @@ priv layer DialPort(port: u16): std.sys.Net needs { std.sys.Net } {
 }
 
 pub fn Client.connect(options: ConnectionOptions) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     connect_client(options, connection_tunnel(options)?, options.allow_private_ips)?
 }
 
 priv fn connect_client(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel>, allow_private_dial: bool) -> Client
+    needs { ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let headers = connection_headers(options)?
+    let channel = if options.client_tls is .Some(identity) {
+        let config = grpcmtls.Config {
+            host: options.host.clone()
+            server_name: options.tls_server_name.clone()
+            port: options.port
+            roots: if options.security is .Pem(roots) { .Some(roots.clone()) } else { .None }
+            allow_private_ips: allow_private_dial
+            connect_timeout_ms: options.connect_timeout_ms
+            rpc_timeout_ms: options.rpc_timeout_ms
+            tunnel: proxy.clone()
+        }
+        Transport.Mutual(grpcmtls.Channel.open(config, identity)?)
+    } else {
+        connect_grpc(options, proxy, allow_private_dial)?
+    }
+    let client = Client { metrics_meter: share_meter(options.metrics_meter), ns: options.namespace_name.clone(), identity: options.identity.clone(),
+        grpc_compression: options.grpc_compression, rpc: RpcOptions { headers }, secure: !(options.security is .Cleartext), channel }
+    errdefer { client.close() }
+    client.set_converter(options.converter)?
+    client
+}
+
+priv fn connect_grpc(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel>, allow_private_dial: bool) -> Transport
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
-    if options.client_tls.is_some() {
-        fail grpc.Status.invalid_argument("use Client.with_profile for client certificates")
-    }
-    let headers = connection_headers(options)?
     let roots = try {
         match options.security {
             .Cleartext => tls.TrustStore.new()
@@ -89,7 +111,7 @@ priv fn connect_client(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel
     } catch {
         _ => fail grpc.Status.invalid_argument("could not load TLS root certificates")
     }
-    let channel = if proxy is .Some(tunnel) {
+    if proxy is .Some(tunnel) {
         let deadline = http.read_deadline(std.sys.Clock.now(), options.connect_timeout_ms)
         provide { http.DnsLookup, grpcmtls.ProxyLookup(tunnel), grpcmtls.ProxySocket(tunnel, deadline) } {
             open_transport(options, move roots, allow_private_dial)?
@@ -101,11 +123,6 @@ priv fn connect_client(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel
     } else {
         provide { http.DnsLookup } { open_transport(options, move roots, allow_private_dial)? }
     }
-    let client = Client { metrics_meter: share_meter(options.metrics_meter), ns: options.namespace_name.clone(), identity: options.identity.clone(),
-        grpc_compression: options.grpc_compression, rpc: RpcOptions { headers }, secure: !(options.security is .Cleartext), channel }
-    errdefer { client.close() }
-    client.set_converter(options.converter)?
-    client
 }
 
 priv fn open_transport(options: ConnectionOptions, move roots: tls.TrustStore, allow_private_dial: bool)

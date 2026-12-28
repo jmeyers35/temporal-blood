@@ -15,7 +15,7 @@ impl temporal.internal.WorkflowHandler<str> for Batch {
 }
 
 priv fn batch(port: u16, queue: str, start: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "batch")?
     defer { c.close() }
     if start {
@@ -40,7 +40,7 @@ priv layer DialDelay(enabled: bool): std.sys.Net needs { std.sys.Net, std.sys.Cl
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, std.os.Libc } {
+    provide { grpcmtls.Native, std.sys.Host, std.Log.Null, std.tasks.PoolTasks, std.os.Libc } {
         let args = std.os.args()
         if args.len() < 3 { return 2 }
         let port = std.num.parse_u64(args[0]) ?? 0

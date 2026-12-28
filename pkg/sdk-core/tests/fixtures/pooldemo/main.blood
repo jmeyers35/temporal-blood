@@ -67,7 +67,7 @@ pub fn main() -> u8
     }
     let stop = std.tasks.CancelSource.new()
     defer { stop.close() }
-    provide { std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.tasks.PoolTasks } {
         scope {
             let worker = fork {
                 defer { stop.cancel() }

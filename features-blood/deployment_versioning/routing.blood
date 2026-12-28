@@ -61,7 +61,7 @@ impl temporal.Workflow<temporal.Arguments, str> for WaitV2 {
 }
 
 priv fn registered_builds(mut client: temporal.Client, name: str) -> temporal.WorkerDeployment
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { temporal.ClientIo } fails { grpc.Status } {
     let deadline = std.sys.Clock.now() + 10_000_000_000
     loop {
         match try client.describe_worker_deployment(name) {
@@ -74,7 +74,7 @@ priv fn registered_builds(mut client: temporal.Client, name: str) -> temporal.Wo
 }
 
 priv fn route(mut client: temporal.Client, name: str, build: str, ramp: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { temporal.ClientIo } fails { grpc.Status } {
     let info = registered_builds(mut client, name)?
     let update = temporal.DeploymentUpdate { target: .Build(build.clone()), conflict_token: info.conflict_token }
     if ramp {
@@ -97,7 +97,7 @@ priv fn route(mut client: temporal.Client, name: str, build: str, ramp: bool)
 
 // A running execution may still be waiting for its first workflow task.
 priv fn Routing.await_first_task(scenario: Routing, mut client: temporal.Client, run: temporal.WorkflowExecutionInfo, name: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, temporal.Failure } {
+    needs { temporal.ClientIo } fails { grpc.Status, temporal.Failure } {
     let deadline = std.sys.Clock.now() + 10_000_000_000
     loop {
         for event in client.fetch_raw_history(run)? {
@@ -115,7 +115,7 @@ priv fn Routing.await_first_task(scenario: Routing, mut client: temporal.Client,
 }
 
 pub fn Routing.run(scenario: Routing, ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     if (try client.list_worker_deployments(100)) is .Err(error) {
         if error.code is .Unimplemented ||
             (error.code is .PermissionDenied && error.message == "Worker Deployment Versions are disabled on this namespace.") {

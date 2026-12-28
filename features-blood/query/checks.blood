@@ -32,12 +32,12 @@ impl temporal.Workflow<temporal.Arguments, Option<str>> for QueryChecks {
 }
 
 priv fn start_query_checks(ctx: FeatureContext, mut client: temporal.Client) -> temporal.WorkflowHandle<QueryChecks, Option<str>>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     client.start_workflow(QueryChecks.definition(), temporal.Arguments.new(), ctx.start_options()?)?
 }
 
 priv fn finish_query_checks(run: temporal.WorkflowHandle<QueryChecks, Option<str>>, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     run.signal(mut client, QueryChecks.finish(), temporal.Arguments.new(), temporal.request_id()?)?
     require(run.get_result(mut client)?.is_none(), "expected an empty workflow result")?
     .Passed

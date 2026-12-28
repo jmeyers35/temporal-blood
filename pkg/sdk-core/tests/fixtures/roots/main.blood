@@ -1,7 +1,7 @@
 namespace roots
 
 priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: str) -> u64
-    needs { std.sys.Unix, std.sys.Fs, grpcmtls.Native, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { grpc.Status } {
+    needs { std.sys.Unix, std.sys.Fs, std.tasks.Tasks, temporal.ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { grpc.Status } {
     let options = temporal.ConnectionOptions {
         host: host.clone()
         port
@@ -16,7 +16,15 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
     }
     options.headers.append("x-test-compression", encoding)?
     if encoding == "identity" || encoding == "unsolicited" { options.grpc_compression = .Identity }
-    if !cert_dir.is_empty() { return mutual(move options, cert_dir)? }
+    if !cert_dir.is_empty() {
+        options.api_key = .Some("test-token")
+        options.security = .Pem(std.sys.Fs.read("$cert_dir/root.pem") ?? fail grpc.Status.internal("root certificate"))
+        options.client_tls = .Some(grpcmtls.Identity {
+            domain: .Some("temporal.test")
+            certificate: std.sys.Fs.read("$cert_dir/client.pem") ?? fail grpc.Status.internal("client certificate")
+            private_key: std.sys.Fs.read("$cert_dir/client.key") ?? fail grpc.Status.internal("client key")
+        })
+    }
     if mode == "cleartext" { options.security = .Cleartext }
     if proxy != 0 {
         options.allow_private_ips = mode != "restricted"
@@ -37,26 +45,11 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
         options.headers.append("x-test-plugin", "yes")?
         return check_plugin(options)?
     }
-    let c = temporal.Client.connect(options)?
+    let c = if mode == "unix-mtls" {
+        temporal.Client.connect_unix_proxy(options, "$cert_dir/proxy.sock")?
+    } else { temporal.Client.connect(options)? }
     defer { c.close() }
     c.count_workflows("")?.count
-}
-
-priv fn mutual(move config: temporal.ConnectionOptions, dir: str) -> u64
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, grpcmtls.Native }
-    fails { grpc.Status } {
-    config.api_key = .Some("test-token")
-    config.security = .Pem(std.sys.Fs.read("$dir/root.pem") ?? fail grpc.Status.internal("root certificate"))
-    let identity = grpcmtls.Identity {
-        domain: .Some("temporal.test")
-        certificate: std.sys.Fs.read("$dir/client.pem") ?? fail grpc.Status.internal("client certificate")
-        private_key: std.sys.Fs.read("$dir/client.key") ?? fail grpc.Status.internal("client key")
-    }
-    let result: u64 = 0
-    temporal.Client.with_mtls(config, identity) { mut client =>
-        try { result = client.count_workflows("")?.count }
-    }?
-    result
 }
 
 pub fn main() -> u8 {
@@ -153,7 +146,7 @@ impl temporal.RpcInterceptor for LocalCount {
 }
 
 priv fn check_plugin(options: temporal.ConnectionOptions) -> u64
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     let headers = Header { plugin: true }
     let rejected = try temporal.Client.with_plugins<Header, u64>(options, [headers]) { mut _c => .Ok(0) }

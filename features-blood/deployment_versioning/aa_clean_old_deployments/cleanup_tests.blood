@@ -50,7 +50,7 @@ impl temporal.RpcInterceptor for DeploymentCalls {
 }
 
 test "cleanup ignores a recreated deployment and chains routing tokens for a matching one" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move listener) }
         let client = temporal.Client.connect_local(std.sys.Net.local_port(listener)?, "default", "cleanup")?
@@ -72,7 +72,7 @@ test "cleanup ignores a recreated deployment and chains routing tokens for a mat
 }
 
 test "cleanup propagates missing deployments during describe, routing reset and version deletion" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move listener) }
         let client = temporal.Client.connect_local(std.sys.Net.local_port(listener)?, "default", "cleanup")?

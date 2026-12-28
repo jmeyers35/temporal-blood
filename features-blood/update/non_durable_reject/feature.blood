@@ -32,7 +32,7 @@ impl temporal.Workflow<temporal.Arguments, i64> for NonDurableReject {
 }
 
 pub fn run_non_durable_reject(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = client.start_workflow(NonDurableReject.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     for i in 1..=5 {
         let before = history_event_types(run.fetch_history(mut client)?)?

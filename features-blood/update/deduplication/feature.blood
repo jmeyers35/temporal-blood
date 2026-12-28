@@ -63,7 +63,7 @@ priv fn require_update_ids(events: Vec<Vec<u8>>, expected: Vec<str>) fails { tem
 }
 
 pub fn run_deduplication(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let empty = temporal.Arguments.new()
     let run = client.start_workflow(Deduplication.definition(), empty, ctx.start_options()?)?
     let options = temporal.WorkflowUpdateOptions { update_id: "incrementer" }

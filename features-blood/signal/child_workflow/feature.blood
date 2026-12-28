@@ -45,7 +45,7 @@ pub struct SignaledChildren {
 }
 
 pub fn run_signal_child(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<SignalParent.Registry, temporal.Arguments, str> { name: "SignalParent" }
     let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
     require(run.get_result(mut client)? == "child-wf-arg signal-arg", "child input or signal was lost")?

@@ -1,7 +1,7 @@
 namespace mtls
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
+    provide { std.sys.Host, grpcmtls.Native } {
         let args = std.os.args()
         if args.len() != 6 && args.len() != 8 {
             std.sys.Stdio.eprintln("expected HOST PORT DOMAIN CA.pem|- CERT.pem KEY.pem [PROXY_HOST PROXY_PORT]")
@@ -28,19 +28,19 @@ pub fn main() -> u8 {
         config.headers.append("x-blood-client", "example") catch {
             grpc.Status { .. } => return 2
         }
-        let identity = grpcmtls.Identity {
+        config.client_tls = .Some(grpcmtls.Identity {
             domain: .Some(args[2].clone())
             certificate: std.sys.Fs.read(args[4]) ?? return 2
             private_key: std.sys.Fs.read(args[5]) ?? return 2
-        }
-        temporal.Client.with_mtls(config, identity) { mut client =>
-            try {
-                let options = temporal.RpcOptions { retry_options: .Some(temporal.RpcRetryOptions { max_retries: 1 }) }
-                options.headers.append("x-blood-client", "scoped")?
-                let first = client.with_rpc<temporal.WorkflowCount>(options) { mut c => c.count_workflows("")? }?
-                let second = client.count_workflows("")?
-                std.sys.Stdio.write_out("${first.count} ${second.count}\n") ?? fail grpc.Status.internal("stdout")
-            }
+        })
+        try {
+            let client = temporal.Client.connect(config)?
+            defer { client.close() }
+            let options = temporal.RpcOptions { retry_options: .Some(temporal.RpcRetryOptions { max_retries: 1 }) }
+            options.headers.append("x-blood-client", "scoped")?
+            let first = client.with_rpc<temporal.WorkflowCount>(options) { mut c => c.count_workflows("")? }?
+            let second = client.count_workflows("")?
+            std.sys.Stdio.write_out("${first.count} ${second.count}\n") ?? fail grpc.Status.internal("stdout")
         } catch {
             grpc.Status { code, message, .. } => {
                 std.sys.Stdio.eprintln("gRPC ${grpc.Status.from_code(code).wire_code()}: $message")

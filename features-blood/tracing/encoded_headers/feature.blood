@@ -43,7 +43,7 @@ priv fn check_trace(events: Vec<Vec<u8>>, parent: std.log.SpanContext) fails { t
 }
 
 pub fn run_encoded_headers(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random, std.Log } fails { temporal.Failure, grpc.Status } {
     let span = std.Log.span("blood-caller")
     defer { span.end() }
     let .Some(parent) = span.context() else { fail grpc.Status.internal("missing caller span") }
