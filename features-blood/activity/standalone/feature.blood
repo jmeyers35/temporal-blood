@@ -10,7 +10,7 @@ pub struct Standalone {
 }
 
 pub fn run_standalone(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let handle = client.start_activity(temporal.StandaloneActivityOptions {
         id: ctx.task_queue.clone()
         name: "StandaloneEcho"

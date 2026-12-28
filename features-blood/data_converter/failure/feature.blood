@@ -29,7 +29,7 @@ priv fn check_attributes(error: temporal.FailureDetail, message: str, trace: str
 }
 
 pub fn run_encoded_failure(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<EncodedFailure.Registry, temporal.Arguments, str> { name: "EncodedFailure" }
     let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
     let .Failed(data) = client.close_event(run.info)?.outcome else {

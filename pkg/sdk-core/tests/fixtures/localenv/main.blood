@@ -10,7 +10,7 @@ impl temporal.internal.WorkflowHandler<i64> for Double {
 }
 
 priv fn exercise(mut c: temporal.Client) -> i64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let workflow = temporal.WorkflowDefinition<Double, i64, i64> { name: "Double" }
     let run = c.start_workflow(workflow, 21i64, temporal.WorkflowStartOptions {
         workflow_id: "double", task_queue: "local"
@@ -20,7 +20,7 @@ priv fn exercise(mut c: temporal.Client) -> i64
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { grpcmtls.Native, std.sys.Host } {
         let missing = temporal.LocalWorkflowEnvironment { executable: "./bin/no-such-temporal-cli" }
         let failed = try missing.with_client<i64> { mut _c, _port => .Ok(0) }
         if !(failed is .Err(err) && err.code is .Unavailable) { return 1 }

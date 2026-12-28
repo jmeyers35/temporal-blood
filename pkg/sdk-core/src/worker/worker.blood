@@ -1,7 +1,7 @@
 namespace temporal
 
 priv fn poll(mut c: Client, kind: WorkerTask, queue: str) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     if queue.is_empty() { fail grpc.Status.invalid_argument("expected a task queue") }
     let request = poll_request(mut c, kind, queue)?
     let method = poll_method(kind)
@@ -17,7 +17,7 @@ priv fn poll_method(kind: WorkerTask) -> str {
 }
 
 priv fn poll_request(mut c: Client, kind: WorkerTask, queue: str, sticky_name: str = "") -> proto.Writer
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, c.ns)
     let target = if sticky_name.is_empty() {
@@ -39,7 +39,7 @@ priv fn poll_request(mut c: Client, kind: WorkerTask, queue: str, sticky_name: s
 }
 
 priv fn task_history(mut c: Client, task: [u8]) -> Vec<Vec<u8>>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let events = fields(bytes_field(task, 8)?, 1)?
     let token = bytes_field(task, 9)?
     while !token.is_empty() {
@@ -58,13 +58,13 @@ priv fn task_history(mut c: Client, task: [u8]) -> Vec<Vec<u8>>
 
 /// Poll and answer one workflow task. A long poll with no task returns false.
 pub fn Client.work_once<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>>(mut c: Client, queue: str, handler: H) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     c.work_with_messages<T, H, NoMessages>(queue, handler, NoMessages {})?
 }
 
 pub fn Client.work_with_messages<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: ?Discard + temporal.internal.MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> bool needs { ClientIo } fails { grpc.Status } {
     let task = poll(mut c, .Workflow, queue)?
     let token = bytes_field(task, 1)?
     if token.is_empty() { return false }
@@ -83,7 +83,7 @@ pub fn Client.work_with_messages<T: std.Json, H: ?Discard + temporal.internal.Wo
 priv fn respond_with_local_activities<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: temporal.internal.MessageHandler, U: std.Json>(
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
     local: (LocalActivity) -> LocalActivityOutcome<U>
-) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) needs { std.tasks.Tasks, ClientIo } fails { grpc.Status } {
     let events = task_history(mut c, task)?
     let eager = new_eager_pool()
     defer { close_eager_pool(move eager) }
@@ -134,7 +134,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
     jobs: std.sync.Channel<LocalJob>, eager: EagerPool, move history: TaskHistory, move reply: proto.Writer,
     behaviors: Map<str, VersioningBehavior> = Map.new()
-) -> Option<ExecutionState> needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> Option<ExecutionState> needs { std.Log, ClientIo } fails { grpc.Status } {
     let reserved = Vec.new<u64>()
     defer {
         if !reserved.is_empty() { release_eager(eager, reserved, []) }
@@ -257,7 +257,7 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
 
 priv fn renew_workflow_task<M: ?Discard + temporal.internal.MessageHandler>(mut c: Client, mut token: Vec<u8>, mut reply: proto.Writer,
     wf: BaseWorkflowContext, messages: M, previous: u64, behavior: Option<VersioningBehavior>, context: SerializationContext) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let heartbeat = std.mem.replace(mut reply, proto.Writer.new())
     let sticky = bytes_field(heartbeat.view_of(), 4)?
     if !sticky.is_empty() { reply.message(4, sticky) }
@@ -278,7 +278,7 @@ priv fn renew_workflow_task<M: ?Discard + temporal.internal.MessageHandler>(mut 
 
 priv fn complete_workflow_task(mut c: Client, token: [u8], move reply: proto.Writer,
     context: SerializationContext, workflow_behavior: Option<VersioningBehavior> = .None) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     reply.bytes(1, token)
     reply.string(3, c.identity)
     reply.string(9, c.ns)
@@ -377,7 +377,7 @@ priv fn activity_task(task: [u8], ns: str, queue: str) -> Option<Activity> fails
 }
 
 pub fn Client.poll_activity(mut c: Client, queue: str) -> Option<Activity>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let task = poll(mut c, .Activity, queue)?
     activity_task(task, c.ns, queue)?
 }

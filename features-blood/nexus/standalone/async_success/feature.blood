@@ -6,7 +6,7 @@ pub fn StandaloneGreet(mut _wf: temporal.WorkflowContext, name: str) -> str {
 }
 
 priv fn check_standalone_links(ctx: FeatureContext, mut client: temporal.Client, handle: temporal.NexusOperationHandle)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo } fails { temporal.Failure, grpc.Status } {
     let desc = client.describe_nexus_operation(handle)?
     // NexusOperationExecutionInfo.links -> Link.workflow_event -> event_ref.
     let links = pb_fields(desc.info.raw_info, 27)?

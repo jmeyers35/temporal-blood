@@ -25,7 +25,7 @@ test "tagged counters merge identical series and preserve snapshot values" {
 }
 
 test "request counters count attempts, including retried RPCs" {
-    provide { std.sys.Host } {
+    provide { grpcmtls.Native, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = recording_client(calls, 1, true)
@@ -76,7 +76,7 @@ priv fn rpc_count(counters: [CounterValue], name: str, operation: str, queue: Op
 }
 
 test "RPC metrics separate blocking calls and label the task queue" {
-    provide { std.sys.Host } {
+    provide { grpcmtls.Native, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()

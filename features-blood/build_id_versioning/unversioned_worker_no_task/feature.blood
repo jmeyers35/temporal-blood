@@ -4,8 +4,8 @@ namespace features
 pub fn BuildImmediate(mut _wf: temporal.WorkflowContext) -> bool { true }
 
 priv fn no_unversioned_task(ctx: FeatureContext, mut client: temporal.Client, options: temporal.WorkerOptions)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-        std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+        std.sys.Stdio } fails { grpc.Status } {
     let workflow = temporal.WorkflowDefinition<BuildImmediate.Registry, temporal.Arguments, bool> { name: "BuildImmediate" }
     let run = temporal.WorkflowExecutionInfo { workflow_id: ctx.task_queue.clone(), run_id: "" }
     let received = with_build(options, "") { =>

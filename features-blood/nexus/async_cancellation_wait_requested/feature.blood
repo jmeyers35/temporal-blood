@@ -43,7 +43,7 @@ impl temporal.Workflow<str, str> for NexusRelease {
 }
 
 priv fn release_handler(scenario: AsyncNexus, mut client: temporal.Client, handler: temporal.WorkflowExecutionInfo)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = client.get_workflow_handle(NexusRelease.definition(), handler.workflow_id, "")
     if scenario == .WaitRequested {
         let kinds = history_event_types(run.fetch_history(mut client)?)?

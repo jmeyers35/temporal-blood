@@ -12,7 +12,7 @@ pub fn BasicActivity(mut wf: temporal.WorkflowContext) -> str fails { temporal.W
 }
 
 pub fn run_activity(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<BasicActivity.Registry, temporal.Arguments, str> { name: "BasicActivity" }
     let options = ctx.start_options()?
     options.execution_timeout_seconds = 0

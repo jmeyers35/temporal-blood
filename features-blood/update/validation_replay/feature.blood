@@ -86,7 +86,7 @@ pub struct ValidationReplayRegistry {
 }
 
 pub fn run_validation_replay(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = client.start_workflow(BasicUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     let result = run.execute_update(mut client, BasicUpdate.update(), "update-arg",
         temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?

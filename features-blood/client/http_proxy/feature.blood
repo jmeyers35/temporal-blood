@@ -12,7 +12,7 @@ pub fn http_proxy() -> ProxyRoute { ProxyRoute {} }
 pub fn ProxyWorkflow(mut _wf: temporal.WorkflowContext) -> str { "done" }
 
 pub fn run_proxy(ctx: FeatureContext, mut client: temporal.Client, mut worker: temporal.Client, replay: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let workflow = temporal.WorkflowDefinition<ProxyWorkflow.Registry, temporal.Arguments, str> { name: "ProxyWorkflow" }
     let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
     let registered = temporal.register(ProxyWorkflow.Registry {})

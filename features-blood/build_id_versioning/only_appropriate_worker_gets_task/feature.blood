@@ -21,7 +21,7 @@ impl temporal.Workflow<temporal.Arguments, bool> for BuildWait {
 }
 
 priv fn wait_for_build(ctx: FeatureContext, mut client: temporal.Client) -> temporal.WorkflowExecutionInfo
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let run = client.start_workflow(BuildWait.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     if !client.query<temporal.Arguments, bool>(run.info, "waiting", temporal.Arguments.new())? {
         fail grpc.Status.failed_precondition("workflow is not waiting")
@@ -30,8 +30,8 @@ priv fn wait_for_build(ctx: FeatureContext, mut client: temporal.Client) -> temp
 }
 
 priv fn eligible_build(ctx: FeatureContext, mut client: temporal.Client, options: temporal.WorkerOptions)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-        std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+        std.sys.Stdio } fails { grpc.Status } {
     add_versions(mut client, ctx.task_queue)?
     let run = temporal.WorkflowExecutionInfo { workflow_id: ctx.task_queue.clone(), run_id: "" }
     let _ = with_build(options, "2.1") { => try { run = wait_for_build(ctx, mut client)? } }?

@@ -26,7 +26,7 @@ pub struct NexusOperationHandle {
 }
 
 pub fn Client.start_nexus_operation<T: std.Json>(mut c: Client, options: StandaloneNexusOptions, input: T)
-    -> NexusOperationHandle needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    -> NexusOperationHandle needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     if options.id.is_empty() || options.endpoint.is_empty() ||
         options.service.is_empty() || options.operation.is_empty() {
         fail grpc.Status.invalid_argument("expected Nexus operation ID, endpoint, service and operation")
@@ -74,7 +74,7 @@ priv fn nexus_operation_request(ns: str, handle: NexusOperationHandle) -> proto.
 }
 
 priv fn stop_nexus_operation(mut c: Client, method: str, handle: NexusOperationHandle, reason: str, request_id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let request = nexus_operation_request(c.ns, handle)?
     request.string(4, c.identity)
     request.string(5, client_request_id(request_id)?)
@@ -83,12 +83,12 @@ priv fn stop_nexus_operation(mut c: Client, method: str, handle: NexusOperationH
 }
 
 pub fn Client.cancel_nexus_operation(mut c: Client, handle: NexusOperationHandle, reason: str = "", request_id: str = "")
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     stop_nexus_operation(mut c, "RequestCancelNexusOperationExecution", handle, reason, request_id)?
 }
 
 pub fn Client.terminate_nexus_operation(mut c: Client, handle: NexusOperationHandle, reason: str = "", request_id: str = "")
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     stop_nexus_operation(mut c, "TerminateNexusOperationExecution", handle, reason, request_id)?
 }
 
@@ -138,7 +138,7 @@ pub struct NexusOperationDescription {
 }
 
 pub fn Client.describe_nexus_operation(mut c: Client, handle: NexusOperationHandle) -> NexusOperationDescription
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = nexus_operation_request(c.ns, handle)?
     request.bool(4, true)
     request.bool(5, true)
@@ -197,7 +197,7 @@ pub struct NexusOperationPoll<T> {
 
 /// Wait for a handler to start or for a terminal outcome. The first reply pins the run across long polls.
 pub fn Client.poll_nexus_operation<T: std.Json>(mut c: Client, handle: NexusOperationHandle, stage: NexusWaitStage)
-    -> NexusOperationPoll<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    -> NexusOperationPoll<T> needs { ClientIo } fails { grpc.Status } {
     let target = handle.clone()
     let wanted: u32 = if stage is .Started { 1 } else { 2 }
     loop {
@@ -228,7 +228,7 @@ pub fn Client.poll_nexus_operation<T: std.Json>(mut c: Client, handle: NexusOper
 }
 
 pub fn Client.nexus_operation_result<T: std.Json>(mut c: Client, handle: NexusOperationHandle)
-    -> Result<T, NexusOperationError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    -> Result<T, NexusOperationError> needs { ClientIo } fails { grpc.Status } {
     c.poll_nexus_operation<T>(handle, .Closed)?.outcome ?? fail grpc.Status.data_loss("missing Nexus outcome")
 }
 
@@ -238,7 +238,7 @@ pub struct NexusOperationPage {
 }
 
 pub fn Client.list_nexus_operations(mut c: Client, query: str, page_size: u32, page_token: [u8]) -> NexusOperationPage
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     if page_size > 2147483647 { fail grpc.Status.invalid_argument("Nexus page size out of range") }
     let request = proto.Writer.new()
     request.string(1, c.ns)
@@ -257,7 +257,7 @@ pub struct NexusOperationCount {
 }
 
 pub fn Client.count_nexus_operations(mut c: Client, query: str) -> NexusOperationCount
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, c.ns)
     request.string(2, query)

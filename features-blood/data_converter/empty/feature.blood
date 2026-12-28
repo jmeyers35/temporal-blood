@@ -13,7 +13,7 @@ pub fn EmptyResult(mut wf: temporal.WorkflowContext) -> Option<Vec<u8>> fails { 
 }
 
 pub fn run_empty(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<EmptyResult.Registry, temporal.Arguments, Option<Vec<u8>>> { name: "EmptyResult" }
     let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
     require(run.get_result(mut client)?.is_none(), "expected null workflow result")?

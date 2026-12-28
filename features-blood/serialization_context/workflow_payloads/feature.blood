@@ -52,7 +52,7 @@ priv fn check_signed_field(data: [u8], key: str, expected: str) fails { grpc.Sta
 }
 
 pub fn run_signed_workflow(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let options = ctx.start_options()?
     options.memo.put("ser-ctx-memo", "memo")
     options.header.put("ser-ctx-header", "header")

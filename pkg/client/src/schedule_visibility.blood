@@ -104,7 +104,7 @@ priv fn schedule_description(handle: ScheduleHandle, move raw: Vec<u8>) -> Sched
 }
 
 pub fn ScheduleHandle.describe(handle: ScheduleHandle, mut c: Client) -> ScheduleDescription
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = schedule_request(c, handle)?
     schedule_description(handle, call(mut c, "DescribeSchedule", request)?)?
 }
@@ -125,7 +125,7 @@ priv fn schedule_summary(move raw: Vec<u8>) -> ScheduleSummary fails { grpc.Stat
 }
 
 pub fn Client.list_schedules_page(mut c: Client, query: str, page_size: u32, token: [u8]) -> SchedulePage
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     validate_page_size(page_size)?
     let request = proto.Writer.new()
     request.string(1, c.ns)
@@ -139,7 +139,7 @@ pub fn Client.list_schedules_page(mut c: Client, query: str, page_size: u32, tok
 }
 
 pub fn Client.list_schedules(mut c: Client, query: str, page_size: u32) -> Vec<ScheduleSummary>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let schedules: Vec<ScheduleSummary> = []
     loop (token: Vec<u8> = []) {
         let page = c.list_schedules_page(query, page_size, token)?

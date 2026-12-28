@@ -55,7 +55,7 @@ priv fn lookup(task: temporal.LocalActivity) -> temporal.LocalActivityOutcome<st
 }
 
 priv fn demo(port: u16, queue: str, action: str)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
+    needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "blood-local-demo")?
     defer { c.close() }
     let long = action == "parallel" || action == "cancel"
@@ -91,7 +91,7 @@ pub fn main() -> u8
     if args.len() != 3 { return 2 }
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65535 { return 2 }
-    provide { std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.tasks.PoolTasks } {
         demo(port.to_u16(), args[1], args[2]) catch {
             grpc.Status { message, .. } => {
                 std.sys.Stdio.eprintln(message)

@@ -1,6 +1,6 @@
 # Run the upstream Temporal features
 
-Run `just features` with Python 3.9 or later, Blood, Git, and the Temporal CLI.
+Run `just features` with Python 3.9 or later, Blood, the OpenSSL 3 development libraries, Git, and the Temporal CLI.
 It fetches the [pinned revision](../etc/temporalio-features.pin) into
 `.cache/temporalio-features/<sha>` and starts a temporary dev server.
 To reuse a checkout at that revision, pass `--features-dir PATH` or set
@@ -38,8 +38,9 @@ Any failure or skip fails the run.
 1. Create `features-blood/<upstream path>/feature.blood`. Use distinct workflow
    and driver names across the shared `features` namespace.
 2. Write the workflow or activity and a driver that checks the upstream behavior.
-   The driver receives a [`FeatureContext`](context.blood) and borrows a client
-   during `Client.with_profile`.
+   The driver receives a [`FeatureContext`](context.blood) and borrows the client
+   that [worker.blood](../pkg/features-harness/worker.blood) opens with `Client.connect`.
+   The driver leaves cleanup to the caller.
 3. Add the path, driver, worker registration, and minimum history count to
    [registry.blood](../pkg/features-harness/registry.blood). Use zero only when
    the feature starts no workflows. Remove the path from [expected.json](expected.json).
@@ -77,6 +78,11 @@ and `feature/path:task-queue` selection.
 1. Start `bin/features-harness` with `--role worker` and one selection.
 2. Wait for `FEATURE_WORKER_READY`. A failed TLS startup check exits without this marker.
 3. Run the client with `--role client`, then send SIGTERM to the worker.
+
+All roles use the same `ConnectionOptions` for `Client.connect` and
+`WorkerOptions.connection`. The [executable](../pkg/features-harness/main.blood)
+provides `grpcmtls.Native` even for cleartext. Its [manifest](../pkg/features-harness/package.blood)
+authorizes `grpcmtls` directly. That package supplies the OpenSSL link flags.
 
 All roles support TLS and HTTP CONNECT proxies. For mutual TLS, pass both
 `--client-cert-path` and `--client-key-path` to each process. Use

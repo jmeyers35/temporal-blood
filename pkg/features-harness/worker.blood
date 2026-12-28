@@ -2,13 +2,13 @@ namespace features_harness
 
 priv fn replay<R: temporal.Registry>(registered: temporal.Registered<R>, mut client: temporal.Client,
     queue: str, minimum: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Stdio } fails { grpc.Status } {
     replay_histories(mut client, queue, minimum) { events => try registered.replay(events) }?
 }
 
 priv fn replay_histories(mut client: temporal.Client, queue: str, minimum: u64,
     check: (Vec<Vec<u8>>) -> Result<(), temporal.Failure>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Stdio } fails { grpc.Status } {
     let escaped = queue.replace("\\", "\\\\").replace("'", "''")
     let deadline = std.sys.Clock.now() + 5_000_000_000
     loop {
@@ -75,39 +75,40 @@ priv fn await_shutdown(stop: std.tasks.CancelSource, move watcher: std.sys.Signa
 
 priv fn with_client(feature: Feature, control: features.WorkerControl, options: temporal.ConnectionOptions,
     body: (mut temporal.Client) -> Result<(), grpc.Status>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
-    let profile = options.clone()
-    if feature is .EncodedFailure || feature is .Sync(.FailureCodec) {
-        profile.converter.encode_failure_attributes = true
-    }
-    temporal.Client.with_profile(profile) { mut client =>
-        if feature is .Sync(scenario) && scenario.service() == "codec-service" {
-            try client.with_conversion<()>(
-                { op, data => try scenario.convert(control.nexus, op, data) },
-                { mut converted => body(mut converted).clone() })
-        } else if feature is .EncodedHeaders {
-            try client.with_conversion<()>(
-                { op, data => try features.tracing_codec(op, data) },
-                { mut converted => body(mut converted).clone() })
-        } else if feature is .Serialization(_) {
-            try client.with_context_conversion<()>(
-                { op, context, data => try features.signing_codec(control.signatures, op, context, data) },
-                { mut converted => body(mut converted).clone() })
-        } else if feature is .Codec {
-            try client.with_conversion<()>(
-                { op, data => try features.base64_codec(op, data) },
-                { mut converted => body(mut converted).clone() })
-        } else if feature is .BinaryProtobuf || feature is .JsonProtobuf {
-            try client.with_payload_converter<features.DataBlob, features.BlobConverter, ()>(
-                features.BlobConverter { json: feature is .JsonProtobuf }, { mut converted => body(mut converted).clone() })
-        } else { body(mut client) }
-    }?
+    needs { temporal.ClientIo, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks } fails { grpc.Status } {
+    let client = temporal.Client.connect(options)?
+    defer { client.close() }
+    with_converters(feature, control, mut client, body)?
+}
+
+priv fn with_converters(feature: Feature, control: features.WorkerControl, mut client: temporal.Client,
+    body: (mut temporal.Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status> needs { std.tasks.Tasks } {
+    if feature is .Sync(scenario) && scenario.service() == "codec-service" {
+        try client.with_conversion<()>(
+            { op, data => try scenario.convert(control.nexus, op, data) },
+            { mut converted => body(mut converted).clone() })
+    } else if feature is .EncodedHeaders {
+        try client.with_conversion<()>(
+            { op, data => try features.tracing_codec(op, data) },
+            { mut converted => body(mut converted).clone() })
+    } else if feature is .Serialization(_) {
+        try client.with_context_conversion<()>(
+            { op, context, data => try features.signing_codec(control.signatures, op, context, data) },
+            { mut converted => body(mut converted).clone() })
+    } else if feature is .Codec {
+        try client.with_conversion<()>(
+            { op, data => try features.base64_codec(op, data) },
+            { mut converted => body(mut converted).clone() })
+    } else if feature is .BinaryProtobuf || feature is .JsonProtobuf {
+        try client.with_payload_converter<features.DataBlob, features.BlobConverter, ()>(
+            features.BlobConverter { json: feature is .JsonProtobuf }, { mut converted => body(mut converted).clone() })
+    } else { body(mut client) }
 }
 
 priv fn drive(control: features.WorkerControl, feature: Feature, opts: Options, ctx: features.FeatureContext) -> features.Outcome
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
+    needs { std.Log, temporal.ClientIo, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks } fails { grpc.Status } {
     let outcome: features.Outcome = .Passed
     with_client(feature, control, opts.connection) { mut client =>
         try { outcome = execute(feature, ctx, mut client, control, opts)? }
@@ -128,10 +129,10 @@ priv fn nexus_services(feature: Feature) -> Vec<str> {
 priv fn poll_worker<R: temporal.Registry + std.Shareable>(registered: temporal.Registered<R>,
     options: temporal.WorkerOptions, stop: std.tasks.CancelSource, feature: Feature,
     control: features.WorkerControl, polling: Pollers)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { temporal.Failure } {
-    registered.run_with_services_and_local(options, stop, nexus_services(feature), { connection, body =>
-        try with_client(feature, control, connection, body)
+    needs { std.Log, temporal.ClientIo, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio } fails { temporal.Failure } {
+    registered.run_with_services_and_local(options, stop, nexus_services(feature), { mut client, body =>
+        with_converters(feature, control, mut client, body)
     }, { task =>
         match feature {
             .Async(scenario) => scenario.handle(task, options.task_queue)
@@ -164,8 +165,8 @@ priv fn poll_worker<R: temporal.Registry + std.Shareable>(registered: temporal.R
 
 priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: Options, ctx: features.FeatureContext, move registry: R,
     minimum: u64) -> features.Outcome
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
+    needs { std.Log, temporal.ClientIo, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals } fails { grpc.Status } {
     let control = features.WorkerControl { stop: std.tasks.CancelSource.new() }
     defer { control.stop.close(); let _ = control.signatures.into_inner() }
     if ctx.role == .Client {
@@ -208,8 +209,10 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
         if !(options.connection.security is .Cleartext) {
             let probe = options.connection.clone()
             probe.rpc_timeout_ms = options.poll_timeout_ms
-            let result = try temporal.Client.with_profile(probe) { mut client =>
-                try client.check_connection()
+            let result = try {
+                let client = temporal.Client.connect(probe)?
+                defer { client.close() }
+                client.check_connection()?
             }
             if result is .Err(error) {
                 signals.close() ?? ()
@@ -272,8 +275,7 @@ priv fn supervise<R: temporal.Registry + std.Shareable>(feature: Feature, opts: 
 
 // Use a single worker poll so the tested side owns exactly one CONNECT tunnel.
 priv fn proxy_workflow(route: features.ProxyRoute, opts: Options, ctx: features.FeatureContext) -> features.Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, grpcmtls.Native } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { grpc.Status } {
     if ctx.role != .Both { fail grpc.Status.failed_precondition("proxy tests require a local worker") }
     let .Some(proxy) = opts.connection.http_connect_proxy else {
         fail grpc.Status.invalid_argument("missing --http-proxy-url")
@@ -284,11 +286,11 @@ priv fn proxy_workflow(route: features.ProxyRoute, opts: Options, ctx: features.
     let worker_options = opts.connection.clone()
     client_options.http_connect_proxy = if route.worker { .None } else { .Some(tunnel.clone()) }
     worker_options.http_connect_proxy = if route.worker { .Some(tunnel.clone()) } else { .None }
-    temporal.Client.with_profile(client_options) { mut client =>
-        try temporal.Client.with_profile(worker_options) { mut worker =>
-            try features.run_proxy(ctx, mut client, mut worker, opts.replay)
-        }
-    }?
+    let client = temporal.Client.connect(client_options)?
+    defer { client.close() }
+    let worker = temporal.Client.connect(worker_options)?
+    defer { worker.close() }
+    features.run_proxy(ctx, mut client, mut worker, opts.replay)?
     .Passed
 }
 
@@ -308,8 +310,8 @@ priv fn deployment_worker(opts: Options, ctx: features.FeatureContext, build: st
 }
 
 priv fn supervise_versions(scenario: features.Routing, opts: Options, ctx: features.FeatureContext) -> features.Outcome
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    needs { std.Log, temporal.ClientIo, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio } fails { grpc.Status } {
     if ctx.role != .Both { fail grpc.Status.failed_precondition("routing requires both local workers") }
     let control = features.WorkerControl { stop: std.tasks.CancelSource.new() }
     defer { control.stop.close(); let _ = control.signatures.into_inner() }
@@ -322,7 +324,7 @@ priv fn supervise_versions(scenario: features.Routing, opts: Options, ctx: featu
         let parent = std.tasks.scope_token()
         let shutdown = features.WorkerShutdown.new()
         let worker1 = fork {
-            let result = try one.run_with_profile(first, control.stop, temporal.unknown_activity) { event =>
+            let result = try one.run(first, control.stop, temporal.unknown_activity) { event =>
                 shutdown.observe(event)
                 if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
             }
@@ -330,7 +332,7 @@ priv fn supervise_versions(scenario: features.Routing, opts: Options, ctx: featu
             result
         }
         let worker2 = fork {
-            let result = try two.run_with_profile(second, control.stop, temporal.unknown_activity) { event =>
+            let result = try two.run(second, control.stop, temporal.unknown_activity) { event =>
                 shutdown.observe(event)
                 if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
             }
@@ -400,20 +402,18 @@ test "a parented workflow span must belong to the calling trace and span" {
 }
 
 priv fn supervise_builds(scenario: features.BuildScenario, opts: Options, ctx: features.FeatureContext) -> features.Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio } fails { grpc.Status } {
     if ctx.role != .Both { fail grpc.Status.failed_precondition("build routing requires local workers") }
     let minimum: u64 = match scenario { .Continue | .Children => 3, _ => 1 }
-    temporal.Client.with_profile(opts.connection) { mut client =>
-        try {
-            scenario.run(ctx, mut client, opts.connection.clone())?
-            if opts.replay {
-                replay_histories(mut client, ctx.task_queue, minimum) { events =>
-                    let build = features.completed_build(events) ?? return .Err(temporal.Failure { message: "invalid build stamp" })
-                    try temporal.register(features.BuildWorkflows.new(build)).replay(events)
-                }?
-            }
-        }
-    }?
+    let client = temporal.Client.connect(opts.connection)?
+    defer { client.close() }
+    scenario.run(ctx, mut client, opts.connection.clone())?
+    if opts.replay {
+        replay_histories(mut client, ctx.task_queue, minimum) { events =>
+            let build = features.completed_build(events) ?? return .Err(temporal.Failure { message: "invalid build stamp" })
+            try temporal.register(features.BuildWorkflows.new(build)).replay(events)
+        }?
+    }
     .Passed
 }

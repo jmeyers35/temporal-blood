@@ -56,7 +56,7 @@ priv fn check_standalone_failure(error: temporal.FailureDetail, expected: str) f
 }
 
 pub fn StandaloneNexus.run(feature: StandaloneNexus, ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let operation = feature.operation()
     let options = temporal.StandaloneNexusOptions {
         id: "$operation-${temporal.request_id()?}"

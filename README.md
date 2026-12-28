@@ -2,13 +2,13 @@
 
 Write Temporal workflows and activities in [Blood](https://github.com/anomalyco/blood). This SDK is experimental.
 
-You need [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang, and a Temporal Server. The [Temporal CLI](https://github.com/temporalio/cli/releases) includes a local development server.
+You need [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang, the OpenSSL 3 development libraries, and a Temporal Server. The [Temporal CLI](https://github.com/temporalio/cli/releases) includes a local development server.
 
 See the [Rust SDK 1.4.0 comparison](docs/parity.md) for coverage and [limits on AWS Lambda and WebAssembly](docs/parity.md#remaining-gaps).
 
 ## Quick start
 
-The [hello example](pkg/sdk/examples/hello/) runs a workflow that greets someone by name.
+The [hello example](pkg/sdk/examples/hello/) runs a workflow that greets someone by name. On macOS with Homebrew, install `openssl@3` and run `export LIBRARY_PATH="$(brew --prefix openssl@3)/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"` before building.
 
 ### Activities
 
@@ -42,7 +42,7 @@ let registered = temporal.register(GreetingWorkflow.Registry {})
 registered.worker(options, greet.remote, temporal.unknown_local_activity)?
 ```
 
-For [mutual TLS](docs/reference.md#tls-and-client-certificates), use `registered.run_with_profile`.
+For [mutual TLS](docs/reference.md#tls-and-client-certificates), replace the local connection in `options.connection` with TLS options that include a client certificate and key. The worker call stays the same.
 
 ### Start a workflow
 
@@ -61,6 +61,8 @@ let handle = client.start_workflow(workflow, "Ada", temporal.WorkflowStartOption
 let result = handle.get_result(mut client)?
 std.sys.Stdio.write_out("$result\n")?
 ```
+
+For a remote server, pass the same [connection options](docs/reference.md#client-connections) to `Client.connect` that you use for `WorkerOptions.connection`.
 
 ### Run locally
 
@@ -111,9 +113,11 @@ For integration tests, use a [temporary CLI server](docs/reference.md#local-work
 
 ## Use the SDK in another project
 
-Add `temporal` to your application's `package.blood`. Blood resolves `grpcmtls`, `protojson`, `wellknown`, and `wasmtime` from the same commit. Your project must grant transitive dependencies their capabilities and FFI access. Blood ignores grants in fetched packages.
+For a client or worker, add `temporal` and `grpcmtls` to `package.blood`. Replace both `<commit>` values with the same full Git commit ID. Blood resolves `protojson`, `wellknown`, and `wasmtime` at that commit.
 
-If your app is a nested workspace member, put the `grants` block in the root `workspace.blood`.
+Blood requires a direct dependency with `allow_ffi: true` to provide `grpcmtls.Native` in `main` or a test. Client calls and `close()` need this service even for cleartext. [grpcmtls](pkg/grpcmtls/package.blood) declares the OpenSSL link libraries. Your app can omit the `ssl` and `crypto` entries.
+
+Blood ignores grants in fetched packages. If your app is a nested workspace member, put the `grants` block in the root `workspace.blood`.
 
 ```rust
 Package {
@@ -124,16 +128,25 @@ Package {
 			name: "temporal"
 			source: .Git {
 				url: "https://github.com/jmeyers35/temporal-blood"
-				rev: "9e085d85a4832e96462abe340bdc5fc35cb0e69f"
+				rev: "<commit>"
 				path: "pkg"
 			}
 			allow_ffi: true
 			caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
 		}
+		Dep {
+			name: "grpcmtls"
+			source: .Git {
+				url: "https://github.com/jmeyers35/temporal-blood"
+				rev: "<commit>"
+				path: "pkg/grpcmtls"
+			}
+			allow_ffi: true
+			caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+		}
 	]
 	grants: [
 		Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-		Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
 		Grant { via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 		Grant { via: ["temporal", "http", "schedule"], caps: [.Clock] }
 		Grant { via: ["temporal", "tls"], caps: [.Fs] }
@@ -143,7 +156,33 @@ Package {
 }
 ```
 
-For a local checkout, set `url` to `file:///absolute/path/to/temporal-blood` and `rev` to its commit. Export `BLOOD_PKG_ALLOW_LOCAL=1` so Blood accepts the local Git URL for sibling packages. Blood rejects `.Path` dependencies outside your workspace.
+Provide the services in [`main`](pkg/sdk/examples/hello/main.blood). This client checks the local development server on port 7233.
+
+```blood
+namespace app
+
+pub fn main() -> u8 {
+	provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
+		let options = temporal.ConnectionOptions {
+			host: "127.0.0.1"
+			security: .Cleartext
+			allow_private_ips: true
+		}
+		let client = temporal.Client.connect(options) ?? return 1
+		defer { client.close() }
+		client.check_connection() ?? return 1
+		0
+	}
+}
+```
+
+If you only define workflows, omit the `grpcmtls` dependency and the provider. Add this grant to `grants` instead.
+
+```blood
+Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+```
+
+For a local checkout, set both URLs to `file:///absolute/path/to/temporal-blood` and both revisions to the output of `git rev-parse HEAD` in that checkout. Export `BLOOD_PKG_ALLOW_LOCAL=1` so Blood accepts the local Git URL for sibling packages. Blood rejects `.Path` dependencies outside your workspace.
 
 ```sh
 blood pkg lock
@@ -174,7 +213,7 @@ Browse [all examples](pkg/sdk/examples/) or see the [SDK reference](docs/referen
 Install [just](https://github.com/casey/just) and run `blood pkg fetch`. Run `just` to list the [checks](justfile).
 
 - `just checks` runs lint, workspace tests, property tests, and history comparisons.
-- `just consumer` checks an external app against the current Git commit and lints the app and all five SDK packages.
+- `just consumer` checks a workflow-only app and builds and runs a native client and worker against the current Git commit.
 - `just offline` runs `just checks` plus compile-fail tests, native replay, and [TLC checks](.agents/skills/formal-verify-temporal-blood/SKILL.md).
 - `just verify` runs the main CI suite with a fresh Temporal server and includes TLC when installed.
 - `just features` checks [upstream feature coverage](features-blood/README.md) and runs the Blood ports with replay.

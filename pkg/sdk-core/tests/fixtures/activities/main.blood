@@ -1,7 +1,7 @@
 namespace activities
 
 priv fn activity_demo(port: u16, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { temporal.ClientIo, std.sys.Random }
     fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "activity-worker")?
     defer { c.close() }
@@ -48,25 +48,27 @@ priv fn activity_demo(port: u16, queue: str)
 pub fn main() -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError } {
-    let args = std.os.args()
-    if args.len() != 2 { return 2 }
-    let port = std.num.parse_u64(args[0]) ?? 0
-    if port == 0 || port > 65535 { return 2 }
-    activity_demo(port.to_u16(), args[1]) catch {
-        grpc.Status { code, message, .. } => {
-            std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
-            return 1
+    provide { grpcmtls.Native } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        activity_demo(port.to_u16(), args[1]) catch {
+            grpc.Status { code, message, .. } => {
+                std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
+                return 1
+            }
         }
-    }
-    std.sys.Stdio.write_out("PASS  heartbeat, retry, recovered checkpoint, external completion by ID\n")?
-    standalone_demo(port.to_u16(), args[1]) catch {
-        grpc.Status { code, message, .. } => {
-            std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
-            return 1
+        std.sys.Stdio.write_out("PASS  heartbeat, retry, recovered checkpoint, external completion by ID\n")?
+        standalone_demo(port.to_u16(), args[1]) catch {
+            grpc.Status { code, message, .. } => {
+                std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
+                return 1
+            }
         }
+        std.sys.Stdio.write_out("PASS  standalone activity completion, cancellation, failure and termination\n")?
+        0
     }
-    std.sys.Stdio.write_out("PASS  standalone activity completion, cancellation, failure and termination\n")?
-    0
 }
 
 @derive(Copy)
@@ -87,7 +89,7 @@ impl temporal.ActivityInboundInterceptor<str> for Catalog {
 }
 
 priv fn start(mut c: temporal.Client, id: str, queue: str) -> temporal.ActivityHandle
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     c.start_activity(temporal.StandaloneActivityOptions {
         id: id.clone()
         name: "Fetch-$queue"
@@ -100,7 +102,7 @@ priv fn start(mut c: temporal.Client, id: str, queue: str) -> temporal.ActivityH
 }
 
 priv fn standalone_demo(port: u16, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "standalone-worker")?
     defer { c.close() }
 

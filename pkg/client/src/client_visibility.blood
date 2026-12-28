@@ -104,7 +104,7 @@ priv fn metadata_string(metadata: [u8], tag: u32) -> Option<str> fails { grpc.St
 }
 
 pub fn Client.describe(mut c: Client, run: WorkflowExecutionInfo) -> WorkflowExecutionDescription
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = run_request(c.ns, run)?
     let raw = call(mut c, "DescribeWorkflowExecution", request)?
     let metadata = bytes_field(bytes_field(raw, 1)?, 5)?
@@ -115,7 +115,7 @@ pub fn Client.describe(mut c: Client, run: WorkflowExecutionInfo) -> WorkflowExe
 }
 
 pub fn Client.list_workflows_page(mut c: Client, query: str, page_size: u32, token: [u8]) -> WorkflowPage
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     validate_page_size(page_size)?
     let request = proto.Writer.new()
     request.string(1, c.ns)
@@ -129,7 +129,7 @@ pub fn Client.list_workflows_page(mut c: Client, query: str, page_size: u32, tok
 }
 
 pub fn Client.list_workflows(mut c: Client, query: str, page_size: u32) -> Vec<WorkflowExecution>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let executions: Vec<WorkflowExecution> = []
     loop (token: Vec<u8> = []) {
         let page = c.list_workflows_page(query, page_size, token)?
@@ -150,7 +150,7 @@ pub struct WorkflowCount {
 }
 
 pub fn Client.count_workflows(mut c: Client, query: str) -> WorkflowCount
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, c.ns)
     request.string(2, query)

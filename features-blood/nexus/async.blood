@@ -119,7 +119,7 @@ pub struct AsyncNexusRegistry {
 }
 
 pub fn AsyncNexus.run(scenario: AsyncNexus, ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<AsyncNexusCaller.Registry, AsyncCall, str> { name: "AsyncNexusCaller" }
     let call = AsyncCall { scenario, endpoint: ctx.nexus_endpoint.clone() }
     let run = client.start_workflow(workflow, call, ctx.start_options()?)?

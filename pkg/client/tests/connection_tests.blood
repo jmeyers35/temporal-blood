@@ -10,3 +10,93 @@ test "transport requires secure authorization and forwards metadata" {
     options.security = .Cleartext
     assert (try connection_headers(options)) is .Err(e) && e.code is .InvalidArgument
 }
+
+test "Client.connect rejects invalid Unix proxy paths and conflicting proxies" {
+    provide { grpcmtls.Native, std.sys.Host } {
+        let tcp = Option.Some(HttpConnectProxyOptions { host: "localhost", port: 8080 })
+        let long_path = "/${std.text.repeat("x", 107)}"
+        for (path, proxy) in [
+            ("/tmp/proxy.sock", tcp), ("proxy.sock", .None),
+            (long_path, .None), ("/tmp/proxy\0.sock", .None)
+        ] {
+            let options = ConnectionOptions {
+                host: "localhost"
+                allow_private_ips: true
+                http_connect_proxy: proxy.clone()
+                unix_http_connect_proxy: .Some(UnixHttpConnectProxyOptions { path: path.clone() })
+            }
+            let result = try {
+                let client = Client.connect(options)?
+                client.close()
+            }
+            assert result is .Err(e) && e.code is .InvalidArgument
+        }
+    }
+}
+
+priv fn connect_and_close(options: ConnectionOptions)
+    needs { ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { grpc.Status } {
+    let client = Client.connect(options)?
+    client.close()
+}
+
+test "Client.connect waits for a full Unix proxy backlog until the connect deadline" {
+    if !std.os.linux() { return }
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new_in("/tmp", "proxy")?
+        defer { dir.close_quiet() }
+        let path = dir.join("proxy.sock")?
+        let listener = std.sys.Unix.listen(path, 0)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let queued = std.sys.Unix.connect(path)?
+        defer { std.sys.Net.close_quiet(move queued) }
+        let options = ConnectionOptions {
+            host: "localhost"
+            allow_private_ips: true
+            security: .Cleartext
+            unix_http_connect_proxy: .Some(UnixHttpConnectProxyOptions { path })
+            connect_timeout_ms: 100
+        }
+        let start = std.sys.Clock.now()
+        let result = try connect_and_close(options)
+        let elapsed = std.sys.Clock.now() - start
+        assert result is .Err(e) && e.code is .Unavailable
+        assert elapsed >= 90_000_000 && elapsed < 2_000_000_000
+
+        options.connect_timeout_ms = 2000
+        scope {
+            let token = std.tasks.scope_token()
+            let alarm = fork {
+                if !token.wait_timeout(30_000_000) { token.cancel() }
+            }
+            let cancelled = try connect_and_close(options)
+            alarm.join_ok()
+            assert cancelled is .Err(e) && e.code is .Cancelled
+        }
+
+        scope {
+            let token = std.tasks.scope_token()
+            let dial = fork {
+                errdefer { token.cancel() }
+                connect_and_close(options)?
+            }
+            let served = try {
+                assert !token.wait_timeout(30_000_000)
+                std.sys.Net.close_quiet(std.sys.Unix.accept(listener)?)
+                let poll = std.sys.Poll.open()?
+                defer { std.sys.Poll.close(mut poll) ?? () }
+                std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+                let events: Vec<std.sys.PollEvent> = []
+                let deadline = http.read_deadline(std.sys.Clock.now(), options.connect_timeout_ms)
+                assert http.poll.wait_until(mut poll, mut events, .Some(deadline))? is .Ready
+                let peer = std.sys.Unix.accept(listener)?
+                defer { std.sys.Net.close_quiet(move peer) }
+                let request = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_upto(peer, mut request, 4096)? > 0
+                std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\n\r\n")?
+            }
+            dial.join()?
+            served?
+        }
+    }
+}

@@ -7,7 +7,7 @@ pub struct ShutdownEntries {
 }
 
 pub fn shutdown_activity(mut client: temporal.Client, task: temporal.Activity, control: WorkerControl)
-    -> temporal.ActivityOutcome<std.json.Value> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    -> temporal.ActivityOutcome<std.json.Value> needs { std.tasks.Tasks, temporal.ClientIo } {
     if task.name != "ShutdownActivity" { return temporal.unknown_activity(mut client, task) }
     let behavior = task.argument<str>() catch {
         temporal.Failure { message } => return .Failed(temporal.ActivityFailure.permanent(move message))
@@ -60,7 +60,7 @@ pub fn Shutdown(mut wf: temporal.WorkflowContext) -> str fails { temporal.Workfl
 }
 
 pub fn run_shutdown(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { temporal.ClientIo, std.sys.Random }
     fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<Shutdown.Registry, temporal.Arguments, str> { name: "Shutdown" }
     let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?

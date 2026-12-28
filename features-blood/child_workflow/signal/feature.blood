@@ -44,7 +44,7 @@ pub struct SignalChildren {
 }
 
 pub fn run_child_signal(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<UnblockParent.Registry, temporal.Arguments, str> { name: "UnblockParent" }
     let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
     require(run.get_result(mut client)? == "unblock", "child did not return the unblock message")?

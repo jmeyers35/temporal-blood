@@ -21,7 +21,7 @@ pub struct SignedChildren {
 }
 
 priv fn check_signed_child(ctx: FeatureContext, mut client: temporal.Client, parent: str, events: Vec<Vec<u8>>, child_id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo } fails { temporal.Failure, grpc.Status } {
     require(!child_id.is_empty() && child_id != parent, "expected a distinct child workflow ID")?
     let expected = "wf|${ctx.namespace_name}|$child_id"
     check_signature(pb_bytes(ctx_attrs(events, 34)?, 5)?, expected)?
@@ -31,7 +31,7 @@ priv fn check_signed_child(ctx: FeatureContext, mut client: temporal.Client, par
 }
 
 pub fn run_signed_child(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = SignedParent.start(mut client, "hello", ctx.start_options()?)?
     require(run.get_result(mut client)? == "hello|child", "unexpected child result")?
     let events = client.fetch_raw_history(run.info)?

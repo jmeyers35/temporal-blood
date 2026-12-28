@@ -1,7 +1,7 @@
 namespace features
 
 pub fn run_schedule_trigger(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let handle = client.create_schedule(temporal.request_id()?, paused_schedule(ctx, 60)?)?
     errdefer { handle.delete(mut client) ?? () }
     handle.trigger(mut client, .Unspecified)?

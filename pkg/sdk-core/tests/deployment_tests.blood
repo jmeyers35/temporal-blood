@@ -93,7 +93,7 @@ test "a pinned workflow leaves the worker default intact for the next type" {
         version, use_worker_versioning: true, default_versioning_behavior: .Some(.AutoUpgrade)
     })
     w.validate()?
-    provide { std.sys.Host, std.Log.Null } {
+    provide { grpcmtls.Native, std.sys.Host, std.Log.Null } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = build_id_client(calls, 2)
@@ -124,7 +124,7 @@ test "a pinned workflow leaves the worker default intact for the next type" {
 }
 
 test "deployment listing follows opaque page tokens and returns creation times" {
-    provide { std.sys.Host } {
+    provide { grpcmtls.Native, std.sys.Host } {
         let calls = std.sync.Channel.new<RpcRequest>(2)
         defer { calls.release() }
         let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(2)
@@ -157,7 +157,7 @@ test "deployment listing follows opaque page tokens and returns creation times" 
 }
 
 test "deployment deletion waits for drainage unless the caller opts out" {
-    provide { std.sys.Host } {
+    provide { grpcmtls.Native, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = recording_client(calls, 3)

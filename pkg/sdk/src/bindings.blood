@@ -84,7 +84,7 @@ pub trait ActivityMetadata {
         Payload, temporal.internal.transfer_command, temporal.internal.transfer_result,
         transfer_payload, Client, WorkflowStartOptions, WorkflowHandle, temporal.internal.start_workflow,
         TransferWorkflowHandle, temporal.internal.start_transfer_workflow,
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        grpcmtls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
         WorkflowError, Registry, temporal.internal.check_workflow, temporal.internal.unknown_message,
         temporal.internal.workflow_bytes, temporal.internal.empty_snapshot, temporal.internal.unknown_handler,
         WorkflowContext.base, BaseWorkflowContext.argument, BaseWorkflowContext.argument_at, ChildWorkflowOptions,
@@ -118,7 +118,7 @@ pub trait activity {}
         ActivityMetadata, temporal.internal.activity_bytes, Failure, ActivityFailure, ActivityInfo, ActivityContext,
         Client, Activity, Activity.argument, Activity.argument_at, std.json.Value, ActivityOutcome,
         temporal.internal.check_activity, ActivityFailure.permanent,
-        std.Result, Client.with_heartbeat_failure, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, heartbeat_input])
+        std.Result, Client.with_heartbeat_failure, std.tasks.Tasks, grpcmtls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, heartbeat_input])
 pub trait heartbeat_activity {}
 
 priv fn param(name: str, ty: std.meta.Ty, mode: std.meta.Convention) -> std.meta.ParamSig {
@@ -136,7 +136,7 @@ pub fn temporal.internal.workflow_bytes<T>(activity: bool) -> bool {
 }
 
 priv fn binding(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } {
-    let path = if name.starts_with("std.") { name.clone() } else { "temporal.$name" }
+    let path = if name.starts_with("std.") || name.starts_with("grpcmtls.") { name.clone() } else { "temporal.$name" }
     for def in s.uses {
         if s.defs[def.id].path == path { return def }
     }
@@ -183,7 +183,7 @@ priv fn binding_call(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.
     let output = wire_type(mut b, s, sig.return_type)?
     let types: Vec<std.meta.Ty> = [input, output]
     let result = if client {
-        for service in ["std.sys.Net", "std.sys.Poll", "std.sys.Clock", "std.sys.Random"] {
+        for service in ["grpcmtls.Native", "std.sys.Net", "std.sys.Poll", "std.sys.Clock", "std.sys.Random"] {
             needs.push(binding_ty(mut b, s, service)?)
         }
         let registry = std.meta.push_ty(mut b, .Emitted { item: 0 })
@@ -398,7 +398,7 @@ priv fn activity_plan(s: std.meta.Schema, heartbeat: bool) -> std.meta.DerivePla
         body = activity_outcome(mut b, s, if heartbeat { binding(s, "std.Result")? } else { outcome }, json, body, typed, heartbeat)?
         if heartbeat {
             let heartbeat_needs = needs.clone()
-            for service in ["std.tasks.Tasks", "std.sys.Net", "std.sys.Poll", "std.sys.Clock"] {
+            for service in ["grpcmtls.Native", "std.tasks.Tasks", "std.sys.Net", "std.sys.Poll", "std.sys.Clock"] {
                 let def = binding(s, service)?
                 let included = false
                 for need in sig.needs { if need.id == def.id { included = true } }

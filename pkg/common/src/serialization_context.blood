@@ -77,7 +77,7 @@ priv fn index_schedules(mut pending: Map<u64, str>, mut ids: Map<u64, str>, even
 }
 
 priv fn history_schedules(mut c: Client, method: str, data: [u8], request: [u8])
-    -> Map<u64, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    -> Map<u64, str> needs { ClientIo } fails { grpc.Status } {
     let ids = Map.new<u64, str>()
     let (execution, token, next, events) = if method == "GetWorkflowExecutionHistory" {
         (bytes_field(request, 2)?, bytes_field(request, 4)?, bytes_field(data, 3)?, history_events(data)?)

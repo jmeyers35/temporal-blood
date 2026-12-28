@@ -180,7 +180,7 @@ priv fn tune_slots(i: WorkerInstance, w: WorkerOptions, tuner: ResourceBasedTune
 }
 
 priv fn graceful_poll_shutdown(mut c: Client) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, c.ns)
     request.bool(3, true)
@@ -193,7 +193,7 @@ priv fn graceful_poll_shutdown(mut c: Client) -> bool
 }
 
 priv fn shutdown_worker(mut c: Client, i: WorkerInstance, w: WorkerOptions)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, c.ns)
     request.string(2, i.sticky_name)
@@ -266,7 +266,7 @@ priv fn sticky_history(move cached: Option<ExecutionState>, move delta: Vec<Vec<
 priv fn pooled_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: temporal.internal.MessageHandler>(
     mut c: Client, w: WorkerOptions, instance: WorkerInstance, histories: std.sync.Mutex<HistoryCache>, handler: H, messages: M, task: [u8],
     token: Vec<u8>, jobs: std.sync.Channel<LocalJob>, observe: (WorkerEvent) -> ())
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.Log, ClientIo } fails { grpc.Status } {
     let reply = proto.Writer.new()
     reply.string(19, instance.key)
     let .Some(limits) = w.sticky else {
@@ -324,7 +324,7 @@ pub fn Registered.run_tuned<R: Registry + std.Shareable>(h: Registered<R>, optio
     tuner: ResourceBasedTuner, stop: std.tasks.CancelSource,
     activity: (mut Client, Activity) -> ActivityOutcome<std.json.Value>,
     local: (LocalActivity) -> LocalActivityOutcome<std.json.Value>, observe: (WorkerEvent) -> ())
-    needs { std.Log, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.Log, std.tasks.Tasks, ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { Failure } {
     options.run_tuned<std.json.Value, Registered<R>, Registered<R>, std.json.Value, std.json.Value>(
         tuner, stop, h, h, activity, local, observe) catch {
