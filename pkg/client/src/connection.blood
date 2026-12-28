@@ -75,6 +75,9 @@ pub fn Client.connect(options: ConnectionOptions) -> Client
         if !proxy.path.starts_with("/") || options.http_connect_proxy.is_some() {
             fail grpc.Status.invalid_argument("expected one absolute Unix proxy path")
         }
+        if proxy.path.len() > std.os.UNIX_PATH_MAX || proxy.path.contains("\0") {
+            fail grpc.Status.invalid_argument("Unix proxy path is too long or contains a NUL byte")
+        }
         let tunnel = grpcmtls.Tunnel.new(options.host, options.port, options.allow_private_ips,
             "127.0.0.1", options.port, proxy.basic_auth)?
         let raw = grpcmtls.Native.unix_connect(proxy.path)
