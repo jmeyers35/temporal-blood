@@ -2,7 +2,10 @@ Package {
     name: "grpcmtls"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     ffi: Ffi {
-        common: Link { c_sources: ["unix.c"], libs: ["ssl", "crypto"] }
+        common: Link { libs: ["ssl", "crypto"] }
+        linux: Link { c_sources: ["unix.c"] }
+        macos: Link { c_sources: ["unix.c"] }
+        windows: Link { c_sources: ["windows.c"] }
         symbols: [
             "temporal_unix_connect",
             "TLS_client_method", "SSL_CTX_new", "SSL_CTX_free",
