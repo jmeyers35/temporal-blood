@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the committed SDK as the only dependency of an external Blood app."""
+"""Check workflow-only and native Blood apps against the committed SDK."""
 
 import json
 import os
@@ -17,11 +17,10 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "temporal", source: .Git { url: "$url", rev: "$rev", path: "pkg" },
-              allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+              allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }$native
     ]
     grants: [
-        Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }$grant
         Grant { via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["temporal", "http", "schedule"], caps: [.Clock] }
         Grant { via: ["temporal", "tls"], caps: [.Fs] }
@@ -30,11 +29,41 @@ Package {
     ]
 }
 """)
+NATIVE_DEP = Template("""
+        Dep { name: "grpcmtls", source: .Git { url: "$url", rev: "$rev", path: "pkg/grpcmtls" },
+              allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }""")
+WORKFLOW_GRANT = """
+        Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }"""
 MAIN = """\
 namespace reviewapp
 
 @derive(temporal.workflow)
 pub fn Approve(mut _wf: temporal.WorkflowContext, reviewer: str) -> bool { reviewer == "ada" }
+"""
+NATIVE_MAIN = MAIN + """
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
+        let connection = temporal.ConnectionOptions {
+            host: "127.0.0.1"
+            client_tls: .Some(grpcmtls.Identity { certificate: [1], private_key: [2] })
+        }
+        let result = try {
+            let client = temporal.Client.connect(connection)?
+            defer { client.close() }
+            client.check_connection()?
+        }
+        if !(result is .Err(error) && error.code is .InvalidArgument && error.message.contains("PEM")) {
+            return 1
+        }
+
+        let options = temporal.WorkerOptions { connection, task_queue: "review" }
+        let stop = std.tasks.CancelSource.new()
+        defer { stop.close() }
+        let registered = temporal.register(Approve.Registry {})
+        let worker = try registered.run(options, stop, temporal.unknown_activity, { _ => {} })
+        if worker is .Err(failure) && failure.message.contains("PEM") { 0 } else { 2 }
+    }
+}
 """
 
 
@@ -70,20 +99,29 @@ def check_lint(app):
         print(f"ok: 0 lint findings for {target}")
 
 
-def verify(app):
-    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+def verify(app, rev, *, native):
+    app.mkdir()
     url = ROOT.as_uri()
-    (app / "package.blood").write_text(PACKAGE.substitute(url=url, rev=rev))
-    (app / "main.blood").write_text(MAIN)
+    dep = NATIVE_DEP.substitute(url=url, rev=rev) if native else ""
+    grant = "" if native else WORKFLOW_GRANT
+    (app / "package.blood").write_text(PACKAGE.substitute(url=url, rev=rev, native=dep, grant=grant))
+    (app / "main.blood").write_text(NATIVE_MAIN if native else MAIN)
     subprocess.run(["blood", "pkg", "lock"], cwd=app, check=True)
     subprocess.run(["blood", "pkg", "fetch"], cwd=app, check=True)
     check_lock(app, url, rev)
     subprocess.run(["blood", "check"], cwd=app, check=True)
-    check_lint(app)
+    if native:
+        subprocess.run(["blood", "build", "--dev", "reviewapp.main", "-o", "reviewapp"], cwd=app, check=True)
+        subprocess.run(["./reviewapp"], cwd=app, check=True, timeout=10)
+        print("ok: native client and worker reject invalid mTLS credentials")
+    else:
+        check_lint(app)
 
 
 if __name__ == "__main__":
     os.environ.update(BLOOD_TOOLCHAIN="0.0.22", BLOOD_PKG_ALLOW_LOCAL="1")
     os.environ.pop("BLOOD_DB", None)
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     with TemporaryDirectory(prefix="temporal-consumer-", dir="/tmp") as directory:
-        verify(Path(directory))
+        verify(Path(directory) / "workflow", rev, native=False)
+        verify(Path(directory) / "native", rev, native=True)
