@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
 #include <string.h>
@@ -5,7 +6,12 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-int temporal_unix_connect(const unsigned char *path, size_t len) {
+static int connect_error(int error) {
+    return error == EAGAIN || error == EWOULDBLOCK || error == EINTR ? -2 : -1;
+}
+
+int temporal_unix_connect(const unsigned char *path, size_t len, int *pending) {
+    *pending = 0;
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     if (!len || len >= sizeof(addr.sun_path) || memchr(path, 0, len)) return -1;
     memcpy(addr.sun_path, path, len);
@@ -24,6 +30,18 @@ int temporal_unix_connect(const unsigned char *path, size_t len) {
     if (fd < 0) return -1;
 #endif
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) return fd;
+    if (errno == EINPROGRESS) {
+        *pending = 1;
+        return fd;
+    }
+    int result = connect_error(errno);
     close(fd);
-    return -1;
+    return result;
+}
+
+int temporal_unix_connect_finish(int fd) {
+    int error;
+    socklen_t len = sizeof(error);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0) return connect_error(errno);
+    return error == 0 ? 0 : connect_error(error);
 }

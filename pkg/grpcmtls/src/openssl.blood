@@ -7,7 +7,8 @@ priv const TLS1_2_VERSION: i64 = 0x0303
 priv const SSL_VERIFY_PEER: i32 = 1
 
 pub shareable extern service Native {
-    fn unix_connect(path: [u8]) -> i32 = "temporal_unix_connect"
+    fn unix_connect(path: [u8], mut pending: i32) -> i32 = "temporal_unix_connect"
+    fn unix_connect_finish(fd: i32) -> i32 = "temporal_unix_connect_finish"
     fn method() -> u64 = "TLS_client_method"
     fn context(method: u64) -> u64 = "SSL_CTX_new"
     fn free_context(ctx: u64) = "SSL_CTX_free"

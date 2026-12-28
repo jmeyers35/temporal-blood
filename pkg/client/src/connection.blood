@@ -80,9 +80,8 @@ pub fn Client.connect(options: ConnectionOptions) -> Client
         }
         let tunnel = grpcmtls.Tunnel.new(options.host, options.port, options.allow_private_ips,
             "127.0.0.1", options.port, proxy.basic_auth)?
-        let raw = grpcmtls.Native.unix_connect(proxy.path)
-        if raw < 0 { fail grpc.Status.unavailable("Unix proxy connection failed") }
-        let socket = std.sync.Mutex.new(Option.Some(std.os.from_raw(raw)))
+        let fd = grpcmtls.connect_unix_proxy(proxy.path, options.connect_timeout_ms)?
+        let socket = std.sync.Mutex.new(Option.Some(move fd))
         defer {
             match socket.into_inner() {
                 .Some(unused) => std.sys.Net.close_quiet(move unused)

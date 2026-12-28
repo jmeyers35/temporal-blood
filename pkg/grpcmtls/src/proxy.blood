@@ -36,6 +36,33 @@ pub fn Tunnel.new(target: str, target_port: u16, allow_private_ips: bool, host: 
     Tunnel { host: unbracket(host), port, request }
 }
 
+pub fn connect_unix_proxy(path: str, timeout_ms: u64) -> std.os.Fd
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    if timeout_ms == 0 { fail grpc.Status.invalid_argument("expected a positive connect timeout") }
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        if std.tasks.scope_cancelled() { fail grpc.Status.cancelled("Unix proxy connect cancelled") }
+        if std.sys.Clock.now() >= deadline { fail grpc.Status.unavailable("Unix proxy connect timeout") }
+        let pending: i32 = 0
+        let result = Native.unix_connect(path, mut pending)
+        if result >= 0 {
+            let fd = std.os.from_raw(result)
+            errdefer std.sys.Net.close_quiet(move fd)
+            if pending == 0 { return move fd }
+            wait_ready(fd, std.sys.Interest.of(.Writable), deadline) catch {
+                grpc.Status { code: .DeadlineExceeded, .. } => fail grpc.Status.unavailable("Unix proxy connect timeout")
+                _ => ?
+            }
+            result = Native.unix_connect_finish(result)
+            if result == 0 { return move fd }
+            std.sys.Net.close_quiet(move fd)
+        }
+        if result != -2 { fail grpc.Status.unavailable("Unix proxy connection failed") }
+        let remaining = deadline.saturating_sub(std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(remaining, 1_000_000)))
+    }
+}
+
 pub layer ProxyLookup(t: Tunnel): http.HostLookup needs { http.HostLookup } {
     fn resolve(_host: str) -> Vec<str> fails { http.FetchError } {
         http.HostLookup.resolve(t.host)?

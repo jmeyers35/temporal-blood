@@ -7,7 +7,7 @@ Package {
         macos: Link { c_sources: ["unix.c"] }
         windows: Link { c_sources: ["windows.c"] }
         symbols: [
-            "temporal_unix_connect",
+            "temporal_unix_connect", "temporal_unix_connect_finish",
             "TLS_client_method", "SSL_CTX_new", "SSL_CTX_free",
             "SSL_CTX_ctrl", "SSL_CTX_set_verify", "SSL_CTX_set_default_verify_paths",
             "SSL_CTX_get_cert_store", "X509_STORE_add_cert", "BIO_new_mem_buf",
