@@ -115,9 +115,9 @@ reject 14 bin/roots temporal.test 7233 "$dir/root.der" unix "$socket.missing"
 echo 'PASS  authenticated HTTP CONNECT over a Unix socket'
 
 reject 12 bin/roots localhost "$tls_port" "$dir/root.der" unsolicited
-for mode in cancel deadline; do
+for mode in cancel deadline upload; do
     [[ $(bin/roots 127.0.0.1 "$port" "$dir" mtls "$mode") == "$count" ]]
-    echo "PASS  mTLS client reuses the connection after a stalled RPC ($mode)"
+    echo "PASS  mTLS client reuses the connection after an interrupted RPC ($mode)"
 done
 for encoding in identity gzip; do
     [[ $(bin/roots 127.0.0.1 "$port" "$dir" mtls "$encoding") == "$count" ]]

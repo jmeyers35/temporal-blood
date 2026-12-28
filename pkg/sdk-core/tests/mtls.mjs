@@ -42,6 +42,13 @@ server.on('stream', (stream, headers) => {
     return forward(stream, headers)
   }
   if (headers['x-test-stall'] && stream.id === 1) {
+    if (headers['x-test-stall'] === 'upload') {
+      let received = 0
+      stream.on('data', chunk => {
+        received += chunk.length
+        assert.ok(received <= 16384, `received ${received} bytes after the upload deadline`)
+      })
+    }
     stream.resume()
     return
   }
