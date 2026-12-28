@@ -11,6 +11,8 @@ Run these commands with [just](../../../justfile) at the repository root. TLC ex
 
 ```bash
 just formal
+just native-models
+just linearizable
 just properties
 just test pkg/sdk-core/tests/event_groups_tests.blood --engine native
 ```
@@ -20,6 +22,14 @@ Use Java 21 and a `tlc` command that runs `tlc2.TLC`. The TLA+ v1.7.4 jar report
 `just formal` copies the specs and configs to a fresh directory under `/tmp`. It uses one worker, seed 1, fingerprint polynomial 0, and default deadlock checking. It stops on the first failure. Require three completed searches with no error and empty queues. Only intentional terminal states have a `Done` self-loop.
 
 `just verify` runs the formal checks when it finds `tlc`. In [CI](../../../.github/workflows/ci.yml), the SDK job prints a skip when TLC is absent. The formal job installs both TLC and Blood 0.0.25, verifies their checksums, and fetches the Blood packages. It runs all three searches and validates the traces. Locally, a missing Blood executable skips only the trace checks. An installed tool that fails must fail the run.
+
+### Check native behavior
+
+`just native-models` compares reachable edges with SDK observations. Require proved conformance and caught mutations. The channel tests supply HTTP/2 plaintext and simulated sockets. The pool tests record intercepted RPCs and handler outcomes before checking each prefix. Shutdown progress assumes authorized polls, running handlers, and responses eventually finish.
+
+`just linearizable` records overlapping activity grants and cache operations. Each recorded history must admit a sequential order that respects completed calls. This check covers only observed schedules.
+
+On Linux, run `just sanitizers` with Clang, its sanitizer runtimes, and the OpenSSL CLI. Run `just guard-underflow` separately. UBSan checks the Unix C companion. The system OpenSSL library remains uninstrumented. Use `MTLS_TEST=1 just live` with Node.js for real TLS and proxy traffic.
 
 ### Validate Blood traces
 
@@ -85,7 +95,7 @@ A worker must replay the right task prefix, publish only the current eligible re
 
 - `Init` starts inside `pkg/sdk-core/src/worker/pool.blood` (`worker_session`) with two polls already authorized. `run` indexes the run IDs. `stage` tracks each slot through `pooled_workflow` in `pkg/sdk-core/src/worker/slots.blood`.
 - `Rehydrated` covers `Checkout` and `ResumeTask`. In `slots.blood`, `checkout` calls `take_history`. `history` represents the claimed `ExecutionState` prefix, then the events reconstructed by `sticky_history` and `resume_task`. The miss path truncates loaded history before appending the task's own delta. Each event retains its run ID for comparison with `Cold(run[s])`, the full task with a distinguishable speculative last event.
-- `BoundedCache` covers `HistoryCache.entries` and oldest-entry eviction in `save_history`. `PublishedSafely` checks that `SaveHistory` respects `active` and each slot's `ticket`. `writer` tags the saved state with its source ticket for observation, as in `pkg/sdk-core/tests/slots_tests.blood` (`CacheModel.check`). `LatestSaved` requires publication after a successful latest save for the same run. `ReleaseCheckout` represents the deferred `release_checkout`. Each mutex acquisition is separate.
+- `BoundedCache` covers `HistoryCache.entries` and oldest-entry eviction in `save_history`. `PublishedSafely` checks that `SaveHistory` respects `active` and each slot's `ticket`. `writer` tags the saved state with its source ticket for observation, as in `pkg/sdk-core/tests/slots_tests.blood` (`CacheSdk.observe`). `LatestSaved` requires publication after a successful latest save for the same run. `ReleaseCheckout` represents the deferred `release_checkout`. Each mutex acquisition is separate.
 - `RespondWorkflow` models `reply` at the return of `respond_workflow` in `pkg/sdk-core/src/worker/worker.blood`. `complete_workflow_task` must succeed with an open execution, unchanged token, and zero reset field 3. A close command, renewal, reset, or error skips publication. Checkout and save by other slots can intervene across the RPC.
 - `Drained` covers `RequestShutdown`, `JoinSlot`, and `CloseJobs` in `pool.blood` (`worker_slot`, `run_pool`). `stop` represents cancellation. `joined` counts joined workflow slots in drain order. `jobsClosed` marks `jobs.close()`. A shutdown request alone does not finish an in-flight poll.
 

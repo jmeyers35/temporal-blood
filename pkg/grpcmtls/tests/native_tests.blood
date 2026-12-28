@@ -1,0 +1,74 @@
+namespace grpcmtls
+
+test "Unix proxy connections reject invalid paths and release connected sockets" {
+    provide { Native, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let pending: i32 = 0
+        assert Native.unix_connect(b"", mut pending) == -1 && pending == 0
+        let long = std.text.repeat("x", 108)
+        assert Native.unix_connect(std.bytes.of_str(long), mut pending) == -1 && pending == 0
+        if std.os.target() is .Windows { return }
+
+        let dir = std.r#test.TempDir.new_in("/tmp", "grpcmtls")?
+        defer dir.close_quiet()
+        let path = dir.join("proxy")?
+        let bytes = std.bytes.of_str(path)
+        assert Native.unix_connect(bytes, mut pending) == -1 && pending == 0
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        assert Native.unix_connect(std.bytes.of_str("$path\x00ignored"), mut pending) == -1 && pending == 0
+        let raw = Native.unix_connect(bytes, mut pending)
+        assert pending == 0
+        assert raw >= 0
+        let client = std.os.from_raw(raw)
+        defer std.sys.Net.close_quiet(move client)
+        let peer = std.sys.Unix.accept(listener)?
+        std.sys.Net.close(move peer)?
+    }
+}
+
+test "OpenSSL releases partially initialized contexts after invalid PEM" {
+    provide { Native } {
+        let empty = Identity { certificate: [], private_key: [] }
+        let invalid = Option.Some(std.bytes.of_str("not PEM"))
+        for _ in 0..8 {
+            assert (try create_session("localhost", empty, .Some([]))) is .Err(e) && e.code == .InvalidArgument
+            assert (try create_session("localhost", empty, invalid)) is .Err(e) && e.code == .InvalidArgument
+        }
+    }
+}
+
+test "OpenSSL sessions own their output BIO and borrow the connected descriptor" {
+    provide { Native, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemProcess,
+        std.sys.Poll.Live, std.sys.Clock.Live } {
+        if std.os.target() is .Windows { return }
+        let dir = std.r#test.TempDir.new_in("/tmp", "grpcmtls")?
+        defer dir.close_quiet()
+        let key = dir.join("client.key")?
+        let cert = dir.join("client.pem")?
+        let cmd = std.sys.command("openssl")
+        cmd.args = [
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"
+            "-nodes", "-days", "1", "-subj", "/CN=test", "-keyout", key.clone(), "-out", cert.clone()
+        ]
+        assert std.sys.Process.run_status(cmd)?.status is .Code { code: 0 }
+        let certificate = std.sys.Fs.read(cert)?
+        let roots = Option.Some(certificate.clone())
+        let identity = Identity { certificate: std.bytes.of_str("not PEM"), private_key: [] }
+        assert (try create_session("localhost", identity, roots)) is .Err(e) && e.code == .InvalidArgument
+        identity.certificate = certificate
+        assert (try create_session("localhost", identity, roots)) is .Err(e) && e.code == .InvalidArgument
+        identity.private_key = std.bytes.of_str("not a key")
+        assert (try create_session("localhost", identity, roots)) is .Err(e) && e.code == .InvalidArgument
+        identity.private_key = std.sys.Fs.read(key)?
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move fd)
+        defer std.sys.Net.close_quiet(move peer)
+        for _ in 0..4 {
+            let ssl = create_session("localhost", identity, roots)?
+            defer Native.free_session(ssl)
+            let result = try handshake(fd, ssl, std.sys.Clock.now())
+            assert result is .Err(e) && e.code == .DeadlineExceeded
+            assert Native.output(ssl) != 0
+        }
+    }
+}

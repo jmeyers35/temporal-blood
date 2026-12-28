@@ -1,0 +1,304 @@
+namespace temporal
+
+// Both clients enter a call before either proceeds. No recorder lock spans the operation.
+priv struct CallClock {
+    time: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    left: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    right: std.sync.Semaphore = std.sync.Semaphore.new(0)
+}
+
+priv fn CallClock.tick(clock: CallClock) -> u64 { clock.time.fetch_add(1, .SeqCst) }
+
+priv fn CallClock.meet(clock: CallClock, client: u16) {
+    if client == 0 {
+        clock.left.release(1)
+        clock.right.acquire(1)
+    } else {
+        clock.right.release(1)
+        clock.left.acquire(1)
+    }
+}
+
+priv fn overlap<A>(a: verify.Call<A>, b: verify.Call<A>) -> bool {
+    a.invoke_t < (b.return_t ?? 0) && b.invoke_t < (a.return_t ?? 0)
+}
+
+priv fn check_history_fault<M: verify.Model<S, A> + verify.Named<A> + std.Copy, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(
+    label: str, spec: verify.Spec<M, S, A, verify.Exact<M, S>>, move calls: Vec<verify.Call<A>>
+) needs { std.test.Asserts } {
+    let bad = spec.try_linearizable(calls.clone(), .{})
+    verify.breaks(label, bad, op: .Some("history"), kind: .Some(.Linearizability)).assert_caught()
+    let .Violated { witness: .Tape(witness), .. } = bad else { assert false; return }
+    let .Some(token) = witness.token() else { assert false; return }
+    let replay = spec.try_linearizable(move calls, replay: token)
+    verify.breaks(label, replay, op: .Some("history"), kind: .Some(.Linearizability)).assert_caught()
+}
+
+@derive(Copy, Show)
+priv struct GrantOp {
+    now: u64
+    answer: Option<u64>
+}
+
+@derive(Copy)
+priv struct GrantModel { interval: u64 }
+
+impl verify.Named<GrantOp> for GrantModel {
+    fn action_name(_m: Self, a: GrantOp) -> str { "$a" }
+}
+
+impl verify.Model<u64, GrantOp> for GrantModel {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+
+    fn actions(_m: Self, _s: u64, mut _out: Vec<GrantOp>) {}
+
+    fn step(m: Self, next: u64, a: GrantOp) -> Option<u64> {
+        let expected: Option<u64> = if m.interval == 0 { .Some(0) }
+        else if a.now < next { .None }
+        else if a.now > std.u64.MAX - m.interval { .Some(std.u64.MAX) }
+        else { .Some(a.now + m.interval) }
+        if a.answer != expected { return .None }
+        .Some(expected ?? next)
+    }
+}
+
+priv fn grant_call(pool: EagerPool, clock: CallClock, client: u16, now: u64, split: bool) -> verify.Call<GrantOp> {
+    let start = clock.tick()
+    let answer: Option<u64> = if split {
+        let eligible = pool.next_ns.load(.Relaxed) <= now
+        clock.meet(client)
+        if eligible {
+            let deadline = now + pool.interval_ns
+            pool.next_ns.store(deadline, .Relaxed)
+            .Some(deadline)
+        } else { .None }
+    } else {
+        clock.meet(client)
+        try_activity_grant(pool, now)
+    }
+    verify.Call.completed(client, start, clock.tick(), 0, GrantOp { now, answer })
+}
+
+priv fn record_grants(rate: Option<f64>, split: bool) -> Vec<verify.Call<GrantOp>> needs { std.tasks.Tasks } {
+    let pool = new_eager_pool(0, 0, rate)
+    defer { close_eager_pool(move pool) }
+    let clock = CallClock {}
+    let calls: Vec<verify.Call<GrantOp>> = []
+    for now in [100u64, 109u64, 110u64, 122u64, std.u64.MAX - 1] {
+        scope {
+            let left = fork { grant_call(pool, clock, 0, now, split) }
+            let right = grant_call(pool, clock, 1, now, split)
+            calls.push(left.join_ok())
+            calls.push(right)
+        }
+        if split { break }
+    }
+    calls
+}
+
+test "concurrent activity grants linearize across eligibility and saturation" {
+    provide { std.tasks.PoolTasks } {
+        let rate: Option<f64> = .Some(100_000_000.0)
+        let limited = verify.spec<GrantModel, u64, GrantOp>(GrantModel { interval: 10 })
+        let calls = record_grants(rate, false)
+        assert calls.len() == 10
+        for i in 0..5 { assert overlap(calls[2 * i], calls[2 * i + 1]) }
+        limited.try_linearizable(calls.clone(), .{}).assert_proved()
+        let loser: u64 = if calls[0].op.answer.is_none() { 0 } else { 1 }
+        let duplicate = calls[loser]
+        duplicate.op.answer = .Some(110)
+        calls.set(loser, duplicate)?
+        check_history_fault("duplicate grant", limited, move calls)
+        check_history_fault("split load and store", limited, record_grants(rate, true))
+        let unlimited = verify.spec<GrantModel, u64, GrantOp>(GrantModel { interval: 0 })
+        unlimited.try_linearizable(record_grants(.None, false), .{}).assert_proved()
+    }
+}
+
+@derive(Copy, Show)
+priv enum HistoryRequest {
+    Checkout
+    Save { ticket: u64, bytes: u64 }
+    Release { ticket: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum HistoryResult {
+    CheckedOut { ticket: u64, tag: Option<u64> }
+    Evicted { count: u64 }
+    Released
+}
+
+@derive(Copy, Show)
+priv struct HistoryOp {
+    run: u64
+    request: HistoryRequest
+    result: HistoryResult
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Published {
+    run: u64
+    tag: u64
+    bytes: u64
+}
+
+@derive(Eq, Hash)
+priv struct HistoryState {
+    ticket: u64 = 0
+    active: Vec<u64> = [0, 0]
+    entries: Vec<Published> = []
+}
+
+@derive(Copy)
+priv struct HistoryModel { capacity: u64, budget: u64 }
+
+impl verify.Named<HistoryOp> for HistoryModel {
+    fn action_name(_m: Self, a: HistoryOp) -> str { "$a" }
+}
+
+impl verify.Model<HistoryState, HistoryOp> for HistoryModel {
+    fn init(_m: Self, mut out: Vec<HistoryState>) { out.push(HistoryState {}) }
+
+    fn actions(_m: Self, _s: HistoryState, mut _out: Vec<HistoryOp>) {}
+
+    fn step(m: Self, s: HistoryState, op: HistoryOp) -> Option<HistoryState> {
+        let next = s.clone()
+        let run = op.run
+        let expected: HistoryResult = match op.request {
+            .Checkout => {
+                next.ticket += 1
+                next.active.set(run, next.ticket) catch { NotFound => return .None }
+                let tag: Option<u64> = .None
+                for i in 0..s.entries.len() {
+                    if s.entries[i].run == run {
+                        tag = .Some(s.entries[i].tag)
+                        let _ = next.entries.remove(i) catch { NotFound => return .None }
+                        break
+                    }
+                }
+                .CheckedOut { ticket: next.ticket, tag }
+            }
+            .Release(ticket) => {
+                if s.active[run] == ticket { next.active.set(run, 0) catch { NotFound => return .None } }
+                .Released
+            }
+            .Save { ticket, bytes } => {
+                let count: u64 = 0
+                if s.active[run] == ticket {
+                    next.active.set(run, 0) catch { NotFound => return .None }
+                    if bytes <= m.budget {
+                        next.entries.push(Published { run, tag: ticket, bytes })
+                        let total: u64 = 0
+                        for entry in next.entries { total += entry.bytes }
+                        while next.entries.len() > m.capacity || total > m.budget {
+                            let oldest = next.entries.remove(0) catch { NotFound => return .None }
+                            total -= oldest.bytes
+                            count += 1
+                        }
+                    }
+                }
+                .Evicted { count }
+            }
+        }
+        if op.result != expected { return .None }
+        .Some(next)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum HistoryFault { None, DuplicateTicket, StaleSave, StaleRelease, PhantomHit }
+
+priv struct HistoryRecorder {
+    cache: std.sync.Mutex<HistoryCache> = std.sync.Mutex.new(HistoryCache {})
+    clock: CallClock = CallClock {}
+    limits: StickyOptions
+    fault: HistoryFault
+}
+
+priv fn HistoryRecorder.call(r: HistoryRecorder, client: u16, run: u64, request: HistoryRequest)
+    -> verify.Call<HistoryOp> {
+    let id = "run-$run"
+    let start = r.clock.tick()
+    r.clock.meet(client)
+    let result: HistoryResult = r.cache.with { mut cache =>
+        match request {
+            .Checkout => {
+                let (ticket, hit) = checkout(mut cache, id)
+                let tag: Option<u64> = match hit {
+                    .Some(entry) => .Some(entry.last)
+                    .None => .None
+                }
+                if r.fault == .PhantomHit && ticket >= 5 { tag = .Some(99) }
+                HistoryResult.CheckedOut { ticket: if r.fault == .DuplicateTicket { 1 } else { ticket }, tag }
+            }
+            .Save { ticket, bytes } => {
+                let actual = if r.fault == .StaleSave && ticket == 1 { 2 } else { ticket }
+                let count = save_history(mut cache, r.limits, id, actual, tagged_history(ticket, bytes))
+                .Evicted { count }
+            }
+            .Release(ticket) => {
+                let actual = if r.fault == .StaleRelease && ticket == 1 { 2 } else { ticket }
+                release_checkout(mut cache, id, actual)
+                .Released
+            }
+        }
+    }
+    // One key covers both runs because tickets and the eviction budget are global.
+    verify.Call.completed(client, start, r.clock.tick(), 0, HistoryOp { run, request, result })
+}
+
+priv fn HistoryRecorder.pair(r: HistoryRecorder, mut calls: Vec<verify.Call<HistoryOp>>,
+    first: HistoryRequest, second: HistoryRequest, other_run: u64 = 0) needs { std.tasks.Tasks } {
+    scope {
+        let left = fork { r.call(0, 0, first) }
+        let right = r.call(1, other_run, second)
+        calls.push(left.join_ok())
+        calls.push(right)
+    }
+}
+
+priv fn HistoryRecorder.checkout_both(r: HistoryRecorder, mut calls: Vec<verify.Call<HistoryOp>>) -> (u64, u64)
+    needs { std.tasks.Tasks } fails { NotFound } {
+    let start = calls.len()
+    r.pair(mut calls, .Checkout, .Checkout, 1)
+    let .CheckedOut { ticket: first, .. } = calls[start].op.result else { fail NotFound {} }
+    let .CheckedOut { ticket: second, .. } = calls[start + 1].op.result else { fail NotFound {} }
+    (first, second)
+}
+
+priv fn record_cache(m: HistoryModel, fault: HistoryFault) -> Vec<verify.Call<HistoryOp>>
+    needs { std.tasks.Tasks, std.test.Asserts } fails { NotFound } {
+    let limits = StickyOptions { max_cached_workflows: m.capacity, max_history_bytes: m.budget }
+    let r = HistoryRecorder { limits, fault }
+    defer { let _ = r.cache.into_inner() }
+    let calls: Vec<verify.Call<HistoryOp>> = []
+    r.pair(mut calls, .Checkout, .Checkout)
+    r.pair(mut calls, .Save { ticket: 1, bytes: 1 }, .Release(1))
+    r.pair(mut calls, .Save { ticket: 2, bytes: 2 }, .Release(1))
+    let (a, b) = r.checkout_both(mut calls)?
+    r.pair(mut calls, .Save { ticket: a, bytes: 2 }, .Save { ticket: b, bytes: 3 }, 1)
+    let (oversize, dropped) = r.checkout_both(mut calls)?
+    r.pair(mut calls, .Save { ticket: oversize, bytes: m.budget + 1 }, .Release(dropped), 1)
+    r.pair(mut calls, .Save { ticket: oversize, bytes: 1 }, .Save { ticket: dropped, bytes: 1 }, 1)
+    let _ = r.checkout_both(mut calls)?
+    for i in 0..9 { assert overlap(calls[2 * i], calls[2 * i + 1]) }
+    calls
+}
+
+test "overlapping cache operations linearize with global tickets and eviction budgets" {
+    provide { std.tasks.PoolTasks } {
+        for model in [HistoryModel { capacity: 1, budget: 5 }, HistoryModel { capacity: 2, budget: 4 },
+            HistoryModel { capacity: 2, budget: 5 }] {
+            let spec = verify.spec<HistoryModel, HistoryState, HistoryOp>(model)
+            let calls = record_cache(model, .None)?
+            assert calls.len() == 18
+            spec.try_linearizable(move calls, .{}).assert_proved()
+        }
+        let model = HistoryModel { capacity: 2, budget: 5 }
+        let spec = verify.spec<HistoryModel, HistoryState, HistoryOp>(model)
+        for fault in [HistoryFault.DuplicateTicket, HistoryFault.StaleSave, HistoryFault.StaleRelease, HistoryFault.PhantomHit] {
+            check_history_fault("$fault", spec, record_cache(model, fault)?)
+        }
+    }
+}
