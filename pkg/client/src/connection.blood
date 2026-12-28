@@ -13,6 +13,7 @@ pub struct ConnectionOptions {
     pub converter: DataConverter = DataConverter {}
     pub port: u16 = 7233
     pub http_connect_proxy: Option<HttpConnectProxyOptions> = .None
+    pub unix_http_connect_proxy: Option<UnixHttpConnectProxyOptions> = .None
     pub namespace_name: str = "default"
     pub identity: str = "temporal-blood"
     pub security: Security = .SystemRoots
@@ -70,6 +71,16 @@ priv layer DialPort(port: u16): std.sys.Net needs { std.sys.Net } {
 pub fn Client.connect(options: ConnectionOptions) -> Client
     needs { ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
+    if options.unix_http_connect_proxy is .Some(proxy) {
+        if !proxy.path.starts_with("/") || options.http_connect_proxy.is_some() {
+            fail grpc.Status.invalid_argument("expected one absolute Unix proxy path")
+        }
+        let tunnel = grpcmtls.Tunnel.new(options.host, options.port, options.allow_private_ips,
+            "127.0.0.1", options.port, proxy.basic_auth)?
+        return provide { UnixDial(proxy.path) } {
+            connect_client(options, .Some(move tunnel), true)?
+        }
+    }
     connect_client(options, connection_tunnel(options)?, options.allow_private_ips)?
 }
 

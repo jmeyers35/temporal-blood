@@ -10,3 +10,22 @@ test "transport requires secure authorization and forwards metadata" {
     options.security = .Cleartext
     assert (try connection_headers(options)) is .Err(e) && e.code is .InvalidArgument
 }
+
+test "Client.connect rejects relative Unix proxy paths and conflicting proxies" {
+    provide { grpcmtls.Native, std.sys.Host } {
+        let tcp = Option.Some(HttpConnectProxyOptions { host: "localhost", port: 8080 })
+        for (path, proxy) in [("/tmp/proxy.sock", tcp), ("proxy.sock", .None)] {
+            let options = ConnectionOptions {
+                host: "localhost"
+                allow_private_ips: true
+                http_connect_proxy: proxy.clone()
+                unix_http_connect_proxy: .Some(UnixHttpConnectProxyOptions { path: path.clone() })
+            }
+            let result = try {
+                let client = Client.connect(options)?
+                client.close()
+            }
+            assert result is .Err(e) && e.code is .InvalidArgument
+        }
+    }
+}

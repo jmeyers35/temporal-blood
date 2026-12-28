@@ -338,7 +338,7 @@ let registered = temporal.register(GreetingWorkflow.Registry {})
 registered.run(options, stop, greet.remote, { _ => {} })?
 ```
 
-Use `registered.run_with_local` for local activities or `registered.run_tuned` for a resource tuner. Provide a concurrent task layer such as `std.tasks.PoolTasks` alongside `std.sys.Host` and `grpcmtls.Native`.
+Use `registered.run_with_local` for local activities or `registered.run_tuned` for a resource tuner. Provide a concurrent task layer such as `std.tasks.PoolTasks` alongside `std.sys.Host` and `grpcmtls.Native`. For `run_tuned`, also provide `std.Log.Null` or a configured `std.Log` provider.
 
 The Rust SDK can clone a connected client. Blood's `Client` cannot be cloned and supports one RPC at a time, so workers take connection options. Each active poller slot opens its own client and reuses it for polls, history, heartbeats, and task responses. A separate client sends `ShutdownWorker` with the same credentials while polls are outstanding.
 
@@ -435,7 +435,9 @@ Use [scoped conversion](../pkg/sdk-core/tests/fixtures/conversion/main.blood) fo
 
 The client sends and accepts gzip by default. Set `ConnectionOptions.grpc_compression` to `.Identity` for uncompressed requests and responses. In this mode, the client omits `grpc-accept-encoding` and rejects gzip replies with `Unimplemented`.
 
-To tunnel through a TCP proxy, set `http_connect_proxy`. On Unix, `Client.connect_unix_proxy(options, path, basic_auth)` takes an absolute socket path and returns an owned client. Both proxy types support cleartext, TLS, and mTLS. Basic credentials travel in the CONNECT request before TLS to Temporal starts. Use a trusted proxy connection.
+Set `ConnectionOptions.http_connect_proxy` for TCP or `ConnectionOptions.unix_http_connect_proxy` for a Unix socket. Set `UnixHttpConnectProxyOptions.path` to an absolute socket path. `Client.connect` rejects configurations that specify both proxies. Workers use the same options in `WorkerOptions.connection` for polling, reconnects, and shutdown.
+
+Both proxies support cleartext, TLS, and mTLS. Use `basic_auth` only with a trusted proxy. The CONNECT request carries the credentials before TLS to Temporal starts.
 
 ## Lambda shutdown
 

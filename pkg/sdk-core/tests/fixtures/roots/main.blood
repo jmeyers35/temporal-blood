@@ -1,7 +1,7 @@
 namespace roots
 
 priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: str) -> u64
-    needs { std.sys.Unix, std.sys.Fs, std.tasks.Tasks, temporal.ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { grpc.Status } {
+    needs { std.sys.Fs, std.tasks.Tasks, temporal.ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { grpc.Status } {
     let options = temporal.ConnectionOptions {
         host: host.clone()
         port
@@ -38,25 +38,25 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
     }
     if !path.is_empty() {
         options.api_key = .Some("origin-token")
-        let c = temporal.Client.connect_unix_proxy(options, path, .Some(("user", "pass")))?
-        defer { c.close() }
-        return c.count_workflows("")?.count
+        options.unix_http_connect_proxy = .Some(temporal.UnixHttpConnectProxyOptions {
+            path: path.clone(), basic_auth: .Some(("user", "pass"))
+        })
     }
     if mode == "plugin" {
         options.headers.append("x-test-plugin", "yes")?
         return check_plugin(options)?
     }
-    let c = if mode == "unix-mtls" {
-        temporal.Client.connect_unix_proxy(options, "$cert_dir/proxy.sock")?
-    } else { temporal.Client.connect(options)? }
+    if mode == "unix-mtls" {
+        options.unix_http_connect_proxy = .Some(temporal.UnixHttpConnectProxyOptions { path: "$cert_dir/proxy.sock" })
+    }
+    let c = temporal.Client.connect(options)?
     defer { c.close() }
     if mode == "cancel" {
         let start = std.sys.Clock.now()
         let result = scope {
             let token = std.tasks.scope_token()
             let alarm = fork {
-                std.time.sleep(std.time.millis(200))
-                token.cancel()
+                if !token.wait_timeout(200_000_000) { token.cancel() }
             }
             let reply = try c.count_workflows("")
             alarm.join_ok()

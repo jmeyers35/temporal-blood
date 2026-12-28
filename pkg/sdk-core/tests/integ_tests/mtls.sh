@@ -180,7 +180,7 @@ blood build --dev mtlsworker.main -o bin/mtlsworker
 queue=blood-mtls-$(uuidgen)
 worker() {
     python3 -c 'import os, signal, sys; signal.alarm(20); os.execv(sys.argv[1], sys.argv[1:])' \
-        bin/mtlsworker "$1" "$queue"
+        bin/mtlsworker "$1" "$queue" "${@:2}"
 }
 sed 's|/client\.pem|/untrusted.pem|;s|/client\.key|/untrusted.key|' "$profile" >"$dir/untrusted.toml"
 reject 14 worker "$dir/untrusted.toml"
@@ -188,16 +188,23 @@ sed '/^tls.client_.*_path =/d' "$profile" >"$dir/missing.toml"
 reject 14 worker "$dir/missing.toml"
 [[ ! -e "$dir/worker-rpcs" ]]
 address=127.0.0.1:$1
-temporal workflow start --address "$address" --workflow-id "$queue" --task-queue "$queue" \
-    --type Greeting --input '"Ada"' --execution-timeout 20s >/dev/null
-worker "$profile"
-temporal workflow result --address "$address" --workflow-id "$queue" --command-timeout 5s -o json |
-    jq -e '.status == "COMPLETED" and .result == "Hello, Ada!"' >/dev/null
-for rpc in PollWorkflowTaskQueue PollActivityTaskQueue RespondWorkflowTaskCompleted \
-    RecordActivityTaskHeartbeat RespondActivityTaskCompleted ShutdownWorker; do
-    grep -qx "$rpc" "$dir/worker-rpcs" || { echo "missing mTLS RPC $rpc" >&2; exit 1; }
-done
+check_worker() {
+    : > "$dir/worker-rpcs"
+    temporal workflow start --address "$address" --workflow-id "$queue" --task-queue "$queue" \
+        --type Greeting --input '"Ada"' --execution-timeout 20s >/dev/null
+    worker "$profile" "$@"
+    temporal workflow result --address "$address" --workflow-id "$queue" --command-timeout 5s -o json |
+        jq -e '.status == "COMPLETED" and .result == "Hello, Ada!"' >/dev/null
+    for rpc in PollWorkflowTaskQueue PollActivityTaskQueue RespondWorkflowTaskCompleted \
+        RecordActivityTaskHeartbeat RespondActivityTaskCompleted ShutdownWorker; do
+        grep -qx "$rpc" "$dir/worker-rpcs" || { echo "missing mTLS RPC $rpc" >&2; exit 1; }
+    done
+}
+check_worker
 echo 'PASS  mTLS worker rejects missing and untrusted certificates, runs a sticky workflow and heartbeating activity, and shuts down'
+queue="$queue-unix"
+check_worker "$socket"
+echo 'PASS  mTLS worker polls, completes tasks and shuts down through a Unix CONNECT proxy'
 
 leaf harness blood-harness root clientAuth
 blood build --dev features_harness.main -o bin/features-harness
