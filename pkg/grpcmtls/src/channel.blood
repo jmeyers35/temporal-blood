@@ -141,11 +141,11 @@ priv fn Channel.exchange(mut s: Channel, deadline: u64, id: u32, body: [u8])
                 _ => {}
             }
         }
-        if reset is .Some(status) { return .Err(status) }
         if complete {
             if sent < body.len { s.conn.cancel(id, mut s.output) }
             return .Ok(reply)
         }
+        if reset is .Some(status) { return .Err(status) }
     }
     s.conn.cancel(id, mut s.output)
     s.send(std.sys.Clock.now()) catch { _ => fail interrupted }
