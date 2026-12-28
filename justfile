@@ -9,7 +9,7 @@ _default:
     @just --list
 
 # Run the main CI suite, including formal checks when TLC is installed.
-verify: checks _if-tlc live
+verify: checks consumer _if-tlc live
 
 # Run the main CI suite with Docker parity and the pinned upstream features.
 verify-all: verify parity features
@@ -17,8 +17,12 @@ verify-all: verify parity features
 # Run workspace checks, compile-fail tests, native replay and TLC.
 offline: checks trybuild replay formal
 
-# Run the serverless portion shared by CI and the verification skill.
+# Run workspace checks shared by CI and the verification skill.
 checks: lint test properties history
+
+# Check packaging and lint an external app against the current Git commit.
+consumer:
+    etc/verify-consumer
 
 # Check parity links, type-check the workspace and lint Blood sources.
 lint:

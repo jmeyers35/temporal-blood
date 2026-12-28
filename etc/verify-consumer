@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Check the committed SDK as the only dependency of an external Blood app."""
+
+import json
+import os
+from pathlib import Path
+from string import Template
+import subprocess
+from tempfile import TemporaryDirectory
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SDK_PACKAGES = ("temporal", "grpcmtls", "wasmtime", "protojson", "wellknown")
+PACKAGE = Template("""\
+Package {
+    name: "reviewapp"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "temporal", source: .Git { url: "$url", rev: "$rev", path: "pkg" },
+              allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Grant { via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["temporal", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["temporal", "tls"], caps: [.Fs] }
+        Grant { via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["temporal", "wasmtime"], allow_ffi: true }
+    ]
+}
+""")
+MAIN = """\
+namespace reviewapp
+
+@derive(temporal.workflow)
+pub fn Approve(mut _wf: temporal.WorkflowContext, reviewer: str) -> bool { reviewer == "ada" }
+"""
+
+
+def check_lock(app, url, rev):
+    for name in SDK_PACKAGES:
+        info = json.loads(subprocess.check_output(["blood", "--json", "pkg", "info", name], cwd=app))
+        source = info["source"]
+        path = "pkg" if name == "temporal" else f"pkg/{name}"
+        if (source["url"], source["commit"], source["path"]) != (url, rev, path):
+            raise SystemExit(f"Expected {name} at {url}@{rev}/{path}, got {source}")
+    print(f"ok: temporal and its sibling packages resolve to {rev}")
+
+
+def lint(app, target):
+    result = subprocess.run(["blood", "--json", "lint", target], cwd=app, stdout=subprocess.PIPE)
+    report = json.loads(result.stdout)
+    # Blood exits 1 for warnings and 0 for advice alone.
+    if (
+        "findings" not in report
+        or report["count"] != len(report["findings"])
+        or result.returncode != int(report["warnings"] > 0)
+        or any(d["stage"] != "lint" for d in report["diagnostics"])
+    ):
+        raise SystemExit(f"blood lint {target} failed (exit {result.returncode}): {report}")
+    return report["findings"]
+
+
+def check_lint(app):
+    for target in ("main.blood", *SDK_PACKAGES):
+        findings = lint(app, target)
+        if findings:
+            raise SystemExit(f"{target} lint findings: {findings}")
+        print(f"ok: 0 lint findings for {target}")
+
+
+def verify(app):
+    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    url = ROOT.as_uri()
+    (app / "package.blood").write_text(PACKAGE.substitute(url=url, rev=rev))
+    (app / "main.blood").write_text(MAIN)
+    subprocess.run(["blood", "pkg", "lock"], cwd=app, check=True)
+    subprocess.run(["blood", "pkg", "fetch"], cwd=app, check=True)
+    check_lock(app, url, rev)
+    subprocess.run(["blood", "check"], cwd=app, check=True)
+    check_lint(app)
+
+
+if __name__ == "__main__":
+    os.environ.update(BLOOD_TOOLCHAIN="0.0.22", BLOOD_PKG_ALLOW_LOCAL="1")
+    os.environ.pop("BLOOD_DB", None)
+    with TemporaryDirectory(prefix="temporal-consumer-", dir="/tmp") as directory:
+        verify(Path(directory))
