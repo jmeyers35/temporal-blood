@@ -15,7 +15,7 @@ impl temporal.internal.WorkflowHandler<str> for Order {
 }
 
 priv fn step(port: u16, queue: str, action: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "priority-test")?
     defer { c.close() }
     match action {
@@ -44,12 +44,14 @@ priv fn step(port: u16, queue: str, action: str)
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.len() != 3 { return 2 }
-    let port = std.num.parse_u64(args[0]) ?? 0
-    if port == 0 || port > 65535 { return 2 }
-    step(port.to_u16(), args[1], args[2]) catch {
-        grpc.Status { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+    provide { grpcmtls.Native } {
+        let args = std.os.args()
+        if args.len() != 3 { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        step(port.to_u16(), args[1], args[2]) catch {
+            grpc.Status { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        0
     }
-    0
 }

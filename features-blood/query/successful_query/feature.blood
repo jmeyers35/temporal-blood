@@ -42,7 +42,7 @@ impl temporal.Workflow<temporal.Arguments, Option<str>> for QueryCounter {
 }
 
 pub fn run_query(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let empty = temporal.Arguments.new()
     let run = client.start_workflow(QueryCounter.definition(), empty, ctx.start_options()?)?
     let query = QueryCounter.get_counter()

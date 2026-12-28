@@ -212,7 +212,7 @@ priv fn check_transfer_history(events: Vec<Vec<u8>>) fails { temporal.Failure, g
 }
 
 priv fn check_transfer_nexus(ctx: FeatureContext, mut client: temporal.Client)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let operation = client.start_nexus_operation(temporal.StandaloneNexusOptions {
         id: ctx.task_queue.clone(), endpoint: ctx.nexus_endpoint.clone(), service: "TransferService"
         operation: "transfer", schedule_to_close_ms: 10_000
@@ -224,7 +224,7 @@ priv fn check_transfer_nexus(ctx: FeatureContext, mut client: temporal.Client)
 }
 
 pub fn run_transfers(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random, std.tasks.Tasks } fails { temporal.Failure, grpc.Status } {
     let rejected = ctx.start_options()?
     rejected.workflow_id.push("-failing")
     let throwing = temporal.WorkflowDefinition<TransferRegistry, ThrowingValue, bool> { name: "ThrowingWorkflow" }

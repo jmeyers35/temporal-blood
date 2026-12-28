@@ -4,7 +4,7 @@ namespace features
 pub fn EagerStart(mut _wf: temporal.WorkflowContext) -> str { "Hello World" }
 
 pub fn run_eager_workflow(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let worker = temporal.register(EagerStart.Registry {})
     let workflow = temporal.WorkflowDefinition<EagerStart.Registry, temporal.Arguments, str> { name: "EagerStart" }
     let options = ctx.start_options()?

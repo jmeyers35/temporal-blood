@@ -26,7 +26,7 @@ pub fn SignedFailure(mut wf: temporal.WorkflowContext) -> str fails { temporal.W
 }
 
 pub fn run_signed_failure(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = SignedFailure.start(mut client, ctx.start_options()?)?
     let result = try run.get_result(mut client)
     require(result is .Err(error) && error.code is .FailedPrecondition && error.message.ends_with(": workflow failed"),

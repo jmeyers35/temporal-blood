@@ -77,7 +77,7 @@ priv fn activity_start_request(ns: str, identity: str, options: StandaloneActivi
 }
 
 pub fn Client.start_activity<T: std.Json>(mut c: Client, options: StandaloneActivityOptions, input: T) -> ActivityHandle
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let request = activity_start_request(c.ns, c.identity, options, payloads(input))?
     let reply = call(mut c, "StartActivityExecution", request)?
     let run_id = text_field(reply, 1)?
@@ -95,7 +95,7 @@ priv fn activity_request(ns: str, handle: ActivityHandle) -> proto.Writer fails 
 }
 
 priv fn stop_activity(mut c: Client, method: str, handle: ActivityHandle, reason: str, request_id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let request = activity_request(c.ns, handle)?
     request.string(4, c.identity)
     request.string(5, client_request_id(request_id)?)
@@ -104,12 +104,12 @@ priv fn stop_activity(mut c: Client, method: str, handle: ActivityHandle, reason
 }
 
 pub fn Client.cancel_activity(mut c: Client, handle: ActivityHandle, reason: str = "", request_id: str = "")
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     stop_activity(mut c, "RequestCancelActivityExecution", handle, reason, request_id)?
 }
 
 pub fn Client.terminate_activity(mut c: Client, handle: ActivityHandle, reason: str = "", request_id: str = "")
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     stop_activity(mut c, "TerminateActivityExecution", handle, reason, request_id)?
 }
 
@@ -150,7 +150,7 @@ priv fn activity_result_value<T: std.Json>(data: [u8]) -> Option<ActivityResult<
 }
 
 pub fn Client.activity_result<T: std.Json>(mut c: Client, handle: ActivityHandle) -> ActivityResult<T>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = activity_request(c.ns, handle)?
     loop {
         let reply = call(mut c, "PollActivityExecution", request)?
@@ -288,7 +288,7 @@ pub fn ActivityDescription.outcome<T: std.Json>(desc: ActivityDescription) -> Op
 }
 
 pub fn Client.describe_activity(mut c: Client, handle: ActivityHandle, options: ActivityDescribeOptions)
-    -> ActivityDescription needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    -> ActivityDescription needs { ClientIo } fails { grpc.Status } {
     let request = activity_request(c.ns, handle)?
     request.bool(4, options.include_input)
     request.bool(5, options.include_outcome)
@@ -338,7 +338,7 @@ pub struct ActivityPage {
 }
 
 pub fn Client.list_activities(mut c: Client, query: str, page_size: u32, page_token: [u8]) -> ActivityPage
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     if page_size > 2147483647 { fail grpc.Status.invalid_argument("activity page size out of range") }
     let request = proto.Writer.new()
     request.string(1, c.ns)
@@ -362,7 +362,7 @@ pub struct ActivityCount {
 }
 
 pub fn Client.count_activities(mut c: Client, query: str) -> ActivityCount
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = proto.Writer.new()
     request.string(1, c.ns)
     request.string(2, query)

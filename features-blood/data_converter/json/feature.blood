@@ -10,7 +10,7 @@ pub struct SpecMessage {
 pub fn EchoJson(mut _wf: temporal.WorkflowContext, input: SpecMessage) -> SpecMessage { input }
 
 pub fn run_json(ctx: FeatureContext, mut client: temporal.Client, codec: bool) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<EchoJson.Registry, SpecMessage, SpecMessage> { name: "EchoJson" }
     let run = client.start_workflow(workflow, SpecMessage { spec: true }, ctx.start_options()?)?
     let result = run.get_result(mut client)?

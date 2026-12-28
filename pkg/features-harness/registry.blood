@@ -192,7 +192,7 @@ priv fn registrations() -> Map<str, Feature> {
 
 priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temporal.Client,
     control: features.WorkerControl, opts: Options) -> features.Outcome
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { grpc.Status } {
+    needs { std.Log, temporal.ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } fails { grpc.Status } {
     try {
         match feature {
             .Activity => features.run_activity(ctx, mut client)?
@@ -274,7 +274,7 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
 }
 
 priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.Activity, control: features.WorkerControl)
-    -> temporal.ActivityOutcome<std.json.Value> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    -> temporal.ActivityOutcome<std.json.Value> needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random } {
     match feature {
         .EncodedFailure => features.FailWithCause.remote(mut client, task)
         .Cleanup => features.cleanup_activity(mut client, task)
@@ -300,8 +300,8 @@ priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.A
 }
 
 priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContext) -> features.Outcome
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
+    needs { std.Log, temporal.ClientIo, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals } fails { grpc.Status } {
     match feature {
         .Activity => supervise(feature, opts, ctx, features.BasicActivity.Registry {}, 1)?
         .CancelTryCancel => supervise(feature, opts, ctx, features.CancelTryCancel.registry(), 1)?

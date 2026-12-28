@@ -74,7 +74,7 @@ test "ordinary activity metadata uses the same ID and attempt fields locally and
 }
 
 test "worker shutdown allows the handler to complete or fail after grace expires" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.new<RpcRequest>(1)
         defer { calls.release() }
         let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(1)

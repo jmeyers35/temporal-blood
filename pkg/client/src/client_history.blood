@@ -26,7 +26,7 @@ priv fn validate_page_size(size: u32) fails { grpc.Status } {
 }
 
 pub fn Client.fetch_history_page(mut c: Client, run: WorkflowExecutionInfo, options: HistoryOptions, token: [u8]) -> HistoryPage
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     validate_page_size(options.page_size)?
     let request = run_request(c.ns, run)?
     request.uint32(3, options.page_size)
@@ -49,7 +49,7 @@ priv fn history_events(reply: [u8]) -> Vec<Vec<u8>> fails { grpc.Status } {
 }
 
 pub fn Client.fetch_history(mut c: Client, run: WorkflowExecutionInfo) -> Vec<Vec<u8>>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let events: Vec<Vec<u8>> = []
     loop (token: Vec<u8> = []) {
         let page = c.fetch_history_page(run, HistoryOptions {}, token)?
@@ -61,7 +61,7 @@ pub fn Client.fetch_history(mut c: Client, run: WorkflowExecutionInfo) -> Vec<Ve
 
 /// Fetch wire payloads and failures before client-side conversion.
 pub fn Client.fetch_raw_history(mut c: Client, run: WorkflowExecutionInfo) -> Vec<Vec<u8>>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let previous = std.mem.replace(mut c.custom, ConverterStages {})
     let converter = std.mem.replace(mut c.converter, DataConverter {})
     defer {
@@ -137,7 +137,7 @@ pub fn CloseEvent.result<T: std.Json>(event: CloseEvent) -> T fails { grpc.Statu
 
 /// Wait for a single execution to close, preserving cancellation and termination details.
 pub fn Client.close_event(mut c: Client, run: WorkflowExecutionInfo) -> CloseEvent
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let options = HistoryOptions { filter: .Close, wait_new_event: true, skip_archival: true }
     loop (token: Vec<u8> = []) {
         let page = c.fetch_history_page(run, options, token)?
@@ -148,13 +148,13 @@ pub fn Client.close_event(mut c: Client, run: WorkflowExecutionInfo) -> CloseEve
 }
 
 pub fn Client.get_result_once<T: std.Json>(mut c: Client, run: WorkflowExecutionInfo) -> T
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     c.close_event(run)?.result<T>()?
 }
 
 /// Follow Continue-As-New, retries and cron successors within the same execution chain.
 pub fn Client.get_result<T: std.Json>(mut c: Client, run: WorkflowExecutionInfo) -> T
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     loop (current = run.clone()) {
         let event = c.close_event(current)?
         if event.next_run_id.is_empty() { break event.result<T>()? }

@@ -1,7 +1,7 @@
 namespace nexusdemo
 
 priv fn terminate(mut c: temporal.Client, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let options = temporal.StandaloneNexusOptions {
         id: "$queue-stop", endpoint: queue.clone()
         service: "Shop", operation: "Select", schedule_to_close_ms: 15_000
@@ -13,7 +13,7 @@ priv fn terminate(mut c: temporal.Client, queue: str)
 }
 
 priv fn standalone(mut c: temporal.Client, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let options = temporal.StandaloneNexusOptions {
         id: "$queue-select", endpoint: queue.clone()
         service: "Shop", operation: "Select", schedule_to_close_ms: 15_000

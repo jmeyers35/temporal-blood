@@ -62,7 +62,7 @@ test "shutdown before run is idempotent and performs no polls" {
     stop.cancel()
     let events = std.sync.Channel.new<WorkerEvent>(3)
     defer { events.release() }
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         w.run<str, PoolWorkflow, str>(stop, PoolWorkflow {}, { mut _c, _task => .Async }) { event =>
             let _ = events.try_send(event.clone())
         }?
@@ -124,10 +124,9 @@ priv fn worker_reply(data: [u8]) -> Result<grpc.UnaryReply, grpc.Status> {
     .Ok(grpc.UnaryReply { payload: std.slice.to_vec(data), headers: grpc.Metadata.new(), trailers: grpc.Metadata.new() })
 }
 
-priv fn with_worker_replies(calls: std.sync.Sink<RpcRequest>, connections: std.sync.Atomic<u64>,
+priv fn worker_client(calls: std.sync.Sink<RpcRequest>, connections: std.sync.Atomic<u64>,
     converter: DataConverter, task: [u8],
-    stop: std.tasks.CancelSource, supported: bool, body: (mut Client) -> Result<(), grpc.Status>) -> Result<(), grpc.Status>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    stop: std.tasks.CancelSource, supported: bool) -> Result<Client, grpc.Status> {
     let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
     if connections.fetch_add(1, .Relaxed) == 0 {
         let _ = replies.send(.Err(grpc.Status.unavailable("temporarily down")))
@@ -145,12 +144,11 @@ priv fn with_worker_replies(calls: std.sync.Sink<RpcRequest>, connections: std.s
         converter: converter.clone()
         channel: .Intercepted(InterceptedRpc { calls: calls.share(), replies })
     }
-    defer { client.close() }
-    body(mut client)
+    .Ok(move client)
 }
 
 test "worker retries transient discovery and polls after capability discovery or Unimplemented" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         for supported in [true, false] {
             let options = WorkerOptions.local(7233, "q")
             options.workflows = WorkerLimits { slots: 0, pollers: 0 }
@@ -170,8 +168,8 @@ test "worker retries transient discovery and polls after capability discovery or
                 { _ => temporal.nexus.TemporalOperationResult.unknown() }, { _ => .Unregistered }, { event =>
                     let _ = events.send(event.clone())
                     if event is .Empty(_) || event is .Retrying { delay_ms, .. } && delay_ms > 100 { stop.cancel() }
-                }) { connection, body =>
-                    with_worker_replies(sender, connections, connection.converter, b"", stop, supported, body)
+                }, plain_session) { connection =>
+                    worker_client(sender, connections, connection.converter, b"", stop, supported)
                 }?
             assert events.try_recv() is .Ok(.Started)
             assert events.try_recv() is .Ok(.Retrying { kind: .Activity, error, delay_ms: 100 }) && error.code is .Unavailable
@@ -195,7 +193,7 @@ priv layer StopDuringWait(stop: std.tasks.CancelSource): std.sys.Poll needs { st
 }
 
 test "shutdown interrupts a stalled namespace discovery RPC" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move listener) }
         let options = WorkerOptions.local(std.sys.Net.local_port(listener)?, "q")
@@ -217,7 +215,7 @@ test "shutdown interrupts a stalled namespace discovery RPC" {
 }
 
 test "shutdown interrupts a stalled GetSystemInfo even with graceful poll shutdown" {
-    provide { std.sys.Host } {
+    provide { grpcmtls.Native, std.sys.Host } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move listener) }
         let options = WorkerOptions.local(std.sys.Net.local_port(listener)?, "q")
@@ -239,7 +237,7 @@ test "shutdown interrupts a stalled GetSystemInfo even with graceful poll shutdo
 }
 
 test "a GetSystemInfo reply after shutdown does not start a poll" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let options = WorkerOptions.local(7233, "q")
         let instance = new_worker_instance(options, ResourceBasedTuner {})?
         defer { release_instance(move instance) }
@@ -270,7 +268,7 @@ test "a GetSystemInfo reply after shutdown does not start a poll" {
 }
 
 test "legacy shutdown lets a delivered activity retrieve its external input and complete" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move listener) }
         std.sys.Net.set_nonblocking(listener, true)?
@@ -300,8 +298,8 @@ test "legacy shutdown lets a delivered activity retrieve its external input and 
                             .Complete(activity.input<str>() ?? "missing")
                         }, [], { _ => temporal.nexus.TemporalOperationResult.unknown() }, { _ => .Unregistered }, { event =>
                             if event is .Retrying { .. } { stop.cancel() }
-                        }) { connection, body =>
-                            with_worker_replies(sender, connections, connection.converter, task.view_of(), stop, false, body)
+                        }, plain_session) { connection =>
+                            worker_client(sender, connections, connection.converter, task.view_of(), stop, false)
                         }
                 }
             }

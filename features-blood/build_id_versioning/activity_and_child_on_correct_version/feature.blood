@@ -60,7 +60,7 @@ impl temporal.Workflow<temporal.Arguments, bool> for BuildParent {
 }
 
 priv fn route_children(ctx: FeatureContext, mut client: temporal.Client)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let run = client.start_workflow(BuildParent.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     promote_second_build(mut client, run.info, ctx.task_queue)?
     client.signal(run.info, "unblocker", temporal.Arguments.new())?

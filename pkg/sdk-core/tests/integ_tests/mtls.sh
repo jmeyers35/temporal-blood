@@ -43,7 +43,7 @@ for i in {1..100}; do
     kill -0 "$server"
     sleep 0.05
 done
-read -r port tls_port proxy_port <"$dir/port"
+read -r port tls_port proxy_port early_port <"$dir/port"
 request() {
     TEMPORAL_API_KEY="$1" bin/mtls 127.0.0.1 "$port" "$2" "$dir/$3.pem" "$dir/$4.pem" "$dir/$5.key"
 }
@@ -99,6 +99,9 @@ reject 14 bin/roots wrong.test 7233 "$dir/root.der" proxy "$proxy_port"
 grep -Fq CertError.NameMismatch "$dir/result"
 proxied=$(bin/roots temporal.test 7233 "$dir/root.der" proxy "$proxy_port")
 [[ $proxied == "$count" ]]
+[[ $(bin/roots 127.0.0.1 7234 "$dir" fallback "$proxy_port") == "$count" ]]
+[[ -f "$dir/rejected" ]]
+echo 'PASS  mTLS tries the next proxy address after a rejected CONNECT'
 mutual=$(TEMPORAL_API_KEY=test-token bin/mtls 127.0.0.1 7234 temporal.test "$dir/root.pem" \
     "$dir/client.pem" "$dir/client.key" localhost "$proxy_port")
 [[ $mutual == "$counts" ]]
@@ -111,9 +114,16 @@ echo 'PASS  ordered client interceptors, retry, plugin initialization and isolat
 socket="$dir/proxy.sock"
 [[ $(bin/roots temporal.test 7233 "$dir/root.der" unix "$socket") == "$count" ]]
 reject 14 bin/roots temporal.test 7233 "$dir/root.der" unix "$socket.missing"
+[[ $(bin/roots 127.0.0.1 7234 "$dir" mtls unix-mtls) == "$count" ]]
 echo 'PASS  authenticated HTTP CONNECT over a Unix socket'
 
 reject 12 bin/roots localhost "$tls_port" "$dir/root.der" unsolicited
+for mode in cancel deadline upload; do
+    [[ $(bin/roots 127.0.0.1 "$port" "$dir" mtls "$mode") == "$count" ]]
+    echo "PASS  mTLS client reuses the connection after an interrupted RPC ($mode)"
+done
+[[ $(bin/roots 127.0.0.1 "$early_port" "$dir" mtls early) == "$count" ]]
+echo 'PASS  mTLS preserves the early gRPC status after a reset and reuses the connection'
 for encoding in identity gzip; do
     [[ $(bin/roots 127.0.0.1 "$port" "$dir" mtls "$encoding") == "$count" ]]
 done
@@ -175,7 +185,7 @@ blood build --dev mtlsworker.main -o bin/mtlsworker
 queue=blood-mtls-$(uuidgen)
 worker() {
     python3 -c 'import os, signal, sys; signal.alarm(20); os.execv(sys.argv[1], sys.argv[1:])' \
-        bin/mtlsworker "$1" "$queue"
+        bin/mtlsworker "$1" "$queue" "${@:2}"
 }
 sed 's|/client\.pem|/untrusted.pem|;s|/client\.key|/untrusted.key|' "$profile" >"$dir/untrusted.toml"
 reject 14 worker "$dir/untrusted.toml"
@@ -183,16 +193,23 @@ sed '/^tls.client_.*_path =/d' "$profile" >"$dir/missing.toml"
 reject 14 worker "$dir/missing.toml"
 [[ ! -e "$dir/worker-rpcs" ]]
 address=127.0.0.1:$1
-temporal workflow start --address "$address" --workflow-id "$queue" --task-queue "$queue" \
-    --type Greeting --input '"Ada"' --execution-timeout 20s >/dev/null
-worker "$profile"
-temporal workflow result --address "$address" --workflow-id "$queue" --command-timeout 5s -o json |
-    jq -e '.status == "COMPLETED" and .result == "Hello, Ada!"' >/dev/null
-for rpc in PollWorkflowTaskQueue PollActivityTaskQueue RespondWorkflowTaskCompleted \
-    RecordActivityTaskHeartbeat RespondActivityTaskCompleted ShutdownWorker; do
-    grep -qx "$rpc" "$dir/worker-rpcs" || { echo "missing mTLS RPC $rpc" >&2; exit 1; }
-done
+check_worker() {
+    : > "$dir/worker-rpcs"
+    temporal workflow start --address "$address" --workflow-id "$queue" --task-queue "$queue" \
+        --type Greeting --input '"Ada"' --execution-timeout 20s >/dev/null
+    worker "$profile" "$@"
+    temporal workflow result --address "$address" --workflow-id "$queue" --command-timeout 5s -o json |
+        jq -e '.status == "COMPLETED" and .result == "Hello, Ada!"' >/dev/null
+    for rpc in PollWorkflowTaskQueue PollActivityTaskQueue RespondWorkflowTaskCompleted \
+        RecordActivityTaskHeartbeat RespondActivityTaskCompleted ShutdownWorker; do
+        grep -qx "$rpc" "$dir/worker-rpcs" || { echo "missing mTLS RPC $rpc" >&2; exit 1; }
+    done
+}
+check_worker
 echo 'PASS  mTLS worker rejects missing and untrusted certificates, runs a sticky workflow and heartbeating activity, and shuts down'
+queue="$queue-unix"
+check_worker "$socket"
+echo 'PASS  mTLS worker polls, completes tasks and shuts down through a Unix CONNECT proxy'
 
 leaf harness blood-harness root clientAuth
 blood build --dev features_harness.main -o bin/features-harness

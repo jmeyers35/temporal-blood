@@ -93,7 +93,7 @@ test "schedule update preserves compiled calendars, opaque payloads and unknown 
 }
 
 test "backfill sends a single scheduled instant and rejects reversed bounds" {
-    provide { std.sys.Host } {
+    provide { grpcmtls.Native, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 1)
@@ -114,7 +114,7 @@ test "backfill sends a single scheduled instant and rejects reversed bounds" {
 }
 
 test "only the original scheduled input uses the action ID" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 0)

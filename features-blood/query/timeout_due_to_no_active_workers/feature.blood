@@ -5,7 +5,7 @@ priv fn query_ready() -> temporal.QueryDefinition<QueryChecks, temporal.Argument
 }
 
 pub fn run_query_timeout(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = start_query_checks(ctx, mut client)?
     let query = query_ready()
     let empty = temporal.Arguments.new()

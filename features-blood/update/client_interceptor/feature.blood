@@ -39,7 +39,7 @@ impl temporal.ClientInterceptor<temporal.UpdateWorkflowInput<i64>, i64> for Incr
 }
 
 pub fn run_client_interceptor(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = client.start_workflow(InterceptUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     let configured = temporal.Client.intercepted<Increment>(move client, [Increment {}])
     let results = try {

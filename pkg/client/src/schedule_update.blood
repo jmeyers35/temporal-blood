@@ -74,7 +74,7 @@ priv fn updated_schedule(original: [u8], update: ScheduleUpdate) -> Vec<u8> fail
 }
 
 pub fn ScheduleHandle.send_update(handle: ScheduleHandle, mut c: Client, description: ScheduleDescription, update: ScheduleUpdate)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     if description.handle.ns != handle.ns || description.handle.schedule_id != handle.schedule_id {
         fail grpc.Status.invalid_argument("description belongs to a different schedule")
     }
@@ -87,7 +87,7 @@ pub fn ScheduleHandle.send_update(handle: ScheduleHandle, mut c: Client, descrip
 }
 
 pub fn ScheduleHandle.update(handle: ScheduleHandle, mut c: Client, update: ScheduleUpdate)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let description = handle.describe(mut c)?
     handle.send_update(mut c, description, update)?
 }

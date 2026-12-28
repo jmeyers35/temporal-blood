@@ -1,7 +1,7 @@
 namespace features
 
 pub fn run_external(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = client.start_workflow(BasicSignal.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     client.signal(run.info, "my_signal", "Signaled!", temporal.request_id()?)?
     require(run.get_result(mut client)? == "Signaled!", "external signal payload did not reach the workflow")?

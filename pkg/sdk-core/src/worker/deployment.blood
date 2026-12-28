@@ -69,7 +69,7 @@ priv enum BuildIdField {
 
 priv fn write_worker_version(mut c: Client, mut request: proto.Writer,
     build: BuildIdField, deployment: proto.FieldNumber, checksum: Option<proto.FieldNumber> = .None)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let id = match c.versioning_strategy {
         .None(build_id) | .LegacyBuildIdBased(build_id) => build_id.clone()
         .WorkerDeploymentBased(d) => {

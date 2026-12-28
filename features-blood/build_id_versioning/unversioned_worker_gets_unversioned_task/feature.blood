@@ -1,8 +1,8 @@
 namespace features
 
 priv fn unversioned_task(ctx: FeatureContext, mut client: temporal.Client, options: temporal.WorkerOptions)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
-        std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
+    needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
+        std.sys.Stdio } fails { grpc.Status } {
     let run = temporal.WorkflowExecutionInfo { workflow_id: ctx.task_queue.clone(), run_id: "" }
     let _ = with_build(options, "") { => try { run = wait_for_build(ctx, mut client)? } }?
     client.reset_sticky_task_queue(run)?

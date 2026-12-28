@@ -49,7 +49,7 @@ impl temporal.Registry for BuildContinue {
 }
 
 priv fn route_continue(ctx: FeatureContext, mut client: temporal.Client)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let empty = temporal.Arguments.new()
     let run = client.start_workflow(BuildDecision.definition(), empty, ctx.start_options()?)?
     promote_second_build(mut client, run.info, ctx.task_queue)?

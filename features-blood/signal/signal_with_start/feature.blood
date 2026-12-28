@@ -26,7 +26,7 @@ impl temporal.Workflow<i64, i64> for SignalWithStart {
 }
 
 pub fn run_signal_with_start(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = SignalWithStart.definition()
     let add = SignalWithStart.add()
     let started = client.signal_with_start_workflow(workflow, 1, add, 42, ctx.start_options()?)?

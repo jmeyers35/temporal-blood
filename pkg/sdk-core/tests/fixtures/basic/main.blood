@@ -15,7 +15,7 @@ impl temporal.internal.WorkflowHandler<str> for Worker {
 }
 
 priv fn execute(args: Vec<str>) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random, std.sys.Env } fails { grpc.Status } {
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65535 { fail grpc.Status.invalid_argument("invalid port") }
     let c = temporal.Client.connect_local(port.to_u16(), "default", "blood-example")?
@@ -54,17 +54,19 @@ priv fn execute(args: Vec<str>) -> str
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError } {
-    let args = std.os.args()
-    if args.len() < 3 {
-        std.sys.Stdio.eprintln("usage: demo PORT OPERATION QUEUE [TYPE INPUT | RUN_ID [DECISION]]")
-        return 2
-    }
-    let output = execute(args) catch {
-        grpc.Status { code, message, .. } => {
-            std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
-            return 1
+    provide { grpcmtls.Native } {
+        let args = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: demo PORT OPERATION QUEUE [TYPE INPUT | RUN_ID [DECISION]]")
+            return 2
         }
+        let output = execute(args) catch {
+            grpc.Status { code, message, .. } => {
+                std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("$output\n")?
+        0
     }
-    std.sys.Stdio.write_out("$output\n")?
-    0
 }

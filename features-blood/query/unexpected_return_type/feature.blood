@@ -5,7 +5,7 @@ priv fn query_greeting() -> temporal.QueryDefinition<QueryChecks, temporal.Argum
 }
 
 pub fn run_unexpected_return_type(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = start_query_checks(ctx, mut client)?
     let query = query_greeting()
     let empty = temporal.Arguments.new()

@@ -12,7 +12,7 @@ pub fn SignedActivityWorkflow(mut wf: temporal.WorkflowContext, input: str) -> s
 }
 
 pub fn signed_activity(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { temporal.ClientIo } {
     if task.name != "WithHeartbeat" { return temporal.unknown_activity(mut client, task) }
     try {
         let input = task.input<str>()?
@@ -30,7 +30,7 @@ pub fn signed_activity(mut client: temporal.Client, task: temporal.Activity) -> 
 }
 
 pub fn run_signed_activity(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = SignedActivityWorkflow.start(mut client, "hello", ctx.start_options()?)?
     require(run.get_result(mut client)? == "hello|beat", "activity retry lost input or heartbeat details")?
     let events = client.fetch_raw_history(run.info)?

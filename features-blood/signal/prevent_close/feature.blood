@@ -58,7 +58,7 @@ priv fn check_rejected_close(events: Vec<Vec<u8>>) fails { temporal.Failure, grp
 
 pub fn run_prevent_close(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl,
     connection: temporal.ConnectionOptions) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = PendingSignals.definition()
     let empty = temporal.Arguments.new()
     let add = PendingSignals.add()

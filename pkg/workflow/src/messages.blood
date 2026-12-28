@@ -93,7 +93,7 @@ priv fn answer_query<M: ?Discard + temporal.internal.MessageHandler>(handler: M,
 
 priv fn legacy_query<M: ?Discard + temporal.internal.MessageHandler>(mut c: Client, token: [u8],
     handler: M, wf: BaseWorkflowContext, query: [u8], context: SerializationContext)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let response = proto.Writer.new()
     response.bytes(1, token)
     match answer_query(handler, wf, query)? {

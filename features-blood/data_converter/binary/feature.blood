@@ -6,7 +6,7 @@ priv const DEAD_BEEF: Vec<u8> = [0xde, 0xad, 0xbe, 0xef]
 pub fn EchoBinary(mut _wf: temporal.WorkflowContext, input: Vec<u8>) -> Vec<u8> { input.clone() }
 
 pub fn run_binary(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<EchoBinary.Registry, Vec<u8>, Vec<u8>> { name: "EchoBinary" }
     let run = client.start_workflow(workflow, DEAD_BEEF, ctx.start_options()?)?
     require(run.get_result(mut client)? == DEAD_BEEF, "unexpected binary result")?

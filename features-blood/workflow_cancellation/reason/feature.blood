@@ -19,7 +19,7 @@ impl temporal.Workflow<temporal.Arguments, str> for CancelReason {
 }
 
 pub fn run_cancel_reason(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let reason = "cancelled by the client"
     let run = client.start_workflow(CancelReason.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     run.cancel_with_reason(mut client, reason)?

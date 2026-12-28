@@ -24,11 +24,12 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "temporal", source: .Git { url: "file://$root", rev: "$rev", path: "pkg" },
-              caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+              allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpcmtls", source: .Git { url: "file://$root", rev: "$rev", path: "pkg/grpcmtls" },
+              allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
         Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Grant { via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["temporal", "http", "schedule"], caps: [.Clock] }
         Grant { via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
@@ -68,7 +69,7 @@ pub fn Review.approve() -> temporal.UpdateDefinition<Review, str, bool> {
     temporal.UpdateDefinition { name: "approve" }
 }
 
-pub fn drive(mut client: temporal.Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn drive(mut client: temporal.Client) -> bool needs { temporal.ClientIo, std.sys.Random } {
     let .Ok(handle) = try client.start_workflow(Review.definition(), "bob", temporal.WorkflowStartOptions {
         workflow_id: "review", task_queue: "reviews"
     }) else { return false }

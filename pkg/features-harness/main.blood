@@ -22,8 +22,8 @@ priv fn connect_summary(url: std.url.Url) -> http.Socket
 }
 
 priv fn timed_run(feature: Feature, options: Options, ctx: features.FeatureContext) -> features.Outcome
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
+    needs { std.Log, temporal.ClientIo, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals } fails { grpc.Status } {
     if ctx.role == .Worker { return run_feature(feature, options, ctx)? }
     let seconds: i64 = if feature is .Cleanup || feature is .ResetAndDelete { 330 } else { 180 }
     try {
@@ -35,14 +35,18 @@ priv fn timed_run(feature: Feature, options: Options, ctx: features.FeatureConte
 }
 
 priv fn run(options: Options, write: (str) -> Result<(), grpc.Status>) -> u8
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
-        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals, grpcmtls.Native } fails { grpc.Status } {
+    needs { std.Log, temporal.ClientIo, std.sys.Dns, std.sys.Random, std.sys.TlsRoots,
+        std.tasks.Tasks, std.sys.Stdio, std.sys.Signals } fails { grpc.Status } {
     let registry = registrations()
     let status: u8 = 0
     for ctx in options.selections {
         let entry = try {
             let feature = registry.get(ctx.name) ?? fail grpc.Status.invalid_argument("unknown Blood feature ${ctx.name}")
-            match timed_run(feature, options, ctx)? {
+            let configured = options.clone()
+            if feature is .EncodedFailure || feature is .Sync(.FailureCodec) {
+                configured.connection.converter.encode_failure_attributes = true
+            }
+            match timed_run(feature, configured, ctx)? {
                 .Passed => Entry { name: ctx.name.clone(), outcome: "PASSED", message: "" }
                 .Skipped(message) => Entry { name: ctx.name.clone(), outcome: "SKIPPED", message }
             }

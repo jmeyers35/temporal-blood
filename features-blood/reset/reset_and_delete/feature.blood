@@ -31,7 +31,7 @@ impl temporal.Workflow<temporal.Arguments, str> for ResetAndDelete {
 }
 
 priv fn completed_task(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo, ordinal: u64, signals: u64 = 0) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { temporal.ClientIo } fails { grpc.Status } {
     let deadline = std.sys.Clock.now() + 10_000_000_000
     loop {
         let count: u64 = 0
@@ -54,7 +54,7 @@ priv fn completed_task(mut client: temporal.Client, run: temporal.WorkflowExecut
 }
 
 priv fn delete_reset_run(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { temporal.ClientIo } fails { grpc.Status } {
     let deadline = std.sys.Clock.now() + 60_000_000_000
     while (try client.delete_workflow_execution(run)) is .Err(error) {
         if !error.message.contains("workflow state is not ready") || std.sys.Clock.now() >= deadline { fail error }
@@ -72,7 +72,7 @@ priv fn delete_reset_run(mut client: temporal.Client, run: temporal.WorkflowExec
 }
 
 pub fn run_reset_and_delete(ctx: FeatureContext, mut client: temporal.Client, replay: bool) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let original = client.start_workflow(ResetAndDelete.definition(), temporal.Arguments.new(), ctx.start_options()?)?
     // If all five signals arrive before the first task starts, there may never be a second task.
     let _ = completed_task(mut client, original.info, 1)?

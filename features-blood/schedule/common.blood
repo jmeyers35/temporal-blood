@@ -18,7 +18,7 @@ priv fn schedule_remaining_ms(deadline: u64) -> u64 needs { std.sys.Clock } fail
 }
 
 priv fn wait_schedule_actions(mut client: temporal.Client, handle: temporal.ScheduleHandle, count: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo } fails { temporal.Failure, grpc.Status } {
     let deadline = std.sys.Clock.now() + 5_000_000_000
     loop {
         let rpc = temporal.RpcOptions { timeout_ms: .Some(schedule_remaining_ms(deadline)?) }

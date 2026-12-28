@@ -1,5 +1,7 @@
 namespace temporal
 
+pub bundle ClientIo = { grpcmtls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
 pub struct Client {
     priv metrics_meter: MetricsMeter = MetricsMeter {}
     priv ns: str
@@ -17,8 +19,6 @@ pub struct Client {
     priv secure: bool = false
 }
 
-// A client has one in-flight RPC. Share its cancellation source with
-// interceptor and mTLS tasks during discovery and legacy long polls.
 priv struct PollCancellation {
     current: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>
 }
@@ -76,7 +76,7 @@ pub fn Client.connect_local(port: u16, ns: str, identity: str) -> Client
     Client { ns: ns.clone(), identity: identity.clone(), channel: .Grpc(move channel) }
 }
 
-pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn Client.close(move c: Client) needs { ClientIo } {
     c.metrics_meter.close()
     close_poll(move c.poll)
     close_shutdown(move c.shutdown)
@@ -86,7 +86,7 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.C
 
 /// Confirm a round trip to WorkflowService with GetSystemInfo.
 pub fn Client.check_connection(mut c: Client)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let reply = call(mut c, "GetSystemInfo", proto.Writer.new()) catch {
         grpc.Status { code: .Unimplemented, message, details_bin } => {
             let msg = std.text.lower(message)
@@ -104,7 +104,7 @@ pub fn Client.check_connection(mut c: Client)
 
 priv fn call(mut c: Client, method: str, request: proto.Writer, default_retry: Option<RpcRetry> = .None,
     context: SerializationContext = .None, metrics: RpcMetrics = RpcMetrics {}) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let path = "/temporal.api.workflowservice.v1.WorkflowService/$method"
     if !conversion_active(c) {
         return rpc_call(mut c, path, request.view_of(), default_retry, metrics)?

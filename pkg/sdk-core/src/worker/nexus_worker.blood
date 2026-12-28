@@ -84,7 +84,7 @@ priv fn nexus_task(reply: [u8], now: u64) -> Option<NexusTask> fails { grpc.Stat
 }
 
 priv fn poll_nexus_raw(mut c: Client, queue: str) -> Option<NexusTask>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     if queue.is_empty() { fail grpc.Status.invalid_argument("expected Nexus task queue") }
     let request = poll_request(mut c, .Nexus, queue)?
     let reply = rpc_call(mut c, "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue",
@@ -93,7 +93,7 @@ priv fn poll_nexus_raw(mut c: Client, queue: str) -> Option<NexusTask>
 }
 
 priv fn decode_nexus_input(mut c: Client, move task: NexusTask) -> Option<NexusTask>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     if !conversion_active(c) { return .Some(task) }
     let start = match task.request {
         .Start(input) => input.clone()
@@ -111,7 +111,7 @@ priv fn decode_nexus_input(mut c: Client, move task: NexusTask) -> Option<NexusT
 }
 
 pub fn Client.poll_nexus(mut c: Client, queue: str) -> Option<NexusTask>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let .Some(task) = poll_nexus_raw(mut c, queue)? else { return .None }
     decode_nexus_input(mut c, move task)?
 }
@@ -125,7 +125,7 @@ priv fn nexus_reply(c: Client, task: NexusTask) -> proto.Writer {
 }
 
 priv fn nexus_response(mut c: Client, task: NexusTask, data: proto.Writer, success: bool = true)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let response = proto.Writer.new()
     let cancel = task.request is .Cancel(_)
     if cancel != data.view_of().is_empty() { fail grpc.Status.invalid_argument("wrong Nexus response variant") }
@@ -137,7 +137,7 @@ priv fn nexus_response(mut c: Client, task: NexusTask, data: proto.Writer, succe
 }
 
 priv fn send_nexus_reply(mut c: Client, task: NexusTask, method: str, reply: proto.Writer, success: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     if !conversion_active(c) {
         let _ = call(mut c, method, reply)?
         return
@@ -162,7 +162,7 @@ priv fn send_nexus_reply(mut c: Client, task: NexusTask, method: str, reply: pro
 }
 
 pub fn Client.complete_nexus<T: std.Json>(mut c: Client, move task: NexusTask, value: T)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     nexus_complete(mut c, move task, payload(value))?
 }
 
@@ -176,7 +176,7 @@ priv fn nexus_response_links(mut result: proto.Writer, links: Vec<NexusLink>) {
 }
 
 priv fn nexus_complete(mut c: Client, move task: NexusTask, data: [u8])
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let result = proto.Writer.new()
     result.message(1, data)
     nexus_response_links(mut result, task.response_links)
@@ -186,7 +186,7 @@ priv fn nexus_complete(mut c: Client, move task: NexusTask, data: [u8])
 }
 
 pub fn Client.accept_nexus(mut c: Client, move task: NexusTask, operation_token: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     if operation_token.is_empty() { fail grpc.Status.invalid_argument("expected Nexus operation token") }
     let result = proto.Writer.new()
     result.string(1, operation_token)
@@ -198,7 +198,7 @@ pub fn Client.accept_nexus(mut c: Client, move task: NexusTask, operation_token:
 }
 
 pub fn Client.acknowledge_nexus_cancel(mut c: Client, move task: NexusTask)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     nexus_response(mut c, task, proto.Writer.new())?
 }
 
@@ -209,7 +209,7 @@ pub enum NexusFailure {
 }
 
 pub fn Client.fail_nexus(mut c: Client, move task: NexusTask, kind: NexusFailure, message: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let error = match kind {
         .Canceled => FailureDetail.new(message, .Canceled(CanceledFailureInfo {}))
         .Failed => application_detail(message)
@@ -224,7 +224,7 @@ priv fn nexus_internal_error(message: str) -> FailureDetail {
 }
 
 pub fn Client.reject_nexus(mut c: Client, move task: NexusTask, error_type: str, message: str, retryable: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     if error_type.is_empty() { fail grpc.Status.invalid_argument("expected Nexus handler error type") }
     let error = FailureDetail.new(message, .NexusHandler(NexusHandlerFailureInfo {
         error_type: error_type.clone(), retry_behavior: if retryable { .Retryable } else { .NonRetryable }
@@ -233,7 +233,7 @@ pub fn Client.reject_nexus(mut c: Client, move task: NexusTask, error_type: str,
 }
 
 priv fn nexus_failure_response(mut c: Client, move task: NexusTask, error: FailureDetail)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     if error.info is .NexusHandler(handler) {
         let reply = nexus_rejection(c, task, handler, error)
         send_nexus_reply(mut c, task, "RespondNexusTaskFailed", reply, false)?
