@@ -70,11 +70,7 @@ pub fn Channel.open(config: Config, identity: Identity) -> Channel
 
 priv fn dial_server(config: Config, host: str, deadline: u64) -> std.os.Fd
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { grpc.Status } {
-    if config.tunnel is .Some(tunnel) {
-        dial(tunnel.host, tunnel.port, config.allow_private_ips, deadline, config.tunnel)?
-    } else {
-        dial(host, config.port, config.allow_private_ips, deadline, .None)?
-    }
+    dial(config, host, deadline) { fd => std.sys.Net.native_fd(fd).is_some() }?
 }
 
 priv fn open_protocol() -> Protocol {

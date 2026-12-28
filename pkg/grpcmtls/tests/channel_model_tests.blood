@@ -178,7 +178,7 @@ priv fn open_test_connection(a: ChannelAction, fault: ChannelFault)
         config.tunnel = .Some(Tunnel.new(config.host, config.port, true, "proxy.test", 8080, .None)?)
     }
     let deadline = if a == .ConnectTimeout { 0 } else { http.read_deadline(std.sys.Clock.now(), config.connect_timeout_ms) }
-    let fd = dial_server(config, config.host, deadline)?
+    let fd = dial(config, config.host, deadline) { _ => true }?
     defer std.sys.Net.close_quiet(move fd)
     require_h2(a != .NoH2)?
 }
