@@ -109,6 +109,50 @@ just test pkg/sdk/examples/hello/
 
 For integration tests, use a [temporary CLI server](docs/reference.md#local-workflow-tests).
 
+## Use the SDK in another project
+
+Add `temporal` to your application's `package.blood`. Blood resolves `grpcmtls`, `protojson`, `wellknown`, and `wasmtime` from the same commit. Your project must grant transitive dependencies their capabilities and FFI access. Blood ignores grants in fetched packages.
+
+If your app is a nested workspace member, put the `grants` block in the root `workspace.blood`.
+
+```rust
+Package {
+	name: "app"
+	caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+	deps: [
+		Dep {
+			name: "temporal"
+			source: .Git {
+				url: "https://github.com/jmeyers35/temporal-blood"
+				rev: "9e085d85a4832e96462abe340bdc5fc35cb0e69f"
+				path: "pkg"
+			}
+			allow_ffi: true
+			caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+		}
+	]
+	grants: [
+		Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+		Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+		Grant { via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+		Grant { via: ["temporal", "http", "schedule"], caps: [.Clock] }
+		Grant { via: ["temporal", "tls"], caps: [.Fs] }
+		Grant { via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
+		Grant { via: ["temporal", "wasmtime"], allow_ffi: true }
+	]
+}
+```
+
+For a local checkout, set `url` to `file:///absolute/path/to/temporal-blood` and `rev` to its commit. Export `BLOOD_PKG_ALLOW_LOCAL=1` so Blood accepts the local Git URL for sibling packages. Blood rejects `.Path` dependencies outside your workspace.
+
+```sh
+blood pkg lock
+blood pkg fetch
+blood check
+```
+
+Bare `blood lint` includes transitive dependencies. Lint your own files with `blood lint main.blood`. If you allow a rule in `blood-lint.json`, Blood also skips it in your code.
+
 ## Guides
 
 - Register [workflows and activities](docs/reference.md#worker-registration) and add [signal, query, and update handlers](docs/reference.md#workflow-handlers).
@@ -130,6 +174,7 @@ Browse [all examples](pkg/sdk/examples/) or see the [SDK reference](docs/referen
 Install [just](https://github.com/casey/just) and run `blood pkg fetch`. Run `just` to list the [checks](justfile).
 
 - `just checks` runs lint, workspace tests, property tests, and history comparisons.
+- `just consumer` checks an external app against the current Git commit and lints the app and all five SDK packages.
 - `just offline` runs `just checks` plus compile-fail tests, native replay, and [TLC checks](.agents/skills/formal-verify-temporal-blood/SKILL.md).
 - `just verify` runs the main CI suite with a fresh Temporal server and includes TLC when installed.
 - `just features` checks [upstream feature coverage](features-blood/README.md) and runs the Blood ports with replay.
