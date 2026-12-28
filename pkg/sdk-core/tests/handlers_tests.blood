@@ -91,72 +91,145 @@ priv enum HandlerAction { Replay, Signal, Update }
 @derive(Copy)
 priv struct HandlerModel {}
 
-priv fn check_handlers(s: Settled, policy: UnfinishedPolicy) -> bool fails { grpc.Status } {
-    let events = handler_events()
-    for rank in 1..3 {
-        if s.signal != rank && s.update != rank { continue }
-        let attrs = proto.Writer.new()
-        let i: u64 = if s.signal == rank { 0 } else { 1 }
-        attrs.string(1, "${i + 1}")
-        attrs.uint64(2, 6 + i)
-        events.push(runtime_event(9 + rank, 18, 21, attrs.view_of()))
-    }
-    events.push(runtime_event(12, 6, 11, b""))
-    let wf = offline_workflow(events)?
-    let worker = register(HandlerProbe { policy })
-    let commands = decide<std.json.Value, Registered<HandlerProbe>>(mut wf, worker)?
+@derive(Eq, Hash)
+priv struct HandlerResult {
+    canceled: str = ""
+    closed: Option<bool> = .None
+}
+
+@derive(Eq, Hash)
+priv struct HandlerState {
+    settled: Settled
+    wait: HandlerResult
+    abandon: HandlerResult
+    cancel: HandlerResult
+}
+
+priv fn expected_handlers(s: Settled) -> HandlerState {
     let both = s.signal != 0 && s.update != 0
-    if !both && policy == .Wait { return commands.is_empty() }
-    let expected: Vec<str> = []
-    if policy == .Cancel {
-        if s.signal == 0 { expected.push("1") }
-        if s.update == 0 { expected.push("2") }
+    let cancel = HandlerResult { closed: .Some(both) }
+    if s.signal == 0 { cancel.canceled.push("1 ") }
+    if s.update == 0 { cancel.canceled.push("2 ") }
+    HandlerState {
+        settled: s
+        wait: HandlerResult { closed: if both { .Some(true) } else { .None } }
+        abandon: HandlerResult { closed: .Some(both) }
+        cancel
     }
-    if commands.len() != expected.len() + 1 { return false }
-    for i in 0..expected.len() {
-        if number_field(commands[i], 1)? != 6 || text_field(bytes_field(commands[i], 7)?, 1)? != expected[i] {
-            return false
-        }
-    }
-    let close = commands[expected.len()]
-    number_field(close, 1)? == 4 && decode_payloads<bool>(bytes_field(bytes_field(close, 4)?, 1)?)? == both
 }
 
 impl verify.Named<HandlerAction> for HandlerModel {
     fn action_name(_m: Self, a: HandlerAction) -> str { "$a" }
 }
 
-impl verify.Model<Settled, HandlerAction> for HandlerModel {
-    fn init(_m: Self, mut out: Vec<Settled>) { out.push(Settled {}) }
-    fn actions(_m: Self, s: Settled, mut out: Vec<HandlerAction>) {
+impl verify.Model<HandlerState, HandlerAction> for HandlerModel {
+    fn init(_m: Self, mut out: Vec<HandlerState>) { out.push(expected_handlers(Settled {})) }
+
+    fn actions(_m: Self, s: HandlerState, mut out: Vec<HandlerAction>) {
         out.push(.Replay)
-        if s.signal == 0 { out.push(.Signal) }
-        if s.update == 0 { out.push(.Update) }
+        if s.settled.signal == 0 { out.push(.Signal) }
+        if s.settled.update == 0 { out.push(.Update) }
     }
-    fn step(_m: Self, s: Settled, action: HandlerAction) -> Option<Settled> {
-        let rank = std.num.max(s.signal, s.update) + 1
-        let next = s
+
+    fn step(_m: Self, s: HandlerState, action: HandlerAction) -> Option<HandlerState> {
+        let next = s.settled
+        let rank = std.num.max(next.signal, next.update) + 1
         match action {
             .Signal => next.signal = rank
             .Update => next.update = rank
             .Replay => {}
         }
-        .Some(next)
+        .Some(expected_handlers(next))
     }
-    fn check(_m: Self, s: Settled, mut broken: Vec<verify.FailureId>) {
-        for policy in [UnfinishedPolicy.Wait, UnfinishedPolicy.Abandon, UnfinishedPolicy.Cancel] {
-            if !(check_handlers(s, policy) ?? false) {
-                broken.push(verify.FailureId.invariant("handlers", .Custom("incorrect close or cancellation")))
+
+    fn check(_m: Self, s: HandlerState, mut broken: Vec<verify.FailureId>) {
+        if s.wait.closed.is_some() != s.cancel.canceled.is_empty() || s.abandon.closed != s.cancel.closed {
+            broken.push(verify.FailureId.invariant("handlers", .Custom("inconsistent close policies")))
+        }
+    }
+}
+
+priv fn observe_handlers(history: Vec<Vec<u8>>, policy: UnfinishedPolicy) -> HandlerResult fails { grpc.Status } {
+    let events = history.clone()
+    events.push(runtime_event(12, 6, 11, b""))
+    let wf = offline_workflow(events)?
+    let worker = register(HandlerProbe { policy })
+    let commands = decide<std.json.Value, Registered<HandlerProbe>>(mut wf, worker)?
+    let result = HandlerResult {}
+    for cmd in commands {
+        if result.closed.is_some() { fail grpc.Status.data_loss("command after close") }
+        match number_field(cmd, 1)? {
+            6 => {
+                let timer = text_field(bytes_field(cmd, 7)?, 1)?
+                result.canceled.push("$timer ")
             }
+            4 => result.closed = .Some(decode_payloads<bool>(bytes_field(bytes_field(cmd, 4)?, 1)?)?)
+            _ => fail grpc.Status.data_loss("unexpected handler command")
+        }
+    }
+    result
+}
+
+@derive(Copy, Eq, Show)
+priv enum HandlerFault { None, SwapTimerDelivery, AbandonInsteadOfCancel, CloseInsteadOfWait, CloseOnReset }
+
+priv struct HandlerSdk {
+    history: Vec<Vec<u8>> = []
+    settled: Settled = Settled {}
+    fault: HandlerFault = .None
+}
+
+impl verify.Sut<HandlerState, HandlerAction> for HandlerSdk {
+    fn reset(mut sut: Self) {
+        sut.history = handler_events()
+        sut.settled = Settled {}
+    }
+
+    fn apply(mut sut: Self, action: HandlerAction) fails { verify.Refused } {
+        if action == .Replay { return }
+        let rank = std.num.max(sut.settled.signal, sut.settled.update) + 1
+        let signal = action == .Signal
+        if signal { sut.settled.signal = rank } else { sut.settled.update = rank }
+        if rank == 1 && sut.fault == .SwapTimerDelivery { signal = !signal }
+        let id: u64 = if signal { 1 } else { 2 }
+        let attrs = proto.Writer.new()
+        attrs.string(1, "$id")
+        attrs.uint64(2, 5 + id)
+        sut.history.push(runtime_event(9 + rank, 18, 21, attrs.view_of()))
+    }
+
+    fn observe(sut: Self) -> HandlerState {
+        let one = sut.settled.signal + sut.settled.update == 1
+        let close = sut.fault == .CloseOnReset || (one && sut.fault == .CloseInsteadOfWait)
+        let wait: UnfinishedPolicy = if close { .Abandon } else { .Wait }
+        let cancel: UnfinishedPolicy = if one && sut.fault == .AbandonInsteadOfCancel { .Abandon } else { .Cancel }
+        let invalid = HandlerResult { canceled: "invalid" }
+        HandlerState {
+            settled: sut.settled
+            wait: observe_handlers(sut.history, wait) ?? invalid.clone()
+            abandon: observe_handlers(sut.history, .Abandon) ?? invalid.clone()
+            cancel: observe_handlers(sut.history, cancel) ?? invalid
         }
     }
 }
 
 test "every timer ordering and close policy respects handler ownership" {
-    let spec = verify.spec<HandlerModel, Settled, HandlerAction>(HandlerModel {})
+    let spec = verify.spec<HandlerModel, HandlerState, HandlerAction>(HandlerModel {})
     let proof = spec.try_explore(.{ deadlock: true })
     proof.verdict.assert_proved()
     assert proof.space.states_len() == 5 && proof.space.generated_edges() == 9
+    let sut = HandlerSdk {}
+    spec.try_conform(proof.space, mut sut, .{}).assert_proved()
+    let faults: Vec<HandlerFault> = [.SwapTimerDelivery, .AbandonInsteadOfCancel, .CloseInsteadOfWait]
+    for fault in faults {
+        let mutant = HandlerSdk { fault }
+        let bad = spec.try_conform(proof.space, mut mutant, .{})
+        verify.breaks("$fault", bad, kind: .Some(.ConformDrift)).assert_caught()
+        assert bad is .Violated { witness: .Edge { steps, .. }, .. } && steps.len() == 1 && steps[0] == .Signal
+    }
+    let mutant = HandlerSdk { fault: .CloseOnReset }
+    let bad = spec.try_conform(proof.space, mut mutant, .{})
+    verify.breaks("close on reset", bad, kind: .Some(.ConformReset)).assert_caught()
 }
 
 test "all_handlers_finished ignores future starts and future completions" {

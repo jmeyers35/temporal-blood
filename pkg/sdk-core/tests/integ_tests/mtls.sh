@@ -102,6 +102,14 @@ proxied=$(bin/roots temporal.test 7233 "$dir/root.der" proxy "$proxy_port")
 [[ $(bin/roots 127.0.0.1 7234 "$dir" fallback "$proxy_port") == "$count" ]]
 [[ -f "$dir/rejected" ]]
 echo 'PASS  mTLS tries the next proxy address after a rejected CONNECT'
+connections=$(wc -l <"$dir/connections")
+reject 14 bin/roots 127.0.0.1 "$port" "$dir" exhausted "$proxy_port"
+grep -Fq 'no permitted address connected' "$dir/result"
+[[ $(wc -l <"$dir/exhausted") -eq 2 && $(wc -l <"$dir/connections") -eq $connections ]]
+echo 'PASS  mTLS refuses direct access after exhausting both proxy addresses'
+[[ $(bin/roots 127.0.0.1 "$port" "$dir" mtls fatal) == 0 ]]
+[[ -f "$dir/disconnected" ]]
+echo 'PASS  mTLS retires a disconnected channel before the next RPC'
 mutual=$(TEMPORAL_API_KEY=test-token bin/mtls 127.0.0.1 7234 temporal.test "$dir/root.pem" \
     "$dir/client.pem" "$dir/client.key" localhost "$proxy_port")
 [[ $mutual == "$counts" ]]

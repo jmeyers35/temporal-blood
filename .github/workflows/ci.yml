@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang jq libprotobuf-dev libssl-dev netcat-openbsd protobuf-compiler python3 uuid-runtime
+            clang jq libprotobuf-dev libssl-dev netcat-openbsd openssl protobuf-compiler python3 uuid-runtime
 
       - name: Check live Python assertions
         run: pkg/sdk-core/tests/test_live_assertions.sh
@@ -54,23 +54,29 @@ jobs:
           version: '0.9.18'
           enable-cache: false
 
-      - &install-tools
-        name: Install Blood and Temporal CLI
+      - &install-blood
+        name: Install Blood
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o blood.tar.gz \
             https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
-          curl -fsSL --retry 3 -o temporal.tar.gz \
-            https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_amd64.tar.gz
-          # Pin the release checksums, including Blood's SHA256SUMS.txt entry.
           sha256sum -c <<'EOF'
           f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  blood.tar.gz
-          aa4f18975ef08c367052549568e06f94038a6c3755c4581fa1556f5eb62fa24f  temporal.tar.gz
           EOF
           mkdir -p tools
           tar -xzf blood.tar.gz -C tools
-          tar -xzf temporal.tar.gz -C tools temporal
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+
+      - &install-temporal
+        name: Install Temporal CLI
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o temporal.tar.gz \
+            https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_amd64.tar.gz
+          sha256sum -c <<'EOF'
+          aa4f18975ef08c367052549568e06f94038a6c3755c4581fa1556f5eb62fa24f  temporal.tar.gz
+          EOF
+          tar -xzf temporal.tar.gz -C tools temporal
 
       - &install-just
         name: Install just
@@ -84,7 +90,12 @@ jobs:
           tar -xzf just.tar.gz -C tools just
 
       - run: blood pkg fetch
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
       - run: just verify
+        env:
+          MTLS_TEST: '1'
 
   features:
     runs-on: ubuntu-24.04
@@ -105,7 +116,8 @@ jobs:
           persist-credentials: false
 
       - *install-dependencies
-      - *install-tools
+      - *install-blood
+      - *install-temporal
       - *install-just
       - run: blood pkg fetch
       - uses: astral-sh/setup-uv@v7
@@ -145,16 +157,33 @@ jobs:
           chmod +x tools/tlc
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
 
-      - name: Install Blood
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o blood.tar.gz \
-            https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
-          sha256sum -c <<'EOF'
-          f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  blood.tar.gz
-          EOF
-          tar -xzf blood.tar.gz -C tools
-
+      - *install-blood
       - *install-just
       - run: blood pkg fetch
       - run: just formal
+
+  sanitizers:
+    name: Sanitizer (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [asan, tsan, guard, ubsan]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - *install-dependencies
+      - *install-blood
+      - *install-just
+      - name: Install sanitizer runtimes
+        run: |
+          sudo apt-get install -y --no-install-recommends libclang-rt-dev
+          clang --version
+          blood --version
+      - run: blood pkg fetch
+      - run: just "${{ matrix.mode }}"
+      - if: matrix.mode == 'guard' && github.event_name == 'workflow_dispatch'
+        run: just guard-underflow

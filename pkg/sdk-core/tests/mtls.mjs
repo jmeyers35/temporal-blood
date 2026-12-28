@@ -17,6 +17,7 @@ const credentials = {
   rejectUnauthorized: true,
 }
 const server = createSecureServer(credentials)
+server.on('connection', () => appendFileSync(`${directory}/connections`, 'connected\n'))
 const upstream = connect(`http://127.0.0.1:${port}`)
 const attempts = new WeakMap()
 server.on('stream', (stream, headers) => {
@@ -43,6 +44,12 @@ server.on('stream', (stream, headers) => {
     assert.equal(headers['x-blood-client'], 'example')
     appendFileSync(`${directory}/worker-rpcs`, `${method}\n`)
     return forward(stream, headers)
+  }
+  if (headers['x-test-disconnect']) {
+    assert.equal(stream.id, 1)
+    writeFileSync(`${directory}/disconnected`, '')
+    stream.session.destroy()
+    return
   }
   if (headers['x-test-stall'] && stream.id === 1) {
     if (headers['x-test-stall'] === 'upload') {
@@ -177,15 +184,21 @@ unix.on('connect', tunnel)
 proxy.on('connect', tunnel)
 const rejected = createServer()
 rejected.on('connect', (request, client) => {
+  if (request.url === `127.0.0.1:${server.address().port}`) return refuse(client)
   assert.equal(request.url, '127.0.0.1:7234')
   writeFileSync(`${directory}/rejected`, '')
   client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
 })
+function refuse(client) {
+  appendFileSync(`${directory}/exhausted`, 'rejected\n')
+  client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+}
 function tunnel(request, client, head) {
   const target = request.url
   assert.equal(request.headers.host, target)
   assert.equal(request.headers.authorization, undefined)
   assert.equal(head.length, 0)
+  if (target === `127.0.0.1:${server.address().port}`) return refuse(client)
   if (target === 'stall.test:7233') {
     client.write('HTTP/1.1 200')
     return

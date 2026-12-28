@@ -128,16 +128,24 @@ priv fn create_session(name: str, identity: Identity, roots: Option<Vec<u8>>) ->
     ssl
 }
 
-priv fn dial(host: str, port: u16, allow_private: bool, deadline: u64, proxy: Option<Tunnel>) -> std.os.Fd
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { grpc.Status } {
-    let addresses: Vec<str> = if http.parse_ip(host).is_some() {
+priv fn resolve_addresses(host: str) -> Vec<str> needs { std.sys.Dns } fails { grpc.Status } {
+    if http.parse_ip(host).is_some() {
         [host.clone()]
     } else {
         std.sys.Dns.resolve(host) ?? fail grpc.Status.unavailable("DNS lookup failed")
     }
+}
+
+priv fn dial(config: Config, target: str, deadline: u64, accepts: std.os.Fd -> bool) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { grpc.Status } {
+    let (addresses, port) = if config.tunnel is .Some(tunnel) {
+        (resolve_addresses(tunnel.host)?, tunnel.port)
+    } else {
+        (resolve_addresses(target)?, config.port)
+    }
     for address in addresses {
         let ip = std.sys.IpAddr.parse(address) ?? continue
-        if !allow_private && (http.parse_ip(ip.text()).is_none() || http.is_private(ip.text())) { continue }
+        if !config.allow_private_ips && (http.parse_ip(ip.text()).is_none() || http.is_private(ip.text())) { continue }
         if std.tasks.scope_cancelled() { fail grpc.Status.cancelled("connect cancelled") }
         if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("connect deadline") }
         let started = std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(ip, port)) ?? continue
@@ -154,8 +162,8 @@ priv fn dial(host: str, port: u16, allow_private: bool, deadline: u64, proxy: Op
             }
         }
         errdefer std.sys.Net.close_quiet(move fd)
-        if std.sys.Net.native_fd(fd).is_none() { fail grpc.Status.failed_precondition("native socket required") }
-        if proxy is .Some(tunnel) {
+        if !accepts(fd) { fail grpc.Status.failed_precondition("native socket required") }
+        if config.tunnel is .Some(tunnel) {
             establish_tunnel(tunnel, fd, deadline) catch {
                 std.sys.IoError { kind: .TimedOut, .. } => fail grpc.Status.deadline_exceeded("proxy deadline")
                 _ => {
@@ -239,7 +247,11 @@ priv fn handshake(fd: std.os.Fd, ssl: u64, deadline: u64)
     let data: u64 = 0
     let len: u32 = 0
     Native.selected(ssl, mut data, mut len)
-    if len != 2 || data == 0 || Native.compare(data, b"h2", 2) != 0 {
+    require_h2(len == 2 && data != 0 && Native.compare(data, b"h2", 2) == 0)?
+}
+
+priv fn require_h2(negotiated: bool) fails { grpc.Status } {
+    if !negotiated {
         fail grpc.Status.unavailable("peer did not negotiate HTTP/2")
     }
 }
