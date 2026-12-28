@@ -11,6 +11,9 @@ pub struct Config {
     pub tunnel: Option<Tunnel> = .None
 }
 
+priv const TLS_CHUNK: u64 = 16384
+priv const MAX_BODY: u64 = 4_194_309
+
 pub struct Channel {
     priv fd: std.os.Fd
     priv ssl: u64
@@ -68,7 +71,7 @@ pub fn Channel.open(config: Config, identity: Identity) -> Channel
     let authority = if config.server_name is .Some(name) { name.clone() }
         else if host.contains(":") { "[$host]:${config.port}" } else { "$host:${config.port}" }
     let output = std.bytes.Bytes.new()
-    let conn = http.H2Conn.open(.Client, http.H2Config { max_body: 4_194_309 }, mut output)
+    let conn = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, max_body: MAX_BODY }, mut output)
     Channel { fd, ssl, authority, timeout: config.rpc_timeout_ms, conn, output }
 }
 
@@ -76,7 +79,7 @@ priv fn Channel.send(mut s: Channel, deadline: u64)
     needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let at: u64 = 0
     while at < s.output.len() {
-        let end = std.num.min(at + 16384, s.output.len())
+        let end = std.num.min(at + TLS_CHUNK, s.output.len())
         Native.clear_errors()
         let n = Native.write(s.ssl, s.output.view_range(at, end), (end - at).to_i32())
         at += (finish_io(s.fd, s.ssl, n, deadline)?)?
@@ -85,15 +88,28 @@ priv fn Channel.send(mut s: Channel, deadline: u64)
 }
 
 // Drain the full TLS read before returning a stream result. Only exchange failures retire the connection.
-priv fn Channel.exchange(mut s: Channel, deadline: u64, id: u32)
+priv fn Channel.exchange(mut s: Channel, deadline: u64, id: u32, body: [u8])
     -> Result<http.H2Message, grpc.Status> needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { grpc.Status, http.H2Error } {
     let ssl = s.ssl
     let data: [u8; 16384] = [0; 16384]
+    let sent: u64 = 0
+    let reply = http.H2Message {}
     let interrupted = loop {
-        s.send(deadline)?
         if std.tasks.scope_cancelled() { break grpc.Status.cancelled("RPC cancelled") }
         if std.sys.Clock.now() >= deadline { break grpc.Status.deadline_exceeded("RPC deadline exceeded") }
+        // H2Conn flushes queued DATA on WINDOW_UPDATE. Frame only what fits in this TLS write.
+        let credit = s.conn.send_credit(id)
+        let overhead = s.output.len() + 9
+        if sent < body.len && credit > 0 && overhead < TLS_CHUNK {
+            let end = std.num.min(body.len, sent + std.num.min(credit.to_u64(), TLS_CHUNK - overhead))
+            s.conn.send_data(id, body[sent..end], end == body.len, mut s.output)?
+            sent = end
+        }
+        if !s.output.is_empty() {
+            s.send(deadline)?
+            continue
+        }
         Native.clear_errors()
         let n = match finish_io(s.fd, ssl, Native.read(ssl, mut data, 16384), deadline)? {
             .Ok(n) => n
@@ -101,17 +117,35 @@ priv fn Channel.exchange(mut s: Channel, deadline: u64, id: u32)
             .Err(status) => fail status
         }
         if n == 0 { continue }
-        let outcome: Option<Result<http.H2Message, grpc.Status>> = .None
+        let complete = false
+        let reset: Option<grpc.Status> = .None
         let at: u64 = 0
-        while s.conn.receive(data[0..n], mut at, mut s.output)? is .Some(event) {
+        while s.conn.receive_stream(data[0..n], mut at, mut s.output)? is .Some(event) {
             match event {
-                .Message { stream, message } if stream == id => outcome = .Some(.Ok(message))
-                .Reset { stream, code } if stream == id => outcome = .Some(.Err(grpc.Status.h2_reset(code)))
+                .Headers { stream, headers, end_stream } if stream == id => {
+                    reply.headers = move headers
+                    complete = end_stream
+                }
+                .Data { stream, bytes, end_stream } if stream == id => {
+                    if reply.body.len() + bytes.len() > MAX_BODY { fail grpc.Status.resource_exhausted("response too large") }
+                    reply.body.push_bytes(bytes)
+                    s.conn.release_stream_capacity_lazy(id, bytes.len(), mut s.output)?
+                    complete = end_stream
+                }
+                .Trailers { stream, trailers } if stream == id => {
+                    reply.trailers = move trailers
+                    complete = true
+                }
+                .Reset { stream, code } if stream == id => reset = .Some(grpc.Status.h2_reset(code))
                 .GoAway { last, code } if last < id || code != 0 => fail grpc.Status.unavailable("server closed HTTP/2")
                 _ => {}
             }
         }
-        if outcome is .Some(reply) { return reply }
+        if reset is .Some(status) { return .Err(status) }
+        if complete {
+            if sent < body.len { s.conn.cancel(id, mut s.output) }
+            return .Ok(reply)
+        }
     }
     s.conn.cancel(id, mut s.output)
     s.send(std.sys.Clock.now()) catch { _ => fail interrupted }
@@ -152,10 +186,11 @@ pub fn Channel.unary(mut s: Channel, path: str, payload: [u8], move options: grp
     let rpc = prepare_unary(path, "https", s.authority, payload, move options, s.timeout)?
     if std.tasks.scope_cancelled() { fail grpc.Status.cancelled("RPC cancelled") }
     if std.sys.Clock.now() >= rpc.deadline { fail grpc.Status.deadline_exceeded("RPC deadline exceeded") }
+    if rpc.message.body.len() > MAX_BODY { fail grpc.Status.resource_exhausted("request too large") }
     s.failed = true
     let reply = try {
-        let id = s.conn.request(move rpc.message, mut s.output)?
-        s.exchange(rpc.deadline, id)?
+        let id = s.conn.open_stream(move rpc.message.headers, false, mut s.output)?
+        s.exchange(rpc.deadline, id, rpc.message.body)?
     } catch {
         http.H2Error { .. } => fail grpc.Status.unavailable("HTTP/2 protocol error")
         _ => ?
