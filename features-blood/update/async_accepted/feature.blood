@@ -1,5 +1,10 @@
 namespace features
 
+priv const UPDATE_DELAY_SECONDS: u64 = 2
+
+@derive(Copy, std.Json)
+priv enum AsyncAction { Succeed, Fail, Sleep }
+
 @derive(Copy, Eq, std.Json)
 pub struct AsyncAccepted {
     unblocked: bool = false
@@ -14,7 +19,7 @@ pub fn AsyncAccepted.registry() -> temporal.WorkflowRegistration<AsyncAccepted, 
     temporal.register_workflow(AsyncAccepted.definition())
 }
 
-priv fn AsyncAccepted.update() -> temporal.UpdateDefinition<AsyncAccepted, bool, u64> {
+priv fn AsyncAccepted.update() -> temporal.UpdateDefinition<AsyncAccepted, AsyncAction, u64> {
     temporal.UpdateDefinition { name: "my_update" }
 }
 
@@ -26,11 +31,18 @@ priv fn AsyncAccepted.finish() -> temporal.SignalDefinition<AsyncAccepted, tempo
     temporal.SignalDefinition { name: "finish" }
 }
 
-priv fn AsyncAccepted.handle(mut wf: temporal.WorkflowContext, succeed: bool) -> u64 fails { temporal.WorkflowError } {
+priv fn AsyncAccepted.handle(mut wf: temporal.WorkflowContext, action: AsyncAction) -> u64 fails { temporal.WorkflowError } {
+    if action is .Sleep {
+        wf.sleep(UPDATE_DELAY_SECONDS)?
+        return 123
+    }
     let registry = AsyncAccepted.registry()
     let _ = registry.wait_until(mut wf) { state => state.unblocked }?
     registry.modify(mut wf) { mut state => state.unblocked = false }?
-    if !succeed { fail temporal.WorkflowError.application("Intentional failure") }
+    if action is .Fail {
+        fail temporal.WorkflowError.application_with_info("Intentional failure",
+            temporal.ApplicationFailureInfo { error_type: "Failure", non_retryable: false })
+    }
     123
 }
 
@@ -39,11 +51,20 @@ impl temporal.Workflow<temporal.Arguments, bool> for AsyncAccepted {
         h.init0 { => AsyncAccepted {} }
         h.signal0(AsyncAccepted.unblock()) { mut state => state.unblocked = true }
         h.signal0(AsyncAccepted.finish()) { mut state => state.done = true }
-        h.deferred_update(AsyncAccepted.update()) { mut wf, succeed => try AsyncAccepted.handle(mut wf, succeed) }
+        h.deferred_update(AsyncAccepted.update()) { mut wf, action => try AsyncAccepted.handle(mut wf, action) }
         h.run { mut wf =>
             try { AsyncAccepted.registry().wait_until(mut wf) { state => state.done }?.done }
         }
     }
+}
+
+priv fn require_blocked(handle: temporal.WorkflowUpdateHandle<u64>, mut client: temporal.Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    let short = temporal.RpcOptions { timeout_ms: .Some(1_000) }
+    let waited = try client.with_rpc<u64>(short) { mut c => handle.get_result(mut c)? }
+    let .Err(error) = waited else { fail temporal.Failure { message: "update ${handle.update_id} completed before unblock" } }
+    if !(error.code is .DeadlineExceeded) { fail error }
+    require(handle.poll_stage(mut client)? == .Accepted, "update ${handle.update_id} no longer pending after timeout")?
 }
 
 pub fn run_async_accepted(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
@@ -51,23 +72,33 @@ pub fn run_async_accepted(ctx: FeatureContext, mut client: temporal.Client) -> O
     let empty = temporal.Arguments.new()
     let run = client.start_workflow(AsyncAccepted.definition(), empty, ctx.start_options()?)?
     let update = AsyncAccepted.update()
-    let original = run.start_update(mut client, update, true, temporal.WorkflowUpdateOptions { update_id: "success" })?
+    let original = run.start_update(mut client, update, .Succeed, temporal.WorkflowUpdateOptions { update_id: "success" })?
     let recovered = run.get_update_handle(update, original.update_id)
     require(recovered.poll_stage(mut client)? == .Accepted, "expected an accepted update before unblock")?
-    let short = temporal.RpcOptions { timeout_ms: .Some(1_000) }
-    let waited = try client.with_rpc<u64>(short) { mut c => recovered.get_result(mut c)? }
-    let .Err(error) = waited else { fail temporal.Failure { message: "update completed before unblock" } }
-    if !(error.code is .DeadlineExceeded || error.code is .Cancelled) { fail error }
+    require_blocked(recovered, mut client)?
     run.signal(mut client, AsyncAccepted.unblock(), empty)?
     require(recovered.get_result(mut client)? == 123, "unexpected result on recovered handle")?
     require(original.get_result(mut client)? == 123, "unexpected result on original handle")?
 
-    let failed = run.start_update(mut client, update, false, temporal.WorkflowUpdateOptions { update_id: "failure" })?
+    let failed = run.start_update(mut client, update, .Fail, temporal.WorkflowUpdateOptions { update_id: "failure" })?
     require(failed.poll_stage(mut client)? == .Accepted, "expected acceptance before application failure")?
     run.signal(mut client, AsyncAccepted.unblock(), empty)?
-    require_update_failure(failed, mut client, "Intentional failure")?
+    require_update_failure(failed, mut client, "Intentional failure", "Failure", false)?
+
+    let delay = UPDATE_DELAY_SECONDS * 1_000_000_000
+    let start = std.sys.Clock.now()
+    let timed = run.start_update(mut client, update, .Sleep, temporal.WorkflowUpdateOptions { update_id: "timed" })?
+    require(std.sys.Clock.now() - start < delay, "start_update waited for the timer")?
+    require(timed.get_result(mut client)? == 123, "unexpected timed update result")?
+    let sync_start = std.sys.Clock.now()
+    let result = run.execute_update(mut client, update, .Sleep, temporal.WorkflowUpdateOptions { update_id: "sync" })?
+    require(std.sys.Clock.now() - sync_start >= delay, "execute_update returned before the timer fired")?
+    require(result == 123, "unexpected synchronous result")?
+
+    let pending = run.start_update(mut client, update, .Succeed, temporal.WorkflowUpdateOptions { update_id: "timeout" })?
+    require_blocked(pending, mut client)?
     run.signal(mut client, AsyncAccepted.finish(), empty)?
     require(run.get_result(mut client)?, "workflow did not finish")?
-    require_update_history(run.fetch_history(mut client)?, 2)?
+    require_update_history(run.fetch_history(mut client)?, 4, 0, 1)?
     .Passed
 }

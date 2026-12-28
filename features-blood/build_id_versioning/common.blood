@@ -43,12 +43,14 @@ priv fn with_build(options: temporal.WorkerOptions, build: str, body: () -> Resu
     defer { stop.close() }
     let polling = std.sync.Semaphore.new(0)
     let received = std.sync.Atomic.new(false)
+    let shutdown = WorkerShutdown.new()
     scope {
         let task = fork {
             try registered.run_with_profile(worker, stop, { mut client, activity =>
                 if activity.name != "RanBy" { temporal.unknown_activity(mut client, activity) }
                 else { registered.registry.child.definition.activity() }
             }) { event =>
+                shutdown.observe(event)
                 if event is .Polling(.Workflow) { polling.release(1) }
                 if event is .Received(.Workflow) { received.store(true, .Relaxed) }
                 if event.task_error() is .Some(message) { std.sys.Stdio.eprintln("build $build: $message") }
@@ -57,7 +59,9 @@ priv fn with_build(options: temporal.WorkerOptions, build: str, body: () -> Resu
         let result: Result<(), grpc.Status> = if polling.acquire_timeout(1, std.time.seconds(5)) { body() }
             else { .Err(grpc.Status.deadline_exceeded("worker $build did not poll")) }
         stop.cancel()
-        if task.join_ok() is .Err(error) { fail grpc.Status.internal("worker $build: ${error.message}") }
+        let worker_result = task.join_ok()
+        shutdown.check()?
+        if worker_result is .Err(error) { fail grpc.Status.internal("worker $build: ${error.message}") }
         result?
     }
     received.load(.Relaxed)
@@ -91,7 +95,7 @@ priv fn expect_query_timeout(mut client: temporal.Client, run: temporal.Workflow
     let options = temporal.WorkflowQueryOptions { rpc_options: temporal.RpcOptions { timeout_ms: .Some(3_000) } }
     let result = try client.query_with_options<temporal.Arguments, std.json.Value>(run, name, temporal.Arguments.new(), options)
     let .Err(error) = result else { fail grpc.Status.failed_precondition("ineligible worker answered $name") }
-    if !(error.code is .DeadlineExceeded || error.code is .Cancelled) { fail error }
+    if !(error.code is .DeadlineExceeded) { fail error }
 }
 
 priv fn finish_build(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo)

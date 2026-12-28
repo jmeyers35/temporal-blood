@@ -454,6 +454,28 @@ test "a child signal replays before completion but cannot reach a replacement ch
     assert decode_payloads<str>(bytes_field(attrs, 4)?)? == "second" && text_field(bytes_field(attrs, 2)?, 2)?.is_empty()
 }
 
+test "cancel by ID only abandons a matching child visible in this workflow task" {
+    let review = WorkflowDefinition<str, str, str> { name: "Review" }
+    let other = WorkflowDefinition<str, str, str> { name: "Other" }
+    let events = review_started()
+    let done = proto.Writer.new()
+    done.message(1, payloads("finished"))
+    done.uint64(5, 5)
+    events.push(runtime_event(9, 7, 12, b""))
+    events.push(runtime_event(10, 32, 37, done.view_of()))
+    events.push(runtime_event(12, 6, 11, b""))
+    let ctx = WorkflowContext { workflow: replay("Batch", "batch", events)? }
+    assert (try review.cancel_child_workflow(mut ctx, "child", .Abandon)).is_err()
+    ctx.next_task()?
+    assert (try review.cancel_child_workflow(mut ctx, "missing", .Abandon)).is_err()
+    assert (try other.cancel_child_workflow(mut ctx, "child", .Abandon)).is_err()
+    let handle = review.cancel_child_workflow(mut ctx, "child", .Abandon)?
+    assert (try ctx.wait(handle)) is .Err(e) && e.child() is .Some(c) && c.kind == .Canceled && c.run_id == "run"
+    assert ctx.history_length() == 8 && ctx.workflow.commands.is_empty()
+    ctx.next_task()?
+    assert (try review.cancel_child_workflow(mut ctx, "child", .Abandon)).is_err()
+}
+
 test "a local cancellation result does not close a running child's signal target" {
     let review = WorkflowDefinition<str, str, str> { name: "Review" }
     let signal = SignalDefinition<str, str> { name: "notify" }

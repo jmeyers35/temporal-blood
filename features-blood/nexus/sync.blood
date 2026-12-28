@@ -45,9 +45,9 @@ pub fn SyncNexus.handle(scenario: SyncNexus, task: temporal.NexusTask, counts: N
         .Canceled if task.operation == "cancel" =>
             task.sync<str, str> { _ => .Detailed(handler_cancellation()) }
         .Failure if task.operation == "fail" =>
-            task.sync<str, str> { _ => .Detailed(operation_failure("TestFailure", "application detail")) }
+            task.sync<str, str> { _ => operation_failure("TestFailure", "application detail") }
         .FailureCodec if task.operation == "run" =>
-            task.sync<str, str> { _ => .Detailed(operation_failure("CodecFailure", "detail")) }
+            task.sync<str, str> { _ => operation_failure("CodecFailure", "detail") }
         .SuccessCodec | .SuccessCodecRetry if task.operation == "run" => task.sync<str, str> { input =>
             let _ = counts.calls.fetch_add(1, .Relaxed)
             if input == "input" { .Completed("result") } else { .Failed("expected decoded input") }

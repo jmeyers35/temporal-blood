@@ -1,5 +1,17 @@
 namespace temporal
 
+/// Return the first google.rpc.Status detail matching a fully qualified protobuf message name.
+pub fn status_detail(status: grpc.Status, type_name: str) -> Option<Vec<u8>> fails { grpc.Status } {
+    let .Some(wire) = status.details_bin else { return .None }
+    for data in fields(wire, 3)? {
+        let detail = wellknown.Any.decode(data) catch {
+            proto.Error { .. } => fail grpc.Status.data_loss("invalid gRPC status detail")
+        }
+        if detail.matches(type_name) { return .Some(detail.value) }
+    }
+    .None
+}
+
 /// Enable retries only for operations safe to repeat. Each attempt reuses the request bytes.
 @derive(Copy)
 pub struct RpcRetryOptions {

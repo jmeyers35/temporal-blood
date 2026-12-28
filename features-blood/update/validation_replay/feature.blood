@@ -22,6 +22,69 @@ impl temporal.Workflow<temporal.Arguments, str> for StrictUpdate {
     }
 }
 
+@derive(Copy, Eq, std.Json)
+pub struct DeferredValidation { result: u64 = 0 }
+
+priv fn DeferredValidation.definition() -> temporal.WorkflowDefinition<DeferredValidation, temporal.Arguments, u64> {
+    temporal.WorkflowDefinition { name: "DeferredValidation" }
+}
+
+priv fn DeferredValidation.registry() -> temporal.WorkflowRegistration<DeferredValidation, temporal.Arguments, u64> {
+    temporal.register_workflow(DeferredValidation.definition())
+}
+
+priv fn DeferredValidation.update() -> temporal.UpdateDefinition<DeferredValidation, bool, u64> {
+    temporal.UpdateDefinition { name: "doSomeStuff" }
+}
+
+priv fn activity_with_task_failure(mut wf: temporal.WorkflowContext) -> u64 fails { temporal.WorkflowError } {
+    let activity = SignalActivity.start(mut wf, temporal.ActivityOptions { start_to_close_seconds: 5 })?
+    let value = wf.wait(activity)?
+    if wf.task_attempt() == 1 { fail temporal.WorkflowError.task("retry after activity") }
+    value
+}
+
+impl temporal.Workflow<temporal.Arguments, u64> for DeferredValidation {
+    fn handlers(mut h: temporal.Handlers<DeferredValidation, temporal.Arguments, u64>) {
+        h.init0 { => DeferredValidation {} }
+        h.validated_deferred_update(DeferredValidation.update(), { _, allowed =>
+            if allowed { .Ok(()) } else { .Err(temporal.Failure { message: "invalid deferred update" }) }
+        }, { mut wf, _ => try activity_with_task_failure(mut wf) }, { mut state, value => state.result = value })
+        h.run { mut wf =>
+            try { DeferredValidation.registry().wait_until(mut wf) { state => state.result > 0 }?.result }
+        }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct StrictDeferred { result: u64 = 0 }
+
+priv fn StrictDeferred.registry() -> temporal.WorkflowRegistration<StrictDeferred, temporal.Arguments, u64> {
+    temporal.register_workflow(temporal.WorkflowDefinition<StrictDeferred, temporal.Arguments, u64> {
+        name: DeferredValidation.definition().name
+    })
+}
+
+impl temporal.Workflow<temporal.Arguments, u64> for StrictDeferred {
+    fn handlers(mut h: temporal.Handlers<StrictDeferred, temporal.Arguments, u64>) {
+        h.init0 { => StrictDeferred {} }
+        let update = temporal.UpdateDefinition<StrictDeferred, bool, u64> { name: DeferredValidation.update().name }
+        h.validated_deferred_update(update, { _, _ => .Err(temporal.Failure { message: "deferred validation ran during replay" }) },
+            { mut wf, _ => try activity_with_task_failure(mut wf) }, { mut state, value => state.result = value })
+        h.run { mut wf =>
+            try { StrictDeferred.registry().wait_until(mut wf) { state => state.result > 0 }?.result }
+        }
+    }
+}
+
+@derive(temporal.registry)
+pub struct ValidationReplayRegistry {
+    @temporal.registry(workflow: "BasicUpdate")
+    basic: temporal.WorkflowRegistration<BasicUpdate, temporal.Arguments, str> = BasicUpdate.registry()
+    @temporal.registry(workflow: "DeferredValidation")
+    deferred: temporal.WorkflowRegistration<DeferredValidation, temporal.Arguments, u64> = DeferredValidation.registry()
+}
+
 pub fn run_validation_replay(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = client.start_workflow(BasicUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
@@ -30,5 +93,25 @@ pub fn run_validation_replay(ctx: FeatureContext, mut client: temporal.Client) -
     require(result == "update-result", "unexpected update result")?
     require(run.get_result(mut client)? == "update-arg", "unexpected workflow state")?
     temporal.register(StrictUpdate.registry()).replay(run.fetch_history(mut client)?)?
+
+    let options = ctx.start_options()?
+    options.workflow_id.push("-deferred")
+    let deferred = client.start_workflow(DeferredValidation.definition(), temporal.Arguments.new(), options)?
+    let rejected = deferred.start_update(mut client, DeferredValidation.update(), false,
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    require_update_failure(rejected, mut client, "invalid deferred update")?
+    let value = deferred.execute_update(mut client, DeferredValidation.update(), true,
+        temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
+    require(value == 6, "expected deferred activity result 6, got $value")?
+    require(deferred.get_result(mut client)? == 6, "workflow did not recover the activity result")?
+    let events = deferred.fetch_history(mut client)?
+    require_update_history(events, 1, 1)?
+    let lifecycle = Vec.new<u64>()
+    for kind in history_event_types(events)? {
+        if kind == 41 || kind == 12 || kind == 9 || kind == 43 { lifecycle.push(kind) }
+    }
+    require(lifecycle == [41, 12, 9, 43],
+        "expected acceptance, activity completion, task failure and update completion, got ${std.json.encode(lifecycle)}")?
+    temporal.register(StrictDeferred.registry()).replay(events)?
     .Passed
 }

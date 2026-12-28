@@ -1,6 +1,6 @@
 namespace features
 
-pub fn require_update_history(events: Vec<Vec<u8>>, expected: u64, failed_tasks: u64 = 0)
+pub fn require_update_history(events: Vec<Vec<u8>>, expected: u64, failed_tasks: u64 = 0, unfinished: u64 = 0)
     fails { temporal.Failure, grpc.Status } {
     let accepted: u64 = 0
     let completed: u64 = 0
@@ -14,15 +14,18 @@ pub fn require_update_history(events: Vec<Vec<u8>>, expected: u64, failed_tasks:
             _ => {}
         }
     }
-    require(accepted == expected && completed == expected,
-        "expected $expected updates, got $accepted accepted and $completed completed")?
+    require(accepted == expected + unfinished && completed == expected,
+        "expected $expected completed and $unfinished unfinished updates, got $accepted accepted and $completed completed")?
     require(failures == failed_tasks, "expected $failed_tasks failed workflow tasks, got $failures")?
 }
 
-pub fn require_update_failure<T: std.Json>(handle: temporal.WorkflowUpdateHandle<T>, mut client: temporal.Client, expected: str)
+pub fn require_update_failure<T: std.Json>(handle: temporal.WorkflowUpdateHandle<T>, mut client: temporal.Client,
+    expected: str, error_type: str = "BloodError", non_retryable: bool = true)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
     let .Err(error) = handle.get_outcome(mut client)? else {
         fail temporal.Failure { message: "update ${handle.update_id} succeeded, expected '$expected'" }
     }
     require(error.message == expected, "expected '$expected', got '${error.message}'")?
+    require(error.error_type == error_type, "expected '$error_type', got '${error.error_type}'")?
+    require(error.non_retryable == non_retryable, "expected non_retryable=$non_retryable for $error_type")?
 }

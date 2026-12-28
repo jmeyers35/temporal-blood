@@ -1,0 +1,26 @@
+namespace features
+
+test "only graceful shutdown rejects workflow task problems before the baseline" {
+    let attrs = proto.Writer.new()
+    attrs.uint64(2, 7)
+    let completion = proto.Writer.new()
+    completion.enum_i32(3, 12)
+    completion.message(17, attrs.view_of())
+    let completed = completion.finish()
+    for kind in [8i32, 9i32] {
+        let problem = proto.Writer.new()
+        problem.enum_i32(3, kind)
+        let events: Vec<Vec<u8>> = [problem.finish(), completed.clone()]
+        let prior: Option<bool> = try shutdown_task_problem(events, 1, 7, true, "run")
+        assert prior.is_none()
+        assert !shutdown_task_problem(events, 1, 7, false, "run")?
+        assert shutdown_task_problem(events, 0, 7, false, "run")?
+    }
+    assert !shutdown_task_problem([completed.clone()], 0, 7, true, "run")?
+    for graceful in [false, true] {
+        let old: Option<bool> = try shutdown_task_problem([completed.clone()], 1, 7, graceful, "run")
+        assert old.is_none()
+        let different: Option<bool> = try shutdown_task_problem([completed.clone()], 0, 8, graceful, "run")
+        assert different.is_none()
+    }
+}

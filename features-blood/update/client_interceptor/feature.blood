@@ -1,7 +1,10 @@
 namespace features
 
 @derive(Copy, Eq, std.Json)
-pub struct InterceptUpdate { value: i64 = 0 }
+pub struct InterceptUpdate {
+    value: i64 = 0
+    updates: u64 = 0
+}
 
 priv fn InterceptUpdate.definition() -> temporal.WorkflowDefinition<InterceptUpdate, temporal.Arguments, i64> {
     temporal.WorkflowDefinition { name: "InterceptUpdate" }
@@ -15,11 +18,12 @@ impl temporal.Workflow<temporal.Arguments, i64> for InterceptUpdate {
     fn handlers(mut h: temporal.Handlers<InterceptUpdate, temporal.Arguments, i64>) {
         h.init0 { => InterceptUpdate {} }
         h.update(temporal.UpdateDefinition<InterceptUpdate, i64, i64> { name: "echo" }) { mut state, arg =>
-            state.value = arg
-            arg
+            state.value += arg
+            state.updates += 1
+            state.value
         }
         h.run { mut wf =>
-            try { InterceptUpdate.registry().wait_until(mut wf) { state => state.value != 0 }?.value }
+            try { InterceptUpdate.registry().wait_until(mut wf) { state => state.updates == 2 }?.value }
         }
     }
 }
@@ -37,13 +41,20 @@ impl temporal.ClientInterceptor<temporal.UpdateWorkflowInput<i64>, i64> for Incr
 pub fn run_client_interceptor(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = client.start_workflow(InterceptUpdate.definition(), temporal.Arguments.new(), ctx.start_options()?)?
-    let request = temporal.UpdateWorkflowInput<i64> {
-        run: run.info.clone(), name: "echo", input: 1, update_id: temporal.request_id()?
+    let configured = temporal.Client.intercepted<Increment>(move client, [Increment {}])
+    let results = try {
+        let first = configured.execute_update<i64, i64, Increment>(temporal.UpdateWorkflowInput<i64> {
+            run: run.info.clone(), name: "echo", input: 1, update_id: temporal.request_id()?
+        })?
+        let second = configured.execute_update<i64, i64, Increment>(temporal.UpdateWorkflowInput<i64> {
+            run: run.info.clone(), name: "echo", input: 2, update_id: temporal.request_id()?
+        })?
+        (first, second)
     }
-    let result = client.intercept<temporal.UpdateWorkflowInput<i64>, i64, Increment>([Increment {}], move request) { mut c, q =>
-        try c.execute_update<i64, i64>(q.run, q.name, q.input, q.update_id)
-    }?
-    require(result == 2, "expected the intercepted update to return 2, got $result")?
-    require(run.get_result(mut client)? == 2, "workflow did not receive the modified argument")?
+    client = configured.into_client()
+    let (first, second) = results?
+    require(first == 2, "expected the intercepted update to return 2, got $first")?
+    require(second == 5, "expected the second intercepted update to return 5, got $second")?
+    require(run.get_result(mut client)? == 5, "workflow did not accumulate both modified arguments")?
     .Passed
 }

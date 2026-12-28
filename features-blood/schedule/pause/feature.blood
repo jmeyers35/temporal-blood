@@ -12,10 +12,17 @@ pub fn run_schedule_pause(ctx: FeatureContext, mut client: temporal.Client) -> O
     let options = paused_schedule(ctx, 60)?
     // This feature has no workflow poller, even while the schedule is unpaused.
     options.spec.start_time = .Some(temporal.ExecutionTime { seconds: std.time.wall_ns() / 1_000_000_000 + 3600, nanos: 0 })
-    options.note = "initial note"
     let handle = client.create_schedule(temporal.request_id()?, options)?
     errdefer { handle.delete(mut client) ?? () }
-    check_pause(mut client, handle, true, "initial note")?
+    let initial = handle.describe(mut client)?
+    require(initial.paused && initial.action_count == 0 && initial.note.is_none(), "expected paused schedule without a note")?
+
+    options.note = "initial note"
+    let noted = client.create_schedule(temporal.request_id()?, options)?
+    errdefer { noted.delete(mut client) ?? () }
+    check_pause(mut client, noted, true, "initial note")?
+    noted.delete(mut client)?
+
     handle.pause(mut client, "custom note1")?
     check_pause(mut client, handle, true, "custom note1")?
     handle.unpause(mut client, "")?

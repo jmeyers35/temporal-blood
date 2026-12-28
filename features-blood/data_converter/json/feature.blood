@@ -1,6 +1,7 @@
 namespace features
 
 @derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct SpecMessage {
     pub spec: bool
 }
@@ -20,4 +21,8 @@ pub fn run_json(ctx: FeatureContext, mut client: temporal.Client, codec: bool) -
     let value = std.json.decode_bytes<SpecMessage>(p.data) ?? fail grpc.Status.data_loss("invalid JSON history result")
     require(value.spec == result.spec, "unexpected JSON history result")?
     .Passed
+}
+
+test "JSON and codec results reject additional object fields" {
+    assert (try std.json.decode_bytes<SpecMessage>(b"{\"spec\":true,\"extra\":false}")).is_err()
 }

@@ -160,3 +160,16 @@ test "query RPC overrides apply only to that query even on failure" {
         assert second.options.metadata.get("x-query").is_none()
     }
 }
+
+test "status details distinguish an empty matching message from an absent one" {
+    let name = "temporal.api.errordetails.v1.QueryFailedFailure"
+    let error = grpc.Status.invalid_argument("unknown query")
+    assert status_detail(error, name)?.is_none()
+    let details = proto.Writer.new()
+    details.int32(1, 3)
+    details.message(3, wellknown.Any.pack("other.QueryFailedFailure", []).encode())
+    details.message(3, wellknown.Any.pack(name, []).encode())
+    let status = error.with_details_bin(details.view_of())?
+    assert status_detail(status, name)? == .Some([])
+    assert status_detail(status, "QueryFailedFailure")?.is_none()
+}

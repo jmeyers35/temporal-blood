@@ -8,42 +8,83 @@ pub fn SignedAsync(mut wf: temporal.WorkflowContext) -> str fails { temporal.Wor
     wf.wait(task)?
 }
 
-// Publish the activity ID through the workflow so a separate client process can complete it.
+@derive(std.Json)
+priv struct PendingActivity {
+    run: temporal.WorkflowExecutionInfo
+    activity_id: str
+    token: Vec<u8>
+}
+
 pub fn signed_pending(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if task.name != "Pending" { return temporal.unknown_activity(mut client, task) }
-    client.signal(task.run, "pending", task.id) catch {
+    let .Token(token) = task.async_handle().identifier else {
+        return .Failed(temporal.ActivityFailure.permanent("missing activity token"))
+    }
+    let pending = PendingActivity { run: task.run.clone(), activity_id: task.id.clone(), token }
+    client.signal(task.run, "pending", pending) catch {
         grpc.Status { message, .. } => return .Failed(temporal.ActivityFailure.permanent(move message))
     }
     .Async
 }
 
-priv fn pending_id(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo) -> str
+priv fn await_pending(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo) -> PendingActivity
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let deadline = std.sys.Clock.now() + 30_000_000_000
     while std.sys.Clock.now() < deadline {
         for event in client.fetch_history(run)? {
             let attrs = pb_bytes(event, 26)?
-            if pb_text(attrs, 1)? == "pending" { return temporal.decode_payloads<str>(pb_bytes(attrs, 2)?)? }
+            if pb_text(attrs, 1)? == "pending" { return temporal.decode_payloads<PendingActivity>(pb_bytes(attrs, 2)?)? }
         }
         std.time.sleep(std.time.millis(100))
     }
-    fail grpc.Status.deadline_exceeded("activity did not publish its ID")
+    fail grpc.Status.deadline_exceeded("activity did not publish its identity")
+}
+
+priv fn check_pending_heartbeat(mut client: temporal.Client, task: PendingActivity)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    while std.sys.Clock.now() < deadline {
+        for pending in pb_fields(client.describe(task.run)?.raw, 3)? {
+            if pb_text(pending, 1)? != task.activity_id { continue }
+            let details = pb_bytes(pending, 4)?
+            if details.is_empty() { continue }
+            return require(temporal.decode_payloads<str>(details)? == "beat", "unexpected heartbeat details")?
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+    fail grpc.Status.deadline_exceeded("activity heartbeat was not persisted")
 }
 
 pub fn run_signed_async(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
-    let run = SignedAsync.start(mut client, ctx.start_options()?)?
-    let id = pending_id(mut client, run.info)?
-    require(id == "ser-ctx-activity", "unexpected pending activity ID")?
-    let pending = client.get_async_activity_handle(.Workflow { run: run.info.clone(), activity_id: id.clone() })
-    let beat = pending.heartbeat(mut client, "beat")?
-    require(!beat.should_stop(), "pending activity stopped")?
-    pending.complete(mut client, "completed-out-of-band")?
-    require(run.get_result(mut client)? == "completed-out-of-band", "unexpected async completion result")?
-    let result = pb_bytes(ctx_attrs(client.fetch_raw_history(run.info)?, 17)?, 1)?
-    let expected = "act|${ctx.namespace_name}|${run.info.workflow_id}|$id|false"
-    check_observed(control.signatures, "encode", expected, "beat")?
-    check_signature(result, expected)?
+    for by_token in [true, false] {
+        let options = ctx.start_options()?
+        if !by_token { options.workflow_id.push("-by-id") }
+        let run = SignedAsync.start(mut client, options)?
+        let task = await_pending(mut client, run.info)?
+        require(task.run.workflow_id == run.info.workflow_id && task.run.run_id == run.info.run_id, "unexpected workflow execution")?
+        require(task.activity_id == "ser-ctx-activity", "unexpected pending activity ID")?
+        let pending = if by_token {
+            let handle = client.get_async_activity_handle(.Token(task.token.clone()))
+            handle.token_context = .Activity {
+                ns: ctx.namespace_name.clone(), workflow_id: task.run.workflow_id.clone()
+                activity_id: task.activity_id.clone(), is_local: false
+            }
+            handle
+        } else {
+            client.get_async_activity_handle(.Workflow { run: task.run.clone(), activity_id: task.activity_id.clone() })
+        }
+        let beat = pending.heartbeat(mut client, "beat")?
+        require(!beat.should_stop(), "pending activity stopped")?
+        check_pending_heartbeat(mut client, task)?
+        let expected = "act|${ctx.namespace_name}|${run.info.workflow_id}|ser-ctx-activity|false"
+        check_observed(control.signatures, "encode", expected, "beat")?
+        check_observed(control.signatures, "decode", expected, "beat")?
+        pending.complete(mut client, "completed-out-of-band")?
+        require(run.get_result(mut client)? == "completed-out-of-band", "unexpected async completion result")?
+        let result = pb_bytes(ctx_attrs(client.fetch_raw_history(run.info)?, 17)?, 1)?
+        check_signature(result, expected)?
+    }
     .Passed
 }

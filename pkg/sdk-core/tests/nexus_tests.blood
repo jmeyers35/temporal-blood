@@ -122,6 +122,17 @@ test "Nexus immediate cancellation modes differ in whether they notify the handl
     }
 }
 
+test "workflow Nexus scheduled event IDs must fit a positive signed int64" {
+    for (id, valid) in [(-1i64, false), (0i64, false), (1i64, true), (std.i64.MAX, true), (std.i64.MIN, false)] {
+        let operation = proto.Writer.new()
+        operation.int64(1, id)
+        let failure = proto.Writer.new()
+        failure.message(13, operation.view_of())
+        let decoded = FailureDetail.decode(failure.view_of())?
+        assert decoded.info is .NexusOperation(info) && info.has_valid_scheduled_event_id() == valid
+    }
+}
+
 test "Nexus timeout and rejection expose distinct results" {
     let events = nexus_events()
     events.push(runtime_event(9, 53, 58, b"\x08\x05"))
@@ -171,6 +182,33 @@ priv fn nexus_client(calls: std.sync.Channel<RpcRequest>) -> Client {
     }
     replies.close()
     Client { ns: "default", identity: "worker", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
+}
+
+test "synchronous Nexus operation failures wrap the application cause in the start response" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = nexus_client(calls)
+        defer { client.close() }
+        let handled = client.work_nexus_once("q", "Shop") { task =>
+            task.sync<u64, str> { invoice =>
+                let cause = FailureDetail.new("expired", .Application(ApplicationFailureInfo {
+                    error_type: "ExpiredInvoice", details: payloads(invoice)
+                }))
+                .OperationFailed { message: "payment failed", cause }
+            }
+        }?
+        assert handled
+        let _ = sent_payload(calls, "PollNexusTaskQueue")?
+        let reply = sent_payload(calls, "RespondNexusTaskCompleted")?
+        let start = bytes_field(bytes_field(reply, 4)?, 1)?
+        let wrapper = FailureDetail.decode(bytes_field(start, 4)?)?
+        assert wrapper.message == "payment failed"
+        assert wrapper.info is .Application(app) && app.error_type == "OperationError" && app.details.is_empty()
+        let .Some(cause) = wrapper.cause()? else { assert false; return }
+        assert cause.message == "expired" && cause.cause()?.is_none()
+        assert cause.info is .Application(info) && info.error_type == "ExpiredInvoice" && decode_payloads<u64>(info.details)? == 7
+    }
 }
 
 test "Nexus input conversion failures reject only the received task" {

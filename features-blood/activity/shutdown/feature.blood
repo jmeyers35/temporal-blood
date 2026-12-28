@@ -1,17 +1,35 @@
 namespace features
 
-@derive(temporal.heartbeat_activity)
-pub fn ShutdownActivity(ctx: temporal.ActivityContext, behavior: str) -> str
-    needs { std.tasks.Tasks, std.sys.Clock } fails { temporal.ActivityFailure } {
-    if behavior == "ignore" {
-        std.time.sleep(std.time.seconds(15))
-        return "ignored"
+pub struct ShutdownEntries {
+    success: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    failure: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    ignore: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+pub fn shutdown_activity(mut client: temporal.Client, task: temporal.Activity, control: WorkerControl)
+    -> temporal.ActivityOutcome<std.json.Value> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if task.name != "ShutdownActivity" { return temporal.unknown_activity(mut client, task) }
+    let behavior = task.argument<str>() catch {
+        temporal.Failure { message } => return .Failed(temporal.ActivityFailure.permanent(move message))
     }
-    if !ctx.wait_cancelled(20_000) || ctx.cancellation_reason() != .Some(.WorkerShutdown) {
-        fail temporal.ActivityFailure.permanent("expected cancellation by worker shutdown")
+    client.with_heartbeat_failure<std.json.Value>(task) { ctx =>
+        let duplicate = match behavior {
+            "success" => control.shutdown_entries.success.swap(true, .AcqRel)
+            "failure" => control.shutdown_entries.failure.swap(true, .AcqRel)
+            "ignore" => control.shutdown_entries.ignore.swap(true, .AcqRel)
+            _ => return .Err(temporal.ActivityFailure.permanent("unknown shutdown behavior"))
+        }
+        if !duplicate { control.activities.release(1) }
+        if behavior == "ignore" {
+            std.time.sleep(std.time.seconds(15))
+            return .Ok(.Str("ignored"))
+        }
+        if !ctx.wait_cancelled(20_000) || ctx.cancellation_reason() != .Some(.WorkerShutdown) {
+            return .Err(temporal.ActivityFailure.permanent("expected cancellation by worker shutdown"))
+        }
+        if behavior == "failure" { return .Err(temporal.ActivityFailure.permanent("worker is shutting down")) }
+        .Ok(.Str("done"))
     }
-    if behavior == "failure" { fail temporal.ActivityFailure.permanent("worker is shutting down") }
-    "done"
 }
 
 @derive(temporal.workflow)
@@ -20,14 +38,18 @@ pub fn Shutdown(mut wf: temporal.WorkflowContext) -> str fails { temporal.Workfl
         schedule_to_close_seconds: 30
         retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: 1 })
     }
-    let success = ShutdownActivity.start(mut wf, "success", options)?
-    let failure = ShutdownActivity.start(mut wf, "failure", options)?
+    let success = wf.start_activity<str, str>("ShutdownActivity", "success", options)?
+    let failure = wf.start_activity<str, str>("ShutdownActivity", "failure", options)?
     options.schedule_to_close_seconds = 10
-    let ignored = ShutdownActivity.start(mut wf, "ignore", options)?
+    let ignored = wf.start_activity<str, str>("ShutdownActivity", "ignore", options)?
 
     let result = wf.wait(success)?
     let .Err(error) = try wf.wait(failure) else { fail temporal.WorkflowError.application("expected activity failure") }
-    if !(error.activity() is .Some(detail) && detail.kind == .Failed && detail.message == "worker is shutting down") {
+    let .Some(detail) = error.activity() else { fail error }
+    let cause = detail.cause() ?? fail temporal.WorkflowError.application("malformed shutdown failure")
+    if detail.kind != .Failed || detail.message != "worker is shutting down" ||
+        !(cause is .Some(inner) && inner.info is .Application(app) && app.error_type == "BloodError" &&
+            inner.message == "worker is shutting down" && app.non_retryable) {
         fail error
     }
     let .Err(timeout) = try wf.wait(ignored) else { fail temporal.WorkflowError.application("expected activity timeout") }

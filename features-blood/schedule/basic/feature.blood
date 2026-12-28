@@ -4,10 +4,15 @@ namespace features
 pub fn BasicScheduleWorkflow(mut _wf: temporal.WorkflowContext, arg: str) -> str { arg.clone() }
 
 priv fn wait_listed(mut client: temporal.Client, id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
     for _ in 0..10 {
+        let matches = 0u64
         for schedule in client.list_schedules("", 100)? {
-            if schedule.schedule_id == id { return }
+            if schedule.schedule_id == id { matches += 1 }
+        }
+        if matches != 0 {
+            require(matches == 1, "schedule $id appeared $matches times in visibility")?
+            return
         }
         std.time.sleep(std.time.seconds(1))
     }

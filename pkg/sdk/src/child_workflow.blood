@@ -19,6 +19,32 @@ pub fn StartedChildWorkflow.result<W, O>(child: StartedChildWorkflow<W, O>) -> C
     child.handle
 }
 
+/// Cancel a running child by ID when the original handle is out of scope, e.g. in on_cancel.
+/// The cancellation mode is local to the SDK and isn't stored in child start history.
+pub fn WorkflowDefinition.cancel_child_workflow<W, I, O>(definition: WorkflowDefinition<W, I, O>,
+    mut ctx: WorkflowContext, workflow_id: str, mode: ChildWorkflowCancellationType, reason: str = "")
+    -> CancellableFuture<O> fails { WorkflowError } {
+    active(ctx)?
+    let through = ctx.history_length()
+    for i in 0..ctx.workflow.records.len() {
+        let record = ctx.workflow.records[i]
+        if record.kind != .Child || record.child_started == 0 || record.child_started > through ||
+            (record.child_closed != 0 && record.child_closed <= through) { continue }
+        let handle = CancellableFuture<O> { index: i }
+        try {
+            if text_field(record.attrs, 2)? != workflow_id || text_field(bytes_field(record.attrs, 3)?, 1)? != definition.name {
+                continue
+            }
+            ctx.workflow.records[i].child_cancel_type = mode
+            cancel_operation(mut ctx.workflow, handle, reason)?
+        } catch {
+            grpc.Status { code, message, .. } => fail block(mut ctx, .Status(grpc.Status.new(code, message)))
+        }
+        return handle
+    }
+    fail WorkflowError.application("no running ${definition.name} child with ID $workflow_id")
+}
+
 pub fn StartedChildWorkflow.signal<W, O, I: std.Json>(child: StartedChildWorkflow<W, O>, mut ctx: WorkflowContext,
     signal: SignalDefinition<W, I>, input: I, options: SignalWorkflowOptions = SignalWorkflowOptions {})
     -> CancellableFuture<bool> fails { WorkflowError } {

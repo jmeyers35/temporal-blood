@@ -1,11 +1,8 @@
 namespace features
 
 priv fn standalone_operation_error(_name: str) -> temporal.NexusOutcome<str> {
-    let error = temporal.FailureDetail.new("sync operation failed", .Application(temporal.ApplicationFailureInfo {
-        error_type: "OperationError"
-    }))
-    error.set_cause(temporal.FailureDetail.new("deliberate sync handler failure", .Application(temporal.ApplicationFailureInfo {
+    let cause = temporal.FailureDetail.new("deliberate sync handler failure", .Application(temporal.ApplicationFailureInfo {
         error_type: "StandaloneNexusTestFailure"
-    })))
-    .Detailed(error)
+    }))
+    .OperationFailed { message: "sync operation failed", cause }
 }

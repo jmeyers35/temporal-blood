@@ -33,11 +33,20 @@ priv fn CancelTryCancel.run(mut wf: temporal.WorkflowContext) -> str fails { tem
     // would leave no handler to heartbeat or report its result.
     let _ = CancelTryCancel.registry().wait_until(mut wf) { state => state.started }?
     let activation = wf.history_length()
+    let cancelled = wf.workflow_time()
     wf.cancel(activity)?
     let .Err(error) = try wf.wait(activity) else { fail temporal.WorkflowError.application("expected activity cancellation") }
     if !(error.activity() is .Some(detail) && detail.kind == .Canceled) { fail error }
     if wf.history_length() != activation { fail temporal.WorkflowError.application("TryCancel waited for a later task") }
-    CancelTryCancel.registry().wait_until(mut wf) { state => !state.result.is_empty() }?.result
+    let registry = CancelTryCancel.registry()
+    let received = registry.wait_for(mut wf, 10) { state => !state.result.is_empty() }?
+    // A late signal and the fired timer can arrive in the same task.
+    let now = wf.workflow_time()
+    if !received || now.seconds > cancelled.seconds + 10 ||
+        (now.seconds == cancelled.seconds + 10 && now.nanos > cancelled.nanos) {
+        fail temporal.WorkflowError.application("no activity result within 10 seconds of cancellation")
+    }
+    registry.state(wf)?.result
 }
 
 impl temporal.Workflow<temporal.Arguments, str> for CancelTryCancel {
@@ -49,28 +58,47 @@ impl temporal.Workflow<temporal.Arguments, str> for CancelTryCancel {
     }
 }
 
-priv fn heartbeat_until_cancelled(mut client: temporal.Client, task: temporal.Activity) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
-    let handle = client.get_workflow_handle(CancelTryCancel.definition(), task.run.workflow_id, task.run.run_id)
-    handle.signal(mut client, activity_started(), temporal.Arguments.new(), temporal.request_id()?)?
-    let result = "timeout"
-    for second in 0..60 {
-        if client.record_heartbeat(task, second)?.cancel_requested {
-            result = "cancelled"
-            break
+priv struct HeartbeatCancellation { cancel_requested: std.sync.Atomic<bool> = std.sync.Atomic.new(false) }
+
+impl temporal.RpcInterceptor for HeartbeatCancellation {
+    fn after_rpc(beat: Self, request: temporal.RpcRequest, move outcome: Result<grpc.UnaryReply, grpc.Status>)
+        -> Result<grpc.UnaryReply, grpc.Status> {
+        if !request.path.ends_with("/RecordActivityTaskHeartbeat") { return move outcome }
+        try {
+            let reply = outcome?
+            let cancel_requested = pb_number(reply.payload, 1)? != 0
+            let paused = pb_number(reply.payload, 2)? != 0
+            let reset = pb_number(reply.payload, 3)? != 0
+            beat.cancel_requested.store(cancel_requested && !paused && !reset, .Relaxed)
+            reply
         }
-        std.time.sleep(std.time.seconds(1))
     }
-    handle.signal(mut client, activity_result(), result, temporal.request_id()?)?
-    result
 }
 
 pub fn cancellable_activity(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if task.name != "CancellableActivity" { return temporal.unknown_activity(mut client, task) }
-    match try heartbeat_until_cancelled(mut client, task) {
-        .Ok(result) => .Complete(.Str(result))
-        .Err(error) => .Failed(temporal.ActivityFailure.permanent(error.message))
+    let handle = client.get_workflow_handle(CancelTryCancel.definition(), task.run.workflow_id, task.run.run_id)
+    try {
+        handle.signal(mut client, activity_started(), temporal.Arguments.new(), temporal.request_id()?)?
+        let observed = std.sync.Atomic.new(false)
+        let hooks = [HeartbeatCancellation {}]
+        let outcome = client.with_interceptors<HeartbeatCancellation, temporal.ActivityOutcome<std.json.Value>>(hooks) { mut c =>
+            .Ok(c.with_heartbeat<std.json.Value>(task) { ctx =>
+                for second in 0..60 {
+                    ctx.record_heartbeat(second)
+                    if ctx.wait_cancelled(1_000) { break }
+                }
+                observed.store(ctx.cancellation_reason() == .Some(.Cancelled), .Relaxed)
+                .Ok(.Str("timeout"))
+            })
+        }?
+        let cancelled = hooks[0].cancel_requested.load(.Relaxed) && observed.load(.Relaxed) && outcome is .Canceled(_)
+        let result = if cancelled { "cancelled" } else { "timeout" }
+        handle.signal(mut client, activity_result(), result, temporal.request_id()?)?
+        outcome
+    } catch {
+        grpc.Status { message, .. } => .Failed(temporal.ActivityFailure.permanent(move message))
     }
 }
 

@@ -48,7 +48,7 @@ priv fn nexus_cause(error: temporal.FailureDetail, options: temporal.NexusOperat
         fail temporal.WorkflowError.application("expected Nexus operation failure: ${error.message}")
     }
     if info.endpoint != options.endpoint || info.service != options.service || info.operation != operation ||
-        info.operation_token != token || info.scheduled_event_id == 0 {
+        info.operation_token != token || !info.has_valid_scheduled_event_id() {
         fail temporal.WorkflowError.application("incorrect Nexus failure metadata for ${options.service}/$operation")
     }
     let cause = error.cause() ?? fail temporal.WorkflowError.application("malformed Nexus cause")

@@ -20,6 +20,7 @@ pub fn run_continue(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     let info = current.describe(mut client)?.info
     require(info.run.workflow_id == "TestID", "continue as new changed the workflow ID")?
     require(info.run.run_id != run.info.run_id, "workflow did not continue as new")?
+    require(info.memo.values.len() == 1, "expected exactly one continued memo entry")?
     require(info.memo.get<str>("MemoKey")? == "MemoValue", "continue as new changed the memo")?
     .Passed
 }

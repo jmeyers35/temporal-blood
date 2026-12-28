@@ -275,3 +275,13 @@ test "bound updates and explicit retry policies retry unavailable with unchanged
         assert calls.try_recv() is .Err(.Empty)
     }
 }
+
+test "failed workflow results preserve the Temporal failure in gRPC status details" {
+    let failure = FailureDetail.new("declined", .Application(ApplicationFailureInfo { error_type: "Declined" }))
+    let event = CloseEvent { outcome: .Failed(failure.encode()) }
+    let .Err(status) = try event.result<str>() else { assert false; return }
+    assert status.code is .FailedPrecondition
+    assert status.message == "workflow failed: declined"
+    assert status_detail(status, "temporal.api.failure.v1.Failure")? == .Some(failure.encode())
+    assert status_detail(status, "temporal.api.errordetails.v1.QueryFailedFailure")?.is_none()
+}

@@ -93,6 +93,7 @@ pub struct BaseWorkflowContext {
     priv execution_timeout: ReplayTimeout = ReplayTimeout {}
     priv run_timeout: ReplayTimeout = ReplayTimeout {}
     priv tasks: Vec<Activation> = []
+    priv scheduled_task_attempt: u64 = 1
     priv snapshots: Vec<WorkflowSnapshot> = []
     // Decision-local writes are reconstructed by deterministic execution.
     priv main_state: Option<WorkflowSnapshot> = .None
@@ -504,7 +505,8 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
         if kind != 41 && kind != 43 { wf.order.in_protocol = kind == 7 }
         let before = wf.records.len()
         match kind {
-            6 => task = activation(event, event_id)?
+            5 => wf.scheduled_task_attempt = std.num.max(1u64, number_field(bytes_field(event, 10)?, 3)?)
+            6 => task = activation(event, event_id, std.mem.replace(mut wf.scheduled_task_attempt, 1))?
             7 => {
                 if wf.tasks.is_empty() {
                     let metadata = bytes_field(bytes_field(event, 12)?, 6)?
@@ -572,7 +574,7 @@ priv fn apply_history(mut wf: BaseWorkflowContext, mut ids: Map<u64, u64>,
             }
             42 => fail grpc.Status.failed_precondition("unexpected workflow update rejection")
             43 => restore_completion(mut wf, event_id, bytes_field(event, 48)?)?
-            1 | 2 | 3 | 4 | 5 | 11 | 21 | 27 | 28 | 44 | 45 | 47 | 55 => ()
+            1 | 2 | 3 | 4 | 11 | 21 | 27 | 28 | 44 | 45 | 47 | 55 => ()
             48 | 49 | 50 | 51 | 52 | 53 | 54 | 56 | 57 => {
                 apply_nexus(mut wf.records, mut ids, kind, event_id, bytes_field(event, kind.to_u32() + 5)?)?
             }
