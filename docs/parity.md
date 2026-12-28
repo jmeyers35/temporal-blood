@@ -20,7 +20,7 @@ The matrix marks 156 of 158 rows **Yes**. The two **Partial** rows cover optiona
 
 ## Run the tests
 
-Use a full Git clone with just, Blood 0.0.22, Clang, a local Docker daemon, uv, the Temporal CLI, Rust and Cargo, protoc, jq, Bash, uuidgen, nc, Node.js, and OpenSSL 3. On macOS, [make Homebrew's `openssl@3` available to the linker](../README.md#quick-start) for all native builds. Run one suite at a time per checkout because the tests share `bin/`. Set `TEMPORAL_CODEC_PORT` if port 19443 is busy.
+Use a full Git clone with just, Blood 0.0.25, Clang, a local Docker daemon, uv, the Temporal CLI, Rust and Cargo, protoc, jq, Bash, uuidgen, nc, Node.js, and OpenSSL 3. On macOS, [make Homebrew's `openssl@3` available to the linker](../README.md#quick-start) for all native builds. Run one suite at a time per checkout because the tests share `bin/`. Set `TEMPORAL_CODEC_PORT` if port 19443 is busy.
 
 ```sh
 blood pkg fetch

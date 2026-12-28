@@ -103,7 +103,7 @@ pub fn Client.with_plugins<P: ClientPlugin + RpcInterceptor + std.Shareable, T>(
     body: (mut Client) -> Result<T, grpc.Status> from {}) -> T
     needs { std.tasks.Tasks, ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
-    let config = options.clone()
+    let config = ConnectionOptions { ..options.clone() }
     for plugin in plugins {
         let name = ClientPlugin.name(plugin)
         if name.is_empty() { fail grpc.Status.invalid_argument("expected a client plugin name") }

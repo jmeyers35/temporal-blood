@@ -10,9 +10,9 @@ pub struct TracingInterceptor<W, I, O> {
 
 impl<W, I, O> ClientInterceptor<StartWorkflowInput<W, I, O>, WorkflowHandle<W, O>> for TracingInterceptor<W, I, O> {
     fn before_operation(h: Self, mut request: StartWorkflowInput<W, I, O>) -> Option<WorkflowHandle<W, O>> fails { grpc.Status } {
-        if h.parent is .Some(parent) && parent.to_traceparent() is .Some(value) {
+        if h.parent is .Some(parent) {
             let carrier = Map.new<str, str>()
-            carrier.insert("traceparent", value)
+            carrier.insert("traceparent", parent.to_traceparent())
             request.options.header.put(TRACE_HEADER, carrier)
         }
         .None
@@ -22,7 +22,7 @@ impl<W, I, O> ClientInterceptor<StartWorkflowInput<W, I, O>, WorkflowHandle<W, O
 priv fn workflow_parent(header: PayloadFields) -> Option<std.log.SpanContext> {
     let carrier = header.get<Map<str, str>>(TRACE_HEADER) ?? return .None
     let .Some(value) = carrier.lookup("traceparent") else { return .None }
-    std.log.parse_traceparent(value)
+    std.log.SpanContext.parse_traceparent(value)
 }
 
 /// Only the inherited trace ID is stable across activations and replay.

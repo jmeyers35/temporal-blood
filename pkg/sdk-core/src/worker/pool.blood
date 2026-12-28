@@ -491,7 +491,6 @@ pub fn WorkerOptions.run_with_messages<T: std.Json, H: ?Discard + temporal.inter
     observe: (WorkerEvent) -> ())
     needs { std.tasks.Tasks, ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
-    let options = w.clone()
-    options.local_activity_slots = 0
+    let options = WorkerOptions { local_activity_slots: 0, ..w.clone() }
     options.run_with_local_activities<T, H, M, U, bool>(stop, handler, messages, activity, { _ => .Unregistered }, observe)?
 }

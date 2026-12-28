@@ -359,7 +359,7 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .Metrics | .PreventClose => {
             let meter = temporal.MetricsMeter.new()
             defer { meter.close() }
-            let configured = opts.clone()
+            let configured = Options { ..opts.clone() }
             configured.connection.metrics_meter = .Some(meter)
             if feature is .PreventClose {
                 supervise(feature, configured, ctx, features.PendingSignals.registry(), 2)?

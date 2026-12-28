@@ -39,7 +39,7 @@ priv fn check_trace(events: Vec<Vec<u8>>, parent: std.log.SpanContext) fails { t
     let wire = header.values.get("_tracer-data") ?? fail grpc.Status.data_loss("missing trace header")
     let decoded = temporal.Payload.decode(tracing_codec(.DecodePayload, wire)?)?
     let carrier = std.json.decode_bytes<Map<str, str>>(decoded.data) ?? fail grpc.Status.data_loss("invalid trace carrier")
-    require(carrier.lookup("traceparent") == parent.to_traceparent(), "history traceparent mismatch")?
+    require(carrier.lookup("traceparent") == .Some(parent.to_traceparent()), "history traceparent mismatch")?
 }
 
 pub fn run_encoded_headers(ctx: FeatureContext, mut client: temporal.Client) -> Outcome

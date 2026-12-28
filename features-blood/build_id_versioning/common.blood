@@ -36,7 +36,7 @@ pub fn BuildWorkflows.new(build: str) -> BuildWorkflows {
 priv fn with_build(options: temporal.WorkerOptions, build: str, body: () -> Result<(), grpc.Status>) -> bool
     needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Stdio } fails { grpc.Status } {
-    let worker = options.clone()
+    let worker = temporal.WorkerOptions { ..options.clone() }
     if !build.is_empty() { worker.versioning_strategy = .LegacyBuildIdBased { build_id: build.clone() } }
     let registered = temporal.register(BuildWorkflows.new(build))
     let stop = std.tasks.CancelSource.new()

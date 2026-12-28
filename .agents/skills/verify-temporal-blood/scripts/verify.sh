@@ -21,6 +21,7 @@ consumer() {
     cat >package.blood <<BLOOD
 Package {
     name: "reviewapp"
+    ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "temporal", source: .Git { url: "file://$root", rev: "$rev", path: "pkg" },
@@ -142,7 +143,7 @@ case $1 in
         test -x "$work/sdk/$tests/integ_tests/properties.sh"
         test -x "$work/sdk/$tests/workflows_trybuild/check"
         just --version
-        blood --version | grep -F 'blood 0.0.22 '
+        blood --version | grep -F 'blood 0.0.25 '
         "${BLOOD_CC:-clang}" --version
         python3 --version
         command -v temporal || echo 'Live and parity blocked. Missing Temporal CLI.'

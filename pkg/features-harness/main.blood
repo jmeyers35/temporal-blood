@@ -42,7 +42,7 @@ priv fn run(options: Options, write: (str) -> Result<(), grpc.Status>) -> u8
     for ctx in options.selections {
         let entry = try {
             let feature = registry.get(ctx.name) ?? fail grpc.Status.invalid_argument("unknown Blood feature ${ctx.name}")
-            let configured = options.clone()
+            let configured = Options { ..options.clone() }
             if feature is .EncodedFailure || feature is .Sync(.FailureCodec) {
                 configured.connection.converter.encode_failure_attributes = true
             }
