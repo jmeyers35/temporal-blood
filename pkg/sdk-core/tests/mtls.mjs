@@ -1,19 +1,22 @@
 import { gzipSync, gunzipSync } from 'node:zlib'
 import assert from 'node:assert/strict'
-import { createSecureServer, connect, constants } from 'node:http2'
+import { createSecureServer, connect, constants, performServerHandshake } from 'node:http2'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { Duplex, PassThrough } from 'node:stream'
+import { createServer as createTlsServer } from 'node:tls'
 import { createConnection } from 'node:net'
 
 const [directory, port] = process.argv.slice(2)
 const read = name => readFileSync(`${directory}/${name}`)
-const server = createSecureServer({
+const credentials = {
   cert: read('server.pem'),
   key: read('server.key'),
   ca: read('root.pem'),
   requestCert: true,
   rejectUnauthorized: true,
-})
+}
+const server = createSecureServer(credentials)
 const upstream = connect(`http://127.0.0.1:${port}`)
 const attempts = new WeakMap()
 server.on('stream', (stream, headers) => {
@@ -85,6 +88,23 @@ function forward(stream, headers) {
   stream.pipe(call)
 }
 
+const early = createTlsServer({ ...credentials, ALPNProtocols: ['h2'] }, socket => {
+  const output = new PassThrough()
+  const session = performServerHandshake(Duplex.from({ readable: socket, writable: output }))
+  output.pipe(socket)
+  session.on('stream', (stream, headers) => {
+    if (stream.id !== 1) return checkCompression(stream, headers)
+    // Write the response and reset in one TLS record so the client reads both together.
+    output.unpipe(socket)
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '7' }, { endStream: true })
+    stream.close(constants.NGHTTP2_NO_ERROR, () => {
+      socket.write(output.read())
+      output.pipe(socket)
+    })
+  })
+})
+early.listen(0, '127.0.0.1')
+
 const tls = createSecureServer({ cert: read('server.pem'), key: read('server.key') })
 tls.on('stream', (stream, headers) => {
   if (headers[':path'] !== '/temporal.api.workflowservice.v1.WorkflowService/CountWorkflowExecutions') {
@@ -105,7 +125,7 @@ tls.on('stream', (stream, headers) => {
 tls.listen(0, '127.0.0.1', () => {
   server.listen(0, '127.0.0.1', () => {
     proxy.listen(0, '127.0.0.1', () => {
-      writeFileSync(`${directory}/port`, `${server.address().port} ${tls.address().port} ${proxy.address().port}\n`)
+      writeFileSync(`${directory}/port`, `${server.address().port} ${tls.address().port} ${proxy.address().port} ${early.address().port}\n`)
     })
   })
 })

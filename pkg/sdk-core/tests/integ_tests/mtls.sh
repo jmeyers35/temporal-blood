@@ -43,7 +43,7 @@ for i in {1..100}; do
     kill -0 "$server"
     sleep 0.05
 done
-read -r port tls_port proxy_port <"$dir/port"
+read -r port tls_port proxy_port early_port <"$dir/port"
 request() {
     TEMPORAL_API_KEY="$1" bin/mtls 127.0.0.1 "$port" "$2" "$dir/$3.pem" "$dir/$4.pem" "$dir/$5.key"
 }
@@ -119,6 +119,8 @@ for mode in cancel deadline upload; do
     [[ $(bin/roots 127.0.0.1 "$port" "$dir" mtls "$mode") == "$count" ]]
     echo "PASS  mTLS client reuses the connection after an interrupted RPC ($mode)"
 done
+[[ $(bin/roots 127.0.0.1 "$early_port" "$dir" mtls early) == "$count" ]]
+echo 'PASS  mTLS preserves the early gRPC status after a reset and reuses the connection'
 for encoding in identity gzip; do
     [[ $(bin/roots 127.0.0.1 "$port" "$dir" mtls "$encoding") == "$count" ]]
 done
