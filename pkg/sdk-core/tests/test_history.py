@@ -13,26 +13,55 @@ def event(index, name, **attrs):
             "workflowExecutionStartedEventAttributes" if index == 1 else "testEventAttributes": attrs}
 
 
+def payload(data):
+    return {"metadata": {"encoding": "anNvbi9wbGFpbg=="},
+            "data": base64.b64encode(json.dumps(data).encode()).decode()}
+
+
 def history(worker, timer, data):
-    payload = {"metadata": {"encoding": "anNvbi9wbGFpbg=="},
-               "data": base64.b64encode(json.dumps(data).encode()).decode()}
     return {"events": [
         event(1, "WORKFLOW_EXECUTION_STARTED", workflowId=worker, identity=worker, taskQueue={"name": worker}),
         event(2, "WORKFLOW_TASK_SCHEDULED"),
         event(3, "TIMER_STARTED", timerId=timer, startToFireTimeout="1s"),
         event(4, "TIMER_FIRED", timerId=timer, startedEventId="3"),
-        event(5, "WORKFLOW_EXECUTION_COMPLETED", result={"payloads": [payload]}),
+        event(5, "WORKFLOW_EXECUTION_COMPLETED", result={"payloads": [payload(data)]}),
     ]}
 
 
 class Comparison(unittest.TestCase):
+    def test_payloads_key_preserves_sibling_application_entries(self):
+        def mapped(field, key, value):
+            raw = history("blood", "1", 0)
+            start = raw["events"][0]["workflowExecutionStartedEventAttributes"]
+            entries = {"payloads": payload("fixed"), key: payload(value)}
+            if field == "details":
+                details = {k: {"payloads": [v]} for k, v in entries.items()}
+                raw["events"][1] = event(2, "MARKER_RECORDED", markerName="custom", details=details)
+            else:
+                parent = "header" if field == "fields" else "searchAttributes"
+                start[parent] = {field: entries}
+            return normalize(raw)
+
+        for field in ("fields", "indexedFields", "details"):
+            for key in ("identity", "requestId"):
+                with self.subTest(field=field, key=key):
+                    with self.assertRaisesRegex(ValueError, "first difference"):
+                        compare(mapped(field, key, 1), mapped(field, key, 2))
+
+    def test_service_identity_is_ignored(self):
+        raw = history("blood", "1", 0)
+        other = deepcopy(raw)
+        other["events"][0]["workflowExecutionStartedEventAttributes"]["identity"] = "rust"
+        compare(normalize(raw), normalize(other))
+
     def test_retry_keeps_failure_details_attempt_and_policy(self):
         raw = history("blood", "1", {"source": "Blood"})
         raw["events"][2] = event(3, "ACTIVITY_TASK_SCHEDULED", activityId="activity-1",
                                  retryPolicy={"initialInterval": "0.500s", "maximumAttempts": 4})
         raw["events"][3] = event(4, "ACTIVITY_TASK_STARTED", scheduledEventId="3", attempt=2,
                                  lastFailure={"source": "Blood", "message": "mailbox busy",
-                                              "applicationFailureInfo": {"type": "Unavailable"}})
+                                              "applicationFailureInfo": {"type": "Unavailable",
+                                                                         "details": {"payloads": [payload(1)]}}})
         other = deepcopy(raw)
         del other["events"][3]["testEventAttributes"]["lastFailure"]["source"]
         compare(normalize(raw), normalize(other))
@@ -43,6 +72,7 @@ class Comparison(unittest.TestCase):
             (3, "lastFailure.message", "another cause"),
             (3, "lastFailure.source", "unknown"),
             (3, "lastFailure.applicationFailureInfo.type", "Other"),
+            (3, "lastFailure.applicationFailureInfo.details.payloads", [payload(2)]),
             (3, "lastFailure.applicationFailureInfo.nonRetryable", True),
         ]:
             with self.subTest(path=path):

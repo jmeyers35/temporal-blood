@@ -34,7 +34,7 @@ def normalize(history, *, restart=False):
         if isinstance(obj, list):
             return [canonical(item) for item in obj]
         if isinstance(obj, dict):
-            if key in ("fields", "indexedFields", "details") and "payloads" not in obj:
+            if key in ("fields", "indexedFields", "details") and not isinstance(obj.get("payloads"), list):
                 # Map keys belong to the application, even keys named "identity" or "runId".
                 return {k: canonical(v) for k, v in obj.items()}
             if "metadata" in obj and "encoding" in obj["metadata"]:
