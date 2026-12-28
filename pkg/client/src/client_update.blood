@@ -69,7 +69,7 @@ priv fn accepted_update<R>(ns: str, run: WorkflowExecutionInfo, id: str, reply: 
 /// Wait for acceptance. A rejection can arrive as an immediate completed outcome.
 pub fn Client.start_update<I: std.Json, R>(
     mut c: Client, run: WorkflowExecutionInfo, name: str, input: I, options: WorkflowUpdateOptions
-) -> WorkflowUpdateHandle<R> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+) -> WorkflowUpdateHandle<R> needs { ClientIo } fails { grpc.Status } {
     let request = update_request(c.ns, c.identity, run, name, payloads(input), options)?
     // Update IDs deduplicate within a run. Only a pre-acceptance close is
     // safe to retry by default when the request can reach a different run.
@@ -84,7 +84,7 @@ pub fn Client.start_update<I: std.Json, R>(
 pub fn Client.start_update_with_start_workflow<W, I: std.Json, O, U: std.Json, R>(
     mut c: Client, workflow: WorkflowDefinition<W, I, O>, input: I, update: UpdateDefinition<W, U, R>,
     update_input: U, options: WorkflowStartOptions, update_options: WorkflowUpdateOptions
-) -> WorkflowUpdateHandle<R> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+) -> WorkflowUpdateHandle<R> needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     if options.id_conflict_policy is .Default || !options.cron_schedule.is_empty() || options.delay_seconds != 0 {
         fail grpc.Status.invalid_argument("update with start requires a conflict policy and forbids cron and delay")
     }
@@ -149,7 +149,7 @@ priv fn WorkflowUpdateHandle.poll_request<T>(handle: WorkflowUpdateHandle<T>, c:
 
 /// Read the current stage without waiting for acceptance or completion.
 pub fn WorkflowUpdateHandle.poll_stage<T>(handle: WorkflowUpdateHandle<T>, mut c: Client) -> WorkflowUpdateStage
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     check_namespace(c, handle.ns)?
     if !handle.outcome.is_empty() { return .Completed }
     let request = handle.poll_request(c)?
@@ -164,7 +164,7 @@ pub fn WorkflowUpdateHandle.poll_stage<T>(handle: WorkflowUpdateHandle<T>, mut c
 
 /// Keep an application failure distinct from a failed RPC.
 pub fn WorkflowUpdateHandle.get_outcome<T: std.Json>(handle: WorkflowUpdateHandle<T>, mut c: Client) -> Result<T, UpdateFailure>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     check_namespace(c, handle.ns)?
     if !handle.outcome.is_empty() { return decode_update<T>(handle.outcome)? }
     let request = handle.poll_request(c)?
@@ -180,7 +180,7 @@ pub fn WorkflowUpdateHandle.get_outcome<T: std.Json>(handle: WorkflowUpdateHandl
 }
 
 pub fn WorkflowUpdateHandle.get_result<T: std.Json>(handle: WorkflowUpdateHandle<T>, mut c: Client) -> T
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     match move handle.get_outcome(mut c)? {
         .Ok(value) => value
         .Err(failure) => fail grpc.Status.failed_precondition("workflow update failed: ${failure.message}")
@@ -188,7 +188,7 @@ pub fn WorkflowUpdateHandle.get_result<T: std.Json>(handle: WorkflowUpdateHandle
 }
 
 pub fn Client.execute_update<I: std.Json, O: std.Json>(mut c: Client, run: WorkflowExecutionInfo, name: str, input: I, update_id: str) -> O
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let handle = c.start_update<I, O>(run, name, input, WorkflowUpdateOptions { update_id: update_id.clone() })?
     handle.get_result(mut c)?
 }
@@ -196,7 +196,7 @@ pub fn Client.execute_update<I: std.Json, O: std.Json>(mut c: Client, run: Workf
 pub fn Client.execute_update_with_start_workflow<W, I: std.Json, O, U: std.Json, R: std.Json>(
     mut c: Client, workflow: WorkflowDefinition<W, I, O>, input: I, update: UpdateDefinition<W, U, R>,
     update_input: U, options: WorkflowStartOptions, update_options: WorkflowUpdateOptions
-) -> R needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+) -> R needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let handle = c.start_update_with_start_workflow(workflow, input, update, update_input, options, update_options)?
     handle.get_result(mut c)?
 }

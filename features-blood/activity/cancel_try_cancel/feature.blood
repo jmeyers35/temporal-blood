@@ -76,7 +76,7 @@ impl temporal.RpcInterceptor for HeartbeatCancellation {
 }
 
 pub fn cancellable_activity(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value>
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random } {
     if task.name != "CancellableActivity" { return temporal.unknown_activity(mut client, task) }
     let handle = client.get_workflow_handle(CancelTryCancel.definition(), task.run.workflow_id, task.run.run_id)
     try {
@@ -103,7 +103,7 @@ pub fn cancellable_activity(mut client: temporal.Client, task: temporal.Activity
 }
 
 pub fn run_cancel_try_cancel(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let options = ctx.start_options()?
     options.execution_timeout_seconds = 90
     let run = client.start_workflow(CancelTryCancel.definition(), temporal.Arguments.new(), options)?

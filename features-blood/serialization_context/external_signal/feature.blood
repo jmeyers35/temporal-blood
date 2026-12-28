@@ -16,7 +16,7 @@ pub struct SignedSignal {
 }
 
 pub fn run_signed_external(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let options = ctx.start_options()?
     options.workflow_id = "${ctx.task_queue}-receiver"
     let receiver = client.start_workflow(BasicSignal.definition(), temporal.Arguments.new(), options)?

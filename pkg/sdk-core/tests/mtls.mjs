@@ -1,19 +1,22 @@
 import { gzipSync, gunzipSync } from 'node:zlib'
 import assert from 'node:assert/strict'
-import { createSecureServer, connect, constants } from 'node:http2'
+import { createSecureServer, connect, constants, performServerHandshake } from 'node:http2'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { Duplex, PassThrough } from 'node:stream'
+import { createServer as createTlsServer } from 'node:tls'
 import { createConnection } from 'node:net'
 
 const [directory, port] = process.argv.slice(2)
 const read = name => readFileSync(`${directory}/${name}`)
-const server = createSecureServer({
+const credentials = {
   cert: read('server.pem'),
   key: read('server.key'),
   ca: read('root.pem'),
   requestCert: true,
   rejectUnauthorized: true,
-})
+}
+const server = createSecureServer(credentials)
 const upstream = connect(`http://127.0.0.1:${port}`)
 const attempts = new WeakMap()
 server.on('stream', (stream, headers) => {
@@ -40,6 +43,17 @@ server.on('stream', (stream, headers) => {
     assert.equal(headers['x-blood-client'], 'example')
     appendFileSync(`${directory}/worker-rpcs`, `${method}\n`)
     return forward(stream, headers)
+  }
+  if (headers['x-test-stall'] && stream.id === 1) {
+    if (headers['x-test-stall'] === 'upload') {
+      let received = 0
+      stream.on('data', chunk => {
+        received += chunk.length
+        assert.ok(received <= 16384, `received ${received} bytes after the upload deadline`)
+      })
+    }
+    stream.resume()
+    return
   }
   if (headers['x-test-compression']) return checkCompression(stream, headers)
   const attempt = (attempts.get(stream.session) ?? 0) + 1
@@ -74,6 +88,23 @@ function forward(stream, headers) {
   stream.pipe(call)
 }
 
+const early = createTlsServer({ ...credentials, ALPNProtocols: ['h2'] }, socket => {
+  const output = new PassThrough()
+  const session = performServerHandshake(Duplex.from({ readable: socket, writable: output }))
+  output.pipe(socket)
+  session.on('stream', (stream, headers) => {
+    if (stream.id !== 1) return checkCompression(stream, headers)
+    // Write the response and reset in one TLS record so the client reads both together.
+    output.unpipe(socket)
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '7' }, { endStream: true })
+    stream.close(constants.NGHTTP2_NO_ERROR, () => {
+      socket.write(output.read())
+      output.pipe(socket)
+    })
+  })
+})
+early.listen(0, '127.0.0.1')
+
 const tls = createSecureServer({ cert: read('server.pem'), key: read('server.key') })
 tls.on('stream', (stream, headers) => {
   if (headers[':path'] !== '/temporal.api.workflowservice.v1.WorkflowService/CountWorkflowExecutions') {
@@ -94,7 +125,9 @@ tls.on('stream', (stream, headers) => {
 tls.listen(0, '127.0.0.1', () => {
   server.listen(0, '127.0.0.1', () => {
     proxy.listen(0, '127.0.0.1', () => {
-      writeFileSync(`${directory}/port`, `${server.address().port} ${tls.address().port} ${proxy.address().port}\n`)
+      rejected.listen(proxy.address().port, '::1', () => {
+        writeFileSync(`${directory}/port`, `${server.address().port} ${tls.address().port} ${proxy.address().port} ${early.address().port}\n`)
+      })
     })
   })
 })
@@ -142,6 +175,12 @@ const unix = createServer()
 unix.listen(`${directory}/proxy.sock`)
 unix.on('connect', tunnel)
 proxy.on('connect', tunnel)
+const rejected = createServer()
+rejected.on('connect', (request, client) => {
+  assert.equal(request.url, '127.0.0.1:7234')
+  writeFileSync(`${directory}/rejected`, '')
+  client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+})
 function tunnel(request, client, head) {
   const target = request.url
   assert.equal(request.headers.host, target)

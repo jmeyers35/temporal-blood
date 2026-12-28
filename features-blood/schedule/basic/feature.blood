@@ -4,7 +4,7 @@ namespace features
 pub fn BasicScheduleWorkflow(mut _wf: temporal.WorkflowContext, arg: str) -> str { arg.clone() }
 
 priv fn wait_listed(mut client: temporal.Client, id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo } fails { temporal.Failure, grpc.Status } {
     for _ in 0..10 {
         let matches = 0u64
         for schedule in client.list_schedules("", 100)? {
@@ -20,7 +20,7 @@ priv fn wait_listed(mut client: temporal.Client, id: str)
 }
 
 priv fn wait_completed(mut client: temporal.Client, workflow_id: str, expected: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo } fails { temporal.Failure, grpc.Status } {
     let deadline = std.sys.Clock.now() + 10_000_000_000
     while std.sys.Clock.now() < deadline {
         for execution in client.list_workflows("WorkflowType = 'BasicScheduleWorkflow'", 100)? {
@@ -38,7 +38,7 @@ priv fn wait_completed(mut client: temporal.Client, workflow_id: str, expected: 
 }
 
 pub fn run_schedule(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let id = temporal.request_id()?
     let workflow_id = temporal.request_id()?
     let handle = client.create_schedule(id, temporal.CreateScheduleOptions {

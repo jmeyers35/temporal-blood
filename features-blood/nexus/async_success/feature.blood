@@ -32,7 +32,7 @@ priv fn check_event_link(links: Vec<Vec<u8>>, namespace_name: str, run: temporal
 }
 
 priv fn check_async_links(mut client: temporal.Client, namespace_name: str, caller: temporal.WorkflowExecutionInfo,
-    events: Vec<Vec<u8>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    events: Vec<Vec<u8>>) needs { temporal.ClientIo } fails { temporal.Failure, grpc.Status } {
     let scheduled: Vec<u8> = []
     let started: Vec<u8> = []
     for event in events {

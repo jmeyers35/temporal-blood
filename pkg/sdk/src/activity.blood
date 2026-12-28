@@ -123,7 +123,7 @@ priv fn activity_rpc(identifier: ActivityIdentifier, kind: ActivityResponse, ns:
 
 priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: ActivityResponse,
     data: [u8], heartbeat: [u8]) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     check_namespace(c, handle.ns)?
     let method = match kind {
         .Heartbeat => "RecordActivityTaskHeartbeat"
@@ -159,12 +159,12 @@ priv fn respond_activity(mut c: Client, handle: AsyncActivityHandle, kind: Activ
 }
 
 pub fn AsyncActivityHandle.heartbeat<T: std.Json>(handle: AsyncActivityHandle, mut c: Client, details: T) -> ActivityHeartbeat
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     send_heartbeat(mut c, handle, payloads(details))?
 }
 
 priv fn send_heartbeat(mut c: Client, handle: AsyncActivityHandle, details: [u8]) -> ActivityHeartbeat
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let reply = respond_activity(mut c, handle, .Heartbeat, details, b"")?
     ActivityHeartbeat {
         cancel_requested: number_field(reply, 1)? != 0
@@ -174,48 +174,48 @@ priv fn send_heartbeat(mut c: Client, handle: AsyncActivityHandle, details: [u8]
 }
 
 pub fn AsyncActivityHandle.complete<T: std.Json>(handle: AsyncActivityHandle, mut c: Client, value: T)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let _ = respond_activity(mut c, handle, .Complete, payloads(value), b"")?
 }
 
 pub fn AsyncActivityHandle.fail(handle: AsyncActivityHandle, mut c: Client, error: ActivityFailure)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let _ = respond_activity(mut c, handle, .Fail, activity_failure(error)?, error.last_heartbeat_details)?
 }
 
 pub fn AsyncActivityHandle.report_cancelation<T: std.Json>(handle: AsyncActivityHandle, mut c: Client, details: T)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let _ = respond_activity(mut c, handle, .Cancel, payloads(details), b"")?
 }
 
 pub fn Client.record_heartbeat<T: std.Json>(mut c: Client, task: Activity, details: T) -> ActivityHeartbeat
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     task.async_handle().heartbeat(mut c, details)?
 }
 
 pub fn Client.complete_activity<T: std.Json>(mut c: Client, move task: Activity, value: T)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     task.async_handle().complete(mut c, value)?
 }
 
 pub fn Client.fail_activity_with(mut c: Client, move task: Activity, error: ActivityFailure)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     task.async_handle().fail(mut c, error)?
 }
 
 pub fn Client.fail_activity(mut c: Client, move task: Activity, message: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     c.fail_activity_with(move task, ActivityFailure { message: message.clone(), non_retryable: true })?
 }
 
 pub fn Client.report_activity_cancellation<T: std.Json>(mut c: Client, move task: Activity, details: T)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     task.async_handle().report_cancelation(mut c, details)?
 }
 
 pub fn Client.execute_activity<T: std.Json>(mut c: Client, move task: Activity,
     handler: (mut Client, Activity) -> ActivityOutcome<T> fails E)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, E } {
+    needs { ClientIo } fails { grpc.Status, E } {
     let outcome = handler(mut c, task)?
     c.finish_activity(move task, move outcome)?
 }
@@ -228,7 +228,7 @@ pub trait ActivityInboundInterceptor<T> {
 /// The interceptor may rewrite input or headers and return an outcome to skip the handler.
 pub fn Client.execute_intercepted_activity<T: std.Json, I: ActivityInboundInterceptor<T>>(
     mut c: Client, move task: Activity, interceptor: I, handler: (mut Client, Activity) -> ActivityOutcome<T> fails E)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, E } {
+    needs { ClientIo } fails { grpc.Status, E } {
     let outcome = match interceptor.before(mut task) {
         .Some(early) => early
         .None => handler(mut c, task)?
@@ -238,7 +238,7 @@ pub fn Client.execute_intercepted_activity<T: std.Json, I: ActivityInboundInterc
 }
 
 pub fn Client.finish_activity<T: std.Json>(mut c: Client, move task: Activity, move outcome: ActivityOutcome<T>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     match outcome {
         .Complete(v) => c.complete_activity(move task, v)?
         .Failed(error) => c.fail_activity_with(move task, error)?

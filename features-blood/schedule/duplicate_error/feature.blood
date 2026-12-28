@@ -1,7 +1,7 @@
 namespace features
 
 pub fn run_schedule_duplicate_error(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let id = temporal.request_id()?
     let options = paused_schedule(ctx, 3600)?
     let handle = client.create_schedule(id, options)?

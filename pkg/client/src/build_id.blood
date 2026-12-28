@@ -28,7 +28,7 @@ priv fn write_build_id(mut request: proto.Writer, tag: proto.FieldNumber, id: st
 }
 
 pub fn Client.update_worker_build_id_compatibility(mut c: Client, queue: str, operation: BuildIdOperation)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = build_id_request(c.ns, queue)?
     match operation {
         .AddNewBuildIdInNewDefaultSet(id) => write_build_id(mut request, 3, id)?
@@ -53,7 +53,7 @@ pub fn Client.update_worker_build_id_compatibility(mut c: Client, queue: str, op
 
 /// Returns sets oldest first, with the task queue default last. Zero requests all sets.
 pub fn Client.get_worker_build_id_compatibility(mut c: Client, queue: str, max_sets: i32 = 0)
-    -> Vec<CompatibleVersionSet> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    -> Vec<CompatibleVersionSet> needs { ClientIo } fails { grpc.Status } {
     let request = build_id_request(c.ns, queue)?
     if max_sets < 0 { fail grpc.Status.invalid_argument("negative set limit") }
     request.int32(3, max_sets)
@@ -76,7 +76,7 @@ pub fn Client.get_worker_build_id_compatibility(mut c: Client, queue: str, max_s
 
 /// Clear sticky routing so the next workflow task can be polled on the normal queue.
 pub fn Client.reset_sticky_task_queue(mut c: Client, run: WorkflowExecutionInfo)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     let request = run_request(c.ns, run)?
     let _ = call(mut c, "ResetStickyTaskQueue", request)?
 }

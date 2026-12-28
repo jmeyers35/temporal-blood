@@ -1,7 +1,7 @@
 namespace clientdemo
 
 priv fn interact(mut c: temporal.Client, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let options = temporal.WorkflowStartOptions {
         workflow_id: queue.clone()
         task_queue: queue.clone()
@@ -79,7 +79,7 @@ priv fn interact(mut c: temporal.Client, queue: str)
 }
 
 priv fn visible(mut c: temporal.Client, queue: str) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { temporal.ClientIo } fails { grpc.Status } {
     let query = "WorkflowId IN ('$queue', '$queue-two') AND ExecutionStatus != 'Running'"
     if c.count_workflows(query)?.count != 2 { return false }
     let first = c.list_workflows_page(query, 1, b"")?
@@ -92,7 +92,7 @@ priv fn visible(mut c: temporal.Client, queue: str) -> bool
 }
 
 priv fn execute(port: u16, queue: str, mode: str) -> bool
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "blood-client")?
     defer { c.close() }
     match mode {
@@ -107,7 +107,7 @@ priv fn execute(port: u16, queue: str, mode: str) -> bool
 }
 
 priv fn profile_result(args: [str]) -> i64
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { std.sys.Env, std.sys.Fs, temporal.ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     let queue = args[args.len() - 1]
     let options = if args[0] == "profile-env" {
@@ -134,7 +134,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Ra
     std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let args = std.os.args()
     if args.len() == 4 && args[0] == "profile" || args.len() == 2 && args[0] == "profile-env" {
-        let result = profile_result(args) catch {
+        let result = provide { grpcmtls.Native } { profile_result(args)? } catch {
             grpc.Status { code, .. } => { std.sys.Stdio.eprintln("gRPC ${code.to_u8()}"); return 1 }
         }
         std.sys.Stdio.write_out("$result") ?? return 1
@@ -146,7 +146,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Ra
     }
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65_535 || args[1].contains("'") { return 2 }
-    let ready = provide { std.tasks.PoolTasks } { execute(port.to_u16(), args[1], args[2])? } catch {
+    let ready = provide { grpcmtls.Native, std.tasks.PoolTasks } { execute(port.to_u16(), args[1], args[2])? } catch {
         grpc.Status { code, message, .. } => {
             std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
             return 1
@@ -204,7 +204,7 @@ impl temporal.ClientInterceptor<temporal.QueryWorkflowInput<i64>, str> for Query
 }
 
 priv fn check_hooks(mut c: temporal.Client, queue: str, port: u16)
-    needs { std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { std.tasks.Tasks, std.sys.Random, temporal.ClientIo } fails { grpc.Status } {
     let start = temporal.WorkflowStartOptions {
         workflow_id: "$queue-hooks", task_queue: queue.clone()
     }

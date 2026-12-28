@@ -13,6 +13,7 @@ pub struct ConnectionOptions {
     pub converter: DataConverter = DataConverter {}
     pub port: u16 = 7233
     pub http_connect_proxy: Option<HttpConnectProxyOptions> = .None
+    pub unix_http_connect_proxy: Option<UnixHttpConnectProxyOptions> = .None
     pub namespace_name: str = "default"
     pub identity: str = "temporal-blood"
     pub security: Security = .SystemRoots
@@ -68,18 +69,59 @@ priv layer DialPort(port: u16): std.sys.Net needs { std.sys.Net } {
 }
 
 pub fn Client.connect(options: ConnectionOptions) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
+    if options.unix_http_connect_proxy is .Some(proxy) {
+        if !proxy.path.starts_with("/") || options.http_connect_proxy.is_some() {
+            fail grpc.Status.invalid_argument("expected one absolute Unix proxy path")
+        }
+        if proxy.path.len() > std.os.UNIX_PATH_MAX || proxy.path.contains("\0") {
+            fail grpc.Status.invalid_argument("Unix proxy path is too long or contains a NUL byte")
+        }
+        let tunnel = grpcmtls.Tunnel.new(options.host, options.port, options.allow_private_ips,
+            "127.0.0.1", options.port, proxy.basic_auth)?
+        let fd = grpcmtls.connect_unix_proxy(proxy.path, options.connect_timeout_ms)?
+        let socket = std.sync.Mutex.new(Option.Some(move fd))
+        defer {
+            match socket.into_inner() {
+                .Some(unused) => std.sys.Net.close_quiet(move unused)
+                .None => {}
+            }
+        }
+        return connect_tunnel(options, tunnel, socket)?
+    }
     connect_client(options, connection_tunnel(options)?, options.allow_private_ips)?
 }
 
 priv fn connect_client(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel>, allow_private_dial: bool) -> Client
+    needs { ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    let headers = connection_headers(options)?
+    let channel = if options.client_tls is .Some(identity) {
+        let config = grpcmtls.Config {
+            host: options.host.clone()
+            server_name: options.tls_server_name.clone()
+            port: options.port
+            roots: if options.security is .Pem(roots) { .Some(roots.clone()) } else { .None }
+            allow_private_ips: allow_private_dial
+            connect_timeout_ms: options.connect_timeout_ms
+            rpc_timeout_ms: options.rpc_timeout_ms
+            tunnel: proxy.clone()
+        }
+        Transport.Mutual(grpcmtls.Channel.open(config, identity)?)
+    } else {
+        connect_grpc(options, proxy, allow_private_dial)?
+    }
+    let client = Client { metrics_meter: share_meter(options.metrics_meter), ns: options.namespace_name.clone(), identity: options.identity.clone(),
+        grpc_compression: options.grpc_compression, rpc: RpcOptions { headers }, secure: !(options.security is .Cleartext), channel }
+    errdefer { client.close() }
+    client.set_converter(options.converter)?
+    client
+}
+
+priv fn connect_grpc(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel>, allow_private_dial: bool) -> Transport
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
-    if options.client_tls.is_some() {
-        fail grpc.Status.invalid_argument("use Client.with_profile for client certificates")
-    }
-    let headers = connection_headers(options)?
     let roots = try {
         match options.security {
             .Cleartext => tls.TrustStore.new()
@@ -89,7 +131,7 @@ priv fn connect_client(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel
     } catch {
         _ => fail grpc.Status.invalid_argument("could not load TLS root certificates")
     }
-    let channel = if proxy is .Some(tunnel) {
+    if proxy is .Some(tunnel) {
         let deadline = http.read_deadline(std.sys.Clock.now(), options.connect_timeout_ms)
         provide { http.DnsLookup, grpcmtls.ProxyLookup(tunnel), grpcmtls.ProxySocket(tunnel, deadline) } {
             open_transport(options, move roots, allow_private_dial)?
@@ -101,11 +143,6 @@ priv fn connect_client(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel
     } else {
         provide { http.DnsLookup } { open_transport(options, move roots, allow_private_dial)? }
     }
-    let client = Client { metrics_meter: share_meter(options.metrics_meter), ns: options.namespace_name.clone(), identity: options.identity.clone(),
-        grpc_compression: options.grpc_compression, rpc: RpcOptions { headers }, secure: !(options.security is .Cleartext), channel }
-    errdefer { client.close() }
-    client.set_converter(options.converter)?
-    client
 }
 
 priv fn open_transport(options: ConnectionOptions, move roots: tls.TrustStore, allow_private_dial: bool)

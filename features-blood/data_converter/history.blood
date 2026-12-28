@@ -12,7 +12,7 @@ priv fn event_payload(events: Vec<Vec<u8>>, kind: u64, attributes: u32, tag: u32
 }
 
 priv fn echo_payload(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo, encoding: str)
-    -> temporal.Payload needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, temporal.Failure } {
+    -> temporal.Payload needs { temporal.ClientIo } fails { grpc.Status, temporal.Failure } {
     let events = client.fetch_raw_history(run)?
     let input = event_payload(events, 1, 6, 6)?
     let result = event_payload(events, 2, 7, 1)?

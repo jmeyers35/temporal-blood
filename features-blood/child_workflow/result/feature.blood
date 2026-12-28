@@ -21,7 +21,7 @@ pub struct Children {
 }
 
 pub fn run_child(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<ParentWorkflow.Registry, temporal.Arguments, str> { name: "ParentWorkflow" }
     let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
     let result = run.get_result(mut client)?

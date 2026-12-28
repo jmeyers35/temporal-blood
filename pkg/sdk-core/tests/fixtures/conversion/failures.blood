@@ -133,7 +133,7 @@ priv fn check_extensions() fails { grpc.Status } {
 }
 
 priv fn verify_typed(port: u16, queue: str)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { std.tasks.Tasks, temporal.ClientIo, std.sys.Random } fails { grpc.Status } {
     check_service_failures()?
     check_extensions()?
     let client = temporal.Client.connect_local(port, "default", "typed")?

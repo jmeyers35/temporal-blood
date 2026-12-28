@@ -35,7 +35,7 @@ priv fn check_counter(snapshot: Vec<temporal.CounterValue>, name: str, tags: [(s
 }
 
 pub fn run_metrics(ctx: FeatureContext, mut client: temporal.Client, connection: temporal.ConnectionOptions) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let .Some(meter) = connection.metrics_meter else { fail grpc.Status.internal("missing metrics meter") }
     let workflow = temporal.WorkflowDefinition<Workflow.Registry, temporal.Arguments, str> { name: "Workflow" }
     let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?

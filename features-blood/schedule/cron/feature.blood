@@ -7,7 +7,7 @@ pub fn CronWorkflow(mut wf: temporal.WorkflowContext) -> str fails { temporal.Wo
 }
 
 pub fn run_schedule_cron(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<CronWorkflow.Registry, temporal.Arguments, str> { name: "CronWorkflow" }
     let options = ctx.start_options()?
     options.workflow_id = temporal.request_id()?

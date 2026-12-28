@@ -128,7 +128,7 @@ pub struct AbandonChildren {
 }
 
 priv fn find_abandoned_child(mut client: temporal.Client, parent: temporal.WorkflowExecutionInfo)
-    -> temporal.WorkflowHandle<AbandonedChild, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    -> temporal.WorkflowHandle<AbandonedChild, str> needs { temporal.ClientIo } fails { grpc.Status } {
     let deadline = std.sys.Clock.now() + 10_000_000_000
     while std.sys.Clock.now() < deadline {
         for event in client.fetch_history(parent)? {
@@ -149,7 +149,7 @@ priv fn find_abandoned_child(mut client: temporal.Client, parent: temporal.Workf
 }
 
 priv fn require_abandon_result(mut client: temporal.Client, parent: temporal.WorkflowExecutionInfo)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo } fails { temporal.Failure, grpc.Status } {
     let deadline = std.sys.Clock.now() + 5_000_000_000
     let result = client.with_rpc<str>(temporal.RpcOptions { timeout_ms: .Some(5_000) }) { mut c =>
         c.get_result_once<str>(parent)?
@@ -158,7 +158,7 @@ priv fn require_abandon_result(mut client: temporal.Client, parent: temporal.Wor
 }
 
 pub fn run_child_abandon(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let empty = temporal.Arguments.new()
     let parent = client.start_workflow(AbandonMain.definition(), "test 42", ctx.start_options()?)?
     let child = find_abandoned_child(mut client, parent.info)?

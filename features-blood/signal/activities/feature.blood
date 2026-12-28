@@ -40,7 +40,7 @@ impl temporal.Workflow<temporal.Arguments, u64> for SignalActivities {
 }
 
 pub fn run_signal_activities(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let empty = temporal.Arguments.new()
     let run = client.start_workflow(SignalActivities.definition(), empty, ctx.start_options()?)?
     run.signal(mut client, SignalActivities.trigger(), empty, temporal.request_id()?)?

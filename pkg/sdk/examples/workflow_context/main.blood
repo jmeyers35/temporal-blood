@@ -20,7 +20,7 @@ impl temporal.internal.WorkflowHandler<str> for Changed {
 }
 
 priv fn audit_run(port: u16, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "blood-audit")?
     defer { c.close() }
     let workflow = temporal.WorkflowDefinition<InspectContext.Registry, bool, Observations> { name: "InspectContext" }
@@ -52,15 +52,17 @@ priv fn audit_run(port: u16, queue: str)
 
 pub fn main() -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.len() != 2 { return 2 }
-    let port = std.num.parse_u64(args[0]) ?? 0
-    if port == 0 || port > 65535 { return 2 }
-    audit_run(port.to_u16(), args[1]) catch {
-        grpc.Status { message, .. } => {
-            std.sys.Stdio.eprintln(message)
-            return 1
+    provide { grpcmtls.Native } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        audit_run(port.to_u16(), args[1]) catch {
+            grpc.Status { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
         }
+        0
     }
-    0
 }

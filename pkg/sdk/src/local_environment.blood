@@ -38,7 +38,7 @@ priv fn await_server(mut child: std.sys.IoChild, port: u16, timeout_ns: u64)
 /// Both the client and the child process close when the callback returns or fails.
 pub fn LocalWorkflowEnvironment.with_client<T>(env: LocalWorkflowEnvironment,
     body: (mut Client, u16) -> Result<T, grpc.Status> from {}) -> T
-    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Process, ClientIo, std.sys.Random }
     fails { grpc.Status } {
     if env.executable.is_empty() || env.namespace_name.is_empty() || env.startup_timeout_ms == 0 ||
         env.startup_timeout_ms > std.i64.MAX.to_u64() / 1_000_000 {

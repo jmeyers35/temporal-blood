@@ -39,7 +39,7 @@ impl temporal.PayloadConverter<DataBlob> for BlobConverter {
 pub fn EchoBlob(mut _wf: temporal.WorkflowContext, input: DataBlob) -> DataBlob { input.clone() }
 
 pub fn run_protobuf(ctx: FeatureContext, mut client: temporal.Client, json: bool) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<EchoBlob.Registry, DataBlob, DataBlob> { name: "EchoBlob" }
     let run = client.start_workflow(workflow, DataBlob { data: DEAD_BEEF }, ctx.start_options()?)?
     let result = run.get_result(mut client)?

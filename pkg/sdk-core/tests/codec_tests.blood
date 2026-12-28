@@ -191,7 +191,7 @@ priv fn wrap_payload(op: Conversion, data: [u8]) -> Result<Vec<u8>, grpc.Status>
 }
 
 test "typed payloads stay inside a custom codec in both scope orders" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 2)
@@ -217,7 +217,7 @@ test "typed payloads stay inside a custom codec in both scope orders" {
 }
 
 test "typed protobuf conversion applies to failure details and leaves common attributes to the codec" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 0)
@@ -261,7 +261,7 @@ test "rethrowing a failure preserves a nested cause's opaque encoded attributes"
 }
 
 test "default conversion preserves typed and compressed tracer headers across upgrades" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 0)

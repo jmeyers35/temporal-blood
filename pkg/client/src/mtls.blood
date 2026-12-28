@@ -8,7 +8,7 @@ priv enum Transport {
 }
 
 priv fn close_transport(move transport: Transport)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { ClientIo } {
     match transport {
         .Grpc(ch) => ch.close()
         .Identity(ch) => ch.close()
@@ -21,7 +21,7 @@ priv fn close_transport(move transport: Transport)
 }
 
 priv fn transport_unary(mut c: Client, path: str, request: [u8], move options: grpc.CallOptions,
-    metrics: RpcMetrics) -> grpc.UnaryReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    metrics: RpcMetrics) -> grpc.UnaryReply needs { ClientIo } fails { grpc.Status } {
     options = options.with_compression(c.grpc_compression)
     if c.metrics_meter.counters.is_some() {
         let pieces = path.split("/")
@@ -40,7 +40,7 @@ priv fn transport_unary(mut c: Client, path: str, request: [u8], move options: g
 }
 
 priv fn send_rpc(mut channel: Transport, path: str, request: [u8], move options: grpc.CallOptions)
-    -> grpc.UnaryReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    -> grpc.UnaryReply needs { ClientIo } fails { grpc.Status } {
     let transport = move channel
     let result = match transport {
         .Grpc(ch) => {
@@ -65,66 +65,4 @@ priv fn send_rpc(mut channel: Transport, path: str, request: [u8], move options:
         }
     }
     result?
-}
-
-/// Open a scoped client with the transport selected by the resolved profile.
-pub fn Client.with_profile(options: ConnectionOptions, body: (mut Client) -> Result<(), grpc.Status>)
-    needs { grpcmtls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks,
-        std.sys.Random, std.sys.TlsRoots } fails { grpc.Status } {
-    if options.client_tls is .Some(identity) {
-        Client.with_mtls(options, identity, body)?
-        return
-    }
-    with_connected_client(options, body)?
-}
-
-priv fn with_connected_client(options: ConnectionOptions, body: (mut Client) -> Result<(), grpc.Status>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots }
-    fails { grpc.Status } {
-    let client = Client.connect(options)?
-    defer { client.close() }
-    body(mut client)?
-}
-
-pub fn Client.with_mtls(options: ConnectionOptions, identity: grpcmtls.Identity,
-    body: (mut Client) -> Result<(), grpc.Status>)
-    needs { grpcmtls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks }
-    fails { grpc.Status } {
-    let headers = connection_headers(options)?
-    let config = grpcmtls.Config {
-        host: options.host.clone()
-        server_name: options.tls_server_name.clone()
-        port: options.port
-        roots: match options.security {
-            .Cleartext => fail grpc.Status.invalid_argument("client certificates require TLS")
-            .SystemRoots => .None
-            .Pem(roots) => .Some(roots.clone())
-        }
-        allow_private_ips: options.allow_private_ips
-        connect_timeout_ms: options.connect_timeout_ms
-        rpc_timeout_ms: options.rpc_timeout_ms
-        tunnel: connection_tunnel(options)?
-    }
-    let poll = new_poll_cancellation()
-    defer { close_poll(move poll) }
-    provide { InterruptPoll(poll) } {
-        grpcmtls.with_channel(config, identity) { move channel =>
-            let client = Client {
-                metrics_meter: share_meter(options.metrics_meter)
-                ns: options.namespace_name.clone()
-                identity: options.identity.clone()
-                rpc: RpcOptions { headers: headers.clone() }
-                grpc_compression: options.grpc_compression
-                secure: true
-                channel: .Mutual(move channel)
-                poll: share_poll(poll)
-            }
-            defer { client.close() }
-            let configured = try client.set_converter(options.converter)
-            match configured {
-                .Ok(_) => body(mut client)
-                .Err(error) => .Err(error)
-            }
-        }?
-    }
 }

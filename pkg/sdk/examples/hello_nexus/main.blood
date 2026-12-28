@@ -55,7 +55,7 @@ priv fn shop(task: temporal.NexusTask, queue: str) -> temporal.nexus.TemporalOpe
 }
 
 priv fn worker(port: u16, mode: str, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random, std.tasks.Tasks } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "blood-shop")?
     defer { c.close() }
     if mode == "terminate" { return terminate(mut c, queue)? }
@@ -73,7 +73,7 @@ pub fn main() -> u8
     if args.len() != 3 { return 2 }
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65535 { return 2 }
-    provide { std.tasks.PoolTasks } { worker(port.to_u16(), args[1], args[2])? } catch {
+    provide { grpcmtls.Native, std.tasks.PoolTasks } { worker(port.to_u16(), args[1], args[2])? } catch {
         grpc.Status { message, .. } => {
             std.sys.Stdio.eprintln(message)
             return 1

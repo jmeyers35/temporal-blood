@@ -17,12 +17,12 @@ pub fn PollShutdown(mut wf: temporal.WorkflowContext) -> bool fails { temporal.W
 }
 
 priv fn terminate_runs(mut client: temporal.Client, runs: Vec<temporal.WorkflowExecutionInfo>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { temporal.ClientIo } {
     for run in runs { client.terminate(run, "feature cleanup") ?? () }
 }
 
 pub fn run_poll_shutdown(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let capabilities = std.json.decode<Map<str, bool>>(ctx.namespace_capabilities)
         ?? fail grpc.Status.invalid_argument("invalid FEATURE_NAMESPACE_CAPABILITIES")
     let graceful = capabilities.get("workerPollCompleteOnShutdown")

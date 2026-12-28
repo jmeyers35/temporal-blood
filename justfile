@@ -20,7 +20,7 @@ offline: checks trybuild replay formal
 # Run workspace checks shared by CI and the verification skill.
 checks: lint test properties history
 
-# Check packaging and lint an external app against the current Git commit.
+# Check a workflow package and run a native mTLS consumer against the current commit.
 consumer:
     etc/verify-consumer
 

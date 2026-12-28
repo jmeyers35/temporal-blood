@@ -12,7 +12,7 @@ impl temporal.internal.WorkflowHandler<str> for Report {
 }
 
 priv fn listed(mut c: temporal.Client, id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { temporal.ClientIo } fails { grpc.Status } {
     for _ in 0..50 {
         for item in c.list_schedules("", 10)? {
             if item.schedule_id == id && item.workflow_type == .Some("Report") && item.paused { return }
@@ -23,7 +23,7 @@ priv fn listed(mut c: temporal.Client, id: str)
 }
 
 priv fn finish_reports(mut c: temporal.Client, handle: temporal.ScheduleHandle, yesterday: i64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { temporal.ClientIo } fails { grpc.Status } {
     for _ in 0..100 {
         let desc = handle.describe(mut c)?
         if desc.recent_actions.len() == 2 && desc.action_count == 2 {
@@ -50,7 +50,7 @@ priv fn finish_reports(mut c: temporal.Client, handle: temporal.ScheduleHandle, 
 }
 
 priv fn run_schedule(port: u16, id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random, std.sys.Stdio } fails { grpc.Status } {
     let c = temporal.Client.connect_local(port, "default", "blood-schedules")?
     defer { c.close() }
     let options = temporal.CreateScheduleOptions {
@@ -117,17 +117,19 @@ priv fn run_schedule(port: u16, id: str)
 
 pub fn main() -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    if args.len() != 2 { return 2 }
-    let port = std.num.parse_u64(args[0]) ?? 0
-    if port == 0 || port > 65535 { return 2 }
-    run_schedule(port.to_u16(), args[1]) catch {
-        grpc.Status { message, .. } => {
-            std.sys.Stdio.eprintln(message)
-            return 1
+    provide { grpcmtls.Native } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let port = std.num.parse_u64(args[0]) ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        run_schedule(port.to_u16(), args[1]) catch {
+            grpc.Status { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
         }
+        0
     }
-    0
 }
 
 @derive(Copy)

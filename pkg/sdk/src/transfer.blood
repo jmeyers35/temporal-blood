@@ -24,7 +24,7 @@ pub fn temporal.internal.transfer_result<P: PayloadConverter<T>, T: TransferPayl
 }
 
 pub fn temporal.internal.start_workflow<W, I: std.Json, O>(mut client: Client, name: str, input: I, options: WorkflowStartOptions)
-    -> WorkflowHandle<W, O> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    -> WorkflowHandle<W, O> needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     client.start_workflow(WorkflowDefinition<W, I, O> { name: name.clone() }, input, options)?
 }
 
@@ -39,13 +39,13 @@ pub struct TransferWorkflowHandle<W, M> {
 }
 
 pub fn temporal.internal.start_transfer_workflow<W, I: std.Json, M>(mut client: Client, name: str, input: I, options: WorkflowStartOptions)
-    -> TransferWorkflowHandle<W, M> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    -> TransferWorkflowHandle<W, M> needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     TransferWorkflowHandle { handle: temporal.internal.start_workflow<W, I, Payload>(mut client, name, input, options)? }
 }
 
 pub fn TransferWorkflowHandle.get_result<W, P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
     h: TransferWorkflowHandle<W, M>, mut client: Client) -> M
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { ClientIo } fails { grpc.Status } {
     transfer_model<P, T, M>(h.handle.get_result(mut client)?)?
 }
 

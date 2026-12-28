@@ -50,7 +50,7 @@ pub struct SystemSignalWithStart {
 }
 
 pub fn run_system_signal_with_start(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let caller = temporal.WorkflowDefinition<SystemCaller.Registry, str, temporal.WorkflowExecutionInfo> { name: "SystemCaller" }
     let target_id = "system-nexus-signal-with-start-${ctx.task_queue}"
     let run = client.start_workflow(caller, target_id, ctx.start_options()?)?

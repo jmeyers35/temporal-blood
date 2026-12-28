@@ -36,13 +36,13 @@ priv fn nexus_workflow_id(ns: str, token: str) -> str fails { grpc.Status } {
 /// Use a distinct workflow ID per operation. A delayed cancellation targets that ID across runs.
 pub fn Client.start_nexus_workflow<T: std.Json>(mut c: Client, move task: NexusTask, workflow_id: str,
     workflow_type: str, queue: str, input: T, options: WorkflowStartOptions) -> WorkflowExecutionInfo
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     nexus_start_workflow(mut c, move task, workflow_id, workflow_type, queue, payloads(input), options)?
 }
 
 priv fn nexus_start_workflow(mut c: Client, move task: NexusTask, workflow_id: str,
     workflow_type: str, queue: str, input: [u8], options: WorkflowStartOptions) -> WorkflowExecutionInfo
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let .Start(start) = task.request else { fail grpc.Status.invalid_argument("expected Nexus start") }
     if start.request_id.is_empty() { fail grpc.Status.invalid_argument("Nexus workflow start requires a request ID") }
     let linked = options.clone()
@@ -72,7 +72,7 @@ priv fn nexus_start_workflow(mut c: Client, move task: NexusTask, workflow_id: s
 }
 
 pub fn Client.cancel_nexus_workflow(mut c: Client, move task: NexusTask)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { grpc.Status } {
+    needs { ClientIo, std.sys.Random } fails { grpc.Status } {
     let .Cancel(token) = task.request else { fail grpc.Status.invalid_argument("expected Nexus cancellation") }
     let id = nexus_workflow_id(c.ns, token)?
     let request_id = "nexus-cancel-${std.hash.fnv1a(token)}"

@@ -22,7 +22,7 @@ pub fn lookup_price(item: str) -> Quote needs { std.sys.Env } fails { temporal.F
 }
 
 pub fn lookup(mut c: temporal.Client, queue: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { grpc.Status } {
+    needs { temporal.ClientIo, std.sys.Env } fails { grpc.Status } {
     let .Some(task) = c.poll_activity(queue)? else { return }
     if task.name != "LookupPrice" {
         c.fail_activity(move task, "unknown activity")?
