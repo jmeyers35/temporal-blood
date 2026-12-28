@@ -99,12 +99,13 @@ reject 14 bin/roots wrong.test 7233 "$dir/root.der" proxy "$proxy_port"
 grep -Fq CertError.NameMismatch "$dir/result"
 proxied=$(bin/roots temporal.test 7233 "$dir/root.der" proxy "$proxy_port")
 [[ $proxied == "$count" ]]
+[[ $(bin/roots 127.0.0.1 7234 "$dir" fallback "$proxy_port") == "$count" ]]
+[[ -f "$dir/rejected" ]]
+echo 'PASS  mTLS tries the next proxy address after a rejected CONNECT'
 mutual=$(TEMPORAL_API_KEY=test-token bin/mtls 127.0.0.1 7234 temporal.test "$dir/root.pem" \
     "$dir/client.pem" "$dir/client.key" localhost "$proxy_port")
 [[ $mutual == "$counts" ]]
 echo 'PASS  HTTP CONNECT target, Basic authentication, TLS identity, mTLS and proxy rejection'
-[[ $(bin/roots 127.0.0.1 7235 "$dir" fallback "$proxy_port") == "$count" ]]
-echo 'PASS  mTLS tries the next proxy address after a rejected CONNECT'
 
 plugin=$(bin/roots localhost "$tls_port" "$dir/root.der" plugin)
 [[ $plugin == "$count" ]]

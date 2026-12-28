@@ -125,7 +125,9 @@ tls.on('stream', (stream, headers) => {
 tls.listen(0, '127.0.0.1', () => {
   server.listen(0, '127.0.0.1', () => {
     proxy.listen(0, '127.0.0.1', () => {
-      writeFileSync(`${directory}/port`, `${server.address().port} ${tls.address().port} ${proxy.address().port} ${early.address().port}\n`)
+      rejected.listen(proxy.address().port, '::1', () => {
+        writeFileSync(`${directory}/port`, `${server.address().port} ${tls.address().port} ${proxy.address().port} ${early.address().port}\n`)
+      })
     })
   })
 })
@@ -173,7 +175,12 @@ const unix = createServer()
 unix.listen(`${directory}/proxy.sock`)
 unix.on('connect', tunnel)
 proxy.on('connect', tunnel)
-let rejected = false
+const rejected = createServer()
+rejected.on('connect', (request, client) => {
+  assert.equal(request.url, '127.0.0.1:7234')
+  writeFileSync(`${directory}/rejected`, '')
+  client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+})
 function tunnel(request, client, head) {
   const target = request.url
   assert.equal(request.headers.host, target)
@@ -183,13 +190,7 @@ function tunnel(request, client, head) {
     client.write('HTTP/1.1 200')
     return
   }
-  const fallback = target === '127.0.0.1:7235'
-  if (fallback && !rejected) {
-    rejected = true
-    client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
-    return
-  }
-  const mutual = target === '127.0.0.1:7234' || fallback
+  const mutual = target === '127.0.0.1:7234'
   if (mutual) {
     assert.equal(request.headers['proxy-authorization'], undefined)
   } else {

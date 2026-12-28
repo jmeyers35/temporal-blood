@@ -63,7 +63,7 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
     }
     let c = if mode == "fallback" {
         provide { std.sys.Dns.Memory } {
-            std.sys.DnsTable.set("proxy.test", ["127.0.0.1", "127.0.0.1"])
+            std.sys.DnsTable.set("proxy.test", ["::1", "127.0.0.1"])
             temporal.Client.connect(options)?
         }
     } else { temporal.Client.connect(options)? }
