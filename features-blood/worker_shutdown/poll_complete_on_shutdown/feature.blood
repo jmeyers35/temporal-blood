@@ -61,22 +61,29 @@ pub fn run_poll_shutdown(ctx: FeatureContext, mut client: temporal.Client, contr
         for i in 0..runs.len() {
             let run = runs[i]
             let events = client.fetch_raw_history(run)?
-            let completed = false
-            for j in baseline[i]..events.len() {
-                let event = events[j]
-                match pb_number(event, 3)? {
-                    12 => if pb_number(pb_bytes(event, 17)?, 2)? == scheduled[i] { completed = true }
-                    8 | 9 => {
-                        require(!graceful, "workflow task failed or timed out in ${run.workflow_id}")?
-                        problem = true
-                    }
-                    _ => {}
-                }
-            }
-            require(completed, "held activity did not complete in ${run.workflow_id}")?
+            if shutdown_task_problem(events, baseline[i], scheduled[i], graceful, run.workflow_id)? { problem = true }
         }
         if graceful || problem { return .Passed }
         if std.sys.Clock.now() >= deadline { fail grpc.Status.deadline_exceeded("expected a workflow task failure or timeout") }
         std.time.sleep(std.time.millis(200))
     }
+}
+
+priv fn shutdown_task_problem(events: Vec<Vec<u8>>, baseline: u64, scheduled: u64, graceful: bool, workflow_id: str)
+    -> bool fails { temporal.Failure, grpc.Status } {
+    let completed = false
+    let problem = false
+    for i in 0..events.len() {
+        let event = events[i]
+        match pb_number(event, 3)? {
+            12 => if i >= baseline && pb_number(pb_bytes(event, 17)?, 2)? == scheduled { completed = true }
+            8 | 9 => {
+                require(!graceful, "workflow task failed or timed out in $workflow_id")?
+                if i >= baseline { problem = true }
+            }
+            _ => {}
+        }
+    }
+    require(completed, "held activity did not complete in $workflow_id")?
+    problem
 }

@@ -18,6 +18,10 @@ priv fn Deduplication.increment() -> temporal.UpdateDefinition<Deduplication, i6
     temporal.UpdateDefinition { name: "incrementCount" }
 }
 
+priv fn Deduplication.get_count() -> temporal.QueryDefinition<Deduplication, temporal.Arguments, i64> {
+    temporal.QueryDefinition { name: "getCount" }
+}
+
 priv fn Deduplication.unblock() -> temporal.SignalDefinition<Deduplication, temporal.Arguments> {
     temporal.SignalDefinition { name: "unblock" }
 }
@@ -31,22 +35,54 @@ priv fn Deduplication.add(mut wf: temporal.WorkflowContext, amount: i64) -> i64 
 impl temporal.Workflow<temporal.Arguments, i64> for Deduplication {
     fn handlers(mut h: temporal.Handlers<Deduplication, temporal.Arguments, i64>) {
         h.init0 { => Deduplication {} }
+        h.query(Deduplication.get_count()) { state => state.count }
         h.deferred_update(Deduplication.increment()) { mut wf, amount => try Deduplication.add(mut wf, amount) }
         h.signal0(Deduplication.unblock()) { mut state => state.unblocked = true }
-        h.run { mut wf => try { Deduplication.registry().wait_until(mut wf) { state => state.unblocked }?.count } }
+        h.run { mut wf => try { Deduplication.registry().wait_until(mut wf) { state => state.count == 2 }?.count } }
     }
+}
+
+priv fn require_update_ids(events: Vec<Vec<u8>>, expected: Vec<str>) fails { temporal.Failure, grpc.Status } {
+    require_update_history(events, expected.len())?
+    let accepted: Vec<str> = []
+    let completed: Vec<str> = []
+    for event in events {
+        match pb_number(event, 3)? {
+            41 => {
+                let attrs = pb_bytes(event, 46)?
+                let id = pb_text(pb_bytes(pb_bytes(attrs, 4)?, 1)?, 1)?
+                require(pb_text(attrs, 1)? == id, "accepted update ID differs from protocol instance ID")?
+                accepted.push(id)
+            }
+            43 => completed.push(pb_text(pb_bytes(pb_bytes(event, 48)?, 1)?, 1)?)
+            _ => {}
+        }
+    }
+    require(accepted == expected, "unexpected accepted update IDs: ${std.json.encode(accepted)}")?
+    require(completed == expected, "unexpected completed update IDs: ${std.json.encode(completed)}")?
 }
 
 pub fn run_deduplication(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
-    let run = client.start_workflow(Deduplication.definition(), temporal.Arguments.new(), ctx.start_options()?)?
+    let empty = temporal.Arguments.new()
+    let run = client.start_workflow(Deduplication.definition(), empty, ctx.start_options()?)?
     let options = temporal.WorkflowUpdateOptions { update_id: "incrementer" }
     let first = run.start_update(mut client, Deduplication.increment(), 1, options)?
     let second = run.start_update(mut client, Deduplication.increment(), 1, options)?
-    run.signal(mut client, Deduplication.unblock(), temporal.Arguments.new())?
+    run.signal(mut client, Deduplication.unblock(), empty)?
     require(first.get_result(mut client)? == 1, "first update should return 1")?
     require(second.get_result(mut client)? == 1, "duplicate update should return 1")?
-    require(run.get_result(mut client)? == 1, "duplicate update changed the counter")?
-    require_update_history(run.fetch_history(mut client)?, 1)?
+    let query = Deduplication.get_count()
+    require(run.query(mut client, query, empty)? == 1, "in-flight duplicate changed the counter")?
+    let repeated = run.execute_update(mut client, Deduplication.increment(), 1, options)?
+    require(repeated == 1, "completed duplicate should return 1")?
+    require(run.query(mut client, query, empty)? == 1, "completed duplicate changed the counter")?
+    require_update_ids(run.fetch_history(mut client)?, [options.update_id.clone()])?
+
+    let distinct = temporal.WorkflowUpdateOptions { update_id: "another-increment" }
+    let result = run.execute_update(mut client, Deduplication.increment(), 1, distinct)?
+    require(result == 2, "distinct update should return 2")?
+    require(run.get_result(mut client)? == 2, "expected exactly two distinct increments")?
+    require_update_ids(run.fetch_history(mut client)?, [options.update_id.clone(), distinct.update_id.clone()])?
     .Passed
 }

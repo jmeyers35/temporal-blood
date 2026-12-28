@@ -130,6 +130,19 @@ priv fn first_workflow_task(wf: BaseWorkflowContext) -> bool {
     wf.tasks.len() == 1 && !wf.tasks[0].recorded
 }
 
+// Legacy matching selects a version set when the poll starts. A newer build
+// can become its default before the server dispatches a task on that poll.
+priv fn check_legacy_build(mut c: Client, queue: str, build: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    for versions in c.get_worker_build_id_compatibility(queue)? {
+        let ids = versions.build_ids
+        if !ids.contains(build) { continue }
+        let latest = ids[ids.len() - 1]
+        if latest != build { fail grpc.Status.out_of_range("worker build $build superseded by $latest") }
+        return
+    }
+}
+
 priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandler<T>, M: ?Discard + temporal.internal.MessageHandler>(
     mut c: Client, queue: str, handler: H, messages: M, task: [u8], token: Vec<u8>,
     jobs: std.sync.Channel<LocalJob>, eager: EagerPool, move history: TaskHistory, move reply: proto.Writer,
@@ -156,6 +169,10 @@ priv fn respond_workflow<T: std.Json, H: ?Discard + temporal.internal.WorkflowHa
             let current = resume_task(move history, move name, queue)?
             legacy_query(mut c, token, messages, current.wf, query, context)?
             return original
+        }
+        if c.versioning_strategy is .LegacyBuildIdBased(id) && c.build_id_based_versioning == .Some(true) {
+            let build = id.clone()
+            check_legacy_build(mut c, queue, build)?
         }
         let budget = history.budget
         let state = resume_task(move history, move name, queue)?

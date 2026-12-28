@@ -30,9 +30,18 @@ pub fn run_child_throw(ctx: FeatureContext, mut client: temporal.Client) -> Outc
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let workflow = temporal.WorkflowDefinition<ThrowingParent.Registry, temporal.Arguments, str> { name: "ThrowingParent" }
     let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
+    let .Err(status) = try run.get_result(mut client) else {
+        fail temporal.Failure { message: "expected get_result to fail" }
+    }
+    require(status.code is .FailedPrecondition, "expected workflow failure status")?
+    require(run.describe(mut client)?.info.workflow_type == "ThrowingParent", "unexpected parent workflow type")?
+    let .Some(detail) = temporal.status_detail(status, "temporal.api.failure.v1.Failure")? else {
+        fail temporal.Failure { message: "missing structured workflow result failure" }
+    }
     let .Failed(failure) = client.close_event(run.info)?.outcome else {
         fail temporal.Failure { message: "expected parent to fail" }
     }
+    require(detail == failure, "get_result changed the close-event failure")?
     let child = temporal.FailureDetail.decode(failure)?
     require(child.info is .ChildWorkflow(info) && info.workflow_type == "ThrowingChild", "expected ThrowingChild failure")?
     let cause = child.cause()? ?? fail temporal.Failure { message: "missing child failure cause" }

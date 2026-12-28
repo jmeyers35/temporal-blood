@@ -21,12 +21,39 @@ impl temporal.Workflow<temporal.Arguments, Vec<i64>> for PendingSignals {
         h.signal(PendingSignals.add(), "i64") { mut state, value => state.values.push(value) }
         h.run { mut wf =>
             try {
+                let replaying = wf.is_replaying()
                 let state = PendingSignals.registry().wait_until(mut wf) { state => !state.values.is_empty() }?
-                wf.with_metrics_handler { metrics => metrics.counter("signal_workflows_closed").add(1) }
+                let id = wf.workflow_id()
+                wf.with_metrics_handler { metrics =>
+                    let tagged = metrics.with_tags([("workflow_id", id.clone()), ("replaying", "$replaying")])
+                    tagged.counter("signal_workflows_closed").add(1)
+                }
                 state.values
             }
         }
     }
+}
+
+priv fn check_rejected_close(events: Vec<Vec<u8>>) fails { temporal.Failure, grpc.Status } {
+    let sequence: Vec<u64> = []
+    let signals: Vec<i64> = []
+    for event in events {
+        let kind = pb_number(event, 3)?
+        match kind {
+            26 => {
+                let signal = pb_bytes(event, 26)?
+                require(pb_text(signal, 1)? == "add", "unexpected signal while closing")?
+                signals.push(temporal.decode_payloads<i64>(pb_bytes(signal, 2)?)?)
+            }
+            9 => require(pb_number(pb_bytes(event, 14)?, 3)? == 1, "expected UnhandledCommand on rejected close")?
+            7 | 2 => ()
+            _ => continue
+        }
+        sequence.push(kind)
+    }
+    require(signals == [1, 2], "expected both add signals in history")?
+    // Temporal flushes the buffered signal after recording the failed task.
+    require(sequence == [26, 9, 26, 7, 2], "expected rejected close before second signal and successful retry")?
 }
 
 pub fn run_prevent_close(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl,
@@ -37,7 +64,11 @@ pub fn run_prevent_close(ctx: FeatureContext, mut client: temporal.Client, contr
     let add = PendingSignals.add()
     let closed = client.start_workflow(workflow, empty, ctx.start_options()?)?
     closed.signal(mut client, add, 1, temporal.request_id()?)?
-    require(closed.get_result(mut client)? == [1], "expected only the first signal")?
+    let deadline = std.sys.Clock.now() + 1_500_000_000
+    let rpc = temporal.RpcOptions { timeout_ms: .Some(1_500) }
+    let result = client.with_rpc<Vec<i64>>(rpc) { mut c => closed.get_result(mut c)? }?
+    require(std.sys.Clock.now() <= deadline, "workflow did not close within 1.5 seconds of the first signal")?
+    require(result == [1], "expected only the first signal")?
     let late = try closed.signal(mut client, add, 2, temporal.request_id()?)
     require(late is .Err(status) && status.code is .NotFound, "expected NotFound after close")?
 
@@ -53,8 +84,11 @@ pub fn run_prevent_close(ctx: FeatureContext, mut client: temporal.Client, contr
     run.signal(mut client, add, 2, temporal.request_id()?)?
     control.gate.resume.release(1)
     require(run.get_result(mut client)? == [1, 2], "workflow closed without processing both signals")?
+    check_rejected_close(run.fetch_history(mut client)?)?
     control.stop_worker()?
     let .Some(meter) = connection.metrics_meter else { fail grpc.Status.internal("missing metrics meter") }
-    check_counter(meter.snapshot(), "signal_workflows_closed", [], 2)?
+    let snapshot = meter.snapshot()
+    check_counter(snapshot, "signal_workflows_closed", [("workflow_id", closed.info.workflow_id), ("replaying", "false")], 1)?
+    check_counter(snapshot, "signal_workflows_closed", [], 2)?
     .Passed
 }

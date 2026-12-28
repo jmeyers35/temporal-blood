@@ -2,15 +2,29 @@ namespace features
 
 priv struct DeploymentCalls {
     changes: std.sync.Atomic<u64>
-    recreated: bool
+    recreated: bool = false
+    missing: str = ""
+    retained: bool = false
 }
 
 impl temporal.RpcInterceptor for DeploymentCalls {
     fn before_rpc(calls: Self, mut request: temporal.RpcRequest) -> Option<grpc.UnaryReply> fails { grpc.Status } {
+        if !calls.missing.is_empty() && request.path.ends_with(calls.missing) {
+            fail grpc.Status.new(.NotFound, calls.missing)
+        }
         let reply = proto.Writer.new()
         if request.path.ends_with("/DescribeWorkerDeployment") {
+            if calls.changes.load(.Relaxed) == 4 && !calls.retained {
+                fail grpc.Status.new(.NotFound, "deleted")
+            }
             let info = proto.Writer.new()
             info.string(1, "orders")
+            let version = proto.Writer.new()
+            version.string(1, "v1")
+            version.string(2, "orders")
+            let summary = proto.Writer.new()
+            summary.message(4, version.view_of())
+            info.message(2, summary.view_of())
             let created = proto.Writer.new()
             created.int64(1, 100)
             created.uint32(2, if calls.recreated && calls.changes.load(.Relaxed) >= 2 { 43 } else { 42 })
@@ -25,7 +39,9 @@ impl temporal.RpcInterceptor for DeploymentCalls {
             } else if index == 1 && request.path.ends_with("/SetWorkerDeploymentRampingVersion") &&
                 pb_bytes(request.payload, 5)? == b"second" {
                 reply.bytes(1, b"third")
-            } else if index != 2 || !request.path.ends_with("/DeleteWorkerDeployment") {
+            } else if index == 2 && request.path.ends_with("/DeleteWorkerDeploymentVersion") {
+                assert pb_text(pb_bytes(request.payload, 5)?, 1)? == "v1"
+            } else if index != 3 || !request.path.ends_with("/DeleteWorkerDeployment") {
                 fail grpc.Status.invalid_argument("unexpected cleanup request or conflict token")
             }
         }
@@ -39,15 +55,47 @@ test "cleanup ignores a recreated deployment and chains routing tokens for a mat
         defer { std.sys.Net.close_quiet(move listener) }
         let client = temporal.Client.connect_local(std.sys.Net.local_port(listener)?, "default", "cleanup")?
         defer { client.close() }
-        for (nanos, recreated, expected) in [(41u32, false, 0u64), (42u32, true, 2u64), (42u32, false, 3u64)] {
+        for (nanos, recreated, expected) in [(41u32, false, 0u64), (42u32, true, 2u64), (42u32, false, 4u64)] {
             let target = temporal.WorkerDeploymentSummary {
                 name: "orders", create_time: temporal.ExecutionTime { seconds: 100, nanos }
             }
             let hooks = [DeploymentCalls { changes: std.sync.Atomic.new<u64>(0), recreated }]
             client.with_interceptors<DeploymentCalls, ()>(hooks) { mut c =>
-                try delete_deployment(mut c, target)
+                try {
+                    delete_deployment(mut c, target)?
+                    verify_deleted(mut c, target)?
+                }
             }?
             assert hooks[0].changes.load(.Relaxed) == expected
+        }
+    }
+}
+
+test "cleanup propagates missing deployments during describe, routing reset and version deletion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let client = temporal.Client.connect_local(std.sys.Net.local_port(listener)?, "default", "cleanup")?
+        defer { client.close() }
+        let target = temporal.WorkerDeploymentSummary {
+            name: "orders", create_time: temporal.ExecutionTime { seconds: 100, nanos: 42 }
+        }
+        let retained = [DeploymentCalls { changes: std.sync.Atomic.new<u64>(0), retained: true }]
+        let result = try client.with_interceptors<DeploymentCalls, ()>(retained) { mut c =>
+            try {
+                delete_deployment(mut c, target)?
+                verify_deleted(mut c, target)?
+            }
+        }
+        assert result is .Err(error) && error.code is .FailedPrecondition
+        for missing in ["DescribeWorkerDeployment", "SetWorkerDeploymentCurrentVersion",
+            "SetWorkerDeploymentRampingVersion", "DeleteWorkerDeploymentVersion", "DeleteWorkerDeployment"] {
+            let hooks = [DeploymentCalls { changes: std.sync.Atomic.new<u64>(0), missing: missing.clone() }]
+            let result = try client.with_interceptors<DeploymentCalls, ()>(hooks) { mut c =>
+                try delete_deployment(mut c, target)
+            }
+            if missing == "DeleteWorkerDeployment" { assert result.is_ok() }
+            else { assert result is .Err(error) && error.code is .NotFound && error.message == missing }
         }
     }
 }

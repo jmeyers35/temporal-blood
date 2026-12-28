@@ -273,7 +273,7 @@ priv fn execute(feature: Feature, ctx: features.FeatureContext, mut client: temp
     }
 }
 
-priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.Activity)
+priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.Activity, control: features.WorkerControl)
     -> temporal.ActivityOutcome<std.json.Value> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     match feature {
         .EncodedFailure => features.FailWithCause.remote(mut client, task)
@@ -286,12 +286,12 @@ priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.A
             else { features.FailWithTransferDetail.remote(mut client, task) }
         .CancelTryCancel => features.cancellable_activity(mut client, task)
         .RetryOnError => features.AlwaysFail.remote(mut client, task)
-        .Shutdown => features.ShutdownActivity.remote(mut client, task)
+        .Shutdown => features.shutdown_activity(mut client, task, control)
         .Standalone => features.StandaloneEcho.remote(mut client, task)
         .Serialization(.Activity) => features.signed_activity(mut client, task)
         .Serialization(.Async) => features.signed_pending(mut client, task)
         .Serialization(.Failure) => features.SignedFailingActivity.remote(mut client, task)
-        .SignalActivities | .UpdateActivities => features.SignalActivity.remote(mut client, task)
+        .SignalActivities | .UpdateActivities | .ValidationReplay => features.SignalActivity.remote(mut client, task)
         .SelfUpdate => features.self_update_activity(mut client, task)
         .PollShutdown => features.Noop.remote(mut client, task)
         .WorkerRestart => features.restart_activity(mut client, task)
@@ -342,7 +342,7 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .DuplicateError | .Pause => supervise(feature, opts, ctx, features.BasicScheduleWorkflow.Registry {}, 0)?
         .Serialization(scenario) => match scenario {
             .Activity => supervise(feature, opts, ctx, features.SignedActivityWorkflow.Registry {}, 1)?
-            .Async => supervise(feature, opts, ctx, features.SignedAsync.Registry {}, 1)?
+            .Async => supervise(feature, opts, ctx, features.SignedAsync.Registry {}, 2)?
             .Child | .DefaultChild => supervise(feature, opts, ctx, features.SignedChildren {}, 2)?
             .Continue => supervise(feature, opts, ctx, features.SignedContinue.Registry {}, 2)?
             .External => supervise(feature, opts, ctx, features.SignedSignal {}, 2)?
@@ -377,7 +377,8 @@ priv fn run_feature(feature: Feature, opts: Options, ctx: features.FeatureContex
         .CancelReason => supervise(feature, opts, ctx, features.CancelReason.registry(), 1)?
         .UpdateActivities => supervise(feature, opts, ctx, features.UpdateActivities.registry(), 1)?
         .AsyncAccepted => supervise(feature, opts, ctx, features.AsyncAccepted.registry(), 1)?
-        .Update | .BasicAsync | .ValidationReplay =>
+        .ValidationReplay => supervise(feature, opts, ctx, features.ValidationReplayRegistry {}, 2)?
+        .Update | .BasicAsync =>
             supervise(feature, opts, ctx, features.BasicUpdate.registry(), 1)?
         .ClientInterceptor => supervise(feature, opts, ctx, features.InterceptUpdate.registry(), 1)?
         .Deduplication => supervise(feature, opts, ctx, features.Deduplication.registry(), 1)?

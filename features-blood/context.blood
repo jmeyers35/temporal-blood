@@ -36,6 +36,27 @@ pub fn require(condition: bool, message: str) fails { temporal.Failure } {
     if !condition { fail temporal.Failure { message: message.clone() } }
 }
 
+pub struct WorkerShutdown {
+    priv failure: std.sync.Mutex<Option<grpc.Status>> = std.sync.Mutex.new<Option<grpc.Status>>(.None)
+}
+
+pub fn WorkerShutdown.new() -> WorkerShutdown { WorkerShutdown {} }
+
+pub fn WorkerShutdown.observe(shutdown: WorkerShutdown, event: temporal.WorkerEvent) {
+    if event is .ShutdownFailed(error) {
+        shutdown.failure.with { mut first =>
+            if first.is_none() { first = .Some(error.clone()) }
+        }
+    }
+}
+
+pub fn WorkerShutdown.check(move shutdown: WorkerShutdown) fails { grpc.Status } {
+    if shutdown.failure.into_inner() is .Some(error) {
+        error.message = "ShutdownWorker failed (gRPC ${error.wire_code()}): ${error.message}"
+        fail error
+    }
+}
+
 // The combined runner owns both worker lifetimes. A driver can drain the
 // initial worker once and resume polling with a fresh instance.
 pub struct WorkerControl {
@@ -45,6 +66,7 @@ pub struct WorkerControl {
     pub gate: TaskGate = TaskGate {}
     pub drained: std.sync.Semaphore = std.sync.Semaphore.new(0)
     pub restart: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    pub shutdown_entries: ShutdownEntries = ShutdownEntries {}
     pub activities: std.sync.Semaphore = std.sync.Semaphore.new(0)
 }
 

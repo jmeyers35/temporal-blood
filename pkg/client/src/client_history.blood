@@ -121,7 +121,12 @@ pub fn CloseEvent.result<T: std.Json>(event: CloseEvent) -> T fails { grpc.Statu
         .Completed(result) => decode_payloads<T>(result)?
         .Failed(failure) => {
             let message = text_field(failure, 1)?
-            fail grpc.Status.failed_precondition("workflow failed: $message")
+            let status = grpc.Status.failed_precondition("workflow failed: $message")
+            let details = proto.Writer.new()
+            details.int32(1, status.code.to_u8().to_i32())
+            details.string(2, status.message)
+            details.message(3, wellknown.Any.pack("temporal.api.failure.v1.Failure", failure.clone()).encode())
+            fail status.with_details_bin(details.view_of())?
         }
         .TimedOut => fail grpc.Status.deadline_exceeded("workflow timed out")
         .Canceled(_) => fail grpc.Status.cancelled("workflow canceled")

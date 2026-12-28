@@ -45,6 +45,52 @@ test "legacy versioned workers send build capabilities on normal, sticky, activi
     }
 }
 
+test "legacy workflow polls reject a superseded build but still serve the default of each set" {
+    let history = proto.Writer.new()
+    history.message(1, runtime_event(1, 1, 6, b""))
+    history.message(1, signal_event(2, 1))
+    history.message(1, runtime_event(3, 6, 11, b""))
+    let task = proto.Writer.new()
+    task.bytes(1, "token")
+    task.message(3, named("Sum"))
+    task.message(8, history.view_of())
+    let sets = proto.Writer.new()
+    let first = sets.begin_message(1)
+    sets.string(1, "1.1")
+    sets.string(1, "1.2")
+    sets.end_message(1, first)
+    sets.message(1, named("2.0"))
+    provide { std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+        for _ in 0..2 {
+            assert replies.send(worker_reply(task.view_of())).is_ok()
+            assert replies.send(worker_reply(sets.view_of())).is_ok()
+            assert replies.send(worker_reply(b"")).is_ok()
+        }
+        replies.close()
+        let c = Client {
+            ns: "ns", identity: "worker", build_id_based_versioning: .Some(true)
+            channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies })
+        }
+        defer { c.close() }
+        for build in ["1.1", "1.2"] {
+            c.set_worker_versioning_strategy(.LegacyBuildIdBased { build_id: build.clone() })?
+            let result = try c.work_once<i64, StickySum>("orders", StickySum {})
+            let _ = sent_payload(calls, "PollWorkflowTaskQueue")?
+            assert sent_id(calls, "GetWorkerBuildIdCompatibility", 2)? == "orders"
+            if build == "1.1" {
+                assert result is .Err(e) && e.code is .OutOfRange
+                assert sent_id(calls, "RespondWorkflowTaskFailed", 1)? == "token"
+            } else {
+                assert result is .Ok(true)
+                assert sent_id(calls, "RespondWorkflowTaskCompleted", 1)? == "token"
+            }
+        }
+    }
+}
+
 test "legacy workers stamp workflow and activity task responses without a deployment" {
     provide { std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()

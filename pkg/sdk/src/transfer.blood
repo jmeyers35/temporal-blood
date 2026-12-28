@@ -81,6 +81,7 @@ pub fn NexusTask.sync_transfer<P: PayloadConverter<T>, T: TransferPayload<P>, I:
             .Detailed(error) => .Detailed(error.clone())
             .Unexpected(message) => .Unexpected(message.clone())
             .Failed(message) => .Failed(message.clone())
+            .OperationFailed { message, cause } => .OperationFailed { message: message.clone(), cause: cause.clone() }
             .Canceled(message) => .Canceled(message.clone())
             .Rejected { error_type, message, retryable } => .Rejected { error_type: error_type.clone(), message: message.clone(), retryable }
         }

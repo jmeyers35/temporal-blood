@@ -218,6 +218,8 @@ pub fn WorkflowContext.start_local_activity<I: std.Json, O: std.Json>(
 
 pub fn WorkflowContext.info(ctx: WorkflowContext) -> view WorkflowInfo { ctx.workflow.info }
 pub fn WorkflowContext.is_replaying(ctx: WorkflowContext) -> bool { ctx.workflow.is_replaying() }
+/// The current workflow task's one-based attempt, independent of the workflow run attempt.
+pub fn WorkflowContext.task_attempt(ctx: WorkflowContext) -> u64 { current_task(ctx.workflow).attempt }
 pub fn WorkflowContext.history_length(ctx: WorkflowContext) -> u64 { ctx.workflow.history_length() }
 pub fn WorkflowContext.history_size_bytes(ctx: WorkflowContext) -> u64 { ctx.workflow.history_size_bytes() }
 pub fn WorkflowContext.continue_as_new_suggested(ctx: WorkflowContext) -> bool { ctx.workflow.continue_as_new_suggested() }

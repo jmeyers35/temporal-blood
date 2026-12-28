@@ -1,0 +1,18 @@
+namespace temporal
+
+test "workflow task attempts follow the scheduled event through retries and replay" {
+    let attrs = proto.Writer.new()
+    attrs.uint64(3, 3)
+    let state = replay_state("Retry", "q", [
+        runtime_event(1, 1, 6, b""), runtime_event(2, 5, 10, b""), runtime_event(3, 6, 11, b""),
+        runtime_event(4, 9, 14, b""), runtime_event(5, 5, 10, attrs.view_of())
+    ])?
+    append_events(mut state, [runtime_event(6, 6, 11, b"")])?
+    let live = WorkflowContext { workflow: state.wf.clone() }
+    assert !live.is_replaying() && live.task_attempt() == 3
+    append_events(mut state, [runtime_event(7, 7, 12, b""), runtime_event(8, 5, 10, b""), runtime_event(9, 6, 11, b"")])?
+    let ctx = WorkflowContext { workflow: state.wf }
+    assert ctx.is_replaying() && ctx.task_attempt() == 3
+    advance(mut ctx.workflow, 6)
+    assert !ctx.is_replaying() && ctx.task_attempt() == 1
+}

@@ -41,9 +41,16 @@ pub fn run_update(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     let invalid = run.start_update(mut client, BasicUpdate.update(), "invalid-arg",
         temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
     require_update_failure(invalid, mut client, "Invalid Update argument")?
+    let options = temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? }
+    let .Err(status) = try run.execute_update(mut client, BasicUpdate.update(), "invalid-arg", options) else {
+        fail temporal.Failure { message: "execute_update accepted an invalid argument" }
+    }
+    require(status.code is .FailedPrecondition, "unexpected update failure status: ${status.wire_code()}")?
+    require(status.message == "workflow update failed: Invalid Update argument", "unexpected error: ${status.message}")?
     let reply = run.execute_update(mut client, BasicUpdate.update(), "update-arg",
         temporal.WorkflowUpdateOptions { update_id: temporal.request_id()? })?
     require(reply == "update-result", "unexpected update result: $reply")?
     require(run.get_result(mut client)? == "update-arg", "workflow did not return the accepted argument")?
+    require_update_history(run.fetch_history(mut client)?, 1)?
     .Passed
 }

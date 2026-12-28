@@ -315,6 +315,13 @@ impl Workflow<i64, i64> for Later {
         h.init { n: i64 => Later { amount: n } }
         h.validated_deferred_update(UpdateDefinition<Later, i64, str> { name: "later" }, { _, n => positive(n) },
             describe_amount, { mut b, s => b.amount += s.len().to_i64() })
+        h.validated_update_with_error(UpdateDefinition<Later, i64, i64> { name: "checked" },
+            { _, n =>
+                if n == 0 { .Err(WorkflowError.retryable("try again")) }
+                else { .Err(WorkflowError.task("validator crashed")) }
+            }, { mut b, n => b.amount + n })
+        h.validated_deferred_update_with_error(UpdateDefinition<Later, i64, str> { name: "checked_later" },
+            { _, _ => .Err(WorkflowError.task("validator crashed")) }, describe_amount, { mut b, s => b.amount += s.len().to_i64() })
         h.deferred_update_apply(UpdateDefinition<Later, i64, i64> { name: "double" },
             double_later, { mut b, n => b.amount += n })
         h.deferred_update(UpdateDefinition<Later, i64, i64> { name: "echo" }, double_later)
@@ -331,6 +338,34 @@ impl Workflow<i64, i64> for Later {
 
 priv fn later_registry() -> WorkflowRegistration<Later, i64, i64> {
     register_workflow(WorkflowDefinition { name: "Later" })
+}
+
+test "retryable validator errors retain their retry policy" {
+    let wf = BaseWorkflowContext { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    let rejected = trace_update(mut wf, later_registry(), "retry", "checked", 0)?
+    assert rejected.matches("temporal.api.update.v1.Rejection")
+    let failure = FailureDetail.decode(bytes_field(rejected.value, 4)?)?
+    assert failure.message == "try again"
+    let .Application(info) = failure.info else { assert false; return }
+    assert info.error_type == "BloodError" && !info.non_retryable
+}
+
+test "validator task errors reject only the request and retain their type" {
+    let wf = BaseWorkflowContext { name: "Later", queue: "q", input: payloads(5i64), tasks: [Activation { id: 1 }] }
+    for name in ["checked", "checked_later", "later"] {
+        let rejected = trace_update(mut wf, later_registry(), name, name, -1)?
+        assert rejected.matches("temporal.api.update.v1.Rejection")
+        let failure = FailureDetail.decode(bytes_field(rejected.value, 4)?)?
+        let .Application(info) = failure.info else { assert false; return }
+        if name == "later" {
+            assert failure.message == "positive amount required"
+            assert info.error_type == "BloodError" && info.non_retryable
+        } else {
+            assert failure.message == "validator crashed"
+            assert info.error_type == "WorkflowTaskError" && !info.non_retryable
+        }
+        assert wf.inbox.is_empty() && wf.completions.is_empty()
+    }
 }
 
 test "deferred admission validates before accepting and applies only the successful typed result" {

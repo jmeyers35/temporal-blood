@@ -187,6 +187,11 @@ pub struct NexusOperationFailureInfo {
     pub extra: FailureExtensions = FailureExtensions {}
 }
 
+/// Workflow history IDs are positive int64s. Standalone operations can omit the ID.
+pub fn NexusOperationFailureInfo.has_valid_scheduled_event_id(info: NexusOperationFailureInfo) -> bool {
+    info.scheduled_event_id > 0 && info.scheduled_event_id <= std.i64.MAX.to_u64()
+}
+
 pub struct NexusHandlerFailureInfo {
     pub error_type: str = ""
     pub retry_behavior: NexusHandlerErrorRetryBehavior = .Unspecified

@@ -36,24 +36,22 @@ priv fn check_last_build(mut client: temporal.Client, run: temporal.WorkflowExec
     if last != build { fail grpc.Status.failed_precondition("last workflow task completed on $last, expected $build") }
 }
 
-priv fn check_counter_after_promotion(mut client: temporal.Client, run: temporal.WorkflowExecutionInfo)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
-    let start = std.sys.Clock.now() / 1_000_000
-    let deadline = start + 2_000
-    let interval: u64 = 200
-    loop (tick = start + interval) {
-        let now = std.sys.Clock.now() / 1_000_000
-        if now < tick { std.time.sleep(std.time.millis((tick - now).to_i64())) }
-        let before_query = std.sys.Clock.now() / 1_000_000
-        if before_query >= deadline { return }
-        let timeout = deadline - before_query
-        let options = temporal.WorkflowQueryOptions { rpc_options: temporal.RpcOptions { timeout_ms: .Some(timeout) } }
-        let result = try client.query_with_options<temporal.Arguments, u64>(run, "counter", temporal.Arguments.new(), options)
-        if result is .Ok(count) && count == 2 {
-            fail grpc.Status.failed_precondition("counter returned 2 after promoting build 1.2")
+priv fn check_third_signal(events: Vec<Vec<u8>>) fails { grpc.Status } {
+    let signals: u64 = 0
+    let third: u64 = 0
+    for event in events {
+        let kind = pb_number(event, 3)?
+        if kind == 26 && pb_text(pb_bytes(event, 26)?, 1)? == "add1" {
+            signals += 1
+            if signals == 3 { third = pb_number(event, 1)? }
         }
-        continue(tick + interval)
+        if third != 0 && kind == 7 && pb_number(pb_bytes(event, 12)?, 2)? > third {
+            let build = task_build(event)?
+            if build != "1.2" { fail grpc.Status.failed_precondition("third signal processed on $build, expected 1.2") }
+            return
+        }
     }
+    fail grpc.Status.failed_precondition("no completed workflow task after third add1 signal")
 }
 
 priv fn versions_while_polling(ctx: FeatureContext, mut client: temporal.Client, options: temporal.WorkerOptions)
@@ -78,19 +76,26 @@ priv fn versions_while_polling(ctx: FeatureContext, mut client: temporal.Client,
             add_compatible(mut client, ctx.task_queue, "1.0", "1.1")?
         }
     }?
-    let _ = with_build(options, "1.1") { =>
+    let polls = BuildPolls {}
+    let _ = with_build(options, "1.1", polls) { =>
         try {
             check_build_count(mut client, run, 2)?
             check_last_build(mut client, run, "1.1")?
+            if !polls.active.acquire_timeout(options.workflows.pollers, std.time.seconds(5)) {
+                fail grpc.Status.deadline_exceeded("waiting for 1.1 workflow polls")
+            }
+            polls.finished.store(false, .Relaxed)
             add_compatible(mut client, ctx.task_queue, "1.1", "1.2")?
             client.signal(run, "add1", empty)?
-            check_counter_after_promotion(mut client, run)?
+            expect_query_timeout(mut client, run, "counter")?
         }
     }?
+    if polls.finished.load(.Relaxed) { fail grpc.Status.failed_precondition("worker 1.1 processed a task after promoting 1.2") }
     client.reset_sticky_task_queue(run)?
     let _ = with_build(options, "1.2") { =>
         try {
             check_build_count(mut client, run, 3)?
+            check_third_signal(client.fetch_history(run)?)?
             client.cancel(run)?
             finish_build(mut client, run)?
             check_last_build(mut client, run, "1.2")?

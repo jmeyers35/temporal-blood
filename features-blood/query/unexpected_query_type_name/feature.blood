@@ -4,6 +4,7 @@ pub fn run_unexpected_query_type_name(ctx: FeatureContext, mut client: temporal.
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { temporal.Failure, grpc.Status } {
     let run = start_query_checks(ctx, mut client)?
     let unknown = temporal.QueryDefinition<QueryChecks, temporal.Arguments, str> { name: "nonexistent" }
-    expect_query_error(try run.query(mut client, unknown, temporal.Arguments.new()), "unknown message nonexistent")?
+    expect_query_error(try run.query(mut client, unknown, temporal.Arguments.new()), "unknown message nonexistent",
+        .Some("temporal.api.errordetails.v1.QueryFailedFailure"))?
     finish_query_checks(run, mut client)?
 }

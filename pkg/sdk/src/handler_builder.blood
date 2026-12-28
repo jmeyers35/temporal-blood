@@ -284,13 +284,35 @@ pub fn Handlers.update<S: std.Storable, I, O, A: std.Json, R: std.Json>(
     h.validated_update(definition, { _, _ => .Ok(()) }, f)
 }
 
+priv fn validation_result(result: Result<(), Failure>) -> Result<(), WorkflowError> {
+    if result is .Err(e) { return .Err(WorkflowError.application(e.message.clone())) }
+    .Ok(())
+}
+
+priv fn Handlers.reject<S, I, O>(mut h: Handlers<S, I, O>, error: WorkflowError) {
+    match error.cause {
+        .Application(failure) => h.rejection = .Some(failure.clone())
+        .Retryable(failure) => h.error = .Some(WorkflowError { cause: .Detailed(application_detail(failure.message, true)) })
+        .Status(status) => h.error = .Some(WorkflowError.application_with_info(status.message,
+            ApplicationFailureInfo { error_type: "WorkflowTaskError" }))
+        _ => h.error = .Some(error.clone())
+    }
+}
+
 pub fn Handlers.validated_update<S: std.Storable, I, O, A: std.Json, R: std.Json>(
     mut h: Handlers<S, I, O>, definition: UpdateDefinition<S, A, R>,
     check: (S, A) -> Result<(), Failure> from {}, f: (mut S, A) -> R from {}) {
+    h.validated_update_with_error(definition, { s, arg => validation_result(check(s, arg)) }, f)
+}
+
+/// Validator errors reject the request before acceptance, including WorkflowError.task.
+pub fn Handlers.validated_update_with_error<S: std.Storable, I, O, A: std.Json, R: std.Json>(
+    mut h: Handlers<S, I, O>, definition: UpdateDefinition<S, A, R>,
+    check: (S, A) -> Result<(), WorkflowError> from {}, f: (mut S, A) -> R from {}) {
     if !h.select(.Update, definition.name, false) { return }
     let .Some(arg) = h.argument<S, I, O, A>() else { return }
     let .Some(state) = std.mem.replace(mut h.state, .None) else { return }
-    if h.validate && check(state, arg) is .Err(e) { h.rejection = .Some(e); return }
+    if h.validate && check(state, arg) is .Err(e) { h.reject(e); return }
     let reply = try h.message.sync_reply(f(mut state, arg))
     match reply {
         .Ok(answer) => h.answer = .Some(answer)
@@ -308,7 +330,7 @@ priv fn Handlers.apply<S: std.Storable, I, O, A>(mut h: Handlers<S, I, O>, arg: 
 
 priv fn Handlers.deferred<S: std.Storable, I, O, A: std.Json, R: std.Json>(mut h: Handlers<S, I, O>,
     kind: MessageKind, name: str, expected: str, reduce: bool,
-    check: (S, A) -> Result<(), Failure> from {},
+    check: (S, A) -> Result<(), WorkflowError> from {},
     body: (mut WorkflowContext, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
     if !h.select(kind, name, true) { return }
     if h.message.completed {
@@ -327,7 +349,7 @@ priv fn Handlers.deferred<S: std.Storable, I, O, A: std.Json, R: std.Json>(mut h
         return
     }
     if h.validate && h.state is .Some(state) && check(state, arg) is .Err(e) {
-        h.rejection = .Some(e)
+        h.reject(e)
         return
     }
     h.answer = .Some(temporal.internal.Answer.deferred())
@@ -355,6 +377,14 @@ pub fn Handlers.deferred_update_apply<S: std.Storable, I, O, A: std.Json, R: std
 pub fn Handlers.validated_deferred_update<S: std.Storable, I, O, A: std.Json, R: std.Json>(
     mut h: Handlers<S, I, O>, definition: UpdateDefinition<S, A, R>,
     check: (S, A) -> Result<(), Failure> from {},
+    body: (mut WorkflowContext, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
+    h.validated_deferred_update_with_error(definition, { s, arg => validation_result(check(s, arg)) }, body, apply)
+}
+
+/// As for validated_update_with_error, validation runs only on admission.
+pub fn Handlers.validated_deferred_update_with_error<S: std.Storable, I, O, A: std.Json, R: std.Json>(
+    mut h: Handlers<S, I, O>, definition: UpdateDefinition<S, A, R>,
+    check: (S, A) -> Result<(), WorkflowError> from {},
     body: (mut WorkflowContext, A) -> Result<R, WorkflowError> from {}, apply: (mut S, R) -> ()) {
     h.deferred(.Update, definition.name, "", true, check, body, apply)
 }

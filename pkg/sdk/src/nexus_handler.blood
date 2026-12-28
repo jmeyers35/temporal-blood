@@ -5,6 +5,7 @@ pub enum NexusOutcome<T> {
     Detailed(FailureDetail)
     Unexpected(str)
     Failed(str)
+    OperationFailed { message: str, cause: FailureDetail }
     Canceled(str)
     Rejected { error_type: str, message: str, retryable: bool }
 }
@@ -51,6 +52,11 @@ pub fn NexusTask.sync<I: std.Json, O: std.Json>(task: NexusTask, handler: (I) ->
         .Detailed(error) => .Detailed(error)
         .Unexpected(message) => .Detailed(nexus_internal_error(message))
         .Failed(message) => .Fail { kind: .Failed, message }
+        .OperationFailed { message, cause } => {
+            let error = FailureDetail.new(message, .Application(ApplicationFailureInfo { error_type: "OperationError" }))
+            error.set_cause(cause)
+            .Detailed(error)
+        }
         .Canceled(message) => .Fail { kind: .Canceled, message }
         .Rejected { error_type, message, retryable } => .Reject { error_type, message, retryable }
     }

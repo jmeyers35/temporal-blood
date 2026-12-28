@@ -33,11 +33,22 @@ priv fn delete_deployment(mut client: temporal.Client, target: temporal.WorkerDe
     for id in info.build_ids {
         if describe_target(mut client, target)?.is_none() { return }
         let version = temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: id.clone() }
-        if (try client.delete_worker_deployment_version(version, true)) is .Err(error) && !(error.code is .NotFound) {
-            fail error
-        }
+        client.delete_worker_deployment_version(version, true)?
     }
-    if describe_target(mut client, target)?.is_some() { client.delete_worker_deployment(name)? }
+    if describe_target(mut client, target)?.is_none() { return }
+    client.delete_worker_deployment(name) catch {
+        grpc.Status { code: .NotFound, .. } => return
+        _ => ?
+    }
+}
+
+priv fn verify_deleted(mut client: temporal.Client, target: temporal.WorkerDeploymentSummary)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    let remaining = describe_target(mut client, target) catch {
+        grpc.Status { code: .NotFound, .. } => return
+        _ => ?
+    }
+    if remaining.is_some() { fail grpc.Status.failed_precondition("deployment ${target.name} still exists after cleanup") }
 }
 
 pub fn cleanup_activity(mut client: temporal.Client, task: temporal.Activity) -> temporal.ActivityOutcome<std.json.Value>
@@ -47,9 +58,7 @@ pub fn cleanup_activity(mut client: temporal.Client, task: temporal.Activity) ->
             "ListOldDeployments" => .Complete(temporal.output(old_deployments(mut client)?)?)
             "DeleteDeployment" => {
                 let target = task.input<temporal.WorkerDeploymentSummary>()?
-                if (try delete_deployment(mut client, target)) is .Err(error) && !(error.code is .NotFound) {
-                    fail error
-                }
+                delete_deployment(mut client, target)?
                 .Complete(.Null)
             }
             _ => temporal.unknown_activity(mut client, task)
@@ -84,5 +93,6 @@ pub fn run_cleanup(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     let targets = std.json.decode_bytes<Vec<temporal.WorkerDeploymentSummary>>(listed.data)
         ?? fail grpc.Status.data_loss("invalid deployment list")
     require(result == "Cleaned ${targets.len()} deployments", "unexpected cleanup result: $result")?
+    for target in targets { verify_deleted(mut client, target)? }
     .Passed
 }

@@ -1,11 +1,7 @@
 namespace features
 
-priv fn operation_failure(kind: str, detail: str) -> temporal.FailureDetail {
-    let failure = temporal.FailureDetail.new("operation failed", .Application(temporal.ApplicationFailureInfo {
-        error_type: "OperationError"
-    }))
-    failure.set_cause(sync_application(kind, "deliberate failure", detail))
-    failure
+priv fn operation_failure(kind: str, detail: str) -> temporal.NexusOutcome<str> {
+    .OperationFailed { message: "operation failed", cause: sync_application(kind, "deliberate failure", detail) }
 }
 
 priv fn operation_cause(wrapper: temporal.FailureDetail) -> temporal.FailureDetail fails { temporal.WorkflowError } {

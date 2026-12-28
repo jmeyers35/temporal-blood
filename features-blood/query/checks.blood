@@ -43,7 +43,11 @@ priv fn finish_query_checks(run: temporal.WorkflowHandle<QueryChecks, Option<str
     .Passed
 }
 
-priv fn expect_query_error<T>(result: Result<T, grpc.Status>, reason: str) fails { temporal.Failure, grpc.Status } {
+priv fn expect_query_error<T>(result: Result<T, grpc.Status>, reason: str, expected_detail: Option<str> = .None)
+    fails { temporal.Failure, grpc.Status } {
     let .Err(error) = result else { fail temporal.Failure { message: "query succeeded, expected $reason" } }
     if !(error.code is .InvalidArgument && error.message.contains(reason)) { fail error.clone() }
+    if expected_detail is .Some(name) {
+        require(temporal.status_detail(error, name)?.is_some(), "missing query error detail $name")?
+    }
 }
