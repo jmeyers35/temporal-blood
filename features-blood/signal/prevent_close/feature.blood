@@ -62,8 +62,7 @@ pub fn run_prevent_close(ctx: FeatureContext, mut client: temporal.Client, contr
     let workflow = PendingSignals.definition()
     let empty = temporal.Arguments.new()
     let add = PendingSignals.add()
-    let closed = client.start_workflow(workflow, empty, ctx.start_options()?)?
-    closed.signal(mut client, add, 1, temporal.request_id()?)?
+    let closed = client.signal_with_start_workflow(workflow, empty, add, 1, ctx.start_options()?)?
     let deadline = std.sys.Clock.now() + 1_500_000_000
     let rpc = temporal.RpcOptions { timeout_ms: .Some(1_500) }
     let result = client.with_rpc<Vec<i64>>(rpc) { mut c => closed.get_result(mut c)? }?
