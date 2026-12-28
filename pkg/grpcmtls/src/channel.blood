@@ -53,20 +53,11 @@ pub fn Channel.open(config: Config, identity: Identity) -> Channel
     let ssl = create_session(unbracket(domain), identity, config.roots)?
     errdefer Native.free_session(ssl)
     let fd = if config.tunnel is .Some(tunnel) {
-        dial(tunnel.host, tunnel.port, config.allow_private_ips, deadline)?
+        dial(tunnel.host, tunnel.port, config.allow_private_ips, deadline, config.tunnel)?
     } else {
-        dial(host, config.port, config.allow_private_ips, deadline)?
+        dial(host, config.port, config.allow_private_ips, deadline, .None)?
     }
     errdefer std.sys.Net.close_quiet(move fd)
-    if config.tunnel is .Some(tunnel) {
-        establish_tunnel(tunnel, fd, deadline) catch {
-            std.sys.IoError { kind: .TimedOut, .. } => fail grpc.Status.deadline_exceeded("proxy deadline")
-            _ => {
-                if std.tasks.scope_cancelled() { fail grpc.Status.cancelled("proxy cancelled") }
-                fail grpc.Status.unavailable("proxy connection failed")
-            }
-        }
-    }
     handshake(fd, ssl, deadline)?
     let authority = if config.server_name is .Some(name) { name.clone() }
         else if host.contains(":") { "[$host]:${config.port}" } else { "$host:${config.port}" }

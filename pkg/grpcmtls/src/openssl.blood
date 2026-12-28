@@ -127,7 +127,7 @@ priv fn create_session(name: str, identity: Identity, roots: Option<Vec<u8>>) ->
     ssl
 }
 
-priv fn dial(host: str, port: u16, allow_private: bool, deadline: u64) -> std.os.Fd
+priv fn dial(host: str, port: u16, allow_private: bool, deadline: u64, proxy: Option<Tunnel>) -> std.os.Fd
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { grpc.Status } {
     let addresses: Vec<str> = if http.parse_ip(host).is_some() {
         [host.clone()]
@@ -154,6 +154,16 @@ priv fn dial(host: str, port: u16, allow_private: bool, deadline: u64) -> std.os
         }
         errdefer std.sys.Net.close_quiet(move fd)
         if std.sys.Net.native_fd(fd).is_none() { fail grpc.Status.failed_precondition("native socket required") }
+        if proxy is .Some(tunnel) {
+            establish_tunnel(tunnel, fd, deadline) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => fail grpc.Status.deadline_exceeded("proxy deadline")
+                _ => {
+                    if std.tasks.scope_cancelled() { fail grpc.Status.cancelled("proxy cancelled") }
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+            }
+        }
         return move fd
     }
     fail grpc.Status.unavailable("no permitted address connected")
