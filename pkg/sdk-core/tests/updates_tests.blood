@@ -233,73 +233,156 @@ impl verify.Named<UpdateStep> for UpdateModel {
     fn action_name(_m: Self, a: UpdateStep) -> str { "$a" }
 }
 
-impl verify.Model<UpdateOrder, UpdateStep> for UpdateModel {
-    fn init(_m: Self, mut out: Vec<UpdateOrder>) { out.push(UpdateOrder {}) }
+@derive(Eq, Hash)
+priv struct UpdateState {
+    order: UpdateOrder = UpdateOrder {}
+    main: str = ""
+    owner_a: str = ""
+    owner_b: str = ""
+}
 
-    fn actions(_m: Self, s: UpdateOrder, mut out: Vec<UpdateStep>) {
+impl verify.Model<UpdateState, UpdateStep> for UpdateModel {
+    fn init(_m: Self, mut out: Vec<UpdateState>) { out.push(UpdateState {}) }
+
+    fn actions(_m: Self, s: UpdateState, mut out: Vec<UpdateStep>) {
         out.push(.Replay)
-        if s.signal == 0 { out.push(.Signal) }
-        if s.a == 0 { out.push(.FinishA); out.push(.FailA) }
-        if s.b == 0 { out.push(.FinishB); out.push(.FailB) }
+        if s.order.signal == 0 { out.push(.Signal) }
+        if s.order.a == 0 { out.push(.FinishA); out.push(.FailA) }
+        if s.order.b == 0 { out.push(.FinishB); out.push(.FailB) }
     }
 
-    fn step(_m: Self, s: UpdateOrder, action: UpdateStep) -> Option<UpdateOrder> {
-        let next = s
-        let rank = std.num.max(std.num.max(s.a, s.b), s.signal) + 1
-        match action {
-            .Replay => {}
-            .Signal => next.signal = rank
-            .FinishA | .FailA => { next.a = rank; next.fail_a = action == .FailA }
-            .FinishB | .FailB => { next.b = rank; next.fail_b = action == .FailB }
+    fn step(_m: Self, s: UpdateState, action: UpdateStep) -> Option<UpdateState> {
+        let next = s.clone()
+        let rank = std.num.max(std.num.max(s.order.a, s.order.b), s.order.signal) + 1
+        let reducer = match action {
+            .Replay => return .Some(next)
+            .Signal => {
+                next.order.signal = rank
+                "s@$rank "
+            }
+            .FinishA | .FailA => {
+                next.order.a = rank
+                next.order.fail_a = action == .FailA
+                if next.order.fail_a { "" } else { "a($rank)@$rank " }
+            }
+            .FinishB | .FailB => {
+                next.order.b = rank
+                next.order.fail_b = action == .FailB
+                if next.order.fail_b { "" } else { "b($rank)@$rank " }
+            }
         }
+        next.main.push(reducer)
+        if next.order.a == 0 { next.owner_a.push(reducer) }
+        if next.order.b == 0 { next.owner_b.push(reducer) }
         .Some(next)
     }
 
-    fn check(_m: Self, s: UpdateOrder, mut broken: Vec<verify.FailureId>) {
-        let wf = BaseWorkflowContext { name: "Counter", queue: "q", input: [] }
-        for id in ["a", "b"] {
-            wf.inbox.push(WorkflowMessage { kind: .Update, name: "deposit", id: id.clone(), args: [] })
+    fn check(_m: Self, s: UpdateState, mut broken: Vec<verify.FailureId>) {
+        if !s.main.starts_with(s.owner_a) || !s.main.starts_with(s.owner_b) ||
+            s.owner_a.contains("a(") || s.owner_b.contains("b(") {
+            broken.push(verify.FailureId.invariant("updates", .Custom("incorrect replay prefix")))
         }
-        for rank in 1..4 {
-            if s.signal == rank {
-                wf.inbox.push(WorkflowMessage { kind: .Signal, name: "add", args: [] })
-            }
-            if s.a != rank && s.b != rank { continue }
-            let failed = if s.a == rank { s.fail_a } else { s.fail_b }
-            wf.completions.push(Completion {
-                index: if s.a == rank { 0 } else { 1 }
-                after: wf.inbox.len()
-                visible_at: rank
-                value: if failed { .Err("rejected") } else { .Ok(payloads(rank)) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum UpdateFault { None, SwapCompletionIndex, ForgetOwner, MoveCompletionBeforeSignal, PublishFailure }
+
+priv struct UpdateSdk {
+    wf: BaseWorkflowContext = BaseWorkflowContext { name: "Counter", queue: "q", input: [] }
+    fault: UpdateFault = .None
+}
+
+priv fn reducers(mut wf: BaseWorkflowContext, owner: str) -> str fails { grpc.Status } {
+    wf.owner = owner.clone()
+    let prefix = ""
+    for event in wf.timeline() {
+        if event.completed {
+            let value = event.input<u64>()?
+            prefix.push("${event.id}($value)@${event.visible_at} ")
+        } else if event.kind is .Signal {
+            prefix.push("s@${event.visible_at} ")
+        }
+    }
+    prefix
+}
+
+impl verify.Sut<UpdateState, UpdateStep> for UpdateSdk {
+    fn reset(mut sut: Self) {
+        sut.wf = BaseWorkflowContext { name: "Counter", queue: "q", input: [] }
+        for id in ["a", "b"] {
+            sut.wf.inbox.push(WorkflowMessage {
+                kind: .Update, name: "deposit", id: id.clone(), args: [], accepted: sut.wf.inbox.len() + 1
             })
         }
-        for owner in ["", "a", "b"] {
-            wf.owner = if owner.is_empty() { "" } else { "u$owner" }
-            let limit = if owner == "a" { s.a } else if owner == "b" { s.b } else { 0 }
-            let expected = ""
-            for rank in 1..4 {
-                if rank == limit { break }
-                if s.signal == rank { expected.push("s") }
-                if s.a == rank && !s.fail_a { expected.push("a") }
-                if s.b == rank && !s.fail_b { expected.push("b") }
+    }
+
+    fn apply(mut sut: Self, action: UpdateStep) fails { verify.Refused } {
+        if action == .Replay { return }
+        let rank = sut.wf.tasks.len() + 1
+        sut.wf.tasks.push(Activation { id: rank })
+        if action == .Signal {
+            sut.wf.inbox.push(WorkflowMessage { kind: .Signal, name: "add", args: [], visible_at: rank })
+            return
+        }
+        let a = action == .FinishA || action == .FailA
+        let completed = proto.Writer.new()
+        completed.message(1, named(if a { "a" } else { "b" }))
+        let outcome = completed.begin_message(2)
+        if (action == .FailA || action == .FailB) && sut.fault != .PublishFailure {
+            completed.message(2, application_failure("rejected"))
+        } else {
+            completed.message(1, payloads(rank))
+        }
+        completed.end_message(2, outcome)
+        completed.uint64(3, if a { 1 } else { 2 })
+        restore_completion(mut sut.wf, rank + 2, completed.view_of()) ?? fail verify.Refused {}
+        let last = sut.wf.completions.len() - 1
+        if sut.fault == .SwapCompletionIndex && a { sut.wf.completions[last].index = 1 }
+        if sut.fault == .MoveCompletionBeforeSignal { sut.wf.completions[last].after = 2 }
+    }
+
+    fn observe(sut: Self) -> UpdateState {
+        let wf = sut.wf.clone()
+        let order = UpdateOrder {}
+        if wf.inbox.len() == 3 { order.signal = wf.inbox[2].visible_at }
+        for c in wf.completions {
+            if c.index == 0 {
+                order.a = c.visible_at
+                order.fail_a = c.value.is_err()
+            } else {
+                order.b = c.visible_at
+                order.fail_b = c.value.is_err()
             }
-            let actual = ""
-            for event in wf.timeline() {
-                if event.completed { actual.push(event.id) }
-                if event.kind is .Signal { actual.push("s") }
-            }
-            if expected != actual {
-                broken.push(verify.FailureId.invariant("updates", .Custom("incorrect replay prefix")))
-            }
+        }
+        UpdateState {
+            order
+            main: reducers(mut wf, "") ?? "invalid"
+            owner_a: reducers(mut wf, if sut.fault == .ForgetOwner { "" } else { "ua" }) ?? "invalid"
+            owner_b: reducers(mut wf, "ub") ?? "invalid"
         }
     }
 }
 
 test "every two-update settlement and signal ordering has the correct replay prefix" {
-    let spec = verify.spec<UpdateModel, UpdateOrder, UpdateStep>(UpdateModel {})
+    let spec = verify.spec<UpdateModel, UpdateState, UpdateStep>(UpdateModel {})
     let found = spec.try_explore(.{ deadlock: true })
     found.verdict.assert_proved()
     assert found.space.states_len() == 46 && found.space.generated_edges() == 91
+    let sut = UpdateSdk {}
+    spec.try_conform(found.space, mut sut, .{}).assert_proved()
+    let faults: Vec<UpdateFault> = [.SwapCompletionIndex, .ForgetOwner, .MoveCompletionBeforeSignal, .PublishFailure]
+    for fault in faults {
+        let mutant = UpdateSdk { fault }
+        let bad = spec.try_conform(found.space, mut mutant, .{})
+        verify.breaks("$fault", bad, kind: .Some(.ConformDrift)).assert_caught()
+        let expected: Vec<UpdateStep> = match fault {
+            .MoveCompletionBeforeSignal => [.Signal, .FinishA]
+            .PublishFailure => [.FailA]
+            _ => [.FinishA]
+        }
+        assert bad is .Violated { witness: .Edge { steps, .. }, .. } && steps == expected
+    }
 }
 
 test "task completion allows the server to discard speculative tasks with events" {

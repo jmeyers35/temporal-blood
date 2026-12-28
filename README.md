@@ -212,9 +212,12 @@ Browse [all examples](pkg/sdk/examples/) or see the [SDK reference](docs/referen
 
 Install [just](https://github.com/casey/just) and run `blood pkg fetch`. Run `just` to list the [checks](justfile).
 
-- `just checks` runs lint, workspace tests, property tests, and history comparisons.
+- `just checks` runs lint, workspace tests, property tests, and history comparisons. The native tests use the OpenSSL CLI to generate a temporary client identity.
+- `just native-models` checks bounded SDK behavior and requires the models to catch injected faults.
+- `just linearizable` checks recorded concurrent activity grants and history cache calls. Each run checks the schedules it observed.
+- `just sanitizers` runs ASan, TSan, guard pages, and UBSan on Linux with Clang and its sanitizer runtimes. Use `just guard-underflow` to check the opposite allocation boundary.
 - `just consumer` checks a workflow-only app and builds and runs a native client and worker against the current Git commit.
 - `just offline` runs `just checks` plus compile-fail tests, native replay, and [TLC checks](.agents/skills/formal-verify-temporal-blood/SKILL.md).
-- `just verify` runs the main CI suite with a fresh Temporal server and includes TLC when installed.
+- `just verify` runs the main CI suite with a fresh Temporal server and includes TLC when installed. Use `MTLS_TEST=1 just verify` to include the Node.js proxy and TLS fixtures used in CI.
 - `just features` checks [upstream feature coverage](features-blood/README.md) and runs the Blood ports with replay.
 - `just verify-all` adds `just features` and [Docker parity](docs/parity.md#run-the-tests) to `just verify`.

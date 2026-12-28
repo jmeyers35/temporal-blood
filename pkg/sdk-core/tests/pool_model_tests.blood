@@ -1,0 +1,547 @@
+namespace temporal
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PoolState {
+    Idle, Discovering, Retrying, LegacyPoll, GracefulPoll, Running,
+    DrainingPoll, ShutdownFailed, Matched, DrainingHandler, Expired, ServerCanceled,
+    GroupPolling, GroupDraining, LocalDone, AwaitNexus,
+    Completing, Failing, Canceling, Stopped, Fatal, Invalid
+}
+
+@derive(Copy, Eq, Show)
+priv enum PoolStep {
+    StartStopped, StartGroup, FinishNexus, Start, TransientFailure, Retry, FatalFailure, StopDiscovery,
+    Legacy, Graceful, Deliver, RequestShutdown, FailShutdown, ExpireGrace,
+    CancelOnServer, ReturnSuccess, ReturnFailure, Ack, Observe
+}
+
+@derive(Copy)
+priv struct PoolModel {}
+
+impl verify.Named<PoolStep> for PoolModel {
+    fn action_name(_m: Self, a: PoolStep) -> str { "$a" }
+}
+
+priv fn pool_edges(s: PoolState) -> Vec<(PoolStep, PoolState)> {
+    match s {
+        .Idle => [(.Start, .Discovering), (.StartStopped, .Stopped), (.StartGroup, .GroupPolling)]
+        .GroupPolling => [(.RequestShutdown, .GroupDraining), (.FatalFailure, .Fatal)]
+        .GroupDraining => [(.Deliver, .LocalDone)]
+        .LocalDone => [(.Ack, .AwaitNexus)]
+        .AwaitNexus => [(.FinishNexus, .Stopped)]
+        .Discovering => [
+            (.Legacy, .LegacyPoll), (.Graceful, .GracefulPoll), (.StopDiscovery, .Stopped),
+            (.TransientFailure, .Retrying), (.FatalFailure, .Fatal)
+        ]
+        .Retrying => [(.Retry, .Discovering)]
+        .LegacyPoll => [(.RequestShutdown, .Stopped)]
+        .GracefulPoll => [
+            (.Deliver, .Running), (.RequestShutdown, .DrainingPoll), (.FailShutdown, .ShutdownFailed)
+        ]
+        .Running => [(.RequestShutdown, .DrainingHandler)]
+        .DrainingPoll => [(.RequestShutdown, .DrainingPoll), (.Deliver, .Matched)]
+        .ShutdownFailed => [(.Deliver, .Matched)]
+        .Matched => [(.ReturnSuccess, .Completing)]
+        .DrainingHandler => [
+            (.ReturnSuccess, .Completing), (.ExpireGrace, .Expired), (.CancelOnServer, .ServerCanceled)
+        ]
+        .Expired => [(.ReturnSuccess, .Completing), (.ReturnFailure, .Failing)]
+        .ServerCanceled => [(.ReturnSuccess, .Canceling)]
+        .Completing | .Failing | .Canceling => [(.Ack, .Stopped)]
+        .Stopped | .Fatal | .Invalid => []
+    }
+}
+
+impl verify.Model<PoolState, PoolStep> for PoolModel {
+    fn init(_m: Self, mut out: Vec<PoolState>) { out.push(.Idle) }
+
+    fn actions(_m: Self, s: PoolState, mut out: Vec<PoolStep>) {
+        out.push(.Observe)
+        for (step, _) in pool_edges(s) { out.push(step) }
+    }
+
+    fn step(_m: Self, s: PoolState, a: PoolStep) -> Option<PoolState> {
+        if a == .Observe { return .Some(s) }
+        for (step, next) in pool_edges(s) {
+            if step == a { return .Some(next) }
+        }
+        .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PoolProgress { Shutdown, Stopped }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PoolLaw { Poll, Handler, Response }
+
+impl verify.Temporal<PoolState, PoolStep, PoolProgress, PoolLaw> for PoolModel {
+    fn holds(_m: Self, p: PoolProgress, s: PoolState) -> bool {
+        match p {
+            .Shutdown => match s {
+                .GroupDraining | .LocalDone | .AwaitNexus
+                | .DrainingPoll | .ShutdownFailed | .Matched | .DrainingHandler | .Expired | .ServerCanceled
+                | .Completing | .Failing | .Canceling => true
+                _ => false
+            }
+            .Stopped => s == .Stopped || s == .Fatal
+        }
+    }
+
+    fn law(_m: Self, a: PoolStep) -> Option<PoolLaw> {
+        match a {
+            .Deliver | .FinishNexus => .Some(.Poll)
+            .ReturnSuccess | .ReturnFailure => .Some(.Handler)
+            .Ack => .Some(.Response)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: Self, law: PoolLaw) -> u8 {
+        match law { .Poll => 0, .Handler => 1, .Response => 2 }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<PoolProgress>>, mut fair: Vec<verify.Fairness<PoolLaw>>) {
+        props.push(.LeadsTo { trigger: .Shutdown, response: .Stopped })
+        fair.push(.Weak(.Poll))
+        fair.push(.Weak(.Handler))
+        fair.push(.Weak(.Response))
+    }
+}
+
+priv struct PoolTrace {
+    inputs: Vec<PoolStep> = []
+    observations: Vec<PoolState> = []
+}
+
+priv fn PoolTrace.record(mut trace: PoolTrace, step: PoolStep, observed: PoolState) {
+    trace.inputs.push(step)
+    trace.observations.push(observed)
+}
+
+// Replay observations taken at blocked RPCs and handler gates.
+priv struct PoolSdk {
+    traces: Vec<PoolTrace> = []
+    prefix: Vec<PoolStep> = []
+    observed: PoolState = .Idle
+}
+
+impl verify.Sut<PoolState, PoolStep> for PoolSdk {
+    fn reset(mut sut: Self) {
+        sut.prefix.clear()
+        sut.observed = .Idle
+    }
+
+    fn apply(mut sut: Self, a: PoolStep) fails { verify.Refused } {
+        if a == .Observe { return }
+        sut.prefix.push(a)
+        let n = sut.prefix.len()
+        let seen: Option<PoolState> = .None
+        for trace in sut.traces {
+            if trace.inputs.len() >= n && trace.inputs.slice(0, n) == sut.prefix {
+                let state = trace.observations[n - 1]
+                if seen is .Some(previous) && state != previous { fail verify.Refused {} }
+                seen = .Some(state)
+            }
+        }
+        let .Some(state) = seen else { fail verify.Refused {} }
+        sut.observed = state
+    }
+
+    fn observe(sut: Self) -> PoolState { sut.observed }
+}
+
+@derive(Copy, Eq)
+priv enum PoolCase {
+    PreStopped, Discovery, Retry, Fatal, Legacy, Late, Repeat,
+    FailedShutdown, Disabled, Success, Failure, ServerCancel, Group, FatalGroup
+}
+
+@derive(Copy, Eq, Show)
+priv enum PoolFault { None, ForceCancel, DropMatched, ExtraPoll, FatalShutdown, CloseJobs }
+
+priv struct PoolPeer {
+    calls: std.sync.Channel<RpcRequest>
+    replies: std.sync.Sink<Result<grpc.UnaryReply, grpc.Status>>
+}
+
+priv fn add_session(sessions: std.sync.Channel<InterceptedRpc>) -> PoolPeer needs { ClientIo } {
+    let calls = std.sync.Channel.unbounded<RpcRequest>()
+    let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+    let sink = replies.sink()
+    match sessions.send(InterceptedRpc { calls: calls.sink(), replies }) {
+        .Ok(_) => ()
+        .Err(e) => {
+            match e { .Full(ch) | .Closed(ch) => close_transport(.Intercepted(move ch)) }
+            assert false
+        }
+    }
+    PoolPeer { calls, replies: sink }
+}
+
+priv fn PoolPeer.close(move peer: PoolPeer) {
+    peer.calls.release()
+    peer.replies.release()
+}
+
+priv fn expect_rpc(calls: std.sync.Channel<RpcRequest>, method: str) {
+    assert calls.recv_timeout(5_000_000_000) is .Ok(req) && req.path.ends_with("/$method")
+}
+
+priv fn group_trace(fatal: bool, close_early: bool = false) -> PoolTrace
+    needs { std.Log, std.tasks.Tasks, ClientIo, std.sys.Random } fails { grpc.Status } {
+    let w = WorkerOptions.local(7233, "q")
+    w.workflows = WorkerLimits { slots: 1, pollers: 1 }
+    w.activities = WorkerLimits { slots: 1, pollers: 1 }
+    w.local_activity_slots = 1
+    let instance = new_worker_instance(w, ResourceBasedTuner {}, ["service"])?
+    defer { release_instance(move instance) }
+    instance.graceful_poll_shutdown.with { mut cached => cached = .Some(true) }
+    let histories = std.sync.Mutex.new(HistoryCache {})
+    defer { let _ = histories.into_inner() }
+    let stop = std.tasks.CancelSource.new()
+    defer { stop.close() }
+    let jobs = std.sync.Channel.unbounded<LocalJob>()
+    defer { close_jobs(move jobs) }
+    let sessions = std.sync.Channel.unbounded<InterceptedRpc>()
+    defer { sessions.close_drain { move ch => ch.calls.release(); ch.replies.release() } }
+    let peers = Vec.new_linear<PoolPeer>()
+    for _ in 0..3 { peers.push_linear(add_session(sessions)) }
+    defer { peers.drain_with { move peer => peer.close() } }
+    let shutdown = add_session(sessions)
+    defer { shutdown.close() }
+    let events = std.sync.Channel.unbounded<WorkerEvent>()
+    defer { events.release() }
+    let local = std.sync.Atomic.new<u64>(0)
+    let trace = PoolTrace {}
+    scope {
+        let pool = fork {
+            try run_pool<str, LocalQuote, NoMessages, str, str>(w, ResourceBasedTuner {}, stop,
+                instance, histories, jobs, LocalQuote {}, NoMessages {}, { mut _c, _a => .Async },
+                { _ => temporal.nexus.TemporalOperationResult.unknown() }, { task =>
+                    if task.name == "price" { let _ = local.fetch_add(1, .Relaxed) }
+                    .Complete("10")
+                }, plain_session, { _ =>
+                    let .Ok(ch) = sessions.try_recv() else { return .Err(grpc.Status.permission_denied("extra session")) }
+                    .Ok(Client { ns: "default", identity: "worker", channel: .Intercepted(move ch) })
+                }) { event =>
+                    if !(event is .Polling(_)) { let _ = events.send(event.clone()) }
+                }
+        }
+        let workflow: u64 = 3
+        let activity: u64 = 3
+        let nexus: u64 = 3
+        for i in 0..3 {
+            if peers[i].calls.recv_timeout(5_000_000_000) is .Ok(req) {
+                if req.path.ends_with("/PollWorkflowTaskQueue") { workflow = i }
+                if req.path.ends_with("/PollActivityTaskQueue") { activity = i }
+                if req.path.ends_with("/PollNexusTaskQueue") { nexus = i }
+            }
+        }
+        assert workflow < 3 && activity < 3 && nexus < 3
+        trace.record(.StartGroup, if !jobs.is_closed() { .GroupPolling } else { .Invalid })
+        if fatal {
+            let _ = peers[activity].replies.send(.Err(grpc.Status.permission_denied("fatal")))
+        } else { stop.cancel() }
+        assert events.recv_timeout(5_000_000_000) is .Ok(.ShutdownRequested)
+        expect_rpc(shutdown.calls, "ShutdownWorker")
+        let _ = shutdown.replies.send(worker_reply(b""))
+        if fatal {
+            let _ = peers[workflow].replies.send(worker_reply(b""))
+            assert events.recv_timeout(5_000_000_000) is .Ok(.Empty(.Workflow))
+        } else {
+            trace.record(.RequestShutdown, if stop.is_cancelled() && !jobs.is_closed() { .GroupDraining } else { .Invalid })
+            let _ = peers[activity].replies.send(worker_reply(b""))
+            assert events.recv_timeout(5_000_000_000) is .Ok(.Empty(.Activity))
+            let history = proto.Writer.new()
+            for event in first_completed_task().slice(0, 3) { history.message(1, event) }
+            let task = proto.Writer.new()
+            task.bytes(1, "workflow")
+            task.message(3, named("Quote"))
+            task.uint64(5, 3)
+            task.message(8, history.view_of())
+            let _ = peers[workflow].replies.send(worker_reply(task.view_of()))
+            assert events.recv_timeout(5_000_000_000) is .Ok(.Received(.Workflow))
+            let reply = peers[workflow].calls.recv_timeout(5_000_000_000)
+            assert reply.is_ok()
+            let completed = reply is .Ok(req) && req.path.ends_with("/RespondWorkflowTaskCompleted")
+            trace.record(.Deliver, if completed && local.load(.Relaxed) == 1 { .LocalDone } else { .Invalid })
+            let _ = peers[workflow].replies.send(worker_reply(b""))
+            let finished = events.recv_timeout(5_000_000_000) is .Ok(.Finished(.Workflow))
+            if close_early { jobs.close() }
+            trace.record(.Ack, if finished && !jobs.is_closed() { .AwaitNexus } else { .Invalid })
+        }
+        assert peers[nexus].replies.send(worker_reply(b"")).is_ok()
+        assert events.recv_timeout(5_000_000_000) is .Ok(.Empty(.Nexus))
+        let result = pool.join_ok()
+        let state: PoolState = match result {
+            .Err(e) if e.code is .PermissionDenied => .Fatal
+            .Ok(_) => .Stopped
+            _ => .Invalid
+        }
+        trace.record(if fatal { .FatalFailure } else { .FinishNexus }, if jobs.is_closed() { state } else { .Invalid })
+    }
+    trace
+}
+
+priv fn response_state(request: RpcRequest) -> PoolState {
+    if (text_field(request.payload, 1) ?? "") != "task" { return .Invalid }
+    if request.path.ends_with("/RespondActivityTaskCompleted") { return .Completing }
+    if request.path.ends_with("/RespondActivityTaskFailed") { return .Failing }
+    if request.path.ends_with("/RespondActivityTaskCanceled") { return .Canceling }
+    .Invalid
+}
+
+priv fn pool_trace(run: PoolCase, fault: PoolFault = .None) -> PoolTrace
+    needs { std.Log, std.tasks.Tasks, ClientIo, std.sys.Random } fails { grpc.Status } {
+    if run == .Group || run == .FatalGroup { return group_trace(run == .FatalGroup, fault == .CloseJobs)? }
+    let w = WorkerOptions.local(7233, "q")
+    w.workflows = WorkerLimits { slots: 0, pollers: 0 }
+    w.activities = WorkerLimits { slots: 1, pollers: 1 }
+    w.local_activity_slots = 0
+    w.graceful_shutdown_period = match run {
+        .Success => .Some(std.time.millis(20))
+        .Failure => .Some(std.time.millis(0))
+        _ => .None
+    }
+    let stop = std.tasks.CancelSource.new()
+    defer { stop.close() }
+    if run == .PreStopped { stop.cancel() }
+    let release = std.tasks.CancelSource.new()
+    defer { release.close() }
+    let expired_at = std.sync.Atomic.new<u64>(0)
+    let entered = std.sync.Channel.unbounded<PoolState>()
+    defer { entered.release() }
+    let events = std.sync.Channel.unbounded<WorkerEvent>()
+    defer { events.release() }
+    let cancellation = new_poll_cancellation()
+    defer { close_poll(move cancellation) }
+    let sessions = std.sync.Channel.unbounded<InterceptedRpc>()
+    defer { sessions.close_drain { move ch => ch.calls.release(); ch.replies.release() } }
+    let PoolPeer { calls, replies: server } = add_session(sessions)
+    defer { calls.release(); server.release() }
+    let shutdown = add_session(sessions)
+    defer { shutdown.close() }
+    let trace = PoolTrace {}
+    let heartbeat = activity_duration(40)?
+    let connections = std.sync.Atomic.new<u64>(0)
+    let sender = calls.sink()
+    defer { sender.release() }
+    scope {
+        let worker = fork {
+            try run_worker<str, PoolWorkflow, NoMessages, str, bool>(w, ResourceBasedTuner {}, stop,
+                PoolWorkflow {}, NoMessages {}, { mut c, task =>
+                    if fault == .DropMatched { return .Async }
+                    let result = c.with_heartbeat<str>(task) { ctx =>
+                        let _ = entered.send(if ctx.is_worker_shutdown() { .Matched } else { .Running })
+                        if run == .Success || run == .Failure || run == .ServerCancel {
+                            if run == .ServerCancel { assert ctx.wait_cancelled(5000) }
+                            else if ctx.shutdown is .Some(worker) {
+                                assert worker.expired.token().wait_timeout(5_000_000_000)
+                                expired_at.store(std.sys.Clock.now(), .Release)
+                            }
+                            let _ = entered.send(match ctx.cancellation_reason() {
+                                .Some(.WorkerShutdown) => .Expired
+                                .Some(.Cancelled) => .ServerCanceled
+                                .None => .Invalid
+                            })
+                        }
+                        assert release.token().wait_timeout(5_000_000_000)
+                        if !ctx.is_worker_shutdown() || w.graceful_shutdown_period.is_none() && run != .ServerCancel && ctx.is_cancelled() {
+                            return .Err(Failure { message: "unexpected shutdown state" })
+                        }
+                        if run == .Failure { return .Err(Failure { message: "failed" }) }
+                        .Ok("done")
+                    }
+                    if fault == .ForceCancel { .Canceled([]) } else { result }
+                }, [], { _ => temporal.nexus.TemporalOperationResult.unknown() }, { _ => .Unregistered }, { event =>
+                    let _ = events.send(event.clone())
+                }, { mut c, body =>
+                    let slot = !stop.is_cancelled()
+                    let outcome = plain_session(mut c, body)
+                    if fault == .ExtraPoll && slot && stop.is_cancelled() {
+                        let _ = try poll(mut c, .Activity, w.task_queue)
+                    }
+                    outcome
+                }) { connection =>
+                    if run == .Retry && connections.load(.Relaxed) == 0 {
+                        return worker_client(sender, connections, connection.converter, b"", stop, true)
+                    }
+                    let .Ok(ch) = sessions.try_recv() else { return .Err(grpc.Status.permission_denied("extra session")) }
+                    .Ok(Client { ns: "default", identity: "worker", poll: share_poll(cancellation), channel: .Intercepted(move ch) })
+                }
+        }
+        assert events.recv_timeout(5_000_000_000) is .Ok(.Started)
+        if run != .PreStopped {
+            expect_rpc(calls, "DescribeNamespace")
+            trace.record(.Start, .Discovering)
+            if run == .Retry {
+                assert events.recv_timeout(5_000_000_000) is .Ok(.Retrying { error, delay_ms: 100, .. }) && error.code is .Unavailable
+                trace.record(.TransientFailure, .Retrying)
+                expect_rpc(calls, "DescribeNamespace")
+                trace.record(.Retry, .Discovering)
+            }
+            if run == .Fatal {
+                let _ = server.send(.Err(grpc.Status.permission_denied("fatal")))
+            } else if run != .Discovery {
+                let _ = server.send(if run == .Legacy {
+                    .Err(grpc.Status.unimplemented("legacy"))
+                } else { worker_reply(b"\x0a\x04\x3a\x02\x40\x01") })
+                assert events.recv_timeout(5_000_000_000) is .Ok(.Polling(.Activity))
+                expect_rpc(calls, "PollActivityTaskQueue")
+                let interruptible = cancellation.current.with_mutex { mut current => current.is_some() }
+                let step: PoolStep = if run == .Legacy { .Legacy } else { .Graceful }
+                trace.record(step, if interruptible { .LegacyPoll } else { .GracefulPoll })
+            }
+            let early = run == .Success || run == .Failure || run == .Disabled || run == .ServerCancel
+            if early {
+                let task = proto.Writer.new()
+                task.bytes(1, "task")
+                if run == .ServerCancel { task.message(16, heartbeat) }
+                let _ = server.send(worker_reply(task.view_of()))
+                assert events.recv_timeout(5_000_000_000) is .Ok(.Received(.Activity))
+                trace.record(.Deliver, entered.recv_timeout(5_000_000_000).ok() ?? .Invalid)
+            }
+            if run == .ServerCancel {
+                expect_rpc(calls, "RecordActivityTaskHeartbeat")
+            }
+            let started = std.sys.Clock.now()
+            if run != .Fatal { stop.cancel() }
+            assert events.recv_timeout(5_000_000_000) is .Ok(.ShutdownRequested)
+            expect_rpc(shutdown.calls, "ShutdownWorker")
+            let _ = shutdown.replies.send(if run == .FailedShutdown {
+                .Err(grpc.Status.permission_denied("shutdown"))
+            } else { worker_reply(b"") })
+            if run == .Discovery || run == .Legacy {
+                assert cancellation.current.with_mutex({ mut current => current is .Some(source) && source.is_cancelled() })
+                let _ = server.send(.Err(grpc.Status.cancelled("stopped")))
+                if fault == .ExtraPoll {
+                    expect_rpc(calls, "PollActivityTaskQueue")
+                    trace.record(.StopDiscovery, .GracefulPoll)
+                    let _ = server.send(worker_reply(b""))
+                }
+            }
+            let late = run == .Late || run == .Repeat || run == .Retry
+                || (run == .FailedShutdown && fault != .FatalShutdown)
+            if run == .FailedShutdown {
+                let .Ok(.ShutdownFailed(error)) = events.recv_timeout(5_000_000_000) else { assert false; return trace }
+                assert error.code is .PermissionDenied
+                if fault == .FatalShutdown {
+                    assert server.send(.Err(error)).is_ok()
+                } else {
+                    trace.record(.FailShutdown, .ShutdownFailed)
+                }
+            } else if late {
+                trace.record(.RequestShutdown, .DrainingPoll)
+                if run == .Repeat {
+                    stop.cancel()
+                    trace.record(.RequestShutdown, if events.len() == 0 && calls.len() == 0 { .DrainingPoll } else { .Invalid })
+                }
+            }
+            if late {
+                let _ = server.send(worker_reply(b"\x0a\x04task"))
+                assert events.recv_timeout(5_000_000_000) is .Ok(.Received(.Activity))
+                if fault == .DropMatched {
+                    assert events.recv_timeout(5_000_000_000) is .Ok(.Finished(.Activity))
+                    assert entered.len() == 0 && calls.len() == 0
+                } else {
+                    trace.record(.Deliver, entered.recv_timeout(5_000_000_000).ok() ?? .Invalid)
+                }
+            }
+            if early {
+                trace.record(.RequestShutdown, if stop.is_cancelled() && events.len() == 0 && calls.len() == 0 { .DrainingHandler } else { .Invalid })
+                if run == .ServerCancel {
+                    let _ = server.send(worker_reply(b"\x08\x01"))
+                    trace.record(.CancelOnServer, entered.recv_timeout(5_000_000_000).ok() ?? .Invalid)
+                } else if run != .Disabled {
+                    let state = entered.recv_timeout(5_000_000_000).ok() ?? PoolState.Invalid
+                    assert run != .Success || expired_at.load(.Acquire) >= started + 20_000_000
+                    trace.record(.ExpireGrace, state)
+                }
+            }
+            if early || late && fault != .DropMatched {
+                assert events.len() == 0 && calls.len() == 0
+                release.cancel()
+                let reply: PoolState = match calls.recv_timeout(5_000_000_000) {
+                    .Ok(req) => response_state(req)
+                    .Err(_) => { assert false; .Invalid }
+                }
+                trace.record(if run == .Failure { .ReturnFailure } else { .ReturnSuccess }, reply)
+                let _ = server.send(worker_reply(b""))
+                assert events.recv_timeout(5_000_000_000) is .Ok(.Finished(.Activity))
+            }
+        }
+        let result = worker.join_ok()
+        assert events.try_recv() is .Ok(.Stopped)
+        let state: PoolState = match result {
+            .Ok(_) => .Stopped
+            .Err(e) if e.code is .PermissionDenied => .Fatal
+            _ => .Invalid
+        }
+        if fault == .ExtraPoll { return trace }
+        let observed: PoolState = if events.len() == 0 && calls.len() == 0 { state } else { .Invalid }
+        if fault == .FatalShutdown { assert observed == .Fatal && entered.len() == 0 }
+        trace.record(match run {
+            _ if fault == .FatalShutdown => .FailShutdown
+            _ if fault == .DropMatched => .Deliver
+            .PreStopped => .StartStopped
+            .Fatal => .FatalFailure
+            .Discovery => .StopDiscovery
+            .Legacy => .RequestShutdown
+            _ => .Ack
+        }, observed)
+    }
+    trace
+}
+
+test "worker drains a matched activity and waits for the handler after grace expires" {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let sdk = PoolSdk {}
+        let cases: Vec<PoolCase> = [
+            .PreStopped, .Discovery, .Retry, .Fatal, .Legacy, .Late, .Repeat,
+            .FailedShutdown, .Disabled, .Success, .Failure, .ServerCancel, .Group, .FatalGroup
+        ]
+        for run in cases {
+            sdk.traces.push(pool_trace(run)?)
+        }
+        let spec = verify.spec<PoolModel, PoolState, PoolStep>(PoolModel {})
+        let space = spec.explore(.{ deadlock: true })
+        let proof = spec.try_conform(space, mut sdk, .{})
+        proof.assert_proved()
+        assert space.states_len() == 21 && space.generated_edges() == 53
+        // Conformance visits each edge via its shortest prefix. Also check longer retry and shutdown paths.
+        for trace in sdk.traces {
+            let state = PoolState.Idle
+            for i in 0..trace.inputs.len() {
+                let observed = trace.observations[i]
+                assert verify.Model.step(PoolModel {}, state, trace.inputs[i]) == .Some(observed)
+                state = observed
+            }
+            assert state == .Stopped || state == .Fatal
+        }
+        for (fault, target) in [
+            (PoolFault.ForceCancel, PoolCase.Success), (.DropMatched, .Late),
+            (.ExtraPoll, .Discovery), (.FatalShutdown, .FailedShutdown), (.CloseJobs, .Group)
+        ] {
+            let mutant = PoolSdk { traces: sdk.traces.clone() }
+            for i in 0..cases.len() {
+                if cases[i] == target { mutant.traces[i] = pool_trace(target, fault)? }
+            }
+            let bad = spec.try_conform(space, mut mutant, .{})
+            verify.breaks("$fault", bad, kind: .Some(.ConformDrift)).assert_caught()
+            let expected: Vec<PoolStep> = match fault {
+                .ForceCancel => [.Start, .Graceful, .Deliver, .RequestShutdown, .ExpireGrace, .ReturnSuccess]
+                .DropMatched => [.Start, .Graceful, .RequestShutdown, .Deliver]
+                .FatalShutdown => [.Start, .Graceful, .FailShutdown]
+                .CloseJobs => [.StartGroup, .RequestShutdown, .Deliver, .Ack]
+                _ => continue
+            }
+            assert bad is .Violated { witness: .Edge { steps, .. }, .. } && steps == expected
+        }
+        spec.try_liveness(space, .{}).assert_proved()
+        let props: Vec<verify.Property<PoolProgress>> = [.LeadsTo { trigger: .Shutdown, response: .Stopped }]
+        let fair: Vec<verify.Fairness<PoolLaw>> = [.Weak(.Poll), .Weak(.Response)]
+        let unfair = spec.try_liveness_of(space, props, fair, .{})
+        verify.breaks("handler never returns", unfair, kind: .Some(.Liveness)).assert_caught()
+    }
+}

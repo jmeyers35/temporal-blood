@@ -39,6 +39,41 @@ test *args:
 properties:
     pkg/sdk-core/tests/integ_tests/properties.sh
 
+native := "BLOOD_NO_VERDICT_CACHE=1 blood test --engine native"
+models := "pkg/sdk-core/tests/{model,updates,handlers,slots}_tests.blood pkg/grpcmtls/tests/channel_model_tests.blood"
+pool := "pkg/sdk-core/tests/pool_model_tests.blood"
+histories := "pkg/sdk-core/tests/linearizable_tests.blood"
+
+# Explore bounded models and compare reachable edges with SDK observations.
+native-models:
+    {{native}} {{models}} {{pool}}
+
+# Check recorded concurrent activity grant and sticky cache histories.
+linearizable:
+    {{native}} {{histories}}
+
+# Run the Linux sanitizer gates independently.
+sanitizers: asan tsan guard ubsan
+
+asan:
+    BLOOD_TEST_CC=clang {{native}} --asan --timeout 120 {{models}} {{pool}} {{histories}} \
+        pkg/grpcmtls/tests/{channel,native}_tests.blood
+
+tsan:
+    BLOOD_TEST_CC=clang {{native}} --tsan --timeout 180 {{histories}} {{pool}}
+    BLOOD_TEST_CC=clang {{native}} --tsan --timeout 180 pkg/sdk-core/tests/{heartbeat,local}_tests.blood \
+        -k "worker shutdown allows" -k "local handlers run concurrently"
+
+guard:
+    {{native}} --guard --timeout 120 {{models}} pkg/grpcmtls/tests/channel_tests.blood
+
+guard-underflow:
+    {{native}} --guard=underflow --timeout 120 {{models}} pkg/grpcmtls/tests/channel_tests.blood
+
+# Blood instruments C companions with UBSan.
+ubsan:
+    BLOOD_TEST_CC=clang {{native}} --ubsan --timeout 120 pkg/grpcmtls/tests/native_tests.blood
+
 # Test history comparisons.
 history:
     python3 pkg/sdk-core/tests/test_history.py
