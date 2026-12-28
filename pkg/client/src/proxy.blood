@@ -19,16 +19,28 @@ priv fn connection_tunnel(options: ConnectionOptions) -> Option<grpcmtls.Tunnel>
         proxy.host, proxy.port, proxy.basic_auth)?)
 }
 
-// Unix is not shareable, so each worker session supplies its own provider.
-priv layer UnixDial(path: str): std.sys.Net needs { std.sys.Net } {
+priv fn take_proxy(socket: std.sync.Mutex<Option<std.os.Fd>>) -> std.os.Fd fails { std.sys.IoError } {
+    let available = socket.with { mut fd => std.mem.replace(mut fd, .None) }
+    match available {
+        .Some(fd) => move fd
+        .None => fail std.sys.io(.Invalid, "Unix proxy already connected")
+    }
+}
+
+priv layer UnixDial(socket: std.sync.Mutex<Option<std.os.Fd>>): std.sys.Net needs { std.sys.Net } {
     fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
-        provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }
+        take_proxy(socket)?
     }
     fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
-        let fd = provide { std.sys.Unix.Live } { std.sys.Unix.connect(path)? }
-        errdefer std.sys.Net.close_quiet(move fd)
-        std.sys.Net.set_nonblocking(fd, true)?
-        .Connected { fd: move fd }
+        .Connected { fd: take_proxy(socket)? }
     }
     ..
+}
+
+priv fn connect_tunnel(options: ConnectionOptions, tunnel: grpcmtls.Tunnel, socket: std.sync.Mutex<Option<std.os.Fd>>)
+    -> Client needs { ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    fails { grpc.Status } {
+    provide { UnixDial(socket) } {
+        connect_client(options, .Some(tunnel.clone()), true)?
+    }
 }

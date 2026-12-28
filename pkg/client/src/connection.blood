@@ -77,9 +77,16 @@ pub fn Client.connect(options: ConnectionOptions) -> Client
         }
         let tunnel = grpcmtls.Tunnel.new(options.host, options.port, options.allow_private_ips,
             "127.0.0.1", options.port, proxy.basic_auth)?
-        return provide { UnixDial(proxy.path) } {
-            connect_client(options, .Some(move tunnel), true)?
+        let raw = grpcmtls.Native.unix_connect(proxy.path)
+        if raw < 0 { fail grpc.Status.unavailable("Unix proxy connection failed") }
+        let socket = std.sync.Mutex.new(Option.Some(std.os.from_raw(raw)))
+        defer {
+            match socket.into_inner() {
+                .Some(unused) => std.sys.Net.close_quiet(move unused)
+                .None => {}
+            }
         }
+        return connect_tunnel(options, tunnel, socket)?
     }
     connect_client(options, connection_tunnel(options)?, options.allow_private_ips)?
 }
