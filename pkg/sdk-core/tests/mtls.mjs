@@ -173,6 +173,7 @@ const unix = createServer()
 unix.listen(`${directory}/proxy.sock`)
 unix.on('connect', tunnel)
 proxy.on('connect', tunnel)
+let rejected = false
 function tunnel(request, client, head) {
   const target = request.url
   assert.equal(request.headers.host, target)
@@ -182,7 +183,13 @@ function tunnel(request, client, head) {
     client.write('HTTP/1.1 200')
     return
   }
-  const mutual = target === '127.0.0.1:7234'
+  const fallback = target === '127.0.0.1:7235'
+  if (fallback && !rejected) {
+    rejected = true
+    client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+    return
+  }
+  const mutual = target === '127.0.0.1:7234' || fallback
   if (mutual) {
     assert.equal(request.headers['proxy-authorization'], undefined)
   } else {

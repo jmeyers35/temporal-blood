@@ -103,6 +103,8 @@ mutual=$(TEMPORAL_API_KEY=test-token bin/mtls 127.0.0.1 7234 temporal.test "$dir
     "$dir/client.pem" "$dir/client.key" localhost "$proxy_port")
 [[ $mutual == "$counts" ]]
 echo 'PASS  HTTP CONNECT target, Basic authentication, TLS identity, mTLS and proxy rejection'
+[[ $(bin/roots 127.0.0.1 7235 "$dir" fallback "$proxy_port") == "$count" ]]
+echo 'PASS  mTLS tries the next proxy address after a rejected CONNECT'
 
 plugin=$(bin/roots localhost "$tls_port" "$dir/root.der" plugin)
 [[ $plugin == "$count" ]]

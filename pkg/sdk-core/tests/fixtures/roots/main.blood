@@ -37,7 +37,9 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
     if mode == "cancel" || mode == "deadline" { options.headers.append("x-test-stall", "yes")? }
     if mode == "upload" { options.headers.append("x-test-stall", "upload")? }
     if mode == "cleartext" { options.security = .Cleartext }
-    if proxy != 0 {
+    if mode == "fallback" {
+        options.http_connect_proxy = .Some(temporal.HttpConnectProxyOptions { host: "proxy.test", port: proxy })
+    } else if proxy != 0 {
         options.allow_private_ips = mode != "restricted"
         if mode == "stall" { options.connect_timeout_ms = 300 }
         let password = if mode == "reject" { "wrong" } else { "pass" }
@@ -59,7 +61,12 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
     if mode == "unix-mtls" {
         options.unix_http_connect_proxy = .Some(temporal.UnixHttpConnectProxyOptions { path: "$cert_dir/proxy.sock" })
     }
-    let c = temporal.Client.connect(options)?
+    let c = if mode == "fallback" {
+        provide { std.sys.Dns.Memory } {
+            std.sys.DnsTable.set("proxy.test", ["127.0.0.1", "127.0.0.1"])
+            temporal.Client.connect(options)?
+        }
+    } else { temporal.Client.connect(options)? }
     defer { c.close() }
     if mode == "early" {
         let result = try c.count_workflows(std.text.repeat("x", 100_000))
@@ -111,8 +118,8 @@ pub fn main() -> u8 {
         let proxy: u64 = if tcp { std.num.parse_u64(args[4]) ?? return 2 } else { 0 }
         if proxy > 65535 || (tcp && proxy == 0) { return 2 }
         provide { std.sys.TlsRoots.Test } {
-            let dir = if mtls { args[2].clone() } else { "" }
-            if !mtls { std.sys.TlsRoots.Test.set_der([std.sys.Fs.read(args[2]) ?? return 2]) }
+            let dir = if mtls || mode == "fallback" { args[2].clone() } else { "" }
+            if dir.is_empty() { std.sys.TlsRoots.Test.set_der([std.sys.Fs.read(args[2]) ?? return 2]) }
             let n = count(args[0], port.to_u16(), if mtls { args[4] } else { mode }, proxy.to_u16(), path, dir) catch {
                 grpc.Status { code, message, .. } => {
                     std.sys.Stdio.eprintln("gRPC ${grpc.Status.from_code(code).wire_code()}: $message")
