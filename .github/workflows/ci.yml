@@ -87,6 +87,7 @@ jobs:
           tar -xzf just.tar.gz -C tools just
 
       - run: blood pkg fetch
+      - run: python3 .github/scripts/check_skills.py
       - uses: actions/setup-node@v6
         with:
           node-version: '22'

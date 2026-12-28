@@ -73,7 +73,7 @@ Bound the history to zero through two timer starts with IDs and seconds in {1, 2
 
 ### [Handlers](../../../formal/tla/Handlers.tla) and [bounds](../../../formal/tla/Handlers.cfg)
 
-A handler can see earlier writes and suspend. A failed accepted update keeps its earlier writes. Misordering can change balances, swap replies, or expose an undelivered signal to a query. See [HANDLERS.md](../../../HANDLERS.md).
+A handler can see earlier writes and suspend. A failed accepted update keeps its earlier writes. Misordering can change balances, swap replies, or expose an undelivered signal to a query. See [Workflow handlers](../../../docs/reference.md#workflow-handlers).
 
 - `Init` starts before admission. `Admit` represents one request in `pkg/workflow/src/messages.blood` (`handle_updates`). The registered handler calls `WorkflowRegistration.dispatch` or `temporal.internal.MessageReplayRegistration.dispatch` in `pkg/sdk/src/workflow_registration.blood`. The `temporal.internal.StateMode` selects the input to restoration. `.Inbox` uses the inbox directly. `.Projected` and `.Concurrent` first project the workflow. Only `.Concurrent` folds the timeline with completions. Both adapters call `temporal.internal.WorkflowDefinition.route` with validation enabled before `admit_answer`. Restoration calls `route` with validation disabled.
 - `ValidatorRejection` checks that a negative `add` on `TallyDefinition` in `pkg/sdk/src/workflow_registration_tests.blood` leaves the inbox, writes, timers, and completions empty. The Blood trace reads the balance separately because the model derives it from the inbox and completions. A rejection still sends protocol command 14. It schedules no workflow command. `SyncAdmission` requires one acceptance and the updated balance for `add(4)`.
@@ -103,7 +103,7 @@ Use one normal and one sticky poll, one task per slot, one or two runs, one warm
 
 ## Diagnose and update
 
-1. Run `git diff f25929b -- HANDLERS.md pkg/workflow/src pkg/common/src/timing.blood pkg/sdk/src pkg/sdk/examples/shop pkg/sdk-core/src pkg/sdk-core/tests`. Include staged and working changes. Compare changed guards, event fields, and suspension or lock boundaries with the actions above.
+1. Run `git diff f25929b -- pkg/workflow/src pkg/common/src/timing.blood pkg/sdk/src pkg/sdk/examples/shop pkg/sdk-core/src pkg/sdk-core/tests`. Include staged and working changes. Compare changed guards, event fields, and suspension or lock boundaries with the actions above.
 2. Save the failing trace. Translate each step to a call and input. Check reachability against the real task metadata, server contract, and lock order. Reproduce with the closest Blood fixture in `pkg/sdk-core/tests/`, especially `event_groups_tests.blood`, `handlers_tests.blood`, `updates_tests.blood`, `close_tests.blood`, and `slots_tests.blood`. Use the live journey for server-dependent behavior.
 3. If reachable, report the sequence, user impact, and first conflicting code decision. Preserve the failing invariant and leave product code alone. For an impossible transition, document the missing guard or ordering evidence, correct the model, and rerun. A missing local reproduction alone does not resolve a finding.
 4. For an intended behavior change, update the model, config, coverage, and Blood tests together. Check sensitivity on disposable copies. Never edit the checkout for this test.
