@@ -248,11 +248,11 @@ priv fn group_trace(fatal: bool, close_early: bool = false) -> PoolTrace
         let _ = shutdown.replies.send(worker_reply(b""))
         if fatal {
             let _ = peers[workflow].replies.send(worker_reply(b""))
+            assert events.recv_timeout(5_000_000_000) is .Ok(.Empty(.Workflow))
         } else {
             trace.record(.RequestShutdown, if stop.is_cancelled() && !jobs.is_closed() { .GroupDraining } else { .Invalid })
             let _ = peers[activity].replies.send(worker_reply(b""))
             assert events.recv_timeout(5_000_000_000) is .Ok(.Empty(.Activity))
-            if close_early { jobs.close() }
             let history = proto.Writer.new()
             for event in first_completed_task().slice(0, 3) { history.message(1, event) }
             let task = proto.Writer.new()
@@ -268,9 +268,11 @@ priv fn group_trace(fatal: bool, close_early: bool = false) -> PoolTrace
             trace.record(.Deliver, if completed && local.load(.Relaxed) == 1 { .LocalDone } else { .Invalid })
             let _ = peers[workflow].replies.send(worker_reply(b""))
             let finished = events.recv_timeout(5_000_000_000) is .Ok(.Finished(.Workflow))
+            if close_early { jobs.close() }
             trace.record(.Ack, if finished && !jobs.is_closed() { .AwaitNexus } else { .Invalid })
         }
-        let _ = peers[nexus].replies.send(worker_reply(b""))
+        assert peers[nexus].replies.send(worker_reply(b"")).is_ok()
+        assert events.recv_timeout(5_000_000_000) is .Ok(.Empty(.Nexus))
         let result = pool.join_ok()
         let state: PoolState = match result {
             .Err(e) if e.code is .PermissionDenied => .Fatal
@@ -391,7 +393,6 @@ priv fn pool_trace(run: PoolCase, fault: PoolFault = .None) -> PoolTrace
                 let step: PoolStep = if run == .Legacy { .Legacy } else { .Graceful }
                 trace.record(step, if interruptible { .LegacyPoll } else { .GracefulPoll })
             }
-            let late = run == .Late || run == .Repeat || run == .FailedShutdown || run == .Retry
             let early = run == .Success || run == .Failure || run == .Disabled || run == .ServerCancel
             if early {
                 let task = proto.Writer.new()
@@ -420,17 +421,24 @@ priv fn pool_trace(run: PoolCase, fault: PoolFault = .None) -> PoolTrace
                     let _ = server.send(worker_reply(b""))
                 }
             }
-            if late {
-                if run == .FailedShutdown {
-                    assert events.recv_timeout(5_000_000_000) is .Ok(.ShutdownFailed(error)) && error.code is .PermissionDenied
-                    trace.record(.FailShutdown, if fault == .FatalShutdown { .Fatal } else { .ShutdownFailed })
+            let late = run == .Late || run == .Repeat || run == .Retry
+                || (run == .FailedShutdown && fault != .FatalShutdown)
+            if run == .FailedShutdown {
+                let .Ok(.ShutdownFailed(error)) = events.recv_timeout(5_000_000_000) else { assert false; return trace }
+                assert error.code is .PermissionDenied
+                if fault == .FatalShutdown {
+                    assert server.send(.Err(error)).is_ok()
                 } else {
-                    trace.record(.RequestShutdown, .DrainingPoll)
-                    if run == .Repeat {
-                        stop.cancel()
-                        trace.record(.RequestShutdown, if events.len() == 0 && calls.len() == 0 { .DrainingPoll } else { .Invalid })
-                    }
+                    trace.record(.FailShutdown, .ShutdownFailed)
                 }
+            } else if late {
+                trace.record(.RequestShutdown, .DrainingPoll)
+                if run == .Repeat {
+                    stop.cancel()
+                    trace.record(.RequestShutdown, if events.len() == 0 && calls.len() == 0 { .DrainingPoll } else { .Invalid })
+                }
+            }
+            if late {
                 let _ = server.send(worker_reply(b"\x0a\x04task"))
                 assert events.recv_timeout(5_000_000_000) is .Ok(.Received(.Activity))
                 if fault == .DropMatched {
@@ -471,14 +479,17 @@ priv fn pool_trace(run: PoolCase, fault: PoolFault = .None) -> PoolTrace
             _ => .Invalid
         }
         if fault == .ExtraPoll { return trace }
+        let observed: PoolState = if events.len() == 0 && calls.len() == 0 { state } else { .Invalid }
+        if fault == .FatalShutdown { assert observed == .Fatal && entered.len() == 0 }
         trace.record(match run {
+            _ if fault == .FatalShutdown => .FailShutdown
             _ if fault == .DropMatched => .Deliver
             .PreStopped => .StartStopped
             .Fatal => .FatalFailure
             .Discovery => .StopDiscovery
             .Legacy => .RequestShutdown
             _ => .Ack
-        }, if events.len() == 0 && calls.len() == 0 { state } else { .Invalid })
+        }, observed)
     }
     trace
 }
@@ -522,6 +533,7 @@ test "worker drains a matched activity and waits for the handler after grace exp
                 .ForceCancel => [.Start, .Graceful, .Deliver, .RequestShutdown, .ExpireGrace, .ReturnSuccess]
                 .DropMatched => [.Start, .Graceful, .RequestShutdown, .Deliver]
                 .FatalShutdown => [.Start, .Graceful, .FailShutdown]
+                .CloseJobs => [.StartGroup, .RequestShutdown, .Deliver, .Ack]
                 _ => continue
             }
             assert bad is .Violated { witness: .Edge { steps, .. }, .. } && steps == expected
