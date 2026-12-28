@@ -2,7 +2,7 @@
 
 Write Temporal workflows and activities in [Blood](https://github.com/anomalyco/blood). This SDK is experimental.
 
-You need [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), Clang, the OpenSSL 3 development libraries, and a Temporal Server. The [Temporal CLI](https://github.com/temporalio/cli/releases) includes a local development server.
+You need [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang, the OpenSSL 3 development libraries, and a Temporal Server. The [Temporal CLI](https://github.com/temporalio/cli/releases) includes a local development server.
 
 See the [Rust SDK 1.4.0 comparison](docs/parity.md) for coverage and [limits on AWS Lambda and WebAssembly](docs/parity.md#remaining-gaps).
 

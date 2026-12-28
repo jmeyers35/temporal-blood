@@ -3,7 +3,7 @@ namespace temporal
 test "start interceptor preserves other headers and propagates the caller through optional codecs" {
     provide { grpcmtls.Native, std.sys.Host } {
         let raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-        let .Some(parent) = std.log.parse_traceparent(raw) else { assert false; return }
+        let .Some(parent) = std.log.SpanContext.parse_traceparent(raw) else { assert false; return }
         let hook = TracingInterceptor<str, str, str> { parent: .Some(parent) }
         let start = StartWorkflowInput<str, str, str> {
             workflow: WorkflowDefinition { name: "Echo" }, input: "hello"

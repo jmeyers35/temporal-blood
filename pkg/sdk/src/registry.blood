@@ -263,8 +263,7 @@ pub fn Registered.run_with_services_logged<R: Registry + std.Shareable>(h: Regis
     activity: (mut Client, Activity) -> ActivityOutcome<std.json.Value>,
     observe: (WorkerEvent) -> ())
     needs { std.Log, std.tasks.Tasks, ClientIo, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { Failure } {
-    let worker = options.clone()
-    worker.local_activity_slots = 0
+    let worker = WorkerOptions { local_activity_slots: 0, ..options.clone() }
     h.run_with_services_and_local(worker, stop, services, plain_session,
         nexus, activity, unknown_local_activity, observe)?
 }
