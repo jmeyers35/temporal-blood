@@ -33,14 +33,7 @@ pub fn BuildWorkflows.new(build: str) -> BuildWorkflows {
     }
 }
 
-priv struct BuildPolls {
-    active: std.sync.Semaphore = std.sync.Semaphore.new(0)
-    received: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-    finished: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-}
-
-priv fn with_build(options: temporal.WorkerOptions, build: str, polls: BuildPolls = BuildPolls {},
-    body: () -> Result<(), grpc.Status>) -> bool
+priv fn with_build(options: temporal.WorkerOptions, build: str, body: () -> Result<(), grpc.Status>) -> bool
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Stdio, grpcmtls.Native } fails { grpc.Status } {
     let worker = options.clone()
@@ -49,6 +42,7 @@ priv fn with_build(options: temporal.WorkerOptions, build: str, polls: BuildPoll
     let stop = std.tasks.CancelSource.new()
     defer { stop.close() }
     let polling = std.sync.Semaphore.new(0)
+    let received = std.sync.Atomic.new(false)
     let shutdown = WorkerShutdown.new()
     scope {
         let task = fork {
@@ -57,15 +51,8 @@ priv fn with_build(options: temporal.WorkerOptions, build: str, polls: BuildPoll
                 else { registered.registry.child.definition.activity() }
             }) { event =>
                 shutdown.observe(event)
-                if event is .Polling(.Workflow) {
-                    polling.release(1)
-                    polls.active.release(1)
-                }
-                if event is .Received(.Workflow) || event is .Empty(.Workflow) || event is .Retrying { kind: .Workflow, .. } {
-                    let _ = polls.active.try_acquire_one()
-                }
-                if event is .Received(.Workflow) { polls.received.store(true, .Relaxed) }
-                if event is .Finished(.Workflow) { polls.finished.store(true, .Relaxed) }
+                if event is .Polling(.Workflow) { polling.release(1) }
+                if event is .Received(.Workflow) { received.store(true, .Relaxed) }
                 if event.task_error() is .Some(message) { std.sys.Stdio.eprintln("build $build: $message") }
             }
         }
@@ -77,7 +64,7 @@ priv fn with_build(options: temporal.WorkerOptions, build: str, polls: BuildPoll
         if worker_result is .Err(error) { fail grpc.Status.internal("worker $build: ${error.message}") }
         result?
     }
-    polls.received.load(.Relaxed)
+    received.load(.Relaxed)
 }
 
 priv fn add_build(mut client: temporal.Client, queue: str, build: str)

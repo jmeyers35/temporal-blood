@@ -329,8 +329,6 @@ Clear routing before you call `delete_worker_deployment_version`. Its `skip_drai
 
 For the deprecated version set API, set `WorkerOptions.versioning_strategy` to `.LegacyBuildIdBased { build_id: "1.0" }`. Use `.None { build_id: "1.0" }` to identify an unversioned worker. For manual polling, call `client.set_worker_versioning_strategy(strategy)?`.
 
-Legacy workers need permission to call `GetWorkerBuildIdCompatibility`. Before running each workflow task, the worker checks whether a newer build became the default in its set during the poll. If so, it fails the task so Temporal can dispatch it to the new build.
-
 Use [`update_worker_build_id_compatibility`](../pkg/client/src/build_id.blood) to add, promote, or merge versions. In the result of `get_worker_build_id_compatibility(queue)?`, the last set is the queue default. The last ID in each set is its default. Call `reset_sticky_task_queue(run.info)?` to clear a run's sticky assignment after stopping a worker.
 
 Activities, child workflows, and continue-as-new inherit the compatible set on the same task queue by default. On another queue they use that queue's default. Set `versioning_intent` to `.Some(.Compatible)` or `.Some(.Default)` to choose explicitly.
