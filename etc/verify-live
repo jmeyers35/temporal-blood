@@ -27,7 +27,7 @@ if (( $# == 0 )); then
     grep -q "Temporal Server:" "$log" || { cat "$log" >&2; exit 1; }
     temporal operator cluster health --address "$address"
 fi
-
+export PYTHONOPTIMIZE=0
 blood build example.main -o bin/demo
 pkg/sdk-core/tests/workflows_trybuild/check "$PWD/bin/changed-worker"
 
