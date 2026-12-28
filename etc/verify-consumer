@@ -15,6 +15,7 @@ PACKAGE = Template("""\
 Package {
     name: "reviewapp"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi {}
     deps: [
         Dep { name: "temporal", source: .Git { url: "$url", rev: "$rev", path: "pkg" },
               allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }$native

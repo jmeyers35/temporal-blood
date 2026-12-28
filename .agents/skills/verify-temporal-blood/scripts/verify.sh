@@ -21,6 +21,7 @@ consumer() {
     cat >package.blood <<BLOOD
 Package {
     name: "reviewapp"
+    ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "temporal", source: .Git { url: "file://$root", rev: "$rev", path: "pkg" },

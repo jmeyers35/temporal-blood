@@ -1,5 +1,6 @@
 Package {
     name: "temporal"
+    ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Stdio]
     test_deps: [Dep { name: "verify", source: .Blood }]
