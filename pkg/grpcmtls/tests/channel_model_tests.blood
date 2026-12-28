@@ -1,5 +1,35 @@
 namespace grpcmtls
 
+test "non-native sockets fail before sending proxy credentials" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(8080), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = Config {
+            host: "target.test"
+            port: 443
+            roots: .None
+            allow_private_ips: true
+            connect_timeout_ms: 100
+            rpc_timeout_ms: 100
+            tunnel: .Some(Tunnel.new("target.test", 443, true, "127.0.0.1", 8080, .Some(("user", "password")))?)
+        }
+        let deadline = http.read_deadline(std.sys.Clock.now(), config.connect_timeout_ms)
+        let code = match (try dial_server(config, config.host, deadline)) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                grpc.Code.Ok
+            }
+            .Err(e) => e.code
+        }
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let request = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(peer, mut request)? == 0
+        assert code == .FailedPrecondition
+    }
+}
+
 @derive(Copy, Eq, Show)
 priv enum ChannelAction {
     Connect, Invalid, ConnectTimeout, ConnectCancel, NoH2
