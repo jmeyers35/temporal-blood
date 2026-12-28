@@ -249,17 +249,17 @@ test "worker counters isolate task kinds and count evictions by size" {
 }
 
 // Exhaust all interleavings of a task and its replacement on another poller.
-@derive(Copy, Eq, Hash)
-priv struct CacheOrder {
-    started: u64 = 0
-    first: u64 = 0
-    second: u64 = 0
-    discard_first: bool = false
-    discard_second: bool = false
-}
-
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 priv enum CacheStep { Observe, Start, AckFirst, AckSecond, DropFirst, DropSecond }
+
+@derive(Eq, Hash)
+priv struct CacheState {
+    order: Vec<CacheStep> = []
+    active: Option<u64> = .Some(1)
+    published: Option<u64> = .None
+    replacement_hit: Option<u64> = .None
+    bytes: u64 = 0
+}
 
 @derive(Copy)
 priv struct CacheModel {}
@@ -268,65 +268,135 @@ impl verify.Named<CacheStep> for CacheModel {
     fn action_name(_m: Self, a: CacheStep) -> str { "$a" }
 }
 
-impl verify.Model<CacheOrder, CacheStep> for CacheModel {
-    fn init(_m: Self, mut out: Vec<CacheOrder>) { out.push(CacheOrder {}) }
+impl verify.Model<CacheState, CacheStep> for CacheModel {
+    fn init(_m: Self, mut out: Vec<CacheState>) { out.push(CacheState {}) }
 
-    fn actions(_m: Self, s: CacheOrder, mut out: Vec<CacheStep>) {
+    fn actions(_m: Self, s: CacheState, mut out: Vec<CacheStep>) {
         out.push(.Observe)
-        if s.started == 0 { out.push(.Start) }
-        if s.first == 0 { out.push(.AckFirst); out.push(.DropFirst) }
-        if s.started > 0 && s.second == 0 { out.push(.AckSecond); out.push(.DropSecond) }
+        if !s.order.contains(.Start) { out.push(.Start) }
+        if !s.order.contains(.AckFirst) && !s.order.contains(.DropFirst) {
+            out.push(.AckFirst)
+            out.push(.DropFirst)
+        }
+        if s.order.contains(.Start) && s.active == .Some(2) {
+            out.push(.AckSecond)
+            out.push(.DropSecond)
+        }
     }
 
-    fn step(_m: Self, s: CacheOrder, action: CacheStep) -> Option<CacheOrder> {
-        let next = s
-        let rank = std.num.max(std.num.max(s.first, s.second), s.started) + 1
-        match action {
-            .Observe => {}
-            .Start => next.started = rank
-            .AckFirst | .DropFirst => { next.first = rank; next.discard_first = action == .DropFirst }
-            .AckSecond | .DropSecond => { next.second = rank; next.discard_second = action == .DropSecond }
+    fn step(_m: Self, s: CacheState, action: CacheStep) -> Option<CacheState> {
+        let next = s.clone()
+        if action == .Observe { return .Some(next) }
+        next.order.push(action)
+        if action == .Start {
+            next.active = .Some(2)
+            next.replacement_hit = s.published
+            next.published = .None
+            next.bytes = 0
+        } else {
+            let writer: u64 = if action == .AckFirst || action == .DropFirst { 1 } else { 2 }
+            if s.active == .Some(writer) {
+                next.active = .None
+                if action == .AckFirst || action == .AckSecond {
+                    next.published = .Some(writer)
+                    next.bytes = writer
+                }
+            }
         }
         .Some(next)
     }
 
-    fn check(_m: Self, s: CacheOrder, mut broken: Vec<verify.FailureId>) {
-        let cache = HistoryCache {}
-        let limits = StickyOptions { max_cached_workflows: 1 }
-        let first = checkout(mut cache, "run").0
-        let second: u64 = 0
-        for rank in 1..4 {
-            if rank == s.started {
-                second = checkout(mut cache, "run").0
-                continue
-            }
-            if rank != s.first && rank != s.second { continue }
-            let ticket = if rank == s.first { first } else { second }
-            let discard = if rank == s.first { s.discard_first } else { s.discard_second }
-            if !discard {
-                let wf = BaseWorkflowContext { name: "$ticket", queue: "q", input: [] }
-                let _ = save_history(mut cache, limits, "run", ticket, ExecutionState { wf, bytes: 1 })
-            }
-            release_checkout(mut cache, "run", ticket)
-        }
-        let expected = if s.started == 0 {
-            if s.first != 0 && !s.discard_first { "$first" } else { "" }
-        } else if s.second != 0 && !s.discard_second { "$second" } else { "" }
-        let actual = match take_history(mut cache, "run") {
-            .Some(saved) => saved.wf.name
-            .None => ""
-        }
-        if expected != actual || cache.bytes != 0 {
+    fn check(_m: Self, s: CacheState, mut broken: Vec<verify.FailureId>) {
+        if (s.active.is_some() && s.published.is_some()) ||
+            (s.order.contains(.Start) && s.published == .Some(1)) {
             broken.push(verify.FailureId.invariant("sticky", .Custom("a stale execution was published")))
         }
     }
 }
 
+priv fn tagged_history(tag: u64, bytes: u64) -> ExecutionState {
+    ExecutionState { wf: BaseWorkflowContext { name: "Sum", queue: "q", input: [] }, last: tag, bytes }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CacheFault { None, StaleSave, StaleRelease, PublishDrop, SkipRelease, SkipCheckout }
+
+priv struct CacheSdk {
+    cache: HistoryCache = HistoryCache {}
+    first: u64 = 0
+    second: u64 = 0
+    replacement_hit: Option<u64> = .None
+    order: Vec<CacheStep> = []
+    fault: CacheFault = .None
+}
+
+impl verify.Sut<CacheState, CacheStep> for CacheSdk {
+    fn reset(mut sut: Self) {
+        sut.cache = HistoryCache {}
+        sut.order.clear()
+        sut.replacement_hit = .None
+        sut.second = 0
+        if sut.fault != .SkipCheckout { sut.first = checkout(mut sut.cache, "run").0 }
+    }
+
+    fn apply(mut sut: Self, a: CacheStep) fails { verify.Refused } {
+        if a == .Observe { return }
+        sut.order.push(a)
+        if a == .Start {
+            let (ticket, hit) = checkout(mut sut.cache, "run")
+            sut.second = ticket
+            if hit is .Some(entry) { sut.replacement_hit = .Some(entry.last) }
+            return
+        }
+        let first = a == .AckFirst || a == .DropFirst
+        let stale = first && sut.second != 0
+        let own = if first { sut.first } else { sut.second }
+        if a == .AckFirst || a == .AckSecond || sut.fault == .PublishDrop {
+            let ticket = if stale && sut.fault == .StaleSave { sut.second } else { own }
+            let limits = StickyOptions { max_cached_workflows: 1 }
+            let _ = save_history(mut sut.cache, limits, "run", ticket, tagged_history(own, own))
+        }
+        if sut.fault != .SkipRelease {
+            let ticket = if stale && sut.fault == .StaleRelease { sut.second } else { own }
+            release_checkout(mut sut.cache, "run", ticket)
+        }
+    }
+
+    fn observe(sut: Self) -> CacheState {
+        let published: Option<u64> = match sut.cache.entries.get_view("run") {
+            .Some(entry) => .Some(entry.last)
+            .None => .None
+        }
+        CacheState {
+            order: sut.order.clone()
+            active: sut.cache.active.lookup("run")
+            published
+            replacement_hit: sut.replacement_hit
+            bytes: sut.cache.bytes
+        }
+    }
+}
+
 test "only the last successful checkout may publish state even after close, failure or reset" {
-    let spec = verify.spec<CacheModel, CacheOrder, CacheStep>(CacheModel {})
+    let spec = verify.spec<CacheModel, CacheState, CacheStep>(CacheModel {})
     let proof = spec.try_explore(.{ deadlock: true })
     proof.verdict.assert_proved()
-    assert proof.space.states_len() == 22
+    assert proof.space.states_len() == 22 && proof.space.generated_edges() == 43
+    let sut = CacheSdk {}
+    spec.try_conform(proof.space, mut sut, .{}).assert_proved()
+    let missing = CacheSdk { fault: .SkipCheckout }
+    let reset = spec.try_conform(proof.space, mut missing, .{})
+    verify.breaks("no initial checkout", reset, kind: .Some(.ConformReset)).assert_caught()
+    for fault in [CacheFault.StaleSave, CacheFault.StaleRelease, CacheFault.PublishDrop, CacheFault.SkipRelease] {
+        let mutant = CacheSdk { fault }
+        let bad = spec.try_conform(proof.space, mut mutant, .{})
+        verify.breaks("$fault", bad, kind: .Some(.ConformDrift)).assert_caught()
+        let expected: Vec<CacheStep> = match fault {
+            .StaleSave | .StaleRelease => [.Start, .AckFirst]
+            _ => [.DropFirst]
+        }
+        assert bad is .Violated { witness: .Edge { steps, .. }, .. } && steps == expected
+    }
 }
 
 test "a state wait stops at the first matching task and folds only uncached messages once" {
