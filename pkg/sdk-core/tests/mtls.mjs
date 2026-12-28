@@ -41,6 +41,10 @@ server.on('stream', (stream, headers) => {
     appendFileSync(`${directory}/worker-rpcs`, `${method}\n`)
     return forward(stream, headers)
   }
+  if (headers['x-test-stall'] && stream.id === 1) {
+    stream.resume()
+    return
+  }
   if (headers['x-test-compression']) return checkCompression(stream, headers)
   const attempt = (attempts.get(stream.session) ?? 0) + 1
   attempts.set(stream.session, attempt)
