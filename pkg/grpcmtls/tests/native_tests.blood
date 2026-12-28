@@ -2,20 +2,22 @@ namespace grpcmtls
 
 test "Unix proxy connections reject invalid paths and release connected sockets" {
     provide { Native, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
-        assert Native.unix_connect(b"") == -1
+        let pending: i32 = 0
+        assert Native.unix_connect(b"", mut pending) == -1 && pending == 0
         let long = std.text.repeat("x", 108)
-        assert Native.unix_connect(std.bytes.of_str(long)) == -1
+        assert Native.unix_connect(std.bytes.of_str(long), mut pending) == -1 && pending == 0
         if std.os.target() is .Windows { return }
 
         let dir = std.r#test.TempDir.new_in("/tmp", "grpcmtls")?
         defer dir.close_quiet()
         let path = dir.join("proxy")?
         let bytes = std.bytes.of_str(path)
-        assert Native.unix_connect(bytes) == -1
+        assert Native.unix_connect(bytes, mut pending) == -1 && pending == 0
         let listener = std.sys.Unix.listen(path, 1)?
         defer std.sys.Net.close_quiet(move listener)
-        assert Native.unix_connect(std.bytes.of_str("$path\x00ignored")) == -1
-        let raw = Native.unix_connect(bytes)
+        assert Native.unix_connect(std.bytes.of_str("$path\x00ignored"), mut pending) == -1 && pending == 0
+        let raw = Native.unix_connect(bytes, mut pending)
+        assert pending == 0
         assert raw >= 0
         let client = std.os.from_raw(raw)
         defer std.sys.Net.close_quiet(move client)
