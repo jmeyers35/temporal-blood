@@ -1,5 +1,8 @@
 # Temporal Blood SDK
 
+> [!WARNING]
+> This SDK is a very experimental community project, not an official Temporal SDK. Do not use it in production.
+
 Write Temporal workflows and activities in [Blood](https://github.com/anomalyco/blood). This SDK is experimental.
 
 You need [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang, the OpenSSL 3 development libraries, and a Temporal Server. The [Temporal CLI](https://github.com/temporalio/cli/releases) includes a local development server.
