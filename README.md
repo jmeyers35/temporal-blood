@@ -5,7 +5,7 @@
 
 Write Temporal workflows and activities in [Blood](https://github.com/anomalyco/blood). This SDK is experimental.
 
-You need [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang, the OpenSSL 3 development libraries, and a Temporal Server. The [Temporal CLI](https://github.com/temporalio/cli/releases) includes a local development server.
+You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang, the OpenSSL 3 development libraries, and a Temporal Server. The [Temporal CLI](https://github.com/temporalio/cli/releases) includes a local development server.
 
 See the [Rust SDK 1.4.0 comparison](docs/parity.md) for coverage and [limits on AWS Lambda and WebAssembly](docs/parity.md#remaining-gaps).
 
@@ -118,7 +118,7 @@ For integration tests, use a [temporary CLI server](docs/reference.md#local-work
 
 For a client or worker, add `temporal` and `grpcmtls` to `package.blood`. Replace both `<commit>` values with the same full Git commit ID. Blood resolves `protojson`, `wellknown`, and `wasmtime` at that commit.
 
-If you use `@derive(temporal.workflow)`, declare `ffi: Ffi {}` in your app's `package.blood`. The generated `start` helper needs `grpcmtls.Native` even if you never call it. Blood 0.0.25 checks that both your app and `temporal` declare `ffi`.
+If you use `@derive(temporal.workflow)`, declare `ffi: Ffi {}` in your app's `package.blood`. The generated `start` helper needs `grpcmtls.Native` even if you never call it. The [SDK manifest](pkg/package.blood) also declares `ffi`.
 
 Blood requires a direct dependency with `allow_ffi: true` to provide `grpcmtls.Native` in `main` or a test. Client calls and `close()` need this service even for cleartext. [grpcmtls](pkg/grpcmtls/package.blood) declares the OpenSSL link libraries. Your app can omit the `ssl` and `crypto` entries.
 

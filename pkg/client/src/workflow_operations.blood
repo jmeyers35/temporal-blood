@@ -7,7 +7,7 @@ pub trait ClientInterceptor<I, O> {
 
 /// One invocation per logical operation. A local reply skips encoding and transport.
 /// Unwind only the entered hooks, including the hook that returned a reply or failed.
-pub fn Client.intercept<I, O, H: ClientInterceptor<I, O>>(
+pub fn Client.intercept<I, O: std.Storable, H: ClientInterceptor<I, O>>(
     mut c: Client, hooks: [H], move request: I, call: (mut Client, I) -> Result<O, grpc.Status> from {}
 ) -> O fails { grpc.Status } {
     let entered: u64 = 0
@@ -45,7 +45,7 @@ pub fn InterceptedClient.close<H>(move c: InterceptedClient<H>) needs { ClientIo
     c.into_client().close()
 }
 
-pub fn InterceptedClient.call<I, O, H: ClientInterceptor<I, O>>(
+pub fn InterceptedClient.call<I, O: std.Storable, H: ClientInterceptor<I, O>>(
     mut c: InterceptedClient<H>, move request: I, call: (mut Client, I) -> Result<O, grpc.Status> from {}
 ) -> O fails { grpc.Status } {
     c.client.intercept<I, O, H>(c.hooks, move request, call)?
@@ -58,7 +58,7 @@ pub struct QueryWorkflowInput<I> {
     pub options: WorkflowQueryOptions = WorkflowQueryOptions {}
 }
 
-pub fn InterceptedClient.query<I: std.Json, O: std.Json, H: ClientInterceptor<QueryWorkflowInput<I>, O>>(
+pub fn InterceptedClient.query<I: std.Json, O: std.Json + std.Storable, H: ClientInterceptor<QueryWorkflowInput<I>, O>>(
     mut c: InterceptedClient<H>, move request: QueryWorkflowInput<I>
 ) -> O needs { ClientIo } fails { grpc.Status } {
     c.call<QueryWorkflowInput<I>, O, H>(move request) { mut client, q =>
@@ -147,7 +147,7 @@ pub fn InterceptedClient.start_update_with_start_workflow<W, I: std.Json, O, U: 
     }?
 }
 
-pub fn InterceptedClient.update_outcome<R: std.Json,
+pub fn InterceptedClient.update_outcome<R: std.Json + std.Storable,
     H: ClientInterceptor<WorkflowUpdateHandle<R>, Result<R, UpdateFailure>>>(
     mut c: InterceptedClient<H>, move request: WorkflowUpdateHandle<R>
 ) -> Result<R, UpdateFailure> needs { ClientIo } fails { grpc.Status } {
@@ -163,7 +163,7 @@ pub struct UpdateWorkflowInput<I> {
     pub update_id: str
 }
 
-pub fn InterceptedClient.execute_update<I: std.Json, O: std.Json, H: ClientInterceptor<UpdateWorkflowInput<I>, O>>(
+pub fn InterceptedClient.execute_update<I: std.Json, O: std.Json + std.Storable, H: ClientInterceptor<UpdateWorkflowInput<I>, O>>(
     mut c: InterceptedClient<H>, move request: UpdateWorkflowInput<I>
 ) -> O needs { ClientIo } fails { grpc.Status } {
     c.call<UpdateWorkflowInput<I>, O, H>(move request) { mut client, q =>
@@ -171,7 +171,7 @@ pub fn InterceptedClient.execute_update<I: std.Json, O: std.Json, H: ClientInter
     }?
 }
 
-pub fn InterceptedClient.execute_update_with_start_workflow<W, I: std.Json, O, U: std.Json, R: std.Json,
+pub fn InterceptedClient.execute_update_with_start_workflow<W, I: std.Json, O, U: std.Json, R: std.Json + std.Storable,
     H: ClientInterceptor<UpdateWithStartWorkflowInput<W, I, O, U, R>, R>>(
     mut c: InterceptedClient<H>, move request: UpdateWithStartWorkflowInput<W, I, O, U, R>
 ) -> R needs { ClientIo, std.sys.Random } fails { grpc.Status } {
@@ -211,7 +211,7 @@ pub fn InterceptedClient.terminate<I: std.Json, H: ClientInterceptor<TerminateWo
     }?
 }
 
-pub fn InterceptedClient.get_result<O: std.Json, H: ClientInterceptor<WorkflowExecutionInfo, O>>(
+pub fn InterceptedClient.get_result<O: std.Json + std.Storable, H: ClientInterceptor<WorkflowExecutionInfo, O>>(
     mut c: InterceptedClient<H>, move request: WorkflowExecutionInfo
 ) -> O needs { ClientIo } fails { grpc.Status } {
     c.call<WorkflowExecutionInfo, O, H>(move request) { mut client, q =>

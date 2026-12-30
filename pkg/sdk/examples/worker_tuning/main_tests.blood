@@ -1,0 +1,18 @@
+namespace slots
+
+test "trace export rejects a batch that dropped a span" {
+    let stub = http.ClientStubConfig { default_reply: .Some(.Ok { status: 200 }) }
+    provide { std.sys.Host, std.Log.Null, http.Client.Stub(move stub) } {
+        for count in 1..=2 {
+            let queue = otel.http.Queue.new(1)?
+            defer { queue.close() }
+            provide { otel.http.LogSink(queue, .Info) } {
+                for _ in 0..count {
+                    let span = std.Log.span("test")
+                    span.end()
+                }
+            }
+            assert export_batch(queue, otel.http.LogSink.Config {}) == (count == 1)
+        }
+    }
+}

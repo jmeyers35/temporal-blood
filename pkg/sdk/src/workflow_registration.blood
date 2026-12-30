@@ -32,13 +32,13 @@ pub struct WorkflowRegistration<S, I, O, D = temporal.internal.HandlerPlan<S, I,
     pub definition: D
 }
 
-priv fn WorkflowRegistration.restore<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq, O>(
+priv fn WorkflowRegistration.restore<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq + std.Storable, O>(
     r: WorkflowRegistration<S, I, O, D>, wf: BaseWorkflowContext, through: u64) -> (S, u64) fails { WorkflowError, Failure } {
     if temporal.internal.WorkflowDefinition.mode(r.definition) is .Concurrent { return r.fold(wf, through, wf.timeline())? }
     r.fold(wf, through, wf.inbox)?
 }
 
-priv fn WorkflowRegistration.fold<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq, O>(r: WorkflowRegistration<S, I, O, D>,
+priv fn WorkflowRegistration.fold<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq + std.Storable, O>(r: WorkflowRegistration<S, I, O, D>,
     wf: BaseWorkflowContext, through: u64, events: Vec<WorkflowMessage>) -> (S, u64) fails { WorkflowError, Failure } {
     let state = wf.reduce<S>(through, events, { => temporal.internal.WorkflowDefinition.init(r.definition, wf)? }) { move state, event =>
         let _ = temporal.internal.WorkflowDefinition.route(r.definition, mut state, event, false)?
@@ -47,7 +47,7 @@ priv fn WorkflowRegistration.fold<I, D: temporal.internal.WorkflowDefinition<S, 
     (state, events.len())
 }
 
-pub fn WorkflowRegistration.state<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq, O>(
+pub fn WorkflowRegistration.state<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq + std.Storable, O>(
     r: WorkflowRegistration<S, I, O, D>, ctx: WorkflowContext) -> S fails { WorkflowError } {
     let (state, _) = r.restore(ctx.base(), ctx.history_length()) catch {
         Failure { message } => fail WorkflowError.application(message)
@@ -56,7 +56,7 @@ pub fn WorkflowRegistration.state<I, D: temporal.internal.WorkflowDefinition<S, 
     state
 }
 
-pub fn WorkflowRegistration.wait_until<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq, O>(
+pub fn WorkflowRegistration.wait_until<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq + std.Storable, O>(
     r: WorkflowRegistration<S, I, O, D>, mut ctx: WorkflowContext, ready: S -> bool) -> S fails { WorkflowError } {
     ctx.wait_state<S>(temporal.internal.WorkflowDefinition.mode(r.definition) is .Concurrent,
         { wf => temporal.internal.WorkflowDefinition.init(r.definition, wf)? }, { move state, event =>
@@ -68,17 +68,17 @@ pub fn WorkflowRegistration.wait_until<I, D: temporal.internal.WorkflowDefinitio
     }
 }
 
-priv fn WorkflowRegistration.wait_for_messages<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq, O>(
+priv fn WorkflowRegistration.wait_for_messages<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq + std.Storable, O>(
     r: WorkflowRegistration<S, I, O, D>, mut ctx: WorkflowContext) fails { WorkflowError } {
     let _ = r.wait_until(mut ctx) { _ => false }?
 }
 
-pub fn WorkflowRegistration.wait_for<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq, O>(
+pub fn WorkflowRegistration.wait_for<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq + std.Storable, O>(
     r: WorkflowRegistration<S, I, O, D>, mut ctx: WorkflowContext, seconds: u64, ready: S -> bool) -> bool fails { WorkflowError } {
     ctx.wait_condition(seconds) { current => ready(r.state(current)?) }?
 }
 
-pub fn WorkflowRegistration.modify<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq, O>(
+pub fn WorkflowRegistration.modify<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Json + Eq + std.Storable, O>(
     r: WorkflowRegistration<S, I, O, D>, mut ctx: WorkflowContext, change: (mut S) -> ()) fails { WorkflowError } {
     let mode = temporal.internal.WorkflowDefinition.mode(r.definition)
     if mode is .Inbox { fail WorkflowError.application("inbox state can only change through messages") }
@@ -109,7 +109,7 @@ priv fn admit_answer<R: Registry>(r: R, name: str, request: WorkflowMessage, mov
     answer
 }
 
-impl<I, D: temporal.internal.WorkflowDefinition<S, O> + std.Clone, S: std.Json + Eq, O: std.Json> Registry for WorkflowRegistration<S, I, O, D> {
+impl<I, D: temporal.internal.WorkflowDefinition<S, O> + std.Clone, S: std.Json + Eq + std.Storable, O: std.Json> Registry for WorkflowRegistration<S, I, O, D> {
     fn binary_result(r: WorkflowRegistration<S, I, O, D>, name: str, activity: bool) -> bool {
         !activity && name == temporal.internal.WorkflowDefinition.name(r.definition) && byte_result<O>()
     }
@@ -162,7 +162,7 @@ pub struct temporal.internal.MessageReplayRegistration<S, I, O, D = temporal.int
     pub definition: D
 }
 
-priv fn temporal.internal.MessageReplayRegistration.fold<I, D: temporal.internal.WorkflowDefinition<S, O>, S, O>(r: temporal.internal.MessageReplayRegistration<S, I, O, D>,
+priv fn temporal.internal.MessageReplayRegistration.fold<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Storable, O>(r: temporal.internal.MessageReplayRegistration<S, I, O, D>,
     wf: BaseWorkflowContext, through: u64, events: Vec<WorkflowMessage>) -> S fails { WorkflowError, Failure } {
     let state = temporal.internal.WorkflowDefinition.init(r.definition, wf)?
     for event in events {
@@ -172,13 +172,13 @@ priv fn temporal.internal.MessageReplayRegistration.fold<I, D: temporal.internal
     state
 }
 
-priv fn temporal.internal.MessageReplayRegistration.restore<I, D: temporal.internal.WorkflowDefinition<S, O>, S, O>(
+priv fn temporal.internal.MessageReplayRegistration.restore<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Storable, O>(
     r: temporal.internal.MessageReplayRegistration<S, I, O, D>, wf: BaseWorkflowContext, through: u64) -> S fails { WorkflowError, Failure } {
     if temporal.internal.WorkflowDefinition.mode(r.definition) is .Concurrent { return r.fold(wf, through, wf.timeline())? }
     r.fold(wf, through, wf.inbox)?
 }
 
-pub fn temporal.internal.MessageReplayRegistration.state<I, D: temporal.internal.WorkflowDefinition<S, O>, S, O>(r: temporal.internal.MessageReplayRegistration<S, I, O, D>, ctx: WorkflowContext)
+pub fn temporal.internal.MessageReplayRegistration.state<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Storable, O>(r: temporal.internal.MessageReplayRegistration<S, I, O, D>, ctx: WorkflowContext)
     -> S fails { WorkflowError } {
     r.restore(ctx.base(), ctx.history_length()) catch {
         Failure { message } => fail WorkflowError.application(message)
@@ -186,7 +186,7 @@ pub fn temporal.internal.MessageReplayRegistration.state<I, D: temporal.internal
     }
 }
 
-pub fn temporal.internal.MessageReplayRegistration.wait_until<I, D: temporal.internal.WorkflowDefinition<S, O>, S, O>(r: temporal.internal.MessageReplayRegistration<S, I, O, D>,
+pub fn temporal.internal.MessageReplayRegistration.wait_until<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Storable, O>(r: temporal.internal.MessageReplayRegistration<S, I, O, D>,
     mut ctx: WorkflowContext, ready: S -> bool) -> S fails { WorkflowError } {
     loop {
         let state = r.state(ctx)?
@@ -195,17 +195,17 @@ pub fn temporal.internal.MessageReplayRegistration.wait_until<I, D: temporal.int
     }
 }
 
-priv fn temporal.internal.MessageReplayRegistration.wait_for_messages<I, D: temporal.internal.WorkflowDefinition<S, O>, S, O>(
+priv fn temporal.internal.MessageReplayRegistration.wait_for_messages<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Storable, O>(
     r: temporal.internal.MessageReplayRegistration<S, I, O, D>, mut ctx: WorkflowContext) fails { WorkflowError } {
     let _ = r.wait_until(mut ctx) { _ => false }?
 }
 
-pub fn temporal.internal.MessageReplayRegistration.wait_for<I, D: temporal.internal.WorkflowDefinition<S, O>, S, O>(
+pub fn temporal.internal.MessageReplayRegistration.wait_for<I, D: temporal.internal.WorkflowDefinition<S, O>, S: std.Storable, O>(
     r: temporal.internal.MessageReplayRegistration<S, I, O, D>, mut ctx: WorkflowContext, seconds: u64, ready: S -> bool) -> bool fails { WorkflowError } {
     ctx.wait_condition(seconds) { current => ready(r.state(current)?) }?
 }
 
-impl<I, D: temporal.internal.WorkflowDefinition<S, O> + std.Clone, S, O: std.Json> Registry for temporal.internal.MessageReplayRegistration<S, I, O, D> {
+impl<I, D: temporal.internal.WorkflowDefinition<S, O> + std.Clone, S: std.Storable, O: std.Json> Registry for temporal.internal.MessageReplayRegistration<S, I, O, D> {
     fn binary_result(r: temporal.internal.MessageReplayRegistration<S, I, O, D>, name: str, activity: bool) -> bool {
         !activity && name == temporal.internal.WorkflowDefinition.name(r.definition) && byte_result<O>()
     }

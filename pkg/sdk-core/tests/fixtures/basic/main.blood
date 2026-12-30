@@ -52,21 +52,19 @@ priv fn execute(args: Vec<str>) -> str
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+pub fn run_demo() -> u8 needs { temporal.ClientIo, std.sys.Random, std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError } {
-    provide { grpcmtls.Native } {
-        let args = std.os.args()
-        if args.len() < 3 {
-            std.sys.Stdio.eprintln("usage: demo PORT OPERATION QUEUE [TYPE INPUT | RUN_ID [DECISION]]")
-            return 2
-        }
-        let output = execute(args) catch {
-            grpc.Status { code, message, .. } => {
-                std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
-                return 1
-            }
-        }
-        std.sys.Stdio.write_out("$output\n")?
-        0
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: demo PORT OPERATION QUEUE [TYPE INPUT | RUN_ID [DECISION]]")
+        return 2
     }
+    let output = execute(args) catch {
+        grpc.Status { code, message, .. } => {
+            std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("$output\n")?
+    0
 }

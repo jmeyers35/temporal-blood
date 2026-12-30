@@ -1,0 +1,8 @@
+namespace example
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    provide { grpcmtls.Native } {
+        example.run_demo()?
+    }
+}

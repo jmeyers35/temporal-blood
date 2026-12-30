@@ -120,7 +120,7 @@ def verify(app, rev, *, native):
 
 
 if __name__ == "__main__":
-    os.environ.update(BLOOD_TOOLCHAIN="0.0.25", BLOOD_PKG_ALLOW_LOCAL="1")
+    os.environ.update(BLOOD_TOOLCHAIN="0.0.26", BLOOD_PKG_ALLOW_LOCAL="1")
     os.environ.pop("BLOOD_DB", None)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     with TemporaryDirectory(prefix="temporal-consumer-", dir="/tmp") as directory:
