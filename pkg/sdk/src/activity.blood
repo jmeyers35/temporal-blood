@@ -226,7 +226,7 @@ pub trait ActivityInboundInterceptor<T> {
 }
 
 /// The interceptor may rewrite input or headers and return an outcome to skip the handler.
-pub fn Client.execute_intercepted_activity<T: std.Json, I: ActivityInboundInterceptor<T>>(
+pub fn Client.execute_intercepted_activity<T: std.Json + std.Storable, I: ActivityInboundInterceptor<T>>(
     mut c: Client, move task: Activity, interceptor: I, handler: (mut Client, Activity) -> ActivityOutcome<T> fails E)
     needs { ClientIo } fails { grpc.Status, E } {
     let outcome = match interceptor.before(mut task) {

@@ -53,7 +53,7 @@ priv fn BaseWorkflowContext.saved_state<T: std.Json>(wf: BaseWorkflowContext, th
 }
 
 /// Scan a single timeline across task boundaries until the predicate first succeeds.
-pub fn WorkflowContext.wait_state<T: std.Json + Eq>(mut ctx: WorkflowContext, include_results: bool,
+pub fn WorkflowContext.wait_state<T: std.Json + Eq + std.Storable>(mut ctx: WorkflowContext, include_results: bool,
     init: BaseWorkflowContext -> T from {} fails E, apply: (move T, WorkflowMessage) -> T from {} fails E,
     ready: T -> bool) -> T fails { WorkflowError, E } {
     active(ctx)?
@@ -95,7 +95,7 @@ pub fn WorkflowContext.wait_state<T: std.Json + Eq>(mut ctx: WorkflowContext, in
 }
 
 /// Restore workflow state through one activation boundary.
-pub fn BaseWorkflowContext.reduce<T: std.Json + Eq>(wf: BaseWorkflowContext, through: u64, events: Vec<WorkflowMessage>,
+pub fn BaseWorkflowContext.reduce<T: std.Json + Eq + std.Storable>(wf: BaseWorkflowContext, through: u64, events: Vec<WorkflowMessage>,
     init: () -> T from {} fails E, apply: (move T, WorkflowMessage) -> T from {} fails E) -> T fails { E } {
     let previous = wf.saved_state<T>(through) ?? (init()?, 0u64)
     let state = previous.0

@@ -28,7 +28,7 @@ The [workflow interceptor example](../pkg/sdk-core/tests/fixtures/parity/main.bl
 
 ## Workflow handlers
 
-Implement `temporal.Workflow<Input, Output>` on your workflow state. Register the same callbacks on every call to `handlers`. Put workflow logic in the callbacks. The [Reminder workflow](../pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
+Implement `temporal.Workflow<Input, Output>` on your workflow state. Workflow state must satisfy `std.Storable` so the worker can update it during replay. Register the same callbacks on every call to `handlers`. Put workflow logic in the callbacks. The [Reminder workflow](../pkg/sdk/examples/shop/workflows.blood) starts without input, accepts a signal, and answers a query.
 
 ```blood
 @derive(Copy, Eq, std.Json)
@@ -136,6 +136,8 @@ Read the workflow namespace as `info.r#namespace` and the worker's polling names
 Local activities use the workflow's task queue. Fields unavailable on `LocalActivity` default to empty strings or headers, zero, `.None`, or the default priority. Pass `temporal.unknown_local_activity` when the worker has no local activities.
 
 ## Activity dispatch
+
+`Client.execute_intercepted_activity` requires the result type to implement both `std.Json` and `std.Storable`. The interceptor takes ownership of the outcome.
 
 ### Cancellation
 
@@ -401,7 +403,7 @@ Use [client plugins and interceptors](../pkg/sdk-core/tests/fixtures/roots/main.
 
 ### Typed interceptors
 
-Register [typed interceptors](../pkg/client/src/workflow_operations.blood) once with `client.intercepted<Hook>(move hooks)`. The returned `InterceptedClient<Hook>` takes ownership of the client. Its workflow methods take typed requests. Implement `ClientInterceptor<I, O>` for each input and result pair you use. Call `into_client()` to recover the ordinary client or `close()` to close the connection.
+Register [typed interceptors](../pkg/client/src/workflow_operations.blood) once with `client.intercepted<Hook>(move hooks)`. The returned `InterceptedClient<Hook>` takes ownership of the client. Its workflow methods take typed requests. Implement `ClientInterceptor<I, O>` for each input and result pair you use. The output type `O` must satisfy `std.Storable` because `after_operation` can change the result. Call `into_client()` to recover the ordinary client or `close()` to close the connection.
 
 `before_operation` runs in registration order before encoding. It can change arguments and options, return a local result, or fail. Each hook that ran receives the decoded result or error in reverse order through `after_operation`. The [counter client](../pkg/sdk-core/tests/fixtures/clientdemo/main.blood) checks that retries repeat the RPC hooks and run the typed hooks once.
 

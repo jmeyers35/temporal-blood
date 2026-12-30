@@ -1,0 +1,7 @@
+namespace shop
+
+pub fn main() -> u8 {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+        shop.run_shop()
+    }
+}

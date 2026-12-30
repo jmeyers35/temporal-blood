@@ -68,27 +68,43 @@ pub fn main() -> u8 {
         if args.len() != 2 && args.len() != 3 { return 2 }
         let port = std.num.parse_u64(args[0]) ?? 0
         if port == 0 || port > 65535 { return 2 }
+        let queue = otel.http.Queue.new(128) ?? return 1
+        defer { queue.close() }
         if args.len() == 2 {
             let spans = log.Ring.Buffer.new(128)
             defer { spans.close() }
-            provide { log.Ring(spans) } {
+            provide { log.Ring(spans), otel.http.LogSink(queue, .Info) } {
                 if run(port.to_u16(), args[1]) != 0 { return 1 }
             }
-            let records = spans.snapshot()
-            let traces = log.otlp.encode_traces("temporal-blood", records)
-            std.sys.Stdio.eprintln("traces ${records.len()} ${traces.len()}")
+            // Measure the encoded trace batch without sending it to a collector.
+            let stub = http.ClientStubConfig { default_reply: .Some(.Ok { status: 200 }) }
+            let config = otel.http.LogSink.Config { service_name: "temporal-blood" }
+            provide { http.Client.Stub(move stub) } {
+                let _ = otel.http.drain_once(queue, config) ?? return 1
+                let size: u64 = 0
+                for request in http.ClientStubCtrl.requests() {
+                    if request.url.ends_with("/v1/traces") && request.body is .Bytes { data } { size += data.len() }
+                }
+                std.sys.Stdio.eprintln("traces ${spans.len()} $size")
+            }
             return 0
         }
         let collector = std.num.parse_u64(args[2]) ?? 0
         if collector == 0 || collector > 65535 { return 2 }
-        let config = log.otlp.Config { endpoint: "http://127.0.0.1:$collector", service_name: "temporal-blood" }
-        let queue = log.otlp.Queue.new(128)
-        defer { queue.close() }
-        provide { log.otlp.Exporter(queue, .Info) } {
+        let transport = otel.http.Config {
+            endpoint: .Base("http://127.0.0.1:$collector")
+            compression: .Gzip
+            max_retries: 2
+            initial_backoff: std.time.millis(50)
+            max_backoff: std.time.millis(30_000)
+            max_response_bytes: 65_536
+        }
+        let config = otel.http.LogSink.Config { service_name: "temporal-blood", logs: transport.clone(), traces: transport }
+        provide { otel.http.LogSink(queue, .Info) } {
             if run(port.to_u16(), args[1]) != 0 { return 1 }
         }
-        provide { http.DnsLookup, http.ClientFetch(log.otlp.client_fetch_config(config.endpoint)) } {
-            let _ = log.otlp.drain_once(queue, config)
+        provide { http.DnsLookup, http.ClientFetch(config.client_fetch_config()) } {
+            let _ = otel.http.drain_once(queue, config) ?? return 1
         }
         if queue.failed() != 0 || queue.dropped() != 0 || queue.len() != 0 {
             std.sys.Stdio.eprintln(queue.last_error() ?? "incomplete OTLP export")

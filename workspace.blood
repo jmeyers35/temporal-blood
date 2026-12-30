@@ -1,9 +1,12 @@
 Workspace {
+    toolchain: "0.0.26"
     members: [
         "pkg", "pkg/features-harness", "features-blood", "pkg/sdk/examples/*", "pkg/sdk-core/tests/fixtures/*"
+        "pkg/sdk/examples/shop/cli", "pkg/sdk-core/tests/fixtures/basic/cli"
         "pkg/wellknown", "pkg/protojson", "pkg/grpcmtls", "pkg/wasmtime"
     ]
     grants: [
+        Grant { via: ["otel.http", "otel"], caps: [.Clock, .Env, .Random] }
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
