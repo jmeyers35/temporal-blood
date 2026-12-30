@@ -6,7 +6,6 @@ Workspace {
         "pkg/wellknown", "pkg/protojson", "pkg/grpcmtls", "pkg/wasmtime"
     ]
     grants: [
-        Grant { via: ["otel.http", "otel"], caps: [.Clock, .Env, .Random] }
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
