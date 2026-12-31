@@ -205,6 +205,8 @@ Package {
 
 Choose a `tls.Tls` provider once in `main` or each test. Keep the client in that scope through `close()`. The local example uses `tls.Disabled`, which rejects TLS handshakes. For server TLS, add `Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }` and replace `tls.Disabled` with `tls.awslc.Sys, tls.awslc.Live`. Client certificates still use OpenSSL through `grpcmtls.Native`.
 
+Blood 0.0.28 also requires `tls.Tls` for `Registered.replay_with_converter`, `LambdaWorker.run`, and `LambdaWorker.run_with_hooks`. Use `tls.Disabled` for plaintext only. Keep the active provider in scope when a [Lambda worker](docs/reference.md#lambda-shutdown) connects to Temporal over server TLS.
+
 Provide the services in [`main`](pkg/sdk/examples/hello/main.blood). This client checks the local development server on port 7233.
 
 ```rust

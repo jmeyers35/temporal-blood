@@ -467,6 +467,8 @@ With context conversion enabled, `Client.fetch_history_page` remembers pending a
 
 Use [scoped conversion](../pkg/sdk-core/tests/fixtures/conversion/main.blood) for custom payloads and failures. Apply the same conversion when reading histories for replay. [Conversion.convert_failure](../pkg/sdk-core/tests/fixtures/conversion/failures.blood) passes payloads through and gives the callback a typed `FailureDetail`. Match on `info` to identify the failure type.
 
+In Blood 0.0.28, [`Registered.replay_with_converter`](../pkg/sdk/src/replayer.blood) requires `tls.Tls`. Use `tls.Disabled` if the converter runs locally or uses only plaintext connections.
+
 `FailureDetail.cause()` returns an `Option<FailureDetail>`. If the SDK cannot decode the cause, the call fails with `grpc.Status`. Pass a `FailureDetail` to `set_cause` to replace the cause. If the callback returns a gRPC error, conversion stops.
 
 ### Compression and proxies
@@ -480,6 +482,8 @@ Both proxies support cleartext, TLS, and mTLS. Use `basic_auth` only with a trus
 ## Lambda shutdown
 
 Use [`LambdaWorker.run`](../pkg/sdk/src/lambda.blood) in a dedicated Lambda process. The worker stops polling before the invocation deadline so in-flight work can finish. If you manage the process yourself, `LambdaWorker.handle` requires cooperative cancellation.
+
+In Blood 0.0.28, `LambdaWorker.run` and `LambdaWorker.run_with_hooks` require `tls.Tls`. For plaintext connections only, `tls.Disabled` suffices. If the worker connects to Temporal over server TLS, keep an active provider such as `tls.awslc.Sys, tls.awslc.Live` in scope for the entire run.
 
 The watchdog reserves the final 100 ms for a response. If work or cleanup is still running when that window starts, the watchdog attempts to report `DrainTimeout` and exits the process with status 1.
 
