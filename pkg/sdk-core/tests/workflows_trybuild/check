@@ -166,6 +166,18 @@ pub fn EchoPayload(mut wf: temporal.WorkflowContext, input: temporal.Payload)
     args.push(input)
     FirstPayload.call(mut wf, args, 15)?
 }
+
+@derive(temporal.activity)
+pub fn DescribeDeployment(info: temporal.WorkflowExecutionInfo, time: temporal.ExecutionTime,
+    deployment: temporal.WorkerDeploymentSummary) -> str {
+    "${info.workflow_id} on ${deployment.name} at ${time.seconds}"
+}
+
+@derive(temporal.workflow)
+pub fn InspectDeployment(mut wf: temporal.WorkflowContext, info: temporal.WorkflowExecutionInfo,
+    time: temporal.ExecutionTime, deployment: temporal.WorkerDeploymentSummary) -> str fails { temporal.WorkflowError } {
+    DescribeDeployment.call(mut wf, info, time, deployment, 15)?
+}
 BLOOD
 routes=pkg/sdk/examples/teashop/routes_probe.blood
 cat >"$routes" <<'BLOOD'
@@ -186,6 +198,7 @@ BLOOD
 blood check
 echo 'PASS  zero-input workflow and cross-file companions'
 echo 'PASS  workflow and activity accept SDK payload types without transfer markers'
+echo 'PASS  workflow and activity accept SDK JSON inputs without transfer markers'
 
 cp "$routes" routes.original
 sed 's/workflow: "Quote"/workflow: "Ping"/' routes.original >"$routes"
