@@ -14,8 +14,7 @@ SDK_PACKAGES = ("temporal", "grpcmtls", "wasmtime", "protojson", "wellknown")
 PACKAGE = Template("""\
 Package {
     name: "reviewapp"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
-    ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]$ffi
     deps: [
         Dep { name: "temporal", source: .Git { url: "$url", rev: "$rev", path: "pkg" },
               allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }$native
@@ -32,16 +31,41 @@ Package {
 """)
 NATIVE_DEP = Template("""
         Dep { name: "grpcmtls", source: .Git { url: "$url", rev: "$rev", path: "pkg/grpcmtls" },
-              allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }""")
+              allow_ffi: $approved, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }""")
 WORKFLOW_GRANT = """
         Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }"""
-MAIN = """\
+WORKFLOW = """\
 namespace reviewapp
 
 @derive(temporal.workflow)
 pub fn Approve(mut _wf: temporal.WorkflowContext, reviewer: str) -> bool { reviewer == "ada" }
+
+@derive(temporal.heartbeat_activity)
+pub fn Review(ctx: temporal.ActivityContext, reviewer: str) -> bool {
+    ctx.record_heartbeat(reviewer)
+    reviewer == "ada"
+}
 """
-NATIVE_MAIN = MAIN + """
+WORKFLOW_MAIN = WORKFLOW + '''
+test "Approve replays the recorded result and rejects a changed result" {
+    let history = """
+        {"events":[
+            {"eventId":"1","eventType":"EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+             "workflowExecutionStartedEventAttributes":{
+                "workflowType":{"name":"Approve"},
+                "input":{"payloads":[{"metadata":{"encoding":"anNvbi9wbGFpbg=="},"data":"ImFkYSI="}]}}},
+            {"eventId":"2","eventType":"EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED",
+             "workflowExecutionCompletedEventAttributes":{
+                "result":{"payloads":[{"metadata":{"encoding":"anNvbi9wbGFpbg=="},"data":"dHJ1ZQ=="}]}}}
+        ]}
+        """
+    let handler = temporal.register(Approve.Registry {})
+    handler.replay(temporal.history_from_json(history)?)?
+    let changed = temporal.history_from_json(history.replace("dHJ1ZQ==", "ZmFsc2U="))?
+    assert (try handler.replay(changed)) is .Err(error) && error.message == "workflow close decision changed"
+}
+'''
+NATIVE_MAIN = WORKFLOW + """
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
         let connection = temporal.ConnectionOptions {
@@ -51,7 +75,10 @@ pub fn main() -> u8 {
         let result = try {
             let client = temporal.Client.connect(connection)?
             defer { client.close() }
-            client.check_connection()?
+            let workflow = temporal.WorkflowDefinition<Approve.Registry, str, bool> { name: "Approve" }
+            client.start_workflow(workflow, "ada", temporal.WorkflowStartOptions {
+                workflow_id: "approve", task_queue: "review"
+            })?
         }
         if !(result is .Err(error) && error.code is .InvalidArgument && error.message.contains("PEM")) {
             return 1
@@ -61,7 +88,9 @@ pub fn main() -> u8 {
         let stop = std.tasks.CancelSource.new()
         defer { stop.close() }
         let registered = temporal.register(Approve.Registry {})
-        let worker = try registered.run(options, stop, temporal.unknown_activity, { _ => {} })
+        let worker = try registered.run(options, stop, { mut client, task =>
+            client.with_heartbeat_failure(task, Review.invoke_heartbeat)
+        }, { _ => {} })
         if worker is .Err(failure) && failure.message.contains("PEM") { 0 } else { 2 }
     }
 }
@@ -100,13 +129,30 @@ def check_lint(app):
         print(f"ok: 0 lint findings for {target}")
 
 
+def expect_rejection(app, command, diagnostic):
+    result = subprocess.run(["blood", *command], cwd=app, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode != 1 or diagnostic not in result.stdout:
+        raise SystemExit(f"expected {diagnostic!r}, got exit {result.returncode}: {result.stdout}")
+    print(f"ok: {diagnostic}")
+
+
+def native_package(url, rev, *, approved):
+    dep = NATIVE_DEP.substitute(url=url, rev=rev, approved="true" if approved else "false")
+    return PACKAGE.substitute(url=url, rev=rev, ffi="\n    ffi: Ffi {}", native=dep, grant="")
+
+
 def verify(app, rev, *, native):
     app.mkdir()
     url = ROOT.as_uri()
-    dep = NATIVE_DEP.substitute(url=url, rev=rev) if native else ""
-    grant = "" if native else WORKFLOW_GRANT
-    (app / "package.blood").write_text(PACKAGE.substitute(url=url, rev=rev, native=dep, grant=grant))
-    (app / "main.blood").write_text(NATIVE_MAIN if native else MAIN)
+    manifest = app / "package.blood"
+    main = app / "main.blood"
+    main.write_text(NATIVE_MAIN if native else WORKFLOW_MAIN)
+    if native:
+        manifest.write_text(native_package(url, rev, approved=False))
+        expect_rejection(app, ["pkg", "lock"], "direct dependency 'grpcmtls' requires allow_ffi: true")
+        manifest.write_text(native_package(url, rev, approved=True))
+    else:
+        manifest.write_text(PACKAGE.substitute(url=url, rev=rev, ffi="", native="", grant=WORKFLOW_GRANT))
     subprocess.run(["blood", "pkg", "lock"], cwd=app, check=True)
     subprocess.run(["blood", "pkg", "fetch"], cwd=app, check=True)
     check_lock(app, url, rev)
@@ -117,6 +163,13 @@ def verify(app, rev, *, native):
         print("ok: native client and worker reject invalid mTLS credentials")
     else:
         check_lint(app)
+        subprocess.run(["blood", "test"], cwd=app, check=True)
+        main.write_text(WORKFLOW_MAIN + """
+pub fn main() -> u8 {
+    provide { grpcmtls.Native } { 0 }
+}
+""")
+        expect_rejection(app, ["check"], "rejected undeclared_dep: `grpcmtls.Native`")
 
 
 if __name__ == "__main__":

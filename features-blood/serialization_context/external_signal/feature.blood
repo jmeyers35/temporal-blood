@@ -21,7 +21,8 @@ pub fn run_signed_external(ctx: FeatureContext, mut client: temporal.Client) -> 
     options.workflow_id = "${ctx.task_queue}-receiver"
     let receiver = client.start_workflow(BasicSignal.definition(), temporal.Arguments.new(), options)?
     let target = receiver.info.workflow_id
-    let sender = SignedSender.start(mut client, target, ctx.start_options()?)?
+    let workflow = temporal.WorkflowDefinition<SignedSender.Registry, str, str> { name: "SignedSender" }
+    let sender = client.start_workflow(workflow, target, ctx.start_options()?)?
     require(sender.info.workflow_id != target, "sender and receiver must differ")?
     require(sender.get_result(mut client)? == target, "unexpected target workflow ID")?
     require(receiver.get_result(mut client)? == "signaled", "receiver did not get the signal")?

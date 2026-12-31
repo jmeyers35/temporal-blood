@@ -280,7 +280,7 @@ priv fn activity(feature: Feature, mut client: temporal.Client, task: temporal.A
         .Cleanup => features.cleanup_activity(mut client, task)
         .Empty => features.CheckNull.remote(mut client, task)
         .EagerActivity => features.Dummy.remote(mut client, task)
-        .Metrics => features.CommaJoin.remote(mut client, task)
+        .Metrics => client.with_heartbeat_failure(task, features.CommaJoin.invoke_heartbeat)
         .Activity => features.Echo.remote(mut client, task)
         .Transfer => if task.name == "TransferActivity" { features.TransferActivity.remote(mut client, task) }
             else { features.FailWithTransferDetail.remote(mut client, task) }

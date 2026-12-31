@@ -153,6 +153,31 @@ pub fn Ping(mut _wf: temporal.WorkflowContext) -> str { "pong" }
 
 @derive(temporal.heartbeat_activity)
 pub fn Transfer(_ctx: temporal.ActivityContext, item: str) -> str { item.clone() }
+
+@derive(temporal.activity)
+pub fn FirstPayload(args: temporal.Arguments) -> temporal.Payload {
+    args.get<temporal.Payload>(0) ?? temporal.Payload {}
+}
+
+@derive(temporal.workflow)
+pub fn EchoPayload(mut wf: temporal.WorkflowContext, input: temporal.Payload)
+    -> temporal.Payload fails { temporal.WorkflowError } {
+    let args = temporal.Arguments.new()
+    args.push(input)
+    FirstPayload.call(mut wf, args, 15)?
+}
+
+@derive(temporal.activity)
+pub fn DescribeDeployment(info: temporal.WorkflowExecutionInfo, time: temporal.ExecutionTime,
+    deployment: temporal.WorkerDeploymentSummary) -> str {
+    "${info.workflow_id} on ${deployment.name} at ${time.seconds}"
+}
+
+@derive(temporal.workflow)
+pub fn InspectDeployment(mut wf: temporal.WorkflowContext, info: temporal.WorkflowExecutionInfo,
+    time: temporal.ExecutionTime, deployment: temporal.WorkerDeploymentSummary) -> str fails { temporal.WorkflowError } {
+    DescribeDeployment.call(mut wf, info, time, deployment, 15)?
+}
 BLOOD
 routes=pkg/sdk/examples/teashop/routes_probe.blood
 cat >"$routes" <<'BLOOD'
@@ -172,6 +197,8 @@ pub struct Routes {
 BLOOD
 blood check
 echo 'PASS  zero-input workflow and cross-file companions'
+echo 'PASS  workflow and activity accept SDK payload types without transfer markers'
+echo 'PASS  workflow and activity accept SDK JSON inputs without transfer markers'
 
 cp "$routes" routes.original
 sed 's/workflow: "Quote"/workflow: "Ping"/' routes.original >"$routes"
@@ -192,6 +219,22 @@ reject unbound_name 'removing a workflow invalidates its registration'
 cp probe.original "$probe"
 cat >>"$probe" <<'BLOOD'
 
+fn start(mut client: temporal.Client) needs { temporal.ClientIo, std.sys.Random } {
+    let _ = try Ping.start(mut client, temporal.WorkflowStartOptions { workflow_id: "ping", task_queue: "q" })
+}
+BLOOD
+reject 'Ping.start' 'workflow definitions do not generate client starts'
+cp probe.original "$probe"
+cat >>"$probe" <<'BLOOD'
+
+fn remote(mut client: temporal.Client, task: temporal.Activity) needs { temporal.ClientIo, std.tasks.Tasks } {
+    let _ = Transfer.remote(mut client, task)
+}
+BLOOD
+reject 'Transfer.remote' 'heartbeat activities do not generate remote callbacks'
+cp probe.original "$probe"
+cat >>"$probe" <<'BLOOD'
+
 fn invalid(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
     Transfer.local(mut wf, "tea", temporal.LocalActivityOptions {})?
 }
@@ -199,6 +242,27 @@ BLOOD
 reject 'Transfer.local' 'heartbeat activity cannot run locally'
 sed 's/temporal.ActivityContext, item: str/temporal.ActivityContext, move item: str/' probe.original >"$probe"
 reject 'expected borrowed JSON arguments' 'heartbeat activity borrows its input'
+cp probe.original "$probe"
+
+models=features-blood/data_converter/transfer_types/feature.blood
+cp "$models" models.original
+sed '/@temporal.activity(transfer: true)/d' models.original >"$models"
+reject 'missing transfer marker on features.TransferValue: use @temporal.activity(transfer: true)' \
+    'a workflow marker cannot select an activity encoding'
+sed '/@temporal.workflow(transfer: true)/d' models.original >"$models"
+reject 'missing transfer marker on features.TransferValue: use @temporal.workflow(transfer: true)' \
+    'an activity marker cannot select a workflow encoding'
+cp models.original "$models"
+
+cat >>"$probe" <<'BLOOD'
+
+@derive(std.Json)
+struct Unmarked { value: str }
+
+@derive(temporal.workflow)
+fn UnmarkedResult(mut _wf: temporal.WorkflowContext) -> Unmarked { Unmarked { value: "test" } }
+BLOOD
+reject 'missing transfer marker on teashop.Unmarked' 'workflow result requires an explicit encoding'
 cp probe.original "$probe"
 
 approval=pkg/sdk-core/tests/fixtures/approval/main.blood

@@ -38,7 +38,9 @@ pub fn main() -> u8 {
         defer { stop.close() }
         let failed = std.sync.Atomic.new(false)
         let registered = temporal.register(Greeting.Registry {})
-        registered.run(options, stop, greet.remote) { event =>
+        registered.run(options, stop, { mut client, task =>
+            client.with_heartbeat_failure(task, greet.invoke_heartbeat)
+        }) { event =>
             match event {
                 .HistoryHit => stop.cancel()
                 .Retrying { error, .. } | .TaskError { error, .. } | .ShutdownFailed(error) => {

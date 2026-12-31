@@ -18,6 +18,7 @@ pub enum SyncNexus {
 }
 
 @derive(std.Json)
+@temporal.workflow(transfer: false)
 pub struct SyncRequest {
     scenario: SyncNexus
     endpoint: str

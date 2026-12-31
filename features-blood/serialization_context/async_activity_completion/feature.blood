@@ -58,10 +58,11 @@ priv fn check_pending_heartbeat(mut client: temporal.Client, task: PendingActivi
 
 pub fn run_signed_async(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
     needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
+    let workflow = temporal.WorkflowDefinition<SignedAsync.Registry, temporal.Arguments, str> { name: "SignedAsync" }
     for by_token in [true, false] {
         let options = ctx.start_options()?
         if !by_token { options.workflow_id.push("-by-id") }
-        let run = SignedAsync.start(mut client, options)?
+        let run = client.start_workflow(workflow, temporal.Arguments.new(), options)?
         let task = await_pending(mut client, run.info)?
         require(task.run.workflow_id == run.info.workflow_id && task.run.run_id == run.info.run_id, "unexpected workflow execution")?
         require(task.activity_id == "ser-ctx-activity", "unexpected pending activity ID")?

@@ -1,6 +1,7 @@
 namespace temporal
 
 @derive(std.Json)
+@temporal.workflow(transfer: false)
 pub struct WorkflowExecutionInfo {
     pub workflow_id: str
     pub run_id: str

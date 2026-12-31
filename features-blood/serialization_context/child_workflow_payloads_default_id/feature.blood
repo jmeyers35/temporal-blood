@@ -8,7 +8,8 @@ pub fn SignedDefaultParent(mut wf: temporal.WorkflowContext, input: str) -> str 
 
 pub fn run_signed_default_child(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
-    let run = SignedDefaultParent.start(mut client, "hello", ctx.start_options()?)?
+    let workflow = temporal.WorkflowDefinition<SignedDefaultParent.Registry, str, str> { name: "SignedDefaultParent" }
+    let run = client.start_workflow(workflow, "hello", ctx.start_options()?)?
     require(run.get_result(mut client)? == "hello|child", "unexpected child result")?
     let events = client.fetch_raw_history(run.info)?
     let execution = pb_bytes(ctx_attrs(events, 36)?, 3)?

@@ -78,6 +78,7 @@ impl temporal.TransferType<ExecutionMessage> for ConvertedDerived {
 }
 
 @derive(std.Json, Eq)
+@temporal.workflow(transfer: false)
 pub struct PlainValue {
     value: str
     extra: str
@@ -227,9 +228,12 @@ pub fn run_transfers(ctx: FeatureContext, mut client: temporal.Client) -> Outcom
     needs { temporal.ClientIo, std.sys.Random, std.tasks.Tasks } fails { temporal.Failure, grpc.Status } {
     let rejected = ctx.start_options()?
     rejected.workflow_id.push("-failing")
-    let throwing = temporal.WorkflowDefinition<TransferRegistry, ThrowingValue, bool> { name: "ThrowingWorkflow" }
+    let throwing = temporal.WorkflowDefinition<ThrowingWorkflow.Registry, temporal.Payload, bool> { name: "ThrowingWorkflow" }
     let message = "expected transfer conversion failure"
-    let attempted = try ThrowingWorkflow.start(mut client, ThrowingValue { value: message.clone() }, rejected)
+    let attempted = try {
+        let input = temporal.transfer_payload(ThrowingValue { value: message.clone() })?
+        client.start_workflow(throwing, input, rejected)?
+    }
     require(attempted is .Err(error) && error.code is .InvalidArgument && error.message == message,
         "expected workflow start conversion failure")?
     let description = try client.get_workflow_handle(throwing, rejected.workflow_id).describe(mut client)
@@ -255,12 +259,19 @@ pub fn run_transfers(ctx: FeatureContext, mut client: temporal.Client) -> Outcom
         }
     }?
 
-    let run = TransferWorkflow.start(mut client, TransferValue { value: "non-generic" },
-        TransferBox<u64> { value: 123, extra: "client-extra" }, plain_input(),
-        ConvertedDerived { value: "converted-derived", extra: "client-extra", derived_extra: "client-derived-extra" },
-        ctx.start_options()?)?
-    require(run.get_result(mut client)? == TransferValue { value: "workflow-result", extra: TRANSFER_MARKER },
-        "unexpected workflow result")?
-    check_transfer_history(client.fetch_raw_history(run.handle.info)?)?
+    let workflow = temporal.WorkflowDefinition<TransferWorkflow.Registry, temporal.Arguments, temporal.Payload> {
+        name: "TransferWorkflow"
+    }
+    let args = temporal.Arguments.new()
+    args.push(temporal.transfer_payload(TransferValue { value: "non-generic" })?)
+    args.push(temporal.transfer_payload(TransferBox<u64> { value: 123, extra: "client-extra" })?)
+    args.push(plain_input())
+    args.push(temporal.transfer_payload(ConvertedDerived {
+        value: "converted-derived", extra: "client-extra", derived_extra: "client-derived-extra"
+    })?)
+    let run = client.start_workflow(workflow, args, ctx.start_options()?)?
+    let result: TransferValue = temporal.transfer_model(run.get_result(mut client)?)?
+    require(result == TransferValue { value: "workflow-result", extra: TRANSFER_MARKER }, "unexpected workflow result")?
+    check_transfer_history(client.fetch_raw_history(run.info)?)?
     .Passed
 }
