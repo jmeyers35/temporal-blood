@@ -419,14 +419,14 @@ Use `Client.with_payload_converter` when all payloads in the scope share a model
 
 For [mixed arguments](../features-blood/data_converter/transfer_types/feature.blood), implement `TransferType<T>` on the model and `TransferPayload<P>` on its wire type `T`. The latter selects a `PayloadConverter<T>` named `P`.
 
-Declare the encoding on each custom model used directly as an argument or result of a derived function. Primitive types, `std` types such as `Vec<u8>`, `temporal.Payload`, `temporal.Arguments`, and nested fields need no marker.
+Declare the encoding on each custom model used directly as an argument or result of a derived function. Primitive types and nested fields need no marker. Types defined in `std` or `temporal` use ordinary serialization unless they declare a marker for the relevant derive family.
 
 | Function derive | Transfer model | Ordinary serialization |
 | --- | --- | --- |
 | `workflow` or `workflow_client` | `@temporal.workflow(transfer: true)` | `@temporal.workflow(transfer: false)` |
 | `activity`, `heartbeat_activity` or `heartbeat_activity_client` | `@temporal.activity(transfer: true)` | `@temporal.activity(transfer: false)` |
 
-A model used in both workflows and activities needs both rows' markers. Each derive rejects a missing marker for its row. Blood 0.0.26 does not expose `TransferType` implementations to function derives. The generated conversions require those implementations when the marker is `true`. An explicit `false` selects ordinary serialization even if the model implements `TransferType`.
+A custom model used in both workflows and activities needs both rows' markers. Each derive rejects a missing marker for its row. Blood 0.0.26 does not expose `TransferType` implementations to function derives. The generated conversions require those implementations when the marker is `true`. An explicit `false` selects ordinary serialization even if the model implements `TransferType`.
 
 Generated workflow starts accept model arguments, as in `TransferWorkflow.start(mut client, first, box, plain, derived, options)`. For a transfer result, `TransferWorkflowHandle.get_result` returns the model.
 

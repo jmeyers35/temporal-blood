@@ -236,10 +236,10 @@ priv fn binding_call(mut b: std.meta.Builder, s: std.meta.Schema, sig: std.meta.
 
 priv fn has_transfer(s: std.meta.Schema, ty: std.meta.Ty) -> bool fails { std.meta.Refused } {
     let .Named { def, .. } = s.types[ty.id] else { return false }
-    let model = s.defs[def.id].path
-    if model.starts_with("std.") || model == "temporal.Payload" || model == "temporal.Arguments" { return false }
     let marker = std.meta.attr(std.meta.def_attrs(s, def), "transfer")?
     if marker is .Some(.Bool { value }) { return value }
+    let model = s.defs[def.id].path
+    if model.starts_with("std.") || model.starts_with("temporal.") { return false }
     let owner = if s.defs[s.trait_def.id].name.starts_with("workflow") { "workflow" } else { "activity" }
     fail std.meta.Refused { field: "", reason: "missing transfer marker on $model: use @temporal.$owner(transfer: true) for TransferType or @temporal.$owner(transfer: false) for JSON" }
 }
