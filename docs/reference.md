@@ -4,7 +4,7 @@
 
 The [hello worker](../pkg/sdk/examples/hello/main.blood) registers one workflow with `temporal.register(GreetingWorkflow.Registry {})`. The [shop registry](../pkg/sdk/examples/shop/main.blood) combines several workflows and message handlers.
 
-Use `@derive(temporal.workflow)` for a registry and the `start_child_workflow` and `start_child_workflow_with_options` helpers. Clients [start the workflow](../README.md#start-a-workflow) with `client.start_workflow` and a `WorkflowDefinition`. To generate a typed `.start` helper too, use `@derive(temporal.workflow_client)` instead.
+Use `@derive(temporal.workflow)` for a registry and the `start_child_workflow` and `start_child_workflow_with_options` helpers. Use `@derive(temporal.workflow_client)` to also generate a typed `.start` helper that converts transfer inputs and results. If you [start the workflow](../README.md#start-a-workflow) with `client.start_workflow` and a `WorkflowDefinition`, [convert transfer inputs and results explicitly](#payloads-and-failures).
 
 Temporal records derived workflow and activity function names in history. Keep those names and the matching registry strings stable across deployments.
 
@@ -419,7 +419,7 @@ Use `Client.with_payload_converter` when all payloads in the scope share a model
 
 For [mixed arguments](../features-blood/data_converter/transfer_types/feature.blood), implement `TransferType<T>` on the model and `TransferPayload<P>` on its wire type `T`. The latter selects a `PayloadConverter<T>` named `P`.
 
-Declare the encoding on every non-standard named type used directly as an argument or result of a derived function. Primitive types, `std` types such as `Vec<u8>`, and nested fields need no marker.
+Declare the encoding on each custom model used directly as an argument or result of a derived function. Primitive types, `std` types such as `Vec<u8>`, `temporal.Payload`, `temporal.Arguments`, and nested fields need no marker.
 
 | Function derive | Transfer model | Ordinary serialization |
 | --- | --- | --- |
@@ -428,7 +428,11 @@ Declare the encoding on every non-standard named type used directly as an argume
 
 A model used in both workflows and activities needs both rows' markers. Each derive rejects a missing marker for its row. Blood 0.0.26 does not expose `TransferType` implementations to function derives. The generated conversions require those implementations when the marker is `true`. An explicit `false` selects ordinary serialization even if the model implements `TransferType`.
 
-Generated workflow starts accept model arguments, as in `TransferWorkflow.start(mut client, first, box, plain, derived, options)`. For a transfer result, `TransferWorkflowHandle.get_result` returns the model. Generated activity calls also convert inputs and results. For asynchronous calls, use `wf.wait_transfer` with a typed result. Use `NexusTask.sync_transfer` for typed Nexus handlers.
+Generated workflow starts accept model arguments, as in `TransferWorkflow.start(mut client, first, box, plain, derived, options)`. For a transfer result, `TransferWorkflowHandle.get_result` returns the model.
+
+`client.start_workflow` encodes the input with `payloads(input)` and returns a `WorkflowHandle`. Encode each transfer input with `temporal.transfer_payload`. For multiple arguments, push them into `temporal.Arguments` in order. For a transfer result, use `temporal.Payload` as the result type in `WorkflowDefinition` and pass the result of `get_result` to `temporal.transfer_model`.
+
+Generated activity calls also convert inputs and results. For asynchronous calls, use `wf.wait_transfer` with a typed result. Use `NexusTask.sync_transfer` for typed Nexus handlers.
 
 `DataConverter.payload_converter<P, T, M>()` returns a [TransferConverter](../pkg/common/src/transfer.blood) for model `M`. Use it directly or pass it to `Client.with_payload_converter` for standalone operations. Transfer conversion runs once per top-level value. Memos and failure envelopes bypass it but still use codecs and external storage. Use `ActivityFailure.with_transfer_detail` to serialize a model once, or `with_detail` to supply the wire value directly. `decode_failure_detail` returns the wire type in both cases.
 

@@ -9,7 +9,9 @@ To run the quick start, you need [Blood 0.0.26](https://github.com/anomalyco/blo
 
 See the [Rust SDK 1.4.0 comparison](docs/parity.md) for coverage and [limits on AWS Lambda and WebAssembly](docs/parity.md#remaining-gaps).
 
-**Breaking change.** `@derive(temporal.workflow)` no longer generates `.start`. Use [`client.start_workflow`](#start-a-workflow) or replace the derive with `@derive(temporal.workflow_client)` to keep `.start`. For heartbeat activities, replace `@derive(temporal.heartbeat_activity)` with `@derive(temporal.heartbeat_activity_client)` to keep `.remote`. Use one derive per function. Switching derives preserves the wire name and registration.
+**Breaking change.** `@derive(temporal.workflow)` no longer generates `.start`. Switch to `@derive(temporal.workflow_client)` to keep `.start` and automatic conversion of transfer inputs and results. If you call [`client.start_workflow`](#start-a-workflow) directly, [convert transfer inputs and results explicitly](docs/reference.md#payloads-and-failures).
+
+For heartbeat activities, replace `@derive(temporal.heartbeat_activity)` with `@derive(temporal.heartbeat_activity_client)` to keep `.remote`. Use one derive per function. Switching derives preserves the wire name and registration.
 
 For each custom model used directly as an input or result, [declare its encoding](docs/reference.md#payloads-and-failures). Set `transfer: true` for a transfer model or `transfer: false` for ordinary serialization.
 
@@ -128,7 +130,7 @@ Blood ignores grants in fetched packages. If your app is a nested workspace memb
 
 Use `@derive(temporal.workflow)` to define, register, and replay workflows without a server. It generates `Registry`, its `temporal.Registry` implementation, and both child workflow helpers.
 
-To [start a workflow](#start-a-workflow), pass a `temporal.WorkflowDefinition` with the function name to `client.start_workflow`.
+To [start a workflow](#start-a-workflow), pass a `temporal.WorkflowDefinition` with the function name to `client.start_workflow`. If the workflow uses transfer models, [convert them explicitly](docs/reference.md#payloads-and-failures).
 
 Keep the SDK's transitive grants. Omit the local `ffi` declaration, the direct `grpcmtls` dependency, and the `grpcmtls.Native` provider.
 
