@@ -45,7 +45,7 @@ test "mutual TLS unary responses require one complete message and a successful f
     }
 }
 
-test "identity calls reject compressed replies" {
+test "gzip calls accept advertised encodings and identity calls reject them" {
     let encodings: Vec<grpc.Compression> = [.Gzip, .Deflate, .Zstd]
     for encoding in encodings {
         let reply = http.H2Message {
@@ -53,6 +53,7 @@ test "identity calls reject compressed replies" {
             body: grpc.frame_message(b"reply", encoding, grpc.EnvelopeLimits.default())?
             trailers: grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new())
         }
+        assert decode_reply(reply, .Gzip)?.payload == std.bytes.of_str("reply")
         let result = try decode_reply(reply, .Identity)
         assert result is .Err(status) && status.code is .Unimplemented
     }
