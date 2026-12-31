@@ -33,7 +33,7 @@ just skill consumer
 just skill replay
 ```
 
-The consumer omits local FFI and a direct `grpcmtls` dependency. It tests both `@derive(temporal.workflow)` and `impl temporal.Workflow<str, bool> for Review`. It resolves committed HEAD through local Git. Its lock step can fetch Blood packages and write the package cache. Run it only on a trusted checkout. The offline and replay drives include working tree changes present at launch.
+The consumer omits local FFI and a direct `grpcmtls` dependency. It checks `@derive(temporal.heartbeat_activity)` and tests both `@derive(temporal.workflow)` and `impl temporal.Workflow<str, bool> for Review`. It resolves committed HEAD through local Git. Its lock step can fetch Blood packages and write the package cache. Run it only on a trusted checkout. The offline and replay drives include working tree changes present at launch.
 
 Use a fresh run for each live or parity feature so the fixed `bin/` paths and test IDs cannot collide. After Doctor, run these commands from the root. The integration action clones the repository and copies the launch snapshot into the clone.
 

@@ -34,19 +34,19 @@ NATIVE_DEP = Template("""
               allow_ffi: $approved, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }""")
 WORKFLOW_GRANT = """
         Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }"""
-WORKFLOW = Template("""\
+WORKFLOW = """\
 namespace reviewapp
 
-@derive(temporal.workflow$suffix)
+@derive(temporal.workflow)
 pub fn Approve(mut _wf: temporal.WorkflowContext, reviewer: str) -> bool { reviewer == "ada" }
 
-@derive(temporal.heartbeat_activity$suffix)
+@derive(temporal.heartbeat_activity)
 pub fn Review(ctx: temporal.ActivityContext, reviewer: str) -> bool {
     ctx.record_heartbeat(reviewer)
     reviewer == "ada"
 }
-""")
-WORKFLOW_MAIN = WORKFLOW.substitute(suffix="") + '''
+"""
+WORKFLOW_MAIN = WORKFLOW + '''
 test "Approve replays the recorded result and rejects a changed result" {
     let history = """
         {"events":[
@@ -65,7 +65,7 @@ test "Approve replays the recorded result and rejects a changed result" {
     assert (try handler.replay(changed)) is .Err(error) && error.message == "workflow close decision changed"
 }
 '''
-NATIVE_MAIN = WORKFLOW.substitute(suffix="_client") + """
+NATIVE_MAIN = WORKFLOW + """
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
         let connection = temporal.ConnectionOptions {
@@ -75,7 +75,8 @@ pub fn main() -> u8 {
         let result = try {
             let client = temporal.Client.connect(connection)?
             defer { client.close() }
-            Approve.start(mut client, "ada", temporal.WorkflowStartOptions {
+            let workflow = temporal.WorkflowDefinition<Approve.Registry, str, bool> { name: "Approve" }
+            client.start_workflow(workflow, "ada", temporal.WorkflowStartOptions {
                 workflow_id: "approve", task_queue: "review"
             })?
         }
@@ -87,7 +88,9 @@ pub fn main() -> u8 {
         let stop = std.tasks.CancelSource.new()
         defer { stop.close() }
         let registered = temporal.register(Approve.Registry {})
-        let worker = try registered.run(options, stop, Review.remote, { _ => {} })
+        let worker = try registered.run(options, stop, { mut client, task =>
+            client.with_heartbeat_failure(task, Review.invoke_heartbeat)
+        }, { _ => {} })
         if worker is .Err(failure) && failure.message.contains("PEM") { 0 } else { 2 }
     }
 }

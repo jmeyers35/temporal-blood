@@ -223,7 +223,7 @@ fn start(mut client: temporal.Client) needs { temporal.ClientIo, std.sys.Random 
     let _ = try Ping.start(mut client, temporal.WorkflowStartOptions { workflow_id: "ping", task_queue: "q" })
 }
 BLOOD
-reject 'Ping.start' 'workflow start requires workflow_client'
+reject 'Ping.start' 'workflow definitions do not generate client starts'
 cp probe.original "$probe"
 cat >>"$probe" <<'BLOOD'
 
@@ -231,7 +231,7 @@ fn remote(mut client: temporal.Client, task: temporal.Activity) needs { temporal
     let _ = Transfer.remote(mut client, task)
 }
 BLOOD
-reject 'Transfer.remote' 'remote heartbeat callback requires heartbeat_activity_client'
+reject 'Transfer.remote' 'heartbeat activities do not generate remote callbacks'
 cp probe.original "$probe"
 cat >>"$probe" <<'BLOOD'
 
@@ -249,9 +249,9 @@ cp "$models" models.original
 sed '/@temporal.activity(transfer: true)/d' models.original >"$models"
 reject 'missing transfer marker on features.TransferValue: use @temporal.activity(transfer: true)' \
     'a workflow marker cannot select an activity encoding'
-sed 's/@temporal.workflow(transfer: true)/@temporal.workflow_client(transfer: true)/' models.original >"$models"
+sed '/@temporal.workflow(transfer: true)/d' models.original >"$models"
 reject 'missing transfer marker on features.TransferValue: use @temporal.workflow(transfer: true)' \
-    'workflow_client reads the workflow marker even on JSON models'
+    'an activity marker cannot select a workflow encoding'
 cp models.original "$models"
 
 cat >>"$probe" <<'BLOOD'

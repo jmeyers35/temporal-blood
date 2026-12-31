@@ -23,30 +23,9 @@ pub fn temporal.internal.transfer_result<P: PayloadConverter<T>, T: TransferPayl
     transfer_model<P, T, M>(value) catch { status => fail status_error(status) }
 }
 
-pub fn temporal.internal.start_workflow<W, I: std.Json, O>(mut client: Client, name: str, input: I, options: WorkflowStartOptions)
-    -> WorkflowHandle<W, O> needs { ClientIo, std.sys.Random } fails { grpc.Status } {
-    client.start_workflow(WorkflowDefinition<W, I, O> { name: name.clone() }, input, options)?
-}
-
 pub fn WorkflowContext.wait_transfer<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
     mut wf: WorkflowContext, handle: CancellableFuture<Payload>) -> M fails { WorkflowError } {
     temporal.internal.transfer_result<P, T, M>(wf.wait(handle)?)?
-}
-
-/// The generated start binding selects a model result, while the underlying handle exposes the payload.
-pub struct TransferWorkflowHandle<W, M> {
-    pub handle: WorkflowHandle<W, Payload>
-}
-
-pub fn temporal.internal.start_transfer_workflow<W, I: std.Json, M>(mut client: Client, name: str, input: I, options: WorkflowStartOptions)
-    -> TransferWorkflowHandle<W, M> needs { ClientIo, std.sys.Random } fails { grpc.Status } {
-    TransferWorkflowHandle { handle: temporal.internal.start_workflow<W, I, Payload>(mut client, name, input, options)? }
-}
-
-pub fn TransferWorkflowHandle.get_result<W, P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
-    h: TransferWorkflowHandle<W, M>, mut client: Client) -> M
-    needs { ClientIo } fails { grpc.Status } {
-    transfer_model<P, T, M>(h.handle.get_result(mut client)?)?
 }
 
 /// Failures carry the serializer-facing value, even for types with a transfer mapping.

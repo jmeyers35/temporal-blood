@@ -4,7 +4,7 @@
 
 The [hello worker](../pkg/sdk/examples/hello/main.blood) registers one workflow with `temporal.register(GreetingWorkflow.Registry {})`. The [shop registry](../pkg/sdk/examples/shop/main.blood) combines several workflows and message handlers.
 
-Use `@derive(temporal.workflow)` for a registry and the `start_child_workflow` and `start_child_workflow_with_options` helpers. Use `@derive(temporal.workflow_client)` to also generate a typed `.start` helper that converts transfer inputs and results. If you [start the workflow](../README.md#start-a-workflow) with `client.start_workflow` and a `WorkflowDefinition`, [convert transfer inputs and results explicitly](#payloads-and-failures).
+Use `@derive(temporal.workflow)` for a registry and the `start_child_workflow` and `start_child_workflow_with_options` helpers. To [start the workflow](../README.md#start-a-workflow), pass a `temporal.WorkflowDefinition` to `client.start_workflow`. Use the function name as the definition's `name`.
 
 Temporal records derived workflow and activity function names in history. Keep those names and the matching registry strings stable across deployments.
 
@@ -131,7 +131,15 @@ A derived activity converts a message-only `Failure` to a permanent `ActivityFai
 
 ## Activity information
 
-For a remote activity that records heartbeats, use `@derive(temporal.heartbeat_activity)` and take a `temporal.ActivityContext` first. Use `@derive(temporal.heartbeat_activity_client)` instead if the worker needs the generated `.remote` callback. Call `ctx.info()` for the same [`ActivityInfo`](../pkg/sdk/src/activity.blood) that ordinary activities receive. See the [upload worker](../pkg/sdk/examples/activity_heartbeating/main.blood).
+For a remote activity that records heartbeats, use `@derive(temporal.heartbeat_activity)` and take a `temporal.ActivityContext` first. Call `ctx.info()` for the same [`ActivityInfo`](../pkg/sdk/src/activity.blood) that ordinary activities receive.
+
+In the [upload worker](../pkg/sdk/examples/activity_heartbeating/main.blood), the activity callback passes the task to `with_heartbeat_failure`. The client creates the context, runs `Transfer.invoke_heartbeat`, and preserves the last checkpoint on failure.
+
+```blood
+registered.run(options, stop, { mut client, task =>
+	client.with_heartbeat_failure(task, Transfer.invoke_heartbeat)
+}, { _ => {} })?
+```
 
 Read the workflow namespace as `info.r#namespace` and the worker's polling namespace as `info.ns`. Timestamps use Unix milliseconds. Timeouts, including `heartbeat_timeout`, use milliseconds. `ActivityInfo` excludes the task token.
 
@@ -283,7 +291,7 @@ client.check_connection()?
 
 For cleartext on loopback, use `Client.connect_local(port, ns, identity)`. With `Client.connect`, set `allow_private_ips: true` to dial a local or private address.
 
-All clients require [OpenSSL 3 and a direct `grpcmtls` dependency](../README.md#use-the-sdk-in-another-project) for RPCs and cleanup. Provide `grpcmtls.Native` at the application or test root. [Workflow definition packages](../README.md#workflow-definition-packages) can register and replay workflows without a native provider. Either client derive requires local `ffi: Ffi {}` even when unused.
+All clients require [OpenSSL 3 and a direct `grpcmtls` dependency](../README.md#use-the-sdk-in-another-project) for RPCs and cleanup. Provide `grpcmtls.Native` at the application or test root. [Workflow definition packages](../README.md#workflow-definition-packages) can register and replay workflows without a native provider.
 
 In helpers, `needs { temporal.ClientIo }` covers `grpcmtls.Native`, `std.sys.Net`, `std.sys.Poll`, and `std.sys.Clock`. `Client.connect` also needs `std.sys.Random`, `std.sys.Dns`, and `std.sys.TlsRoots`.
 
@@ -423,16 +431,29 @@ Declare the encoding on each custom model used directly as an argument or result
 
 | Function derive | Transfer model | Ordinary serialization |
 | --- | --- | --- |
-| `workflow` or `workflow_client` | `@temporal.workflow(transfer: true)` | `@temporal.workflow(transfer: false)` |
-| `activity`, `heartbeat_activity` or `heartbeat_activity_client` | `@temporal.activity(transfer: true)` | `@temporal.activity(transfer: false)` |
+| `workflow` | `@temporal.workflow(transfer: true)` | `@temporal.workflow(transfer: false)` |
+| `activity` or `heartbeat_activity` | `@temporal.activity(transfer: true)` | `@temporal.activity(transfer: false)` |
 
 A custom model used in both workflows and activities needs both rows' markers. Each derive rejects a missing marker for its row. Blood 0.0.26 does not expose `TransferType` implementations to function derives. The generated conversions require those implementations when the marker is `true`. An explicit `false` selects ordinary serialization even if the model implements `TransferType`.
 
-Generated workflow starts accept model arguments, as in `TransferWorkflow.start(mut client, first, box, plain, derived, options)`. For a transfer result, `TransferWorkflowHandle.get_result` returns the model.
+If the workflow input and result share a model type, [start the workflow and read its result](../pkg/sdk-core/tests/transfer_tests.blood) inside the same `Client.with_payload_converter` scope. Pass the model to `start_workflow` and use the model as the result type in `WorkflowDefinition`.
 
-`client.start_workflow` encodes the input with `payloads(input)` and returns a `WorkflowHandle`. Encode each transfer input with `temporal.transfer_payload`. For multiple arguments, push them into `temporal.Arguments` in order. For a transfer result, use `temporal.Payload` as the result type in `WorkflowDefinition` and pass the result of `get_result` to `temporal.transfer_model`.
+For mixed arguments, the converter sees serialized payloads without their Blood types. One scope applies the same converter to every payload. Push each argument into `temporal.Arguments` in declaration order. Convert only the transfer models. For a transfer result, request a `temporal.Payload` and decode it once.
 
-Generated activity calls also convert inputs and results. For asynchronous calls, use `wf.wait_transfer` with a typed result. Use `NexusTask.sync_transfer` for typed Nexus handlers.
+```blood
+let workflow = temporal.WorkflowDefinition<TransferWorkflow.Registry, temporal.Arguments, temporal.Payload> {
+	name: "TransferWorkflow"
+}
+let args = temporal.Arguments.new()
+args.push(temporal.transfer_payload(first)?)
+args.push(temporal.transfer_payload(box)?)
+args.push(plain)
+args.push(temporal.transfer_payload(derived)?)
+let run = client.start_workflow(workflow, args, options)?
+let result: TransferValue = temporal.transfer_model(run.get_result(mut client)?)?
+```
+
+Generated activity calls convert inputs and results. For asynchronous calls, use `wf.wait_transfer` with a typed result. Use `NexusTask.sync_transfer` for typed Nexus handlers.
 
 `DataConverter.payload_converter<P, T, M>()` returns a [TransferConverter](../pkg/common/src/transfer.blood) for model `M`. Use it directly or pass it to `Client.with_payload_converter` for standalone operations. Transfer conversion runs once per top-level value. Memos and failure envelopes bypass it but still use codecs and external storage. Use `ActivityFailure.with_transfer_detail` to serialize a model once, or `with_detail` to supply the wire value directly. `decode_failure_detail` returns the wire type in both cases.
 

@@ -126,18 +126,35 @@ test "transfer errors fail the workflow task without closing the execution" {
     }
 }
 
-@derive(temporal.workflow_client)
+@derive(temporal.workflow)
 fn OffsetEcho(mut _ctx: WorkflowContext, input: OffsetValue) -> OffsetValue { input }
 
-test "generated workflow start sends the transfer value and returns a model handle" {
-    provide { grpcmtls.Native, std.sys.Host } {
+test "a scoped converter maps typed workflow inputs and results once" {
+    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
-        let client = recording_client(calls, 1)
+        let complete = proto.Writer.new()
+        complete.message(1, payloads(OffsetValue { value: 9 }))
+        let history = proto.Writer.new()
+        history.message(1, runtime_event(2, 2, 7, complete.view_of()))
+        let page = proto.Writer.new()
+        page.message(1, history.view_of())
+        let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
+        assert replies.send(worker_reply(named("run"))).is_ok()
+        assert replies.send(worker_reply(page.view_of())).is_ok()
+        replies.close()
+        let client = Client { ns: "ns", identity: "client", channel: .Intercepted(InterceptedRpc { calls: calls.sink(), replies }) }
         defer { client.close() }
-        let handle: TransferWorkflowHandle<OffsetEcho.Registry, OffsetValue> = OffsetEcho.start(mut client,
-            OffsetValue { value: 8 }, WorkflowStartOptions { workflow_id: "offset", task_queue: "q" })?
-        assert handle.handle.info.run_id == "run"
+        let workflow = WorkflowDefinition<OffsetEcho.Registry, OffsetValue, OffsetValue> { name: "OffsetEcho" }
+        let options = WorkflowStartOptions { workflow_id: "offset", task_queue: "q" }
+        let converter = DataConverter {}.payload_converter<DefaultPayloadConverter<OffsetValue>, OffsetValue, OffsetValue>()
+        let (run_id, result) = client.with_payload_converter(converter) { mut c =>
+            try {
+                let handle = c.start_workflow(workflow, OffsetValue { value: 8 }, options)?
+                (handle.info.run_id.clone(), handle.get_result(mut c)?)
+            }
+        }?
+        assert run_id == "run" && result.value == 8
         let request = sent_payload(calls, "StartWorkflowExecution")?
         assert text_field(bytes_field(request, 3)?, 1)? == "OffsetEcho"
         assert decode_payloads<OffsetValue>(bytes_field(request, 5)?)?.value == 9

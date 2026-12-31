@@ -8,7 +8,7 @@ pub fn SignedFailingActivity() -> str fails { temporal.ActivityFailure } {
     }
 }
 
-@derive(temporal.workflow_client)
+@derive(temporal.workflow)
 pub fn SignedFailure(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
     let task = SignedFailingActivity.start(mut wf, temporal.ActivityOptions {
         activity_id: "ser-ctx-activity"
@@ -27,7 +27,8 @@ pub fn SignedFailure(mut wf: temporal.WorkflowContext) -> str fails { temporal.W
 
 pub fn run_signed_failure(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
-    let run = SignedFailure.start(mut client, ctx.start_options()?)?
+    let workflow = temporal.WorkflowDefinition<SignedFailure.Registry, temporal.Arguments, str> { name: "SignedFailure" }
+    let run = client.start_workflow(workflow, temporal.Arguments.new(), ctx.start_options()?)?
     let result = try run.get_result(mut client)
     require(result is .Err(error) && error.code is .FailedPrecondition && error.message.ends_with(": workflow failed"),
         "expected workflow failure")?

@@ -1,6 +1,6 @@
 namespace features
 
-@derive(temporal.workflow_client)
+@derive(temporal.workflow)
 pub fn SignedContinue(mut wf: temporal.WorkflowContext, remaining: u64) -> str fails { temporal.WorkflowError } {
     if remaining > 0 { wf.continue_as_new(remaining - 1, temporal.ContinueAsNewOptions {})? }
     "done"
@@ -8,7 +8,8 @@ pub fn SignedContinue(mut wf: temporal.WorkflowContext, remaining: u64) -> str f
 
 pub fn run_signed_continue(ctx: FeatureContext, mut client: temporal.Client) -> Outcome
     needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
-    let run = SignedContinue.start(mut client, 1, ctx.start_options()?)?
+    let workflow = temporal.WorkflowDefinition<SignedContinue.Registry, u64, str> { name: "SignedContinue" }
+    let run = client.start_workflow(workflow, 1, ctx.start_options()?)?
     require(run.get_result(mut client)? == "done", "unexpected continued workflow result")?
     let first = client.fetch_raw_history(run.info)?
     let last = client.fetch_raw_history(temporal.WorkflowExecutionInfo.current(run.info.workflow_id))?

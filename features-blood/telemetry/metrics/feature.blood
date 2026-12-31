@@ -1,6 +1,6 @@
 namespace features
 
-@derive(temporal.heartbeat_activity_client)
+@derive(temporal.heartbeat_activity)
 pub fn CommaJoin(ctx: temporal.ActivityContext, values: Vec<str>) -> str {
     let h = ctx.metrics_handler()
     let tagged = h.with_tags([("mytag", "mytagvalue")])

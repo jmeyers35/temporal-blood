@@ -35,7 +35,7 @@ Run `just lint` to check test links and [paired cases](../pkg/sdk-core/tests/par
 
 ## Workflow clients
 
-Callers of [`client.start_workflow`](../README.md#start-a-workflow) must convert [transfer inputs and results](reference.md#payloads-and-failures) explicitly. The `temporal.workflow_client` derive generates a typed `.start` helper that handles these conversions.
+Both SDKs start workflows with [`client.start_workflow`](../README.md#start-a-workflow). Blood takes a `WorkflowDefinition` where Rust takes `Workflow::run`. For [mixed transfer arguments](reference.md#payloads-and-failures), Blood callers encode each transfer model and decode the result explicitly.
 
 As in Rust, `WorkflowExecutionInfo` identifies the target of a handle and `WorkflowExecution` describes a listed execution. Blood [workflow handles](reference.md#client-handles) borrow the client for each RPC.
 
@@ -176,6 +176,8 @@ As in Rust, `WorkflowExecutionInfo` identifies the target of a handle and `Workf
 | Virtual workflow tests | Yes | [Server-backed tests](https://github.com/temporalio/sdk-rust/blob/7b3b3f47bfa49240a5bb07ed328ab277860ad3f6/crates/sdk/src/testing.rs#L514) | The synchronous simulator retries a failed reminder after 500 ms and matches both live workers. For real workflows, `LocalWorkflowEnvironment.with_client` starts a fresh loopback server with the installed CLI and releases it on success or error. The server uses wall time. | Paired [approval-retry · attempt](../pkg/sdk-core/tests/parity.py#L646), [approval-retry · result](../pkg/sdk-core/tests/parity.py#L647), [approval-inflight](../pkg/sdk-core/tests/parity.py#L321), [local result](../pkg/sdk-core/tests/integ_tests/local_env.sh#L8), [cleanup](../pkg/sdk-core/tests/integ_tests/local_env.sh#L12) |
 
 ## Remote activities
+
+The Rust worker passes an `ActivityContext` to the registered activity. In Blood, the [worker callback](reference.md#activity-information) calls `client.with_heartbeat_failure(task, Transfer.invoke_heartbeat)` to supply that context.
 
 | Feature | Blood | Rust 1.4.0 | What the test observes | Test |
 | --- | --- | --- | --- | --- |

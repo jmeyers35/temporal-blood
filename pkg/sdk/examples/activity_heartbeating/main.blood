@@ -8,7 +8,7 @@ pub struct Workflows {
     transfer: Transfer.Metadata = Transfer.Metadata {}
 }
 
-@derive(temporal.heartbeat_activity_client)
+@derive(temporal.heartbeat_activity)
 pub fn Transfer(ctx: temporal.ActivityContext, item: str) -> str
     needs { std.tasks.Tasks, std.sys.Stdio } fails { temporal.ActivityFailure } {
     let saved = ctx.heartbeat_details<str>() catch {
@@ -50,7 +50,9 @@ pub fn main() -> u8 {
         let port = std.num.parse_u64(args[0]) ?? 0
         if port == 0 || port > 65535 { return 2 }
         let options = temporal.WorkerOptions.local(port.to_u16(), args[1])
-        temporal.register(Workflows {}).worker_with_observer(options, Transfer.remote, temporal.unknown_local_activity) { event =>
+        temporal.register(Workflows {}).worker_with_observer(options, { mut client, task =>
+            client.with_heartbeat_failure(task, Transfer.invoke_heartbeat)
+        }, temporal.unknown_local_activity) { event =>
             if event.task_error() is .Some(message) { std.sys.Stdio.eprintln(message) }
         } catch {
             temporal.Failure { message } => {

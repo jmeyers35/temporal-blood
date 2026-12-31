@@ -9,9 +9,7 @@ To run the quick start, you need [Blood 0.0.26](https://github.com/anomalyco/blo
 
 See the [Rust SDK 1.4.0 comparison](docs/parity.md) for coverage and [limits on AWS Lambda and WebAssembly](docs/parity.md#remaining-gaps).
 
-**Breaking change.** `@derive(temporal.workflow)` no longer generates `.start`. Switch to `@derive(temporal.workflow_client)` to keep `.start` and automatic conversion of transfer inputs and results. If you call [`client.start_workflow`](#start-a-workflow) directly, [convert transfer inputs and results explicitly](docs/reference.md#payloads-and-failures).
-
-For heartbeat activities, replace `@derive(temporal.heartbeat_activity)` with `@derive(temporal.heartbeat_activity_client)` to keep `.remote`. Use one derive per function. Switching derives preserves the wire name and registration.
+**Breaking change.** We removed the generated workflow `.start` and heartbeat activity `.remote` helpers. Use `@derive(temporal.workflow)` and [start the workflow with `client.start_workflow`](#start-a-workflow). For `@derive(temporal.heartbeat_activity)`, call `client.with_heartbeat_failure(task, Transfer.invoke_heartbeat)` in the [worker activity callback](docs/reference.md#activity-information). Ordinary activities still generate `.remote`.
 
 For each custom model used directly as an input or result, [declare its encoding](docs/reference.md#payloads-and-failures). Set `transfer: true` for a transfer model or `transfer: false` for ordinary serialization.
 
@@ -130,7 +128,7 @@ Blood ignores grants in fetched packages. If your app is a nested workspace memb
 
 Use `@derive(temporal.workflow)` to define, register, and replay workflows without a server. It generates `Registry`, its `temporal.Registry` implementation, and both child workflow helpers.
 
-To [start a workflow](#start-a-workflow), pass a `temporal.WorkflowDefinition` with the function name to `client.start_workflow`. If the workflow uses transfer models, [convert them explicitly](docs/reference.md#payloads-and-failures).
+To [start a workflow](#start-a-workflow), pass a `temporal.WorkflowDefinition` with the function name to `client.start_workflow`. For transfer models, [choose a scoped converter or convert each argument explicitly](docs/reference.md#payloads-and-failures).
 
 Keep the SDK's transitive grants. Omit the local `ffi` declaration, the direct `grpcmtls` dependency, and the `grpcmtls.Native` provider.
 
@@ -166,9 +164,7 @@ Package {
 
 Add `temporal` and `grpcmtls` as direct dependencies. Remove the transitive grant for `grpcmtls`.
 
-Declare `ffi: Ffi {}` in your app's `package.blood` for `temporal.workflow_client` or `temporal.heartbeat_activity_client`. Their generated helpers need `grpcmtls.Native` even if you never call them. The [SDK manifest](pkg/package.blood) also declares `ffi`.
-
-Blood requires a direct dependency with `allow_ffi: true` to provide `grpcmtls.Native` in `main` or a test. Client calls and `close()` need this service even for cleartext. [grpcmtls](pkg/grpcmtls/package.blood) declares the OpenSSL link libraries. Your app can omit the `ssl` and `crypto` entries.
+Declare `ffi: Ffi {}` in the executable package that links the native transport. Blood requires a direct dependency with `allow_ffi: true` to provide `grpcmtls.Native` in `main` or a test. Client calls and `close()` need this service even for cleartext. [grpcmtls](pkg/grpcmtls/package.blood) declares the OpenSSL link libraries. Your app can omit the `ssl` and `crypto` entries.
 
 ```blood
 Package {

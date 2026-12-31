@@ -69,7 +69,7 @@ pub fn Validate(item: str) -> str needs { std.sys.Clock } fails { temporal.Activ
     item.clone()
 }
 
-@derive(temporal.heartbeat_activity_client)
+@derive(temporal.heartbeat_activity)
 pub fn Transfer(ctx: temporal.ActivityContext, scenario: str) -> str
     needs { std.tasks.Tasks } fails { temporal.ActivityFailure } {
     if ctx.info().attempt == 1 {

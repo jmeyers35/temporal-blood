@@ -1,6 +1,6 @@
 namespace features
 
-@derive(temporal.workflow_client)
+@derive(temporal.workflow)
 pub fn SignedActivityWorkflow(mut wf: temporal.WorkflowContext, input: str) -> str fails { temporal.WorkflowError } {
     let task = wf.start_activity<str, str>("WithHeartbeat", input, temporal.ActivityOptions {
         activity_id: "ser-ctx-activity"
@@ -31,7 +31,8 @@ pub fn signed_activity(mut client: temporal.Client, task: temporal.Activity) -> 
 
 pub fn run_signed_activity(ctx: FeatureContext, mut client: temporal.Client, control: WorkerControl) -> Outcome
     needs { temporal.ClientIo, std.sys.Random } fails { temporal.Failure, grpc.Status } {
-    let run = SignedActivityWorkflow.start(mut client, "hello", ctx.start_options()?)?
+    let workflow = temporal.WorkflowDefinition<SignedActivityWorkflow.Registry, str, str> { name: "SignedActivityWorkflow" }
+    let run = client.start_workflow(workflow, "hello", ctx.start_options()?)?
     require(run.get_result(mut client)? == "hello|beat", "activity retry lost input or heartbeat details")?
     let events = client.fetch_raw_history(run.info)?
     let scheduled = ctx_attrs(events, 15)?

@@ -107,13 +107,13 @@ test "worker shutdown allows the handler to complete or fail after grace expires
     }
 }
 
-@derive(temporal.heartbeat_activity_client)
+@derive(temporal.heartbeat_activity)
 fn Checkpoint(ctx: ActivityContext, item: OffsetValue) -> bool fails { ActivityFailure } {
     ctx.record_heartbeat(item.value)
     fail ActivityFailure.retryable("Retry", "resume upload")
 }
 
-test "generated heartbeat callback returns the last checkpoint with a retryable failure" {
+test "a retryable activity failure includes the last heartbeat checkpoint" {
     provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
@@ -124,7 +124,7 @@ test "generated heartbeat callback returns the last checkpoint with a retryable 
         wire.message(5, named("Checkpoint"))
         wire.message(8, payloads(OffsetValue { value: 9 }))
         let .Some(task) = activity_task(wire.view_of(), "default", "q")? else { assert false; return }
-        let .Failed(error) = Checkpoint.remote(mut client, task) else { assert false; return }
+        let .Failed(error) = client.with_heartbeat_failure(task, Checkpoint.invoke_heartbeat) else { assert false; return }
         assert !error.non_retryable && error.message == "resume upload"
         assert decode_payloads<u64>(error.last_heartbeat_details)? == 8
     }

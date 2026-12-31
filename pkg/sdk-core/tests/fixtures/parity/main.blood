@@ -13,7 +13,7 @@ pub struct Workflows {
 priv fn activities(mut client: temporal.Client, task: temporal.Activity)
     -> temporal.ActivityOutcome<std.json.Value> needs { temporal.ClientIo, std.tasks.Tasks } {
     match task.name {
-        "Transfer" => Transfer.remote(mut client, task)
+        "Transfer" => client.with_heartbeat_failure(task, Transfer.invoke_heartbeat)
         "Validate" => Validate.remote(mut client, task)
         _ => temporal.unknown_activity(mut client, task)
     }
