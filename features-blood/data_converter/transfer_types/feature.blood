@@ -102,7 +102,7 @@ impl temporal.TransferType<ExecutionMessage> for ThrowingValue {
     }
 }
 
-@derive(temporal.workflow)
+@derive(temporal.workflow_client)
 pub fn ThrowingWorkflow(mut _wf: temporal.WorkflowContext, _input: ThrowingValue) -> bool fails { temporal.WorkflowError } {
     fail temporal.WorkflowError.application("throwing converter started a workflow")
 }
@@ -140,7 +140,7 @@ priv fn check_detail(details: Vec<u8>) fails { grpc.Status } {
     }
 }
 
-@derive(temporal.workflow)
+@derive(temporal.workflow_client)
 pub fn TransferWorkflow(mut wf: temporal.WorkflowContext, non_generic: TransferValue, box: TransferBox<u64>,
     plain: PlainValue, converted: ConvertedDerived) -> TransferValue fails { temporal.WorkflowError } {
     try {

@@ -1,6 +1,6 @@
 namespace features
 
-@derive(temporal.workflow)
+@derive(temporal.workflow_client)
 pub fn SignedDefaultParent(mut wf: temporal.WorkflowContext, input: str) -> str fails { temporal.WorkflowError } {
     let child = SignedChild.start_child_workflow_with_options(mut wf, input, temporal.ChildWorkflowOptions {})?
     wf.wait(child)?

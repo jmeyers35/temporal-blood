@@ -8,7 +8,7 @@ pub fn SignedFailingActivity() -> str fails { temporal.ActivityFailure } {
     }
 }
 
-@derive(temporal.workflow)
+@derive(temporal.workflow_client)
 pub fn SignedFailure(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
     let task = SignedFailingActivity.start(mut wf, temporal.ActivityOptions {
         activity_id: "ser-ctx-activity"

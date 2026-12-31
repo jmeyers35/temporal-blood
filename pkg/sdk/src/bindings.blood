@@ -78,8 +78,20 @@ pub trait ActivityMetadata {
 
 /// The function name is the workflow type on the wire. Keep it stable across releases and replay.
 @deriver(temporal.internal.derive_workflow,
-    outputs: ["struct {T}.Registry", "impl temporal.Registry for {T}.Registry", "fn {T}.start_child_workflow", "fn {T}.start_child_workflow_with_options", "fn {T}.start"],
+    outputs: ["struct {T}.Registry", "impl temporal.Registry for {T}.Registry", "fn {T}.start_child_workflow", "fn {T}.start_child_workflow_with_options"],
     attrs: temporal.BindingAttrs,
+    uses: [WorkflowContext, CancellableFuture, Arguments, Arguments.new, Arguments.push, output,
+        Payload, temporal.internal.transfer_command, temporal.internal.transfer_result,
+        WorkflowError, Registry, temporal.internal.check_workflow, temporal.internal.unknown_message,
+        temporal.internal.workflow_bytes, temporal.internal.empty_snapshot, temporal.internal.unknown_handler,
+        WorkflowContext.base, BaseWorkflowContext.argument, BaseWorkflowContext.argument_at, ChildWorkflowOptions,
+        temporal.internal.start_child_workflow, WorkflowContext.start_child_workflow])
+pub trait workflow {}
+
+/// Adds a typed client start to the workflow registry and child helpers.
+@deriver(temporal.internal.derive_workflow_client,
+    outputs: ["struct {T}.Registry", "impl temporal.Registry for {T}.Registry", "fn {T}.start_child_workflow", "fn {T}.start_child_workflow_with_options", "fn {T}.start"],
+    attr_owner: temporal.workflow,
     uses: [WorkflowContext, CancellableFuture, Arguments, Arguments.new, Arguments.push, output,
         Payload, temporal.internal.transfer_command, temporal.internal.transfer_result,
         transfer_payload, Client, WorkflowStartOptions, WorkflowHandle, temporal.internal.start_workflow,
@@ -89,7 +101,7 @@ pub trait ActivityMetadata {
         temporal.internal.workflow_bytes, temporal.internal.empty_snapshot, temporal.internal.unknown_handler,
         WorkflowContext.base, BaseWorkflowContext.argument, BaseWorkflowContext.argument_at, ChildWorkflowOptions,
         temporal.internal.start_child_workflow, WorkflowContext.start_child_workflow])
-pub trait workflow {}
+pub trait workflow_client {}
 
 /// Generates typed remote and local calls. Only the worker callbacks require the function's services.
 @deriver(temporal.internal.derive_activity,
@@ -107,10 +119,24 @@ pub trait workflow {}
         LocalActivity, LocalActivity.argument, LocalActivity.argument_at, LocalActivityOutcome, Activity.info, LocalActivity.info])
 pub trait activity {}
 
-/// Generates remote calls for a function whose first parameter borrows an ActivityContext.
+/// Generates workflow calls and a handler that borrows an ActivityContext.
 @deriver(temporal.internal.derive_heartbeat_activity,
-    outputs: ["struct {T}.Metadata", "impl temporal.ActivityMetadata for {T}.Metadata", "fn {T}.start", "fn {T}.call", "fn {T}.invoke_heartbeat", "fn {T}.remote"],
+    outputs: ["struct {T}.Metadata", "impl temporal.ActivityMetadata for {T}.Metadata", "fn {T}.start", "fn {T}.call", "fn {T}.invoke_heartbeat"],
     attrs: temporal.BindingAttrs,
+    uses: [WorkflowContext, CancellableFuture, Arguments, Arguments.new, Arguments.push, output,
+        Payload, temporal.internal.transfer_input, temporal.internal.transfer_output,
+        temporal.internal.transfer_command, temporal.internal.transfer_result,
+        ActivityOptions, WorkflowContext.start_activity, temporal.internal.call_activity,
+        ActivityMetadata, temporal.internal.activity_bytes, Failure, ActivityFailure, ActivityInfo, ActivityContext,
+        Activity, Activity.argument, Activity.argument_at, std.json.Value,
+        temporal.internal.check_activity, ActivityFailure.permanent,
+        std.Result, heartbeat_input])
+pub trait heartbeat_activity {}
+
+/// Adds the remote worker callback that sends heartbeats through the client.
+@deriver(temporal.internal.derive_heartbeat_activity_client,
+    outputs: ["struct {T}.Metadata", "impl temporal.ActivityMetadata for {T}.Metadata", "fn {T}.start", "fn {T}.call", "fn {T}.invoke_heartbeat", "fn {T}.remote"],
+    attr_owner: temporal.heartbeat_activity,
     uses: [WorkflowContext, CancellableFuture, Arguments, Arguments.new, Arguments.push, output,
         Payload, temporal.internal.transfer_input, temporal.internal.transfer_output,
         temporal.internal.transfer_command, temporal.internal.transfer_result,
@@ -119,7 +145,7 @@ pub trait activity {}
         Client, Activity, Activity.argument, Activity.argument_at, std.json.Value, ActivityOutcome,
         temporal.internal.check_activity, ActivityFailure.permanent,
         std.Result, Client.with_heartbeat_failure, std.tasks.Tasks, grpcmtls.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, heartbeat_input])
-pub trait heartbeat_activity {}
+pub trait heartbeat_activity_client {}
 
 priv fn param(name: str, ty: std.meta.Ty, mode: std.meta.Convention) -> std.meta.ParamSig {
     std.meta.ParamSig { name: name.clone(), ty, convention: mode, attrs: [], refined: .None }
@@ -265,6 +291,14 @@ priv fn first_is(s: std.meta.Schema, sig: std.meta.FnSig, ty: std.meta.Def) -> b
 }
 
 pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    workflow_plan(s, false)?
+}
+
+pub fn temporal.internal.derive_workflow_client(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    workflow_plan(s, true)?
+}
+
+priv fn workflow_plan(s: std.meta.Schema, client: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let d = s.defs[s.target.id]
     let .Fn { sig, .. } = d.shape else { return .Refuse { field: "", reason: "expected a workflow function" } }
     let valid = first_is(s, sig, binding(s, "WorkflowContext")?) && sig.params[0].convention is .Inout
@@ -296,8 +330,6 @@ pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DeriveP
     let unit = std.meta.unit(mut b)
     let id = std.meta.push_ty(mut b, .Str)
     let options = binding_ty(mut b, s, "ChildWorkflowOptions")?
-    let start_options = binding_ty(mut b, s, "WorkflowStartOptions")?
-    let start = if has_transfer(s, sig.return_type) { "internal.start_transfer_workflow" } else { "internal.start_workflow" }
     let items: Vec<std.meta.Item> = [
         .Struct { name: "${d.name}.Registry", fields: [] }
         .Impl { trait_def: binding(s, "Registry")?, self_type: registry, fns: [
@@ -315,22 +347,34 @@ pub fn temporal.internal.derive_workflow(s: std.meta.Schema) -> std.meta.DeriveP
         ] }
         binding_call(mut b, s, sig, 1, "start_child_workflow", binding(s, "internal.start_child_workflow")?, "id", id)?
         binding_call(mut b, s, sig, 1, "start_child_workflow_with_options", binding(s, "WorkflowContext.start_child_workflow")?, "options", options)?
-        binding_call(mut b, s, sig, 1, "start", binding(s, start)?, "start_options", start_options)?
     ]
+    if client {
+        let start_options = binding_ty(mut b, s, "WorkflowStartOptions")?
+        let start = if has_transfer(s, sig.return_type) { "internal.start_transfer_workflow" } else { "internal.start_workflow" }
+        items.push(binding_call(mut b, s, sig, 1, "start", binding(s, start)?, "start_options", start_options)?)
+    }
     std.meta.items(b, items)
 }
 
 pub fn temporal.internal.derive_activity(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
-    activity_plan(s, false)?
+    activity_plan(s, .Plain)?
 }
 
 pub fn temporal.internal.derive_heartbeat_activity(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
-    activity_plan(s, true)?
+    activity_plan(s, .Heartbeat)?
 }
 
-priv fn activity_plan(s: std.meta.Schema, heartbeat: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+pub fn temporal.internal.derive_heartbeat_activity_client(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    activity_plan(s, .HeartbeatClient)?
+}
+
+@derive(Copy)
+priv enum ActivityBinding { Plain, Heartbeat, HeartbeatClient }
+
+priv fn activity_plan(s: std.meta.Schema, kind: ActivityBinding) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let d = s.defs[s.target.id]
     let .Fn { sig, .. } = d.shape else { return .Refuse { field: "", reason: "expected an activity function" } }
+    let heartbeat = !(kind is .Plain)
     let context = first_is(s, sig, binding(s, "ActivityContext")?)
     if heartbeat != context {
         return .Refuse { field: "", reason: if heartbeat { "expected a leading temporal.ActivityContext" }
@@ -392,27 +436,28 @@ priv fn activity_plan(s: std.meta.Schema, heartbeat: bool) -> std.meta.DerivePla
             items.push(.Fn { name: "${d.name}.$suffix", params: [param("task", task_ty, .Read)], return_type: json,
                 needs: needs.clone(), overflow: .Default, body })
             body = forward(mut b, std.meta.emitted_def(index), [], [std.meta.read_arg(std.meta.param(mut b, if local { 0 } else { 1 }))])
-        }
-        let outcome = if local { binding(s, "LocalActivityOutcome")? } else { binding(s, "ActivityOutcome")? }
-        let result = std.meta.push_ty(mut b, .Named { def: outcome, args: [json] })
-        body = activity_outcome(mut b, s, if heartbeat { binding(s, "std.Result")? } else { outcome }, json, body, typed, heartbeat)?
-        if heartbeat {
-            let heartbeat_needs = needs.clone()
+        } else {
+            body = activity_outcome(mut b, s, binding(s, "std.Result")?, json, body, typed, true)?
+            let ctx = binding_ty(mut b, s, "ActivityContext")?
+            let failure = binding_ty(mut b, s, "ActivityFailure")?
+            let ret = binding_ty(mut b, s, "std.Result", [json, failure])?
+            let index = items.len()
+            items.push(.Fn { name: "${d.name}.invoke_heartbeat", params: [param("ctx", ctx, .Read)], return_type: ret,
+                needs: needs.clone(), overflow: .Default, body })
+            if kind is .Heartbeat { break }
             for service in ["grpcmtls.Native", "std.tasks.Tasks", "std.sys.Net", "std.sys.Poll", "std.sys.Clock"] {
                 let def = binding(s, service)?
                 let included = false
                 for need in sig.needs { if need.id == def.id { included = true } }
                 if !included { needs.push(std.meta.push_ty(mut b, .Named { def, args: [] })) }
             }
-            let ctx = binding_ty(mut b, s, "ActivityContext")?
-            let failure = binding_ty(mut b, s, "ActivityFailure")?
-            let ret = binding_ty(mut b, s, "std.Result", [json, failure])?
-            let handler = std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(items.len()) })
-            items.push(.Fn { name: "${d.name}.invoke_heartbeat", params: [param("ctx", ctx, .Read)], return_type: ret,
-                needs: heartbeat_needs, overflow: .Default, body })
+            let handler = std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(index) })
             body = forward(mut b, binding(s, "Client.with_heartbeat_failure")?, [json], [std.meta.inout_arg(std.meta.param(mut b, 0)),
                 std.meta.read_arg(std.meta.param(mut b, 1)), std.meta.read_arg(handler)], false)
         }
+        let outcome = if local { binding(s, "LocalActivityOutcome")? } else { binding(s, "ActivityOutcome")? }
+        let result = std.meta.push_ty(mut b, .Named { def: outcome, args: [json] })
+        if !heartbeat { body = activity_outcome(mut b, s, outcome, json, body, typed, false)? }
         let params: Vec<std.meta.ParamSig> = []
         if !local { params.push(param(if heartbeat { "client" } else { "_client" }, binding_ty(mut b, s, "Client")?, .Inout)) }
         params.push(param("task", task_ty, .Read))

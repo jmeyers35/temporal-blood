@@ -3,7 +3,7 @@ namespace features
 @derive(temporal.activity)
 pub fn SignedLocal(input: str) -> str { "$input|local" }
 
-@derive(temporal.workflow)
+@derive(temporal.workflow_client)
 pub fn SignedLocalWorkflow(mut wf: temporal.WorkflowContext, input: str) -> str fails { temporal.WorkflowError } {
     SignedLocal.local(mut wf, input, temporal.LocalActivityOptions {
         activity_id: "ser-ctx-activity", start_to_close_ms: 10_000, include_arguments_in_marker: true

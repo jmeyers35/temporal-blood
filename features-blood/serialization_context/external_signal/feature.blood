@@ -1,6 +1,6 @@
 namespace features
 
-@derive(temporal.workflow)
+@derive(temporal.workflow_client)
 pub fn SignedSender(mut wf: temporal.WorkflowContext, receiver: str) -> str fails { temporal.WorkflowError } {
     let sent = wf.signal_workflow(temporal.WorkflowExecutionInfo.current(receiver), "my_signal", "signaled")?
     let _ = wf.wait(sent)?

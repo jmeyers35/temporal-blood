@@ -192,6 +192,22 @@ reject unbound_name 'removing a workflow invalidates its registration'
 cp probe.original "$probe"
 cat >>"$probe" <<'BLOOD'
 
+fn start(mut client: temporal.Client) needs { temporal.ClientIo, std.sys.Random } {
+    let _ = try Ping.start(mut client, temporal.WorkflowStartOptions { workflow_id: "ping", task_queue: "q" })
+}
+BLOOD
+reject 'Ping.start' 'workflow start requires workflow_client'
+cp probe.original "$probe"
+cat >>"$probe" <<'BLOOD'
+
+fn remote(mut client: temporal.Client, task: temporal.Activity) needs { temporal.ClientIo, std.tasks.Tasks } {
+    let _ = Transfer.remote(mut client, task)
+}
+BLOOD
+reject 'Transfer.remote' 'remote heartbeat callback requires heartbeat_activity_client'
+cp probe.original "$probe"
+cat >>"$probe" <<'BLOOD'
+
 fn invalid(mut wf: temporal.WorkflowContext) -> str fails { temporal.WorkflowError } {
     Transfer.local(mut wf, "tea", temporal.LocalActivityOptions {})?
 }

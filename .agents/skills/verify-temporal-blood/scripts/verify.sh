@@ -21,16 +21,14 @@ consumer() {
     cat >package.blood <<BLOOD
 Package {
     name: "reviewapp"
-    ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "temporal", source: .Git { url: "file://$root", rev: "$rev", path: "pkg" },
               allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "grpcmtls", source: .Git { url: "file://$root", rev: "$rev", path: "pkg/grpcmtls" },
-              allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
         Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["temporal", "grpcmtls"], allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["temporal", "http", "schedule"], caps: [.Clock] }
         Grant { via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }

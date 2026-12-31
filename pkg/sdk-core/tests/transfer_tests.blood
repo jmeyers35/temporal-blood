@@ -1,6 +1,7 @@
 namespace temporal
 
 @derive(std.Json, Copy)
+@temporal.workflow(transfer: true)
 priv struct OffsetValue {
     value: u64
 }
@@ -12,6 +13,17 @@ impl TransferType<OffsetValue> for OffsetValue {
 
 impl TransferPayload<DefaultPayloadConverter<OffsetValue>> for OffsetValue {
     fn converter() -> DefaultPayloadConverter<OffsetValue> { DefaultPayloadConverter {} }
+}
+
+@derive(temporal.workflow)
+fn DoubleValue(mut _ctx: WorkflowContext, input: OffsetValue) -> OffsetValue {
+    OffsetValue { value: input.value * 2 }
+}
+
+test "workflow definitions convert transfer values on input and output" {
+    let env = test_workflow(DoubleValue.Registry {}, "DoubleValue", OffsetValue { value: 9 })?
+    let result: OffsetValue = env.result()?
+    assert result.value == 17
 }
 
 test "one transfer step around the payload converter, inside codecs" {
@@ -110,5 +122,23 @@ test "transfer errors fail the workflow task without closing the execution" {
             assert result is .Err(status) && status == expected
             assert bytes_field(reply, 1)? == b"token" && text_field(bytes_field(reply, 3)?, 1)? == expected.message
         }
+    }
+}
+
+@derive(temporal.workflow_client)
+fn OffsetEcho(mut _ctx: WorkflowContext, input: OffsetValue) -> OffsetValue { input }
+
+test "generated workflow start sends the transfer value and returns a model handle" {
+    provide { grpcmtls.Native, std.sys.Host } {
+        let calls = std.sync.Channel.unbounded<RpcRequest>()
+        defer { calls.release() }
+        let client = recording_client(calls, 1)
+        defer { client.close() }
+        let handle: TransferWorkflowHandle<OffsetEcho.Registry, OffsetValue> = OffsetEcho.start(mut client,
+            OffsetValue { value: 8 }, WorkflowStartOptions { workflow_id: "offset", task_queue: "q" })?
+        assert handle.handle.info.run_id == "run"
+        let request = sent_payload(calls, "StartWorkflowExecution")?
+        assert text_field(bytes_field(request, 3)?, 1)? == "OffsetEcho"
+        assert decode_payloads<OffsetValue>(bytes_field(request, 5)?)?.value == 9
     }
 }

@@ -1,6 +1,6 @@
 namespace mtlsworker
 
-@derive(temporal.heartbeat_activity)
+@derive(temporal.heartbeat_activity_client)
 pub fn greet(ctx: temporal.ActivityContext, name: str) -> str needs { std.tasks.Tasks } {
     ctx.record_heartbeat(name)
     let _ = ctx.wait_cancelled(1500)

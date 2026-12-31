@@ -1,6 +1,6 @@
 namespace features
 
-@derive(temporal.workflow)
+@derive(temporal.workflow_client)
 pub fn SignedActivityWorkflow(mut wf: temporal.WorkflowContext, input: str) -> str fails { temporal.WorkflowError } {
     let task = wf.start_activity<str, str>("WithHeartbeat", input, temporal.ActivityOptions {
         activity_id: "ser-ctx-activity"

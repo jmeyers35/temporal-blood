@@ -35,6 +35,8 @@ Run `just lint` to check test links and [paired cases](../pkg/sdk-core/tests/par
 
 ## Workflow clients
 
+Blood clients call [`client.start_workflow`](../README.md#start-a-workflow). The optional `temporal.workflow_client` derive also generates a typed `.start` helper.
+
 As in Rust, `WorkflowExecutionInfo` identifies the target of a handle and `WorkflowExecution` describes a listed execution. Blood [workflow handles](reference.md#client-handles) borrow the client for each RPC.
 
 | Feature | Blood | Rust 1.4.0 | What the test observes | Test |

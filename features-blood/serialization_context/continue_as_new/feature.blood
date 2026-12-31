@@ -1,6 +1,6 @@
 namespace features
 
-@derive(temporal.workflow)
+@derive(temporal.workflow_client)
 pub fn SignedContinue(mut wf: temporal.WorkflowContext, remaining: u64) -> str fails { temporal.WorkflowError } {
     if remaining > 0 { wf.continue_as_new(remaining - 1, temporal.ContinueAsNewOptions {})? }
     "done"

@@ -8,7 +8,7 @@ pub struct Workflows {
     transfer: Transfer.Metadata = Transfer.Metadata {}
 }
 
-@derive(temporal.heartbeat_activity)
+@derive(temporal.heartbeat_activity_client)
 pub fn Transfer(ctx: temporal.ActivityContext, item: str) -> str
     needs { std.tasks.Tasks, std.sys.Stdio } fails { temporal.ActivityFailure } {
     let saved = ctx.heartbeat_details<str>() catch {
