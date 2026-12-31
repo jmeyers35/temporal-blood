@@ -12,7 +12,12 @@ pub struct Config {
 }
 
 priv const TLS_CHUNK: u64 = 16384
-priv const MAX_BODY: u64 = 4_194_309
+
+// At 4 MiB, zstd has the largest gRPC wire ceiling. Include the 5-byte envelope.
+priv fn max_wire_body() -> u64 {
+    let limit = grpc.EnvelopeLimits.default().max_recv_message_bytes
+    limit + (limit >> 8) + 5
+}
 
 pub struct Channel {
     priv fd: std.os.Fd
@@ -75,7 +80,7 @@ priv fn dial_server(config: Config, host: str, deadline: u64) -> std.os.Fd
 
 priv fn open_protocol() -> Protocol {
     let output = std.bytes.Bytes.new()
-    let conn = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, max_body: MAX_BODY }, mut output)
+    let conn = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, max_body: max_wire_body() }, mut output)
     Protocol { conn, output }
 }
 
@@ -148,7 +153,7 @@ priv fn Protocol.exchange(mut s: Protocol, deadline: u64, id: u32, body: [u8])
                     complete = end_stream
                 }
                 .Data { stream, bytes, end_stream } if stream == id => {
-                    if reply.body.len() + bytes.len() > MAX_BODY { fail grpc.Status.resource_exhausted("response too large") }
+                    if reply.body.len() + bytes.len() > max_wire_body() { fail grpc.Status.resource_exhausted("response too large") }
                     reply.body.push_bytes(bytes)
                     s.conn.release_stream_capacity_lazy(id, bytes.len(), mut s.output)?
                     complete = end_stream
@@ -190,7 +195,7 @@ priv fn prepare_unary(path: str, scheme: str, authority: str, payload: [u8], mov
     let compression = options.compression
     let body = grpc.frame_message(payload, compression, grpc.EnvelopeLimits.default())?
     let headers = grpc.request_headers(path, scheme, authority, move options, now)?
-    // The pinned gRPC package advertises gzip even for identity requests.
+    // The pinned gRPC package advertises all codecs even for identity requests.
     if compression is .Identity {
         for i in 0..headers.len() {
             if headers[i].named("grpc-accept-encoding") {
@@ -214,7 +219,6 @@ priv fn protocol_unary(mut s: Protocol, path: str, authority: str, payload: [u8]
     if s.failed { fail grpc.Status.unavailable("mTLS connection closed") }
     let rpc = prepare_unary(path, "https", authority, payload, move options, timeout)?
     if Plaintext.interrupted(rpc.deadline) is .Some(reason) { fail reason }
-    if rpc.message.body.len() > MAX_BODY { fail grpc.Status.resource_exhausted("request too large") }
     s.failed = true
     let reply = try {
         let id = s.conn.open_stream(move rpc.message.headers, false, mut s.output)?
