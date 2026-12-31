@@ -417,9 +417,18 @@ Pass `span.context()` as the parent of a [`TracingInterceptor<W, I, O>`](../feat
 
 Use `Client.with_payload_converter` when all payloads in the scope share a model type. Implement `PayloadConverter<T>` to map values to and from `Payload`. For protobuf, `Payload.protobuf` records the encoding and message type. `Payload.message` checks both before returning the bytes.
 
-For [mixed arguments](../features-blood/data_converter/transfer_types/feature.blood), implement `TransferType<T>` on the model and `TransferPayload<P>` on its wire type `T`. The latter selects a `PayloadConverter<T>` named `P`. Use `@temporal.workflow(transfer: true)` for both workflow derives and `@temporal.activity(transfer: true)` for ordinary activities.
+For [mixed arguments](../features-blood/data_converter/transfer_types/feature.blood), implement `TransferType<T>` on the model and `TransferPayload<P>` on its wire type `T`. The latter selects a `PayloadConverter<T>` named `P`.
 
-Generated workflow starts accept model arguments, as in `TransferWorkflow.start(mut client, first, box, plain, derived, options)`. The handle's `get_result` returns the model. Generated activity calls also convert inputs and results. For asynchronous calls, use `wf.wait_transfer` with a typed result. Use `NexusTask.sync_transfer` for typed Nexus handlers.
+Declare the encoding on every non-standard named type used directly as an argument or result of a derived function. Primitive types, `std` types such as `Vec<u8>`, and nested fields need no marker.
+
+| Function derive | Transfer model | Ordinary serialization |
+| --- | --- | --- |
+| `workflow` or `workflow_client` | `@temporal.workflow(transfer: true)` | `@temporal.workflow(transfer: false)` |
+| `activity`, `heartbeat_activity` or `heartbeat_activity_client` | `@temporal.activity(transfer: true)` | `@temporal.activity(transfer: false)` |
+
+A model used in both workflows and activities needs both rows' markers. Each derive rejects a missing marker for its row. Blood 0.0.26 does not expose `TransferType` implementations to function derives. The generated conversions require those implementations when the marker is `true`. An explicit `false` selects ordinary serialization even if the model implements `TransferType`.
+
+Generated workflow starts accept model arguments, as in `TransferWorkflow.start(mut client, first, box, plain, derived, options)`. For a transfer result, `TransferWorkflowHandle.get_result` returns the model. Generated activity calls also convert inputs and results. For asynchronous calls, use `wf.wait_transfer` with a typed result. Use `NexusTask.sync_transfer` for typed Nexus handlers.
 
 `DataConverter.payload_converter<P, T, M>()` returns a [TransferConverter](../pkg/common/src/transfer.blood) for model `M`. Use it directly or pass it to `Client.with_payload_converter` for standalone operations. Transfer conversion runs once per top-level value. Memos and failure envelopes bypass it but still use codecs and external storage. Use `ActivityFailure.with_transfer_detail` to serialize a model once, or `with_detail` to supply the wire value directly. `decode_failure_detail` returns the wire type in both cases.
 

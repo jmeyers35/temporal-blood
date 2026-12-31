@@ -78,6 +78,7 @@ impl temporal.TransferType<ExecutionMessage> for ConvertedDerived {
 }
 
 @derive(std.Json, Eq)
+@temporal.workflow(transfer: false)
 pub struct PlainValue {
     value: str
     extra: str

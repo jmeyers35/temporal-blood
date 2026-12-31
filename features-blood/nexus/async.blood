@@ -13,6 +13,7 @@ pub enum AsyncNexus {
 }
 
 @derive(std.Json)
+@temporal.workflow(transfer: false)
 pub struct AsyncCall {
     scenario: AsyncNexus
     endpoint: str

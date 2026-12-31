@@ -1,7 +1,7 @@
 namespace temporal
 
 @derive(Copy)
-pub struct BindingAttrs { transfer: bool = false }
+pub struct BindingAttrs { transfer: bool }
 
 pub fn temporal.internal.transfer_input<P: PayloadConverter<T>, T: TransferPayload<P>, M: TransferType<T>>(
     value: Payload) -> M fails { Failure } {

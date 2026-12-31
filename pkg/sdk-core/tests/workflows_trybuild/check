@@ -217,6 +217,27 @@ sed 's/temporal.ActivityContext, item: str/temporal.ActivityContext, move item: 
 reject 'expected borrowed JSON arguments' 'heartbeat activity borrows its input'
 cp probe.original "$probe"
 
+models=features-blood/data_converter/transfer_types/feature.blood
+cp "$models" models.original
+sed '/@temporal.activity(transfer: true)/d' models.original >"$models"
+reject 'missing transfer marker on features.TransferValue: use @temporal.activity(transfer: true)' \
+    'a workflow marker cannot select an activity encoding'
+sed 's/@temporal.workflow(transfer: true)/@temporal.workflow_client(transfer: true)/' models.original >"$models"
+reject 'missing transfer marker on features.TransferValue: use @temporal.workflow(transfer: true)' \
+    'workflow_client reads the workflow marker even on JSON models'
+cp models.original "$models"
+
+cat >>"$probe" <<'BLOOD'
+
+@derive(std.Json)
+struct Unmarked { value: str }
+
+@derive(temporal.workflow)
+fn UnmarkedResult(mut _wf: temporal.WorkflowContext) -> Unmarked { Unmarked { value: "test" } }
+BLOOD
+reject 'missing transfer marker on teashop.Unmarked' 'workflow result requires an explicit encoding'
+cp probe.original "$probe"
+
 approval=pkg/sdk-core/tests/fixtures/approval/main.blood
 cp "$approval" approval.original
 for field in workflow_id task_queue; do

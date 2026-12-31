@@ -2,6 +2,7 @@ namespace temporal
 
 @derive(std.Json, Copy)
 @temporal.workflow(transfer: true)
+@temporal.activity(transfer: true)
 priv struct OffsetValue {
     value: u64
 }

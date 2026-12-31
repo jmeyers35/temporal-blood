@@ -2,6 +2,7 @@ namespace features
 
 @derive(Copy, std.Json)
 @std.Json(deny_unknown_fields)
+@temporal.workflow(transfer: false)
 pub struct SpecMessage {
     pub spec: bool
 }

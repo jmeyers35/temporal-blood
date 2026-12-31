@@ -108,8 +108,8 @@ test "worker shutdown allows the handler to complete or fail after grace expires
 }
 
 @derive(temporal.heartbeat_activity_client)
-fn Checkpoint(ctx: ActivityContext, item: str) -> bool fails { ActivityFailure } {
-    ctx.record_heartbeat(item)
+fn Checkpoint(ctx: ActivityContext, item: OffsetValue) -> bool fails { ActivityFailure } {
+    ctx.record_heartbeat(item.value)
     fail ActivityFailure.retryable("Retry", "resume upload")
 }
 
@@ -122,10 +122,10 @@ test "generated heartbeat callback returns the last checkpoint with a retryable 
         let wire = proto.Writer.new()
         wire.bytes(1, "token")
         wire.message(5, named("Checkpoint"))
-        wire.message(8, payloads("part 1"))
+        wire.message(8, payloads(OffsetValue { value: 9 }))
         let .Some(task) = activity_task(wire.view_of(), "default", "q")? else { assert false; return }
         let .Failed(error) = Checkpoint.remote(mut client, task) else { assert false; return }
         assert !error.non_retryable && error.message == "resume upload"
-        assert decode_payloads<str>(error.last_heartbeat_details)? == "part 1"
+        assert decode_payloads<u64>(error.last_heartbeat_details)? == 8
     }
 }
