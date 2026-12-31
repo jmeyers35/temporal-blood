@@ -153,6 +153,19 @@ pub fn Ping(mut _wf: temporal.WorkflowContext) -> str { "pong" }
 
 @derive(temporal.heartbeat_activity)
 pub fn Transfer(_ctx: temporal.ActivityContext, item: str) -> str { item.clone() }
+
+@derive(temporal.activity)
+pub fn FirstPayload(args: temporal.Arguments) -> temporal.Payload {
+    args.get<temporal.Payload>(0) ?? temporal.Payload {}
+}
+
+@derive(temporal.workflow)
+pub fn EchoPayload(mut wf: temporal.WorkflowContext, input: temporal.Payload)
+    -> temporal.Payload fails { temporal.WorkflowError } {
+    let args = temporal.Arguments.new()
+    args.push(input)
+    FirstPayload.call(mut wf, args, 15)?
+}
 BLOOD
 routes=pkg/sdk/examples/teashop/routes_probe.blood
 cat >"$routes" <<'BLOOD'
@@ -172,6 +185,7 @@ pub struct Routes {
 BLOOD
 blood check
 echo 'PASS  zero-input workflow and cross-file companions'
+echo 'PASS  workflow and activity accept SDK payload types without transfer markers'
 
 cp "$routes" routes.original
 sed 's/workflow: "Quote"/workflow: "Ping"/' routes.original >"$routes"
