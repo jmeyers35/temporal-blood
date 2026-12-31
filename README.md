@@ -5,7 +5,7 @@
 
 Write Temporal workflows and activities in [Blood](https://github.com/anomalyco/blood). This SDK is experimental.
 
-To run the quick start, you need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang, the OpenSSL 3 development libraries, and a Temporal Server. The [Temporal CLI](https://github.com/temporalio/cli/releases) includes a local development server.
+To run the quick start, you need [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang, the OpenSSL 3 development libraries, and a Temporal Server. The [Temporal CLI](https://github.com/temporalio/cli/releases) includes a local development server.
 
 See the [Rust SDK 1.4.0 comparison](docs/parity.md) for coverage and [limits on AWS Lambda and WebAssembly](docs/parity.md#remaining-gaps).
 
@@ -132,7 +132,7 @@ To [start a workflow](#start-a-workflow), pass a `temporal.WorkflowDefinition` w
 
 Keep the SDK's transitive grants. Omit the local `ffi` declaration, the direct `grpcmtls` dependency, and the `grpcmtls.Native` provider.
 
-```blood
+```rust
 Package {
 	name: "app"
 	caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -149,29 +149,30 @@ Package {
 		}
 	]
 	grants: [
-		Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-		Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
-		Grant { via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-		Grant { via: ["temporal", "http", "schedule"], caps: [.Clock] }
-		Grant { via: ["temporal", "tls"], caps: [.Fs] }
-		Grant { via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
-		Grant { via: ["temporal", "wasmtime"], allow_ffi: true }
+		Grant { source: .Blood, via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+		Grant { source: .Git { url: "https://github.com/jmeyers35/temporal-blood", path: "pkg/grpcmtls" }, via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+		Grant { source: .Blood, via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+		Grant { source: .Blood, via: ["temporal", "http", "schedule"], caps: [.Clock] }
+		Grant { source: .Blood, via: ["temporal", "tls"], caps: [.Fs] }
+		Grant { source: .Blood, via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
+		Grant { source: .Git { url: "https://github.com/jmeyers35/temporal-blood", path: "pkg/wasmtime" }, via: ["temporal", "wasmtime"], allow_ffi: true }
 	]
 }
 ```
 
 ### Executable clients and workers
 
-Add `temporal` and `grpcmtls` as direct dependencies. Remove the transitive grant for `grpcmtls`.
+Add `temporal`, `grpcmtls`, and `tls` as direct dependencies. Remove the transitive grants for `grpcmtls` and `tls`.
 
 Declare `ffi: Ffi {}` in the executable package that links the native transport. Blood requires a direct dependency with `allow_ffi: true` to provide `grpcmtls.Native` in `main` or a test. Client calls and `close()` need this service even for cleartext. [grpcmtls](pkg/grpcmtls/package.blood) declares the OpenSSL link libraries. Your app can omit the `ssl` and `crypto` entries.
 
-```blood
+```rust
 Package {
 	name: "app"
 	caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
 	ffi: Ffi {}
 	deps: [
+		Dep { name: "tls", source: .Blood, caps: [.Fs] }
 		Dep {
 			name: "temporal"
 			source: .Git {
@@ -194,23 +195,24 @@ Package {
 		}
 	]
 	grants: [
-		Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-		Grant { via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-		Grant { via: ["temporal", "http", "schedule"], caps: [.Clock] }
-		Grant { via: ["temporal", "tls"], caps: [.Fs] }
-		Grant { via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
-		Grant { via: ["temporal", "wasmtime"], allow_ffi: true }
+		Grant { source: .Blood, via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+		Grant { source: .Blood, via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+		Grant { source: .Blood, via: ["temporal", "http", "schedule"], caps: [.Clock] }
+		Grant { source: .Blood, via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
+		Grant { source: .Git { url: "https://github.com/jmeyers35/temporal-blood", path: "pkg/wasmtime" }, via: ["temporal", "wasmtime"], allow_ffi: true }
 	]
 }
 ```
 
+Choose a `tls.Tls` provider once in `main` or each test. Keep the client in that scope through `close()`. The local example uses `tls.Disabled`, which rejects TLS handshakes. For server TLS, add `Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }` and replace `tls.Disabled` with `tls.awslc.Sys, tls.awslc.Live`. Client certificates still use OpenSSL through `grpcmtls.Native`.
+
 Provide the services in [`main`](pkg/sdk/examples/hello/main.blood). This client checks the local development server on port 7233.
 
-```blood
+```rust
 namespace app
 
 pub fn main() -> u8 {
-	provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
+	provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native, tls.Disabled } {
 		let options = temporal.ConnectionOptions {
 			host: "127.0.0.1"
 			security: .Cleartext

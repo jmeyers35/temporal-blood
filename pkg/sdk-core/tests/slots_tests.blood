@@ -60,7 +60,7 @@ test "a rejected close can be polled again only for the server's UnhandledComman
     task.bytes(1, "token")
     task.message(3, named("Sum"))
     task.message(8, history.view_of())
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.new<RpcRequest>(6)
         defer { calls.release() }
         let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(6)

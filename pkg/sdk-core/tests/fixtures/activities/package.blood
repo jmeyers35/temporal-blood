@@ -3,6 +3,7 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
     entry: "activities.main"
     deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "grpcmtls", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "example", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env] }
         Dep { name: "temporal", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }

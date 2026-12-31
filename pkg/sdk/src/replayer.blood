@@ -181,7 +181,7 @@ pub fn replay_history<T: std.Json, H: ?Discard + temporal.internal.WorkflowHandl
 /// Decode recorded payloads before entering deterministic workflow code.
 /// Only a configured external storage driver can perform network I/O here.
 pub fn Registered.replay_with_converter<R: Registry>(h: Registered<R>, history: Vec<Vec<u8>>, converter: DataConverter)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failure } {
     let decoded: Vec<Vec<u8>> = []
     for event in history {
         let data = convert_fields(converter, "history.HistoryEvent", event, false, 0) catch {

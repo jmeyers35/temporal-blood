@@ -233,8 +233,8 @@ priv fn decode_reply(reply: http.H2Message, compression: grpc.Compression) -> gr
         call.apply_trailers_only(grpc.parse_trailers_only(reply.headers)?)
     } else {
         let head = grpc.parse_response_headers(reply.headers)?
-        if compression is .Identity && head.encoding is .Gzip {
-            fail grpc.Status.unimplemented("gzip response was not negotiated")
+        if compression is .Identity && !(head.encoding is .Identity) {
+            fail grpc.Status.unimplemented("${head.encoding.wire_name()} response was not negotiated")
         }
         call.apply_initial_headers(move head)?
         call.feed_data(reply.body)?

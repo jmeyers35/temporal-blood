@@ -80,7 +80,7 @@ test "storage reference uses Rust protobuf JSON names and preserves encoded size
 }
 
 test "request conversion excludes searchable values and preserves unknown bytes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let options = WorkflowStartOptions { workflow_id: "id", task_queue: "q" }
         options.search_attributes.put_search("Category", .Keyword("tea"))
         options.memo.put("name", "tea")
@@ -98,7 +98,7 @@ test "request conversion excludes searchable values and preserves unknown bytes"
 }
 
 test "update protocol Any encodes only recognized update bodies" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let converter = DataConverter {}.then(.Gzip)
         let request = update_request("ns", "me", WorkflowExecutionInfo.current("id"), "add", payloads("tea"), WorkflowUpdateOptions { update_id: "u" })?
         let raw = bytes_field(request.view_of(), 5)?
@@ -147,7 +147,7 @@ test "failure converters can edit the message without losing the source, retry d
 }
 
 test "failure attributes and causes use the payload codec and preserve unknown fields" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let cause = FailureDetail.new("nested", .Application(ApplicationFailureInfo { error_type: "Cause" }))
         cause.stack_trace = "nested trace"
         let original = proto.Writer.new()
@@ -191,7 +191,7 @@ priv fn wrap_payload(op: Conversion, data: [u8]) -> Result<Vec<u8>, grpc.Status>
 }
 
 test "typed payloads stay inside a custom codec in both scope orders" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 2)
@@ -217,7 +217,7 @@ test "typed payloads stay inside a custom codec in both scope orders" {
 }
 
 test "typed protobuf conversion applies to failure details and leaves common attributes to the codec" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 0)
@@ -243,7 +243,7 @@ test "typed protobuf conversion applies to failure details and leaves common att
 }
 
 test "rethrowing a failure preserves a nested cause's opaque encoded attributes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Disabled } {
         let codec = DataConverter { encode_failure_attributes: true }.then(.Gzip)
         let opaque = envelope("foreign/attributes", b"\xff\x00")
         let cause = FailureDetail.new("foreign message", .Unknown)
@@ -261,7 +261,7 @@ test "rethrowing a failure preserves a nested cause's opaque encoded attributes"
 }
 
 test "default conversion preserves typed and compressed tracer headers across upgrades" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 0)

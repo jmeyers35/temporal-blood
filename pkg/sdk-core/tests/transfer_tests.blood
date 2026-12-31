@@ -39,7 +39,7 @@ test "one transfer step around the payload converter, inside codecs" {
 }
 
 test "transfer conversion skips failures and memos but keeps their codecs" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(1)
@@ -95,7 +95,7 @@ impl TransferType<OffsetValue> for CheckedValue {
 fn CheckedEcho(mut _ctx: WorkflowContext, input: CheckedValue) -> CheckedValue { input }
 
 test "transfer errors fail the workflow task without closing the execution" {
-    provide { grpcmtls.Native, std.sys.Host, std.Log.Null } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.Log.Null } {
         for (input, expected) in [
             (payloads("wrong shape"), grpc.Status.invalid_argument("Invalid JSON for requested payload type")),
             (payloads(OffsetValue { value: 0 }), grpc.Status.invalid_argument("invalid input")),
@@ -130,7 +130,7 @@ test "transfer errors fail the workflow task without closing the execution" {
 fn OffsetEcho(mut _ctx: WorkflowContext, input: OffsetValue) -> OffsetValue { input }
 
 test "a scoped converter maps typed workflow inputs and results once" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let complete = proto.Writer.new()

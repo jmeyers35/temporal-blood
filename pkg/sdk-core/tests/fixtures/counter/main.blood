@@ -52,7 +52,7 @@ priv fn serve()
 }
 
 pub fn main() -> u8 {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         serve() catch {
             grpc.Status { message, .. } => {
                 std.sys.Stdio.eprintln(message)

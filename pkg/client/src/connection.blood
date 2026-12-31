@@ -120,7 +120,7 @@ priv fn connect_client(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel
 }
 
 priv fn connect_grpc(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel>, allow_private_dial: bool) -> Transport
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { grpc.Status } {
     let roots = try {
         match options.security {
@@ -146,7 +146,7 @@ priv fn connect_grpc(options: ConnectionOptions, proxy: Option<grpcmtls.Tunnel>,
 }
 
 priv fn open_transport(options: ConnectionOptions, move roots: tls.TrustStore, allow_private_dial: bool)
-    -> Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    -> Transport needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
     fails { grpc.Status } {
     let name = options.tls_server_name ?? options.host.clone()
     let authority_port: u16 = if options.tls_server_name.is_some() { http.default_port(.Https) } else { options.port }

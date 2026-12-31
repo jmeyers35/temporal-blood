@@ -291,9 +291,9 @@ client.check_connection()?
 
 For cleartext on loopback, use `Client.connect_local(port, ns, identity)`. With `Client.connect`, set `allow_private_ips: true` to dial a local or private address.
 
-All clients require [OpenSSL 3 and a direct `grpcmtls` dependency](../README.md#use-the-sdk-in-another-project) for RPCs and cleanup. Provide `grpcmtls.Native` at the application or test root. [Workflow definition packages](../README.md#workflow-definition-packages) can register and replay workflows without a native provider.
+All clients require [OpenSSL 3 and a direct `grpcmtls` dependency](../README.md#use-the-sdk-in-another-project) for RPCs and cleanup. Provide `grpcmtls.Native` and a `tls.Tls` layer at the application or test root. Keep the layer alive until the client closes. [Workflow definition packages](../README.md#workflow-definition-packages) can register and replay workflows without a native provider.
 
-In helpers, `needs { temporal.ClientIo }` covers `grpcmtls.Native`, `std.sys.Net`, `std.sys.Poll`, and `std.sys.Clock`. `Client.connect` also needs `std.sys.Random`, `std.sys.Dns`, and `std.sys.TlsRoots`.
+In helpers, `needs { temporal.ClientIo }` covers `grpcmtls.Native`, `tls.Tls`, `std.sys.Net`, `std.sys.Poll`, and `std.sys.Clock`. `Client.connect` also needs `std.sys.Random`, `std.sys.Dns`, and `std.sys.TlsRoots`.
 
 ## Client profiles
 
@@ -350,7 +350,7 @@ let registered = temporal.register(GreetingWorkflow.Registry {})
 registered.run(options, stop, greet.remote, { _ => {} })?
 ```
 
-Use `registered.run_with_local` for local activities or `registered.run_tuned` for a resource tuner. Provide a concurrent task layer such as `std.tasks.PoolTasks` alongside `std.sys.Host` and `grpcmtls.Native`. For `run_tuned`, also provide `std.Log.Null` or a configured `std.Log` provider.
+Use `registered.run_with_local` for local activities or `registered.run_tuned` for a resource tuner. Provide a concurrent task layer such as `std.tasks.PoolTasks` alongside `std.sys.Host`, `grpcmtls.Native`, and a `tls.Tls` layer. For `run_tuned`, also provide `std.Log.Null` or a configured `std.Log` provider.
 
 The Rust SDK can clone a connected client. Blood's `Client` cannot be cloned and supports one RPC at a time, so workers take connection options. Each active poller slot opens its own client and reuses it for polls, history, heartbeats, and task responses. A separate client sends `ShutdownWorker` with the same credentials while polls are outstanding.
 
@@ -434,7 +434,7 @@ Declare the encoding on each custom model used directly as an argument or result
 | `workflow` | `@temporal.workflow(transfer: true)` | `@temporal.workflow(transfer: false)` |
 | `activity` or `heartbeat_activity` | `@temporal.activity(transfer: true)` | `@temporal.activity(transfer: false)` |
 
-A custom model used in both workflows and activities needs both rows' markers. Each derive rejects a missing marker for its row. Blood 0.0.26 does not expose `TransferType` implementations to function derives. The generated conversions require those implementations when the marker is `true`. An explicit `false` selects ordinary serialization even if the model implements `TransferType`.
+A custom model used in both workflows and activities needs both rows' markers. Each derive rejects a missing marker for its row. Blood 0.0.28 does not expose `TransferType` implementations to function derives. The generated conversions require those implementations when the marker is `true`. An explicit `false` selects ordinary serialization even if the model implements `TransferType`.
 
 If the workflow input and result share a model type, [start the workflow and read its result](../pkg/sdk-core/tests/transfer_tests.blood) inside the same `Client.with_payload_converter` scope. Pass the model to `start_workflow` and use the model as the result type in `WorkflowDefinition`.
 
@@ -471,7 +471,7 @@ Use [scoped conversion](../pkg/sdk-core/tests/fixtures/conversion/main.blood) fo
 
 ### Compression and proxies
 
-The client sends and accepts gzip by default. Set `ConnectionOptions.grpc_compression` to `.Identity` for uncompressed requests and responses. In this mode, the client omits `grpc-accept-encoding` and rejects gzip replies with `Unimplemented`.
+The client sends gzip by default and accepts identity, gzip, deflate, and zstd. Set `ConnectionOptions.grpc_compression` to `.Identity` for uncompressed requests and responses. In this mode, the client omits `grpc-accept-encoding` and rejects compressed replies with `Unimplemented`.
 
 Set `ConnectionOptions.http_connect_proxy` for TCP or `ConnectionOptions.unix_http_connect_proxy` for a Unix socket. Set `UnixHttpConnectProxyOptions.path` to an absolute socket path. `Client.connect` rejects configurations that specify both proxies. Workers use the same options in `WorkerOptions.connection` for polling, reconnects, and shutdown.
 

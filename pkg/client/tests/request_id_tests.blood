@@ -29,7 +29,7 @@ priv fn check_request_ids(calls: std.sync.Channel<RpcRequest>, method: str, tag:
 }
 
 test "a workflow start keeps its request ID across RPC retries and gets a fresh one on the next call" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = recording_client(calls, 3, true)
@@ -53,7 +53,7 @@ test "a workflow start keeps its request ID across RPC retries and gets a fresh 
 }
 
 test "workflow RPCs send UUID v4 request IDs and preserve explicit IDs" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = recording_client(calls, 6)
@@ -76,7 +76,7 @@ test "workflow RPCs send UUID v4 request IDs and preserve explicit IDs" {
 }
 
 test "workflow headers and cancellation reasons stay separate from request IDs" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = recording_client(calls, 4)
@@ -103,7 +103,7 @@ test "workflow headers and cancellation reasons stay separate from request IDs" 
 }
 
 test "standalone activity and Nexus RPCs send UUID v4 request IDs and preserve explicit IDs" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = recording_client(calls, 12)
@@ -142,7 +142,7 @@ impl ClientInterceptor<SignalWorkflowInput<i64>, ()> for SignalHook {}
 impl ClientInterceptor<CancelWorkflowInput, ()> for CancelHook {}
 
 test "intercepted signals and cancellations default to UUID v4 request IDs" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let signals = recording_client(calls, 1).intercepted<SignalHook>([SignalHook {}])
@@ -158,7 +158,7 @@ test "intercepted signals and cancellations default to UUID v4 request IDs" {
 }
 
 test "a Nexus workflow start requires an inbound request ID before sending any RPC" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = recording_client(calls, 2)
@@ -176,7 +176,7 @@ test "a Nexus workflow start requires an inbound request ID before sending any R
 }
 
 test "a Nexus workflow cancellation keeps the request ID derived from its operation token" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = recording_client(calls, 2)

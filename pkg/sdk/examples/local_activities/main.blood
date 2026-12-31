@@ -91,7 +91,7 @@ pub fn main() -> u8
     if args.len() != 3 { return 2 }
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65535 { return 2 }
-    provide { grpcmtls.Native, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.tasks.PoolTasks } {
         demo(port.to_u16(), args[1], args[2]) catch {
             grpc.Status { message, .. } => {
                 std.sys.Stdio.eprintln(message)

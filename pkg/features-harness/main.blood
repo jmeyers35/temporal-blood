@@ -60,7 +60,7 @@ priv fn run(options: Options, write: (str) -> Result<(), grpc.Status>) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native, std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native, tls.awslc.Sys, tls.awslc.Live, std.Log.Null } {
         let args = std.os.args()
         try {
             if args.len() == 1 && args[0] == "--list-features" {

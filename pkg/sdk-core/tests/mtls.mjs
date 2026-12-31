@@ -150,7 +150,7 @@ function frame(body, compressed) {
 async function checkCompression(stream, headers) {
   const mode = headers['x-test-compression']
   const gzip = mode === 'gzip' || mode === 'unsupported'
-  assert.equal(headers['grpc-accept-encoding'], gzip ? 'identity,gzip' : undefined)
+  assert.equal(headers['grpc-accept-encoding'], gzip ? 'identity,gzip,deflate,zstd' : undefined)
   assert.equal(headers['grpc-encoding'] ?? 'identity', gzip ? 'gzip' : 'identity')
   const chunks = []
   for await (const chunk of stream) chunks.push(chunk)

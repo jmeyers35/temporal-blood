@@ -17,11 +17,11 @@ just properties
 just test pkg/sdk-core/tests/event_groups_tests.blood --engine native
 ```
 
-Use Java 21 and a `tlc` command that runs `tlc2.TLC`. The TLA+ v1.7.4 jar reports TLC `2.19` at `5a47802`. Its SHA-256 is `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`. With the local wrapper, set `TLA2TOOLS_JAR` to select that jar. Use Blood 0.0.26 and Clang for the native tests. The property script also runs VM fuzz cases and a saved witness.
+Use Java 21 and a `tlc` command that runs `tlc2.TLC`. The TLA+ v1.7.4 jar reports TLC `2.19` at `5a47802`. Its SHA-256 is `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`. With the local wrapper, set `TLA2TOOLS_JAR` to select that jar. Use Blood 0.0.28 and Clang for the native tests. The property script also runs VM fuzz cases and a saved witness.
 
 `just formal` copies the specs and configs to a fresh directory under `/tmp`. It uses one worker, seed 1, fingerprint polynomial 0, and default deadlock checking. It stops on the first failure. Require three completed searches with no error and empty queues. Only intentional terminal states have a `Done` self-loop.
 
-`just verify` runs the formal checks when it finds `tlc`. In [CI](../../../.github/workflows/ci.yml), the SDK job prints a skip when TLC is absent. The formal job installs both TLC and Blood 0.0.26, verifies their checksums, and fetches the Blood packages. It runs all three searches and validates the traces. Locally, a missing Blood executable skips only the trace checks. An installed tool that fails must fail the run.
+`just verify` runs the formal checks when it finds `tlc`. In [CI](../../../.github/workflows/ci.yml), the SDK job prints a skip when TLC is absent. The formal job installs both TLC and Blood 0.0.28, verifies their checksums, and fetches the Blood packages. It runs all three searches and validates the traces. Locally, a missing Blood executable skips only the trace checks. An installed tool that fails must fail the run.
 
 ### Check native behavior
 

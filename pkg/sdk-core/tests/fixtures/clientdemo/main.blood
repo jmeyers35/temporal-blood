@@ -134,7 +134,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Ra
     std.sys.Fs, std.sys.Dns, std.sys.TlsRoots } {
     let args = std.os.args()
     if args.len() == 4 && args[0] == "profile" || args.len() == 2 && args[0] == "profile-env" {
-        let result = provide { grpcmtls.Native } { profile_result(args)? } catch {
+        let result = provide { grpcmtls.Native, tls.awslc.Sys, tls.awslc.Live } { profile_result(args)? } catch {
             grpc.Status { code, .. } => { std.sys.Stdio.eprintln("gRPC ${code.to_u8()}"); return 1 }
         }
         std.sys.Stdio.write_out("$result") ?? return 1
@@ -146,7 +146,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Ra
     }
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65_535 || args[1].contains("'") { return 2 }
-    let ready = provide { grpcmtls.Native, std.tasks.PoolTasks } { execute(port.to_u16(), args[1], args[2])? } catch {
+    let ready = provide { grpcmtls.Native, tls.Disabled, std.tasks.PoolTasks } { execute(port.to_u16(), args[1], args[2])? } catch {
         grpc.Status { code, message, .. } => {
             std.sys.Stdio.eprintln("gRPC ${code.to_u8()}: $message")
             return 1

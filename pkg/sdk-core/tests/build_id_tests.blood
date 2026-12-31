@@ -19,7 +19,7 @@ test "legacy versioned workers send build capabilities on normal, sticky, activi
     assert (try options.validate()) is .Err(e) && e.code is .InvalidArgument
     options.versioning_strategy = .LegacyBuildIdBased { build_id: "2.1" }
     options.validate()?
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = build_id_client(calls, 4)
@@ -46,7 +46,7 @@ test "legacy versioned workers send build capabilities on normal, sticky, activi
 }
 
 test "legacy workers stamp workflow and activity task responses without a deployment" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = build_id_client(calls, 4)
@@ -106,7 +106,7 @@ test "versioning intent selects the same compatible build for activities, childr
 }
 
 test "build ID updates preserve operation choice and version set order" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()
@@ -152,7 +152,7 @@ test "a build identifier alone does not opt a worker into versioned routing" {
     deployment.default_versioning_behavior = .Some(.AutoUpgrade)
     options.versioning_strategy = .WorkerDeploymentBased(deployment)
     assert (try options.validate()) is .Err(e) && e.code is .InvalidArgument
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = build_id_client(calls, 2)
@@ -176,7 +176,7 @@ test "a build identifier alone does not opt a worker into versioned routing" {
 }
 
 test "servers without build ID versioning receive checksums on workflow requests only" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let c = recording_client(calls, 5)
@@ -201,7 +201,7 @@ test "servers without build ID versioning receive checksums on workflow requests
 }
 
 test "a missing GetSystemInfo method falls back to checksums but other errors propagate" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let replies = std.sync.Channel.unbounded<Result<grpc.UnaryReply, grpc.Status>>()

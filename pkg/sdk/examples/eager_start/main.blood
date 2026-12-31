@@ -48,7 +48,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Ra
     if args.len() != 2 { return 2 }
     let port = std.num.parse_u64(args[0]) ?? 0
     if port == 0 || port > 65535 { return 2 }
-    provide { grpcmtls.Native, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.tasks.PoolTasks } {
         run(port.to_u16(), args[1]) catch {
             grpc.Status { message, .. } => {
                 std.sys.Stdio.eprintln(message)

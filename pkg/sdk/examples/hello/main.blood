@@ -11,7 +11,7 @@ pub fn GreetingWorkflow(mut wf: temporal.WorkflowContext, name: str) -> str fail
 }
 
 pub fn main() -> u8 {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 3 || args[2].is_empty() { return 2 }
         let port = std.num.parse_u64(args[0]) ?? 0

@@ -130,7 +130,7 @@ test "retrying an RPC stops at the first success, permanent error, count or elap
 }
 
 test "query RPC overrides apply only to that query even on failure" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.new<RpcRequest>(2)
         defer { calls.release() }
         let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(2)

@@ -142,7 +142,7 @@ test "ordinary replay cannot move a side effect before its signal" {
 }
 
 test "a deferred update replays the worker's side effect and response in wire order" {
-    provide { grpcmtls.Native, std.sys.Host, std.Log.Null } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.Log.Null } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 1)

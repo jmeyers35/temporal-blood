@@ -495,7 +495,7 @@ priv fn pool_trace(run: PoolCase, fault: PoolFault = .None) -> PoolTrace
 }
 
 test "worker drains a matched activity and waits for the handler after grace expires" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let sdk = PoolSdk {}
         let cases: Vec<PoolCase> = [
             .PreStopped, .Discovery, .Retry, .Fatal, .Legacy, .Late, .Repeat,
