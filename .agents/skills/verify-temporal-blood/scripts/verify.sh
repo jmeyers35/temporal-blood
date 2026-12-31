@@ -27,13 +27,13 @@ Package {
               allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
-        Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["temporal", "grpcmtls"], allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["temporal", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["temporal", "tls"], caps: [.Fs] }
-        Grant { via: ["temporal", "wasmtime"], allow_ffi: true }
+        Grant { source: .Blood, via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { source: .Git { url: "file://$root", path: "pkg/grpcmtls" }, via: ["temporal", "grpcmtls"], allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { source: .Blood, via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { source: .Blood, via: ["temporal", "http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["temporal", "tls"], caps: [.Fs] }
+        Grant { source: .Git { url: "file://$root", path: "pkg/wasmtime" }, via: ["temporal", "wasmtime"], allow_ffi: true }
     ]
 }
 BLOOD
@@ -147,7 +147,7 @@ case $1 in
         test -x "$work/sdk/$tests/integ_tests/properties.sh"
         test -x "$work/sdk/$tests/workflows_trybuild/check"
         just --version
-        blood --version | grep -F 'blood 0.0.26 '
+        blood --version | grep -F 'blood 0.0.28 '
         "${BLOOD_CC:-clang}" --version
         python3 --version
         command -v temporal || echo 'Live and parity blocked. Missing Temporal CLI.'

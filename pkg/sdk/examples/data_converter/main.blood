@@ -73,7 +73,7 @@ priv fn run(port: u16, storage_port: u16, id: str, codec: temporal.PayloadCodec)
 }
 
 pub fn main() -> u8 {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let args = std.os.args()
         if args.len() < 2 { return 2 }
         let storage = std.num.parse_u64(args[1]) ?? 0

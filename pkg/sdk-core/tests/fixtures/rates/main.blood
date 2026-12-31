@@ -40,7 +40,7 @@ priv layer DialDelay(enabled: bool): std.sys.Net needs { std.sys.Net, std.sys.Cl
 }
 
 pub fn main() -> u8 {
-    provide { grpcmtls.Native, std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.Log.Null, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 3 { return 2 }
         let port = std.num.parse_u64(args[0]) ?? 0

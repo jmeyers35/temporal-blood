@@ -12,7 +12,7 @@ test "transport requires secure authorization and forwards metadata" {
 }
 
 test "Client.connect rejects invalid Unix proxy paths and conflicting proxies" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let tcp = Option.Some(HttpConnectProxyOptions { host: "localhost", port: 8080 })
         let long_path = "/${std.text.repeat("x", 107)}"
         for (path, proxy) in [
@@ -42,7 +42,7 @@ priv fn connect_and_close(options: ConnectionOptions)
 
 test "Client.connect waits for a full Unix proxy backlog until the connect deadline" {
     if !std.os.linux() { return }
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.new_in("/tmp", "proxy")?
         defer { dir.close_quiet() }
         let path = dir.join("proxy.sock")?

@@ -386,7 +386,7 @@ test "every two-update settlement and signal ordering has the correct replay pre
 }
 
 test "task completion allows the server to discard speculative tasks with events" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 1)

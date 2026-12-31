@@ -269,7 +269,7 @@ approval=pkg/sdk-core/tests/fixtures/approval/main.blood
 cp "$approval" approval.original
 for field in workflow_id task_queue; do
     sed "/^                $field:/d" approval.original >"$approval"
-    reject "missing_struct_field: $field" "start requires $field"
+    reject "missing_struct_field: missing field \`$field:" "start requires $field"
 done
 reject_client() {
     sed "$1" approval.original >"$approval"

@@ -1,7 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 set positional-arguments
 
-export BLOOD_TOOLCHAIN := env("BLOOD_TOOLCHAIN", "0.0.26")
+export BLOOD_TOOLCHAIN := env("BLOOD_TOOLCHAIN", "0.0.28")
 home := env("HOME", "")
 export PATH := env("PATH") + if home == "" { "" } else { ":" + home + "/.local/bin:" + home + "/.cargo/bin" }
 

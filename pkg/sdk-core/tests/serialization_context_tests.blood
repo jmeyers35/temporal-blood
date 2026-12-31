@@ -18,7 +18,7 @@ priv fn context_payload(op: Conversion, context: SerializationContext, data: [u8
 }
 
 test "workflow start and signal use their own identities on a shared connection" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 2)
@@ -39,7 +39,7 @@ test "workflow start and signal use their own identities on a shared connection"
 }
 
 test "local result preceding compressed marker metadata decodes only under the originating workflow" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = recording_client(calls, 0)
@@ -83,7 +83,7 @@ test "local result preceding compressed marker metadata decodes only under the o
 }
 
 test "a later history page resolves activity identity from the same run's schedule" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let scheduled = proto.Writer.new()
         scheduled.string(1, "ship")
         let complete = proto.Writer.new()
@@ -148,7 +148,7 @@ priv fn history_reader(calls: std.sync.Channel<RpcRequest>, pages: Vec<Vec<u8>>)
 }
 
 test "paged current-run history decodes activity results without rereading history" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let started = proto.Writer.new()
@@ -172,7 +172,7 @@ test "paged current-run history decodes activity results without rereading histo
 }
 
 test "a detached pinned page rebuilds pending activities once and stops before the suffix" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = history_reader(calls, [
@@ -196,7 +196,7 @@ test "a detached pinned page rebuilds pending activities once and stops before t
 }
 
 test "a detached history token never resolves an activity under a different current run" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = history_reader(calls, [activity_result_event(9)?, runtime_event(7, 10, 15, named("ship"))])
@@ -210,7 +210,7 @@ test "a detached history token never resolves an activity under a different curr
 }
 
 test "an activity start without a last failure needs no schedule lookup" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let started = proto.Writer.new()
@@ -238,7 +238,7 @@ impl temporal.internal.WorkflowHandler<str> for Shipping {
 }
 
 test "a sticky activity result uses the schedule from the previous poller's checkout" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let w = WorkerOptions.local(7233, "orders")
         w.sticky = .Some(StickyOptions { max_cached_workflows: 2 })
         let instance = new_worker_instance(w, ResourceBasedTuner {})?

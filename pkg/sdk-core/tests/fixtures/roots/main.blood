@@ -19,7 +19,7 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
         rpc_timeout_ms: 5000
     }
     let encoding = match mode {
-        "identity" | "unsolicited" | "unsupported" => mode.clone()
+        "identity" | "unsolicited" | "unsupported" | "boundary" => mode.clone()
         "cleartext" | "upload" | "early" => "identity"
         _ => "gzip"
     }
@@ -69,6 +69,9 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
         }
     } else { temporal.Client.connect(options)? }
     defer { c.close() }
+    if mode == "boundary" && c.count_workflows("")?.count != 42 {
+        fail grpc.Status.internal("invalid 4 MiB response")
+    }
     if mode == "fatal" {
         let .Err(first) = try c.count_workflows("") else { fail grpc.Status.internal("disconnect succeeded") }
         if !(first.code is .Unavailable) { fail first }
@@ -114,7 +117,7 @@ priv fn count(host: str, port: u16, mode: str, proxy: u16, path: str, cert_dir: 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native, tls.awslc.Sys, tls.awslc.Live } {
         let args = std.os.args()
         if args.len() < 3 || args.len() > 5 { return 2 }
         let port = std.num.parse_u64(args[1]) ?? return 2

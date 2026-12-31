@@ -44,7 +44,7 @@ priv fn step(port: u16, queue: str, action: str)
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
-    provide { grpcmtls.Native } {
+    provide { grpcmtls.Native, tls.Disabled } {
         let args = std.os.args()
         if args.len() != 3 { return 2 }
         let port = std.num.parse_u64(args[0]) ?? 0

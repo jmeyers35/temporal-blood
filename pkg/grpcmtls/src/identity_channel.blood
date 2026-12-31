@@ -1,6 +1,6 @@
 namespace grpcmtls
 
-/// grpc.Channel always advertises gzip. Use the same HTTP/2 socket directly
+/// grpc.Channel always advertises compression. Use the same HTTP/2 socket directly
 /// when callers opt out, so the request and reply share one compression policy.
 pub struct IdentityChannel {
     priv socket: http.H2Socket
@@ -22,7 +22,7 @@ priv fn fetch_status(err: http.FetchError) -> grpc.Status {
 }
 
 pub fn IdentityChannel.open(url: http.Url, policy: http.H2Policy, roots: tls.TrustStore, connect_ms: u64, timeout: u64)
-    -> IdentityChannel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    -> IdentityChannel needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
     fails { grpc.Status } {
     let deadline = http.read_deadline(std.sys.Clock.now(), connect_ms)
     let socket = http.H2Socket.connect(url, policy, roots, http.H2Config { max_body: 4_194_309 }, deadline) catch {
@@ -34,12 +34,12 @@ pub fn IdentityChannel.open(url: http.Url, policy: http.H2Policy, roots: tls.Tru
     IdentityChannel { socket, scheme, authority, timeout }
 }
 
-pub fn IdentityChannel.close(move ch: IdentityChannel) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn IdentityChannel.close(move ch: IdentityChannel) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     ch.socket.close()
 }
 
 pub fn IdentityChannel.unary(mut ch: IdentityChannel, path: str, payload: [u8], move options: grpc.CallOptions)
-    -> grpc.UnaryReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    -> grpc.UnaryReply needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let rpc = prepare_unary(path, ch.scheme, ch.authority, payload, move options, ch.timeout)?
     let id = ch.socket.request(move rpc.message) catch { err => fail grpc.Status.h2_reset(err.code.to_u32()) }
     errdefer { ch.socket.cancel(id) }

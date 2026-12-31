@@ -1,4 +1,5 @@
-import { gzipSync, gunzipSync } from 'node:zlib'
+import { randomBytes } from 'node:crypto'
+import { deflateSync, gzipSync, gunzipSync, zstdCompressSync } from 'node:zlib'
 import assert from 'node:assert/strict'
 import { createSecureServer, connect, constants, performServerHandshake } from 'node:http2'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
@@ -149,8 +150,8 @@ function frame(body, compressed) {
 
 async function checkCompression(stream, headers) {
   const mode = headers['x-test-compression']
-  const gzip = mode === 'gzip' || mode === 'unsupported'
-  assert.equal(headers['grpc-accept-encoding'], gzip ? 'identity,gzip' : undefined)
+  const gzip = mode === 'gzip' || mode === 'unsupported' || mode === 'boundary'
+  assert.equal(headers['grpc-accept-encoding'], gzip ? 'identity,gzip,deflate,zstd' : undefined)
   assert.equal(headers['grpc-encoding'] ?? 'identity', gzip ? 'gzip' : 'identity')
   const chunks = []
   for await (const chunk of stream) chunks.push(chunk)
@@ -159,6 +160,23 @@ async function checkCompression(stream, headers) {
   assert.equal(request.readUInt32BE(1), request.length - 5)
   const body = gzip ? gunzipSync(request.subarray(5)) : request.subarray(5)
   assert.ok(body.includes(Buffer.from('default')))
+  if (mode === 'boundary') {
+    const first = stream.id === 1
+    if (!first) assert.equal(stream.id, 3)
+    stream.respond({
+      ':status': 200, 'content-type': 'application/grpc',
+      'grpc-encoding': first ? 'deflate' : 'zstd',
+    }, { waitForTrailers: true })
+    stream.once('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }))
+    if (!first) return stream.end(frame(zstdCompressSync(Buffer.from([8, 43])), true))
+    const payload = randomBytes(4 * 1024 * 1024)
+    // Protobuf field 15 holds 4,194,297 random bytes, followed by count = 42.
+    payload.set([0x7a, 0xf9, 0xff, 0xff, 0x01])
+    payload.set([8, 42], payload.length - 2)
+    const compressed = deflateSync(payload)
+    assert.ok(compressed.length > payload.length)
+    return stream.end(frame(compressed, true))
+  }
   const call = upstream.request({
     ':path': headers[':path'], ':method': 'POST', 'content-type': 'application/grpc', te: 'trailers',
   })

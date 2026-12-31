@@ -2,8 +2,9 @@ Package {
     name: "slots"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
     entry: "slots.main"
-    ffi: .Some { value: Ffi { symbols: [] } }
+    ffi: Ffi {}
     deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "grpcmtls", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }

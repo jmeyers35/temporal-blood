@@ -113,7 +113,7 @@ test "update acceptance preserves the requested run when the server omits the re
 }
 
 test "workflow, update and activity handles reject another namespace before sending an RPC" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.new<RpcRequest>(4)
         defer { calls.release() }
         let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(2)
@@ -153,7 +153,7 @@ test "workflow, update and activity handles reject another namespace before send
 }
 
 test "poll_stage reads admission without waiting for the update to complete" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.new<RpcRequest>(3)
         defer { calls.release() }
         let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(3)
@@ -183,7 +183,7 @@ test "poll_stage reads admission without waiting for the update to complete" {
 }
 
 test "unbound updates never retry ambiguous submission errors by default" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(3)
@@ -207,7 +207,7 @@ test "unbound updates never retry ambiguous submission errors by default" {
 }
 
 test "a pre-acceptance close retries the same update unless retries are disabled" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let response = proto.Writer.new()
@@ -244,7 +244,7 @@ test "a pre-acceptance close retries the same update unless retries are disabled
 }
 
 test "bound updates and explicit retry policies retry unavailable with unchanged requests" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(4)

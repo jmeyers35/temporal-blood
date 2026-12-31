@@ -193,7 +193,7 @@ test "activity timeout preserves its server timeout type for workflow code" {
 }
 
 test "activity heartbeats and completions bind token and by-ID conversions to their scheduling workflow" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let replies = std.sync.Channel.new<Result<grpc.UnaryReply, grpc.Status>>(3)

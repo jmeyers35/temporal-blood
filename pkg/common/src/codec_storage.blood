@@ -65,7 +65,7 @@ priv fn storage_claim(data: [u8]) -> str fails { grpc.Status } {
 // Keys come from the configured driver, never a peer-supplied URL. Connect to a
 // literal loopback socket and reject redirects and oversized replies.
 priv fn storage_call(c: DataConverter, method: str, key: str, data: [u8]) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let .Some(store) = c.storage else {
         fail grpc.Status.failed_precondition("external storage is not configured")
     }
@@ -94,13 +94,13 @@ priv fn storage_call(c: DataConverter, method: str, key: str, data: [u8]) -> Vec
         reply.body
     } catch {
         std.sys.IoError { .. } | tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } |
-        tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail grpc.Status.unavailable("storage transport error")
+        tls.Error.Disabled | tls.Error.Truncated { .. } | tls.Error.Io { .. } => fail grpc.Status.unavailable("storage transport error")
         _ => ?
     }
 }
 
 priv fn convert_payload(c: DataConverter, data: [u8], encode: bool) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if encode {
         let body = c.encode(data)?
         if c.storage is .Some(storage) && body.len() >= storage.threshold {

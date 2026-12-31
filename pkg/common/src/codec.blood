@@ -136,7 +136,7 @@ priv fn decode_attributes(move data: Vec<u8>) -> Vec<u8> fails { grpc.Status } {
 // Rewrite only fields reached through the descriptor table. Opaque bytes and unknown
 // fields pass through unchanged, including future server extensions.
 priv fn convert_fields(c: DataConverter, message: str, data: [u8], encode: bool, depth: u64) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     let custom = ConverterStages {}
     defer { release_stages(move custom) }
     convert_message(c, message, data, encode, depth, custom)?
@@ -145,7 +145,7 @@ priv fn convert_fields(c: DataConverter, message: str, data: [u8], encode: bool,
 priv fn convert_message(c: DataConverter, message: str, data: [u8], encode: bool, depth: u64,
     custom: ConverterStages, context: SerializationContext = .None, routing: ConversionScope = ConversionScope {},
     in_failure: bool = false, skip_typed: bool = false) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
+    needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status } {
     if depth > 64 { fail grpc.Status.data_loss("payload nesting limit exceeded") }
     if message == "common.Payload" {
         let typed = !skip_typed && custom.typed.is_some()

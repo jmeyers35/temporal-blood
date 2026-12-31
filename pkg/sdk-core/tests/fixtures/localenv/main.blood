@@ -20,7 +20,7 @@ priv fn exercise(mut c: temporal.Client) -> i64
 }
 
 pub fn main() -> u8 {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let missing = temporal.LocalWorkflowEnvironment { executable: "./bin/no-such-temporal-cli" }
         let failed = try missing.with_client<i64> { mut _c, _port => .Ok(0) }
         if !(failed is .Err(err) && err.code is .Unavailable) { return 1 }

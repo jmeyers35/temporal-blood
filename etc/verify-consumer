@@ -14,26 +14,27 @@ SDK_PACKAGES = ("temporal", "grpcmtls", "wasmtime", "protojson", "wellknown")
 PACKAGE = Template("""\
 Package {
     name: "reviewapp"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]$ffi
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "temporal", source: .Git { url: "$url", rev: "$rev", path: "pkg" },
               allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }$native
     ]
     grants: [
-        Grant { via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }$grant
-        Grant { via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["temporal", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["temporal", "tls"], caps: [.Fs] }
-        Grant { via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["temporal", "wasmtime"], allow_ffi: true }
+        Grant { source: .Blood, via: ["temporal", "grpc"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }$grant
+        Grant { source: .Blood, via: ["temporal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { source: .Blood, via: ["temporal", "http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["temporal", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Git { url: "$url", path: "pkg/wasmtime" }, via: ["temporal", "wasmtime"], allow_ffi: true }
     ]
 }
 """)
 NATIVE_DEP = Template("""
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "grpcmtls", source: .Git { url: "$url", rev: "$rev", path: "pkg/grpcmtls" },
               allow_ffi: $approved, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }""")
-WORKFLOW_GRANT = """
-        Grant { via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }"""
+WORKFLOW_GRANT = Template("""
+        Grant { source: .Blood, via: ["temporal", "tls"], caps: [.Fs] }
+        Grant { source: .Git { url: "$url", path: "pkg/grpcmtls" }, via: ["temporal", "grpcmtls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }""")
 WORKFLOW = """\
 namespace reviewapp
 
@@ -67,7 +68,7 @@ test "Approve replays the recorded result and rejects a changed result" {
 '''
 NATIVE_MAIN = WORKFLOW + """
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, grpcmtls.Native, tls.Disabled } {
         let connection = temporal.ConnectionOptions {
             host: "127.0.0.1"
             client_tls: .Some(grpcmtls.Identity { certificate: [1], private_key: [2] })
@@ -138,7 +139,7 @@ def expect_rejection(app, command, diagnostic):
 
 def native_package(url, rev, *, approved):
     dep = NATIVE_DEP.substitute(url=url, rev=rev, approved="true" if approved else "false")
-    return PACKAGE.substitute(url=url, rev=rev, ffi="\n    ffi: Ffi {}", native=dep, grant="")
+    return PACKAGE.substitute(url=url, rev=rev, native=dep, grant="")
 
 
 def verify(app, rev, *, native):
@@ -152,7 +153,8 @@ def verify(app, rev, *, native):
         expect_rejection(app, ["pkg", "lock"], "direct dependency 'grpcmtls' requires allow_ffi: true")
         manifest.write_text(native_package(url, rev, approved=True))
     else:
-        manifest.write_text(PACKAGE.substitute(url=url, rev=rev, ffi="", native="", grant=WORKFLOW_GRANT))
+        grant = WORKFLOW_GRANT.substitute(url=url)
+        manifest.write_text(PACKAGE.substitute(url=url, rev=rev, native="", grant=grant))
     subprocess.run(["blood", "pkg", "lock"], cwd=app, check=True)
     subprocess.run(["blood", "pkg", "fetch"], cwd=app, check=True)
     check_lock(app, url, rev)
@@ -173,7 +175,7 @@ pub fn main() -> u8 {
 
 
 if __name__ == "__main__":
-    os.environ.update(BLOOD_TOOLCHAIN="0.0.26", BLOOD_PKG_ALLOW_LOCAL="1")
+    os.environ.update(BLOOD_TOOLCHAIN="0.0.28", BLOOD_PKG_ALLOW_LOCAL="1")
     os.environ.pop("BLOOD_DB", None)
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     with TemporaryDirectory(prefix="temporal-consumer-", dir="/tmp") as directory:

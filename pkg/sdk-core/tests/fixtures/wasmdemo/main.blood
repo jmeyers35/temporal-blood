@@ -92,7 +92,7 @@ priv fn check(port: u16, queue: str, guest: [u8], changed: [u8], different: [u8]
 }
 
 pub fn main() -> u8 {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks, wasmtime.Native } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks, wasmtime.Native } {
         let args = std.os.args()
         if args.len() != 5 { return 2 }
         let port = std.num.parse_u64(args[0]) ?? return 2

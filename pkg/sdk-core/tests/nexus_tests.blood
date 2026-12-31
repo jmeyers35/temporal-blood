@@ -185,7 +185,7 @@ priv fn nexus_client(calls: std.sync.Channel<RpcRequest>) -> Client {
 }
 
 test "synchronous Nexus operation failures wrap the application cause in the start response" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = nexus_client(calls)
@@ -212,7 +212,7 @@ test "synchronous Nexus operation failures wrap the application cause in the sta
 }
 
 test "Nexus input conversion failures reject only the received task" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = nexus_client(calls)
@@ -238,7 +238,7 @@ test "Nexus input conversion failures reject only the received task" {
 }
 
 test "Nexus fallback omits diagnostics when both encoders fail" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let calls = std.sync.Channel.unbounded<RpcRequest>()
         defer { calls.release() }
         let client = nexus_client(calls)
@@ -255,7 +255,7 @@ test "Nexus fallback omits diagnostics when both encoders fail" {
 }
 
 test "Nexus request timeout includes time spent decoding the input" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.set_step(std.time.millis(0))
             let calls = std.sync.Channel.unbounded<RpcRequest>()
@@ -333,7 +333,7 @@ test "Nexus context preserves suspension and exposes the completion" {
 }
 
 test "standalone Nexus retains a typed handler cause and decodes its nested application details" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let root = activity_failure(ActivityFailure {
             message: "declined", error_type: "Expired", non_retryable: true, details: payloads("coupon")
         })?

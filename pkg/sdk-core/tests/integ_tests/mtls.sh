@@ -132,6 +132,8 @@ for mode in cancel deadline upload; do
 done
 [[ $(bin/roots 127.0.0.1 "$early_port" "$dir" mtls early) == "$count" ]]
 echo 'PASS  mTLS preserves the early gRPC status after a reset and reuses the connection'
+[[ $(bin/roots 127.0.0.1 "$port" "$dir" mtls boundary) == 43 ]]
+echo 'PASS  mTLS decodes a 4 MiB deflate reply and reuses the connection for zstd'
 for encoding in identity gzip; do
     [[ $(bin/roots 127.0.0.1 "$port" "$dir" mtls "$encoding") == "$count" ]]
 done

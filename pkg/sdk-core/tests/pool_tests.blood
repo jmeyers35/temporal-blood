@@ -62,7 +62,7 @@ test "shutdown before run is idempotent and performs no polls" {
     stop.cancel()
     let events = std.sync.Channel.new<WorkerEvent>(3)
     defer { events.release() }
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         w.run<str, PoolWorkflow, str>(stop, PoolWorkflow {}, { mut _c, _task => .Async }) { event =>
             let _ = events.try_send(event.clone())
         }?
@@ -148,7 +148,7 @@ priv fn worker_client(calls: std.sync.Sink<RpcRequest>, connections: std.sync.At
 }
 
 test "worker retries transient discovery and polls after capability discovery or Unimplemented" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         for supported in [true, false] {
             let options = WorkerOptions.local(7233, "q")
             options.workflows = WorkerLimits { slots: 0, pollers: 0 }
@@ -193,7 +193,7 @@ priv layer StopDuringWait(stop: std.tasks.CancelSource): std.sys.Poll needs { st
 }
 
 test "shutdown interrupts a stalled namespace discovery RPC" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move listener) }
         let options = WorkerOptions.local(std.sys.Net.local_port(listener)?, "q")
@@ -215,7 +215,7 @@ test "shutdown interrupts a stalled namespace discovery RPC" {
 }
 
 test "shutdown interrupts a stalled GetSystemInfo even with graceful poll shutdown" {
-    provide { grpcmtls.Native, std.sys.Host } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move listener) }
         let options = WorkerOptions.local(std.sys.Net.local_port(listener)?, "q")
@@ -237,7 +237,7 @@ test "shutdown interrupts a stalled GetSystemInfo even with graceful poll shutdo
 }
 
 test "a GetSystemInfo reply after shutdown does not start a poll" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks } {
         let options = WorkerOptions.local(7233, "q")
         let instance = new_worker_instance(options, ResourceBasedTuner {})?
         defer { release_instance(move instance) }
@@ -268,7 +268,7 @@ test "a GetSystemInfo reply after shutdown does not start a poll" {
 }
 
 test "legacy shutdown lets a delivered activity retrieve its external input and complete" {
-    provide { grpcmtls.Native, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { grpcmtls.Native, tls.Disabled, std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer { std.sys.Net.close_quiet(move listener) }
         std.sys.Net.set_nonblocking(listener, true)?
