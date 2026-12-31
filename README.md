@@ -130,7 +130,7 @@ Use `@derive(temporal.workflow)` to define, register, and replay workflows witho
 
 To [start a workflow](#start-a-workflow), pass a `temporal.WorkflowDefinition` with the function name to `client.start_workflow`. For transfer models, [choose a scoped converter or convert each argument explicitly](docs/reference.md#payloads-and-failures).
 
-Keep the SDK's transitive grants. Omit the local `ffi` declaration, the direct `grpcmtls` dependency, and the `grpcmtls.Native` provider.
+Keep the SDK's transitive grants. Omit the direct `grpcmtls` dependency and the `grpcmtls.Native` provider.
 
 ```rust
 Package {
@@ -164,13 +164,12 @@ Package {
 
 Add `temporal`, `grpcmtls`, and `tls` as direct dependencies. Remove the transitive grants for `grpcmtls` and `tls`.
 
-Declare `ffi: Ffi {}` in the executable package that links the native transport. Blood requires a direct dependency with `allow_ffi: true` to provide `grpcmtls.Native` in `main` or a test. Client calls and `close()` need this service even for cleartext. [grpcmtls](pkg/grpcmtls/package.blood) declares the OpenSSL link libraries. Your app can omit the `ssl` and `crypto` entries.
+Blood requires a direct dependency with `allow_ffi: true` to provide `grpcmtls.Native` in `main` or a test. Client calls and `close()` need this service even for cleartext. [grpcmtls](pkg/grpcmtls/package.blood) declares the OpenSSL link libraries. Your app can omit the `ffi` declaration.
 
 ```rust
 Package {
 	name: "app"
 	caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
-	ffi: Ffi {}
 	deps: [
 		Dep { name: "tls", source: .Blood, caps: [.Fs] }
 		Dep {
