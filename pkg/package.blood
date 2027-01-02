@@ -1,5 +1,6 @@
 Package {
     name: "temporal"
+    version: "0.1.0"
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Stdio]

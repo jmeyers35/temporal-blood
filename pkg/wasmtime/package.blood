@@ -1,4 +1,5 @@
 Package {
     name: "wasmtime"
+    version: "0.1.0"
     ffi: Ffi { symbols: ["tb_component", "tb_seed", "tb_start", "tb_activate", "tb_drop"] }
 }

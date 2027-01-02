@@ -1,5 +1,6 @@
 Package {
     name: "mtlsworker"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
     entry: "mtlsworker.main"
     deps: [

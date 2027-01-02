@@ -1,5 +1,6 @@
 Package {
     name: "pooldemo"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
     entry: "pooldemo.main"
     deps: [

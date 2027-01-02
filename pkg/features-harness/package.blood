@@ -1,5 +1,6 @@
 Package {
     name: "features_harness"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
     entry: "features_harness.main"
     deps: [

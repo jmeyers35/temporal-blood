@@ -1,5 +1,6 @@
 Package {
     name: "grpcmtls"
+    version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     ffi: Ffi {
         common: Link { libs: ["ssl", "crypto"] }

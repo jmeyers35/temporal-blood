@@ -255,6 +255,16 @@ Bare `blood lint` includes transitive dependencies. Lint your own files with `bl
 
 Browse [all examples](pkg/sdk/examples/) or see the [SDK reference](docs/reference.md).
 
+## Native code, crypto, and processes
+
+[`pkg/grpcmtls`](pkg/grpcmtls/) calls OpenSSL through FFI because Blood's TLS client [cannot present a client certificate](https://github.com/anomalyco/blood/issues/1694). [`unix.c`](pkg/grpcmtls/unix.c) opens Unix proxy sockets because worker pollers [cannot share `std.sys.Unix` across tasks](https://github.com/anomalyco/blood/issues/445). We plan to remove both workarounds when Blood supports these operations.
+
+Blood labels its cryptography and TLS stack unaudited. The SDK's tests use `tls.awslc` for server TLS. [External storage](pkg/common/src/codec_storage.blood) uses SHA-256 only to derive a key from each payload and check it on retrieval.
+
+The [worker tuning example](pkg/sdk/examples/worker_tuning/main.blood) uses `std.sys.HostTelemetry.Live`, which reads host metrics through libc. The [Wasmtime demo](pkg/sdk-core/tests/fixtures/wasmdemo/) links the optional [Rust host](pkg/wasmtime/).
+
+Like the Rust SDK's ephemeral server, [`LocalWorkflowEnvironment.with_client`](pkg/sdk/src/local_environment.blood) starts `temporal server start-dev` on loopback for tests. It picks a local port and passes a fixed set of flags without a shell. Never take the executable or namespace from untrusted input.
+
 ## Development
 
 Install [just](https://github.com/casey/just) and run `blood pkg fetch`. Run `just` to list the [checks](justfile).
@@ -268,3 +278,7 @@ Install [just](https://github.com/casey/just) and run `blood pkg fetch`. Run `ju
 - `just verify` runs the main CI suite with a fresh Temporal server and includes TLC when installed. Use `MTLS_TEST=1 just verify` to include the Node.js proxy and TLS fixtures used in CI.
 - `just features` checks [upstream feature coverage](features-blood/README.md) and runs the Blood ports with replay.
 - `just verify-all` adds `just features` and [Docker parity](docs/parity.md#run-the-tests) to `just verify`.
+
+## License
+
+This SDK uses the [MIT License](LICENSE).
